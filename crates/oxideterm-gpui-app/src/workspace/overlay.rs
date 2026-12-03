@@ -160,12 +160,24 @@ impl WorkspaceApp {
                     dock_evicted,
                 } = view;
                 let color = foreground.unwrap_or_else(|| rising_notice_foreground(tokens, kind));
-                let title =
-                    self.render_selectable_text_scoped("rising-notice-title", id, title, color, cx);
+                // Each aggregated instance selects inside its own group: a
+                // re-aggregated notice reuses its entry (same `id`) and text,
+                // so a shared group would reattach the selection the user
+                // left on the previous pill.
+                let notice_key = (id, generation);
+                let title = self.render_selectable_text_in_own_group(
+                    ("rising-notice", notice_key),
+                    ("rising-notice", notice_key, "title"),
+                    0,
+                    title,
+                    color,
+                    cx,
+                );
                 let description = description.map(|text| {
-                    self.render_selectable_text_scoped(
-                        "rising-notice-description",
-                        id,
+                    self.render_selectable_text_in_own_group(
+                        ("rising-notice", notice_key),
+                        ("rising-notice", notice_key, "description"),
+                        1,
                         text,
                         color,
                         cx,

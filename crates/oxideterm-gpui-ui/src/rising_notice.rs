@@ -47,8 +47,11 @@ const CLOSE_ICON_SIZE: f32 = 12.0;
 const CLOSE_CHIP_SIZE: f32 = 18.0;
 /// Severity tile and glyph scale together; the glyph keeps the 26/18 inset
 /// ratio at the smaller 24px tile.
-const VARIANT_ICON_CHIP: f32 = 24.0;
-const VARIANT_ICON_SIZE: f32 = 16.5;
+const VARIANT_ICON_CHIP: f32 = 28.0;
+const VARIANT_ICON_SIZE: f32 = 24.75;
+/// Fixed notice width sits above the shared toast metric so descriptions get
+/// more room before wrapping.
+const NOTICE_EXTRA_WIDTH: f32 = 64.0;
 /// A docked persistent notice must keep this much clearance below the window
 /// top edge so the protruding close chip and its hover bounds stay inside the
 /// viewport. The chip reaches at most half its diameter above the surface.
@@ -161,9 +164,9 @@ impl RisingNoticeMotion {
     }
 }
 
-/// Severity badge shown at the leading edge of a notice: a filled circle with
-/// a contrasting glyph, the same visual language as system error dialogs. Both
-/// glyphs are purpose-built assets so their strokes stay bold at this size.
+/// Severity badge shown at the leading edge of a notice: an outline-circle
+/// glyph (exclamation point for info, letter-x for error) tinted with the
+/// severity color. The 3px stroke keeps the glyph legible on elevated surfaces.
 pub fn rising_notice_icon(tokens: &ThemeTokens, kind: RisingNoticeKind) -> Div {
     let (path, color) = match kind {
         RisingNoticeKind::Info => ("status/info-i.svg", tokens.ui.success),
@@ -174,14 +177,15 @@ pub fn rising_notice_icon(tokens: &ThemeTokens, kind: RisingNoticeKind) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .size(px(VARIANT_ICON_CHIP))
-        .rounded_full()
-        .bg(rgb(color))
+        .w(px(VARIANT_ICON_CHIP))
+        .text_color(rgb(color))
+        // GPUI svg() does not inherit the parent text color, so the severity
+        // tint must be set on the svg element itself.
         .child(
             svg()
                 .path(path)
                 .size(px(VARIANT_ICON_SIZE))
-                .text_color(rgb(0xff_ffff)),
+                .text_color(rgb(color)),
         )
 }
 
@@ -251,6 +255,9 @@ pub fn rising_notice(
     // Place the chip centre on the 45° point of the corner arc: the arc sits
     // `radius - radius/√2` inside each edge, so the body grows by whatever the
     // chip needs beyond that to keep its whole circle hoverable.
+    // Match the bottom-right toast card radius (radii.md) so the two notice
+    // surfaces read as one family; the close chip centre derives from this
+    // radius to stay on the 45° arc.
     let radius = tokens.radii.md;
     let corner_arc_inset = radius - radius / std::f32::consts::SQRT_2;
     let close_reach = (CLOSE_CHIP_SIZE / 2.0 - corner_arc_inset).max(0.0);
@@ -284,7 +291,9 @@ pub fn rising_notice(
         .items_center()
         .gap(px(tokens.spacing.two))
         .min_w_0()
-        .max_w(px(tokens.metrics.ui_toast_width))
+        // Fixed width keeps every notice the same box so the rising column
+        // reads as one stack instead of ragged pills.
+        .w(px(tokens.metrics.ui_toast_width + NOTICE_EXTRA_WIDTH))
         .overflow_hidden()
         .rounded(px(tokens.radii.md))
         .border_1()
@@ -345,6 +354,15 @@ pub fn rising_notice(
             },
         )
         .child(rising_notice_icon(tokens, view.kind))
+        // Theme divider between the severity glyph and the message; it
+        // stretches with the row so multi-line descriptions keep it aligned.
+        .child(
+            div()
+                .flex_none()
+                .w(px(1.0))
+                .self_stretch()
+                .bg(rgb(tokens.ui.border)),
+        )
         .child(text)
         .when(view.count > 1, |surface| {
             surface.child(rising_notice_badge(tokens, view.kind, view.count))
@@ -356,6 +374,11 @@ pub fn rising_notice(
         .id(gpui::ElementId::Name(
             format!("rising-notice-{}", view.id).into(),
         ))
+        // Keyboard input (e.g. Ctrl+C after selecting notice text) suppresses
+        // hover by default and fires a spurious hover-exit that would release
+        // the reading freeze; hit-testing must stay independent of input
+        // modality while the pointer has not moved.
+        .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
         // Grow the hover bounds around the protruding chip without moving the
         // surface: the negative margins cancel the padding in layout.
         .when(has_close, |body| {

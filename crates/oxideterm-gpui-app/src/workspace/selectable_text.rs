@@ -303,6 +303,34 @@ impl WorkspaceApp {
         self.render_selectable_text(selectable_text_id(scope, (key, value)), text, color, cx)
     }
 
+    /// Renders one selectable text inside its own group id. Transient surfaces
+    /// such as rising notices must not join the shared document selection
+    /// group: the group's selected range outlives the notice, so a re-aggregated
+    /// pill would repaint the selection the user left on its predecessor.
+    pub(super) fn render_selectable_text_in_own_group(
+        &self,
+        group_key: impl Hash,
+        fragment_key: impl Hash,
+        order: usize,
+        text: impl Into<SharedString>,
+        color: u32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let text = text.into();
+        let group_id = selectable_text_id("solo-selectable-group", group_key);
+        let fragment_id =
+            selectable_text_id("solo-selectable-fragment", (fragment_key, text.as_str()));
+        let run = self.selectable_plain_text_run(&text, color);
+        self.render_selectable_styled_text_in_group(
+            group_id,
+            fragment_id,
+            order,
+            text,
+            vec![run],
+            cx,
+        )
+    }
+
     pub(super) fn render_selectable_display_text(
         &self,
         scope: &str,

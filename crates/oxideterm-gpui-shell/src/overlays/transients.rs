@@ -26,7 +26,7 @@ pub const RISING_NOTICE_VISIBLE_LIMIT: usize = 3;
 /// a new arrival lands (`finish_dock_rise`) and the cap is exceeded, the
 /// oldest docked notice glides up past the window top (no fade: these are
 /// opaque persistent rows) while the remaining rows glide up one slot.
-pub const RISING_NOTICE_DOCK_LIMIT: usize = 4;
+pub const RISING_NOTICE_DOCK_LIMIT: usize = 3;
 /// A window that never paints (occluded or minimized) cannot start any dwell
 /// clocks, and `enforce_rising_limit` may only evict rows the host has already
 /// painted. This ceiling bounds that backlog; the oldest never-painted rows go
