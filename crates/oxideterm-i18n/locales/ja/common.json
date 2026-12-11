@@ -214,13 +214,19 @@
       "confirm": "確認",
       "do_not_ask_again": "今後は確認しない",
       "delete": "削除",
-      "retry": "再試行"
+      "retry": "再試行",
+      "keep_open": "常駐させる"
     },
     "cancel": "キャンセル",
     "delete": "削除",
+    "deleted": "削除しました",
     "no": "いいえ",
     "yes": "はい",
-    "status_connecting": "接続中"
+    "status_connecting": "接続中",
+    "probe": {
+      "rising_title": "タイトル",
+      "rising_description": "説明"
+    }
   },
   "topology": {
     "demo_workspace": "このデモワークスペースで使用中の SSH ホストとファイル接続先。",

@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, App, Context, Entity, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Pixels, Point, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    StyledText, TextLayout, TextRun, Timer, Window, div, font, prelude::FluentBuilder, px, rgb,
+    ParentElement, Pixels, Point, Rgba, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, StyledText, TextLayout, TextRun, Timer, Window, div, font, prelude::FluentBuilder, px,
+    rgb,
 };
 use oxideterm_gpui_ui::{
     scroll::ScrollableElement,
@@ -309,15 +310,15 @@ impl WorkspaceApp {
     /// pill would repaint the selection the user left on its predecessor.
     pub(super) fn render_selectable_text_in_own_group(
         &self,
-        group_key: impl Hash,
+        group_id: u64,
         fragment_key: impl Hash,
         order: usize,
         text: impl Into<SharedString>,
         color: u32,
+        copy_flash: Option<f32>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let text = text.into();
-        let group_id = selectable_text_id("solo-selectable-group", group_key);
         let fragment_id =
             selectable_text_id("solo-selectable-fragment", (fragment_key, text.as_str()));
         let run = self.selectable_plain_text_run(&text, color);
@@ -327,7 +328,18 @@ impl WorkspaceApp {
             order,
             text,
             vec![run],
+            copy_flash,
             cx,
+        )
+    }
+
+    /// Selection group id owned by one rising notice instance (id plus
+    /// aggregation generation). The renderer and the copy-confirmation pulse
+    /// both key on it, so they must derive it the same way.
+    pub(super) fn rising_notice_group_id(notice_id: u64, generation: u64) -> u64 {
+        selectable_text_id(
+            "solo-selectable-group",
+            ("rising-notice", (notice_id, generation)),
         )
     }
 
@@ -366,6 +378,7 @@ impl WorkspaceApp {
                 text.into(),
                 vec![run],
                 role,
+                None,
                 cx,
             ),
             SelectableTextRole::NonSelectable => render_non_selectable_styled_text(text, vec![run]),
@@ -395,6 +408,7 @@ impl WorkspaceApp {
                     text.into(),
                     vec![run],
                     role,
+                    None,
                     cx,
                 )
             }
@@ -492,6 +506,7 @@ impl WorkspaceApp {
             text.into(),
             vec![run],
             SelectableTextRole::RowSafe,
+            None,
             cx,
         )
     }
@@ -541,6 +556,7 @@ impl WorkspaceApp {
                 0,
                 text,
                 vec![run],
+                None,
                 cx,
             );
         }
@@ -563,6 +579,7 @@ impl WorkspaceApp {
                     std::slice::from_ref(&run),
                     range,
                     selection_bg(self.tokens.ui.accent),
+                    None,
                 )
             })
             .unwrap_or_else(|| vec![run]);
@@ -658,6 +675,7 @@ impl WorkspaceApp {
         order: usize,
         text: SharedString,
         runs: Vec<TextRun>,
+        copy_flash: Option<f32>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.render_selectable_styled_text_in_group_with_role(
@@ -667,6 +685,7 @@ impl WorkspaceApp {
             text,
             runs,
             SelectableTextRole::PlainDocument,
+            copy_flash,
             cx,
         )
     }
@@ -679,6 +698,7 @@ impl WorkspaceApp {
         text: SharedString,
         runs: Vec<TextRun>,
         role: SelectableTextRole,
+        copy_flash: Option<f32>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if role == SelectableTextRole::NonSelectable {
@@ -692,9 +712,16 @@ impl WorkspaceApp {
                 self.local_range_for_selectable_fragment(group_id, fragment_id, range)
             })
             .filter(|range| range.start < range.end);
+        let surface: Hsla = rgb(self.tokens.ui.bg_elevated).into();
         let display_runs = selection_range
             .map(|range| {
-                selected_text_runs(&value, &runs, range, selection_bg(self.tokens.ui.accent))
+                selected_text_runs(
+                    &value,
+                    &runs,
+                    range,
+                    selection_bg(self.tokens.ui.accent),
+                    copy_flash.map(|strength| CopyFlash { strength, surface }),
+                )
             })
             .unwrap_or(runs);
         let workspace = cx.entity();
@@ -1102,7 +1129,7 @@ impl SelectableTextRenderState {
             })
             .filter(|range| range.start < range.end);
         let display_runs = selection_range
-            .map(|range| selected_text_runs(&value, &runs, range, selection_bg(self.accent)))
+            .map(|range| selected_text_runs(&value, &runs, range, selection_bg(self.accent), None))
             .unwrap_or(runs);
         let workspace = self.workspace.clone();
         let workspace_for_mouse = self.workspace.clone();
@@ -1284,20 +1311,67 @@ fn selectable_text_edge_scroll_step(top: Pixels, bottom: Pixels, y: Pixels) -> O
     (step.abs() >= 1.0).then_some(step)
 }
 
+/// Copy-confirmation inversion for a selected span. Rendered only by callers
+/// that opt in (rising notices); everything else passes `None`.
+#[derive(Clone, Copy)]
+struct CopyFlash {
+    /// 1.0 at the copy instant, easing to 0.0 at which point the span is back
+    /// to the regular translucent selection tint.
+    strength: f32,
+    /// Surface color behind the glyphs; the inverted block's glyphs take it.
+    surface: Hsla,
+}
+
 fn selected_text_runs(
     text: &str,
     runs: &[TextRun],
     selection_range: Range<usize>,
     selection_bg: Hsla,
+    copy_flash: Option<CopyFlash>,
 ) -> Vec<TextRun> {
-    oxideterm_gpui_ui::text_selection::selected_text_runs(
+    let mut parts = oxideterm_gpui_ui::text_selection::selected_text_runs(
         runs,
         byte_index_for_utf16(text, selection_range.start)
             ..byte_index_for_utf16(text, selection_range.end),
         selection_bg,
-    )
+    );
+    // The inversion flips the selected span to a solid block in its own text
+    // color with surface-colored glyphs, then decays back to the steady tint.
+    if let Some(flash) = copy_flash
+        .map(|flash| CopyFlash {
+            strength: flash.strength.clamp(0.0, 1.0),
+            ..flash
+        })
+        .filter(|flash| flash.strength > 0.0)
+    {
+        let revert = 1.0 - flash.strength;
+        for part in &mut parts {
+            if part.background_color.is_none() {
+                continue;
+            }
+            let glyph = part.color;
+            let block = Hsla { a: 1.0, ..glyph };
+            part.color = blend_hsla(flash.surface, glyph, revert);
+            part.background_color = Some(blend_hsla(block, selection_bg, revert));
+        }
+    }
+    parts
 }
 
+/// Channel-space blend for the copy inversion: going through `Rgba` avoids the
+/// hue detour a direct Hsla lerp would take between block and tint colors.
+fn blend_hsla(from: Hsla, to: Hsla, t: f32) -> Hsla {
+    let from: Rgba = from.into();
+    let to: Rgba = to.into();
+    let t = t.clamp(0.0, 1.0);
+    Rgba {
+        r: from.r + (to.r - from.r) * t,
+        g: from.g + (to.g - from.g) * t,
+        b: from.b + (to.b - from.b) * t,
+        a: from.a + (to.a - from.a) * t,
+    }
+    .into()
+}
 fn byte_index_for_utf16(value: &str, offset: usize) -> usize {
     let mut utf16_count = 0;
     for (byte_index, ch) in value.char_indices() {

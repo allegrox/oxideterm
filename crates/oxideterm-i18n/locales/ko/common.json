@@ -214,13 +214,19 @@
       "confirm": "확인",
       "do_not_ask_again": "다시 묻지 않기",
       "delete": "삭제",
-      "retry": "재시도"
+      "retry": "재시도",
+      "keep_open": "계속 표시"
     },
     "cancel": "취소",
     "delete": "삭제",
+    "deleted": "삭제됨",
     "no": "아니요",
     "yes": "예",
-    "status_connecting": "연결 중"
+    "status_connecting": "연결 중",
+    "probe": {
+      "rising_title": "제목",
+      "rising_description": "설명"
+    }
   },
   "topology": {
     "demo_workspace": "이 데모 작업 공간에서 사용하는 SSH 호스트와 파일 엔드포인트입니다.",

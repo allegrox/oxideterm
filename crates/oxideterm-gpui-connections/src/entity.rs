@@ -83,6 +83,9 @@ pub enum ConnectionFlowEvent {
     ConnectionFormClosed,
     WorkerResultsReady,
     ModalBoundaryChanged,
+    /// The host renders container engine socket permission failures as an
+    /// error rising notice; the form only keeps recoverable issues inline.
+    ContainerEngineAccessDenied,
 }
 
 impl EventEmitter<ConnectionFlowEvent> for ConnectionFlowEntity {}

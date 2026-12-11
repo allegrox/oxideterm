@@ -221,13 +221,19 @@
       "confirm": "确定",
       "do_not_ask_again": "下次不再询问",
       "delete": "删除",
-      "retry": "重试"
+      "retry": "重试",
+      "keep_open": "保持常驻"
     },
     "cancel": "取消",
     "delete": "删除",
+    "deleted": "已删除",
     "no": "否",
     "yes": "是",
-    "status_connecting": "连接中"
+    "status_connecting": "连接中",
+    "probe": {
+      "rising_title": "标题",
+      "rising_description": "描述"
+    }
   },
   "topology": {
     "demo_workspace": "当前演示工作台使用的 SSH 主机和文件端点。",

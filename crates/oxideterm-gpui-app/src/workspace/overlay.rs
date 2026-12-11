@@ -11,6 +11,10 @@ use oxideterm_gpui_ui::rising_notice::{
 };
 use oxideterm_gpui_ui::select::{OverlayAnchor, SelectAnchorId};
 
+/// Copy confirmation: the copied notice span starts fully inverted and decays
+/// back to the normal selection tint within this window.
+const RISING_NOTICE_COPY_FLASH: std::time::Duration = std::time::Duration::from_millis(240);
+
 impl WorkspaceApp {
     pub(in crate::workspace) fn update_settings_select_anchor(
         &mut self,
@@ -134,12 +138,19 @@ impl WorkspaceApp {
         &self,
         tokens: &ThemeTokens,
         window_height: f32,
+        window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let views = self.overlay.read(cx).transients.rising_notice_views();
         if views.is_empty() {
             return None;
         }
+        let now = std::time::Instant::now();
+        let mut copy_flash_active = false;
+        // Copy confirmation is decorative: with motion disabled (theme or OS
+        // accessibility) the span keeps its steady selection tint instead of
+        // animating, matching every other notice animation.
+        let copy_flash_allowed = tokens.motion.enabled && !cx.reduce_motion();
         let owner = cx.weak_entity();
         let notices = views
             .into_iter()
@@ -149,6 +160,7 @@ impl WorkspaceApp {
                     phase,
                     count,
                     generation,
+                    phase_generation,
                     title,
                     description,
                     kind,
@@ -165,21 +177,47 @@ impl WorkspaceApp {
                 // so a shared group would reattach the selection the user
                 // left on the previous pill.
                 let notice_key = (id, generation);
+                let group_id = Self::rising_notice_group_id(id, generation);
+                // Copy confirmation strength for this group: full inversion at
+                // the copy instant, eased back to zero. Only the copied group
+                // matches, everything else keeps the steady selection tint.
+                let copy_flash = if copy_flash_allowed {
+                    self.rising_notice_copy_pulse
+                        .and_then(|(copied_group, started)| {
+                            (copied_group == group_id).then(|| {
+                                let elapsed = now.saturating_duration_since(started).as_secs_f32();
+                                let progress = (elapsed / RISING_NOTICE_COPY_FLASH.as_secs_f32())
+                                    .clamp(0.0, 1.0);
+                                // Hold the inversion through the first frames,
+                                // then settle: a front-loaded ease-out erases
+                                // it before the eye registers the confirmation,
+                                // while this curve leaves both ends with zero
+                                // slope so the hand-off has no visible pop.
+                                1.0 - oxideterm_gpui_ui::motion::ease_in_out_cubic(progress)
+                            })
+                        })
+                        .filter(|strength| *strength > 0.0)
+                } else {
+                    None
+                };
+                copy_flash_active |= copy_flash.is_some();
                 let title = self.render_selectable_text_in_own_group(
-                    ("rising-notice", notice_key),
+                    group_id,
                     ("rising-notice", notice_key, "title"),
                     0,
                     title,
                     color,
+                    copy_flash,
                     cx,
                 );
                 let description = description.map(|text| {
                     self.render_selectable_text_in_own_group(
-                        ("rising-notice", notice_key),
+                        group_id,
                         ("rising-notice", notice_key, "description"),
                         1,
                         text,
                         color,
+                        copy_flash,
                         cx,
                     )
                 });
@@ -213,7 +251,8 @@ impl WorkspaceApp {
                             // The squeeze glide runs at the pace the landing
                             // row just broadcast, so the queue must arm the
                             // removal from that same value.
-                            let squeeze = this.rising_notice_motion.glide_duration();
+                            let squeeze =
+                                this.overlay.read(cx).rising_notice_motion.glide_duration();
                             this.overlay.update(cx, |overlay, cx| {
                                 if overlay
                                     .transients
@@ -236,6 +275,7 @@ impl WorkspaceApp {
                     phase,
                     count,
                     generation,
+                    phase_generation,
                     kind,
                     foreground,
                     hovered,
@@ -254,16 +294,21 @@ impl WorkspaceApp {
                 }
             })
             .collect::<Vec<_>>();
+        if copy_flash_active {
+            // Drive the inversion decay; the next frame stops requesting once
+            // the strength reaches zero.
+            window.request_animation_frame();
+        }
         // The pile rests at the UI crate's shared rest-row line, so an exit
         // needs to cover the rest of the way to the top edge. Persistent
         // notices move into the top dock stack when their dwell ends; the dock
         // rise measures its own slot at render time, so no offset is needed.
         let resting_top = oxideterm_gpui_ui::rest_row(window_height);
         let exit_offset = -(resting_top + oxideterm_gpui_ui::EXIT_HEADROOM);
-        Some(
-            rising_notice_stack(tokens, notices, exit_offset, &self.rising_notice_motion)
-                .into_any_element(),
-        )
+        let motion = self.overlay.read(cx).rising_notice_motion.clone();
+        self.overlay
+            .update(cx, |entity, _| entity.viewport_height = window_height);
+        Some(rising_notice_stack(tokens, notices, exit_offset, &motion).into_any_element())
     }
 }
 
@@ -544,11 +589,28 @@ pub(in crate::workspace) struct WorkspaceOverlayEntity {
     terminal_font_size_hud_generation: u64,
     confirm: Option<WorkspaceOverlayConfirmKind>,
     confirm_presence: oxideterm_gpui_ui::motion::ExitPresence,
+    /// Shared motion registry for the rising-notice flow rows and their exit
+    /// flights (painted geometry, landed reports). Owned by the overlay entity
+    /// because both the render path (stack construction) and the lifecycle
+    /// path (landed-report removal) run against it.
+    pub(in crate::workspace) rising_notice_motion: oxideterm_gpui_ui::RisingNoticeMotion,
+    /// Viewport height from the last notice render, so intent application can
+    /// classify a duplicate's recall window without a window handle.
+    viewport_height: f32,
     confirm_focused_action: Option<ConfirmDialogAction>,
     confirm_exit_task: Option<Task<()>>,
 }
 
 impl WorkspaceOverlayEntity {
+    /// Whether `group_id` belongs to a currently presented rising notice. The
+    /// copy handler stores a confirmation pulse only for notice groups, so
+    /// selections in other read-only surfaces never trigger one.
+    pub(in crate::workspace) fn rising_notice_owns_group(&self, group_id: u64) -> bool {
+        self.transients
+            .rising_notice_views()
+            .iter()
+            .any(|view| WorkspaceApp::rising_notice_group_id(view.id, view.generation) == group_id)
+    }
     pub(in crate::workspace) fn new(
         control_exit_duration: Duration,
         cx: &mut Context<Self>,
@@ -597,6 +659,8 @@ impl WorkspaceOverlayEntity {
             terminal_font_size_hud_generation: 0,
             confirm: None,
             confirm_presence: oxideterm_gpui_ui::motion::ExitPresence::visible(),
+            rising_notice_motion: Default::default(),
+            viewport_height: 800.0,
             confirm_focused_action: None,
             confirm_exit_task: None,
         }
@@ -634,14 +698,16 @@ impl WorkspaceOverlayEntity {
                     kind,
                 };
                 let key = rising_notice_key(&content, persistent);
+                // The recall window needs the tail row's live painted position,
+                // measured against the last rendered viewport height.
+                let now = cx.background_executor().now();
+                let recall = self.transients.rising_recall_window(
+                    &key,
+                    &self.rising_notice_motion,
+                    oxideterm_gpui_ui::rest_row(self.viewport_height),
+                );
                 self.transients.push_rising_notice(
-                    key,
-                    content,
-                    foreground,
-                    persistent,
-                    flash,
-                    ttl,
-                    cx.background_executor().now(),
+                    key, content, foreground, persistent, flash, ttl, recall, now,
                 );
                 true
             }
@@ -1254,6 +1320,52 @@ impl WorkspaceOverlayEntity {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         self.mark_rising_presented(cx);
+        let now = cx.background_executor().now();
+        // Must match the render's own `animate` gate: with motion off there is
+        // no landed report, so the wall-clock deadline has to own removal.
+        let animate_rising =
+            tokens.motion.enabled && tokens.motion.spatial_enabled && !cx.reduce_motion();
+        // Unmount every transient row whose exit flight painted its fade
+        // endpoint: the pill is fully transparent there, so the removal is
+        // invisible. This replaces the wall-clock deadline for rows that are
+        // actually painting — a deep row follows the queue before its ease-out
+        // zone, so its flight outlasts one zone duration and a deadline would
+        // remove it while it is still visibly rising.
+        let finished = {
+            let motion = &self.rising_notice_motion;
+            let trace = std::env::var_os("OXIDETERM_NOTICE_DEBUG").is_some();
+            self.transients
+                .rising_exiting_rows()
+                .filter(|(id, generation)| {
+                    let done = motion.is_finished(*id, *generation);
+                    if trace {
+                        let cell = motion.finished_cell(*id);
+                        eprintln!(
+                            "EV poll-finished id={} gen={} done={} cell={:?}",
+                            id, generation, done, cell
+                        );
+                    }
+                    done
+                })
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
+        let mut removed = false;
+        for id in finished {
+            removed |= self.transients.remove_rising_notice(id);
+        }
+        // Hold the lifecycle clocks of hovered rows and of every row still
+        // animating its exit; release them once the flight lands.
+        if self
+            .transients
+            .sync_rising_holds(|_| false, animate_rising, now)
+        {
+            self.schedule_next_deadline(cx);
+            removed = true;
+        }
+        if removed {
+            cx.notify();
+        }
         let mut layers = Vec::new();
         layers.extend(self.transients.render_tooltip(tokens));
         if let Some(hint) = &self.zen_hint

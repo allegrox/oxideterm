@@ -214,13 +214,19 @@
       "confirm": "確認",
       "do_not_ask_again": "下次不再詢問",
       "delete": "刪除",
-      "retry": "重試"
+      "retry": "重試",
+      "keep_open": "保持常駐"
     },
     "cancel": "取消",
     "delete": "刪除",
+    "deleted": "已刪除",
     "no": "否",
     "yes": "是",
-    "status_connecting": "連線中"
+    "status_connecting": "連線中",
+    "probe": {
+      "rising_title": "標題",
+      "rising_description": "描述"
+    }
   },
   "topology": {
     "demo_workspace": "目前示範工作區使用的 SSH 主機及檔案端點。",

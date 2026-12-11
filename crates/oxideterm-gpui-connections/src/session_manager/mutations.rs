@@ -6,7 +6,7 @@ use std::ops::DerefMut;
 
 use super::{
     SessionManagerRowActionTarget as Row, SessionManagerSelectionTarget as Target,
-    SessionManagerState, connections_deleted_label,
+    SessionManagerState,
 };
 
 impl SessionManagerState {
@@ -47,69 +47,10 @@ impl SessionManagerState {
         self.request_display_delete(target, name.cloned(), cx);
     }
 
-    pub fn finish_single_delete(
-        &mut self,
-        target: Target,
-        result: anyhow::Result<bool>,
-        i18n: &I18n,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let (success, failure) = match &target {
-            Target::Connection(_) => ("sessionManager.toast.connection_deleted", ""),
-            Target::Serial(_) => (
-                "sessionManager.serial_profiles.delete",
-                "sessionManager.serial_profiles.delete_failed",
-            ),
-            Target::Container(_) => (
-                "sessionManager.container_profiles.delete",
-                "sessionManager.container_profiles.delete_failed",
-            ),
-            Target::Ble(_) => (
-                "sessionManager.ble_profiles.delete",
-                "sessionManager.ble_profiles.delete_failed",
-            ),
-            Target::LocalTerminal(_) => (
-                "sessionManager.local_terminal_profiles.delete",
-                "sessionManager.local_terminal_profiles.delete_failed",
-            ),
-            Target::Telnet(_) => (
-                "sessionManager.telnet_profiles.delete",
-                "sessionManager.telnet_profiles.delete_failed",
-            ),
-            Target::Mosh(_) => (
-                "sessionManager.mosh_profiles.delete",
-                "sessionManager.mosh_profiles.delete_failed",
-            ),
-            Target::StandaloneSftp(_) => (
-                "sessionManager.standalone_sftp_profiles.delete",
-                "sessionManager.standalone_sftp_profiles.delete_failed",
-            ),
-            Target::RemoteDesktop(_) => (
-                "sessionManager.remote_desktop_profiles.delete",
-                "sessionManager.remote_desktop_profiles.delete_failed",
-            ),
-            _ => return false,
-        };
-        let changed = matches!(result, Ok(true));
-        if changed {
-            self.selected_items.remove(&target);
-        }
-        let status = match result {
-            Ok(true) => i18n.t(success),
-            Ok(false) => i18n.t(failure),
-            Err(error) if failure.is_empty() => error.to_string(),
-            Err(error) => format!("{}: {error}", i18n.t(failure)),
-        };
-        self.status = Some(status);
-        cx.notify();
-        changed
-    }
-
-    pub fn finish_batch_delete(&mut self, deleted: usize, i18n: &I18n, cx: &mut Context<Self>) {
+    pub fn finish_batch_delete(&mut self, cx: &mut Context<Self>) {
         self.selected_items.clear();
         self.selection_anchor = None;
         self.show_batch_move = false;
-        self.status = (deleted > 0).then(|| connections_deleted_label(i18n, deleted));
         cx.notify();
     }
 }
@@ -189,13 +130,16 @@ pub fn remove_catalog_target<'a>(
     })
 }
 
+/// Deletes the given catalog targets and returns how many were removed. The
+/// deletion outcome is surfaced by the host as a rising notice, not the
+/// sidebar footer status.
 pub fn delete_catalog_selection<C: DerefMut<Target = App>>(
     manager: &Entity<SessionManagerState>,
     targets: Vec<Target>,
     i18n: &I18n,
     cx: &mut C,
     mut remove: impl FnMut(&Target, &mut C) -> anyhow::Result<bool>,
-) -> bool {
+) -> usize {
     let mut deleted = 0;
     for target in targets {
         match remove(&target, cx) {
@@ -209,13 +153,11 @@ pub fn delete_catalog_selection<C: DerefMut<Target = App>>(
                 };
                 manager.update(&mut **cx, |state, cx| state.set_status(Some(status), cx));
                 if !matches!(target, Target::Ftp(_)) {
-                    return false;
+                    return deleted;
                 }
             }
         }
     }
-    manager.update(&mut **cx, |state, cx| {
-        state.finish_batch_delete(deleted, i18n, cx)
-    });
-    deleted > 0
+    manager.update(&mut **cx, |state, cx| state.finish_batch_delete(cx));
+    deleted
 }

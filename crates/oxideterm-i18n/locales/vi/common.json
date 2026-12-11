@@ -214,13 +214,19 @@
       "confirm": "Xác nhận",
       "do_not_ask_again": "Không hỏi lại",
       "delete": "Xóa",
-      "retry": "Thử lại"
+      "retry": "Thử lại",
+      "keep_open": "Giữ mở"
     },
     "cancel": "Hủy",
     "delete": "Xóa",
+    "deleted": "Đã xóa",
     "no": "Không",
     "yes": "Có",
-    "status_connecting": "Đang kết nối"
+    "status_connecting": "Đang kết nối",
+    "probe": {
+      "rising_title": "Tiêu đề",
+      "rising_description": "Mô tả"
+    }
   },
   "topology": {
     "demo_workspace": "Máy chủ SSH và điểm truy cập tệp đang dùng trong không gian demo này.",

@@ -191,15 +191,6 @@ fn session_subtree_is_inactive(
     })
 }
 
-/// Footer feedback for one batch removal: how many targets were deleted and
-/// how many selected targets were not (live rows, local rows, or targets that
-/// vanished before execution).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::workspace) struct ActiveSessionRemovalOutcome {
-    removed: usize,
-    skipped: usize,
-}
-
 #[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum TerminalGroup {
     Local,
@@ -1030,7 +1021,6 @@ impl WorkspaceApp {
         mode: ActiveSessionSelectionMode,
         cx: &mut Context<Self>,
     ) {
-        self.active_session_selection_summary = None;
         match mode {
             ActiveSessionSelectionMode::Single => {
                 self.active_session_selection.clear();
@@ -1101,13 +1091,11 @@ impl WorkspaceApp {
     fn clear_active_session_selection(&mut self, cx: &mut Context<Self>) {
         if self.active_session_selection.is_empty()
             && self.active_session_selection_anchor.is_none()
-            && self.active_session_selection_summary.is_none()
         {
             return;
         }
         self.active_session_selection.clear();
         self.active_session_selection_anchor = None;
-        self.active_session_selection_summary = None;
         cx.notify();
     }
 
@@ -1172,10 +1160,66 @@ impl WorkspaceApp {
         })
     }
 
+    /// Reports session lifecycle outcomes through the rising notice overlay
+    /// instead of the sidebar footer status.
+    pub(in crate::workspace) fn show_session_rising_notice(
+        &self,
+        kind: RisingNoticeKind,
+        title: String,
+        detail: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        const SESSION_NOTICE_TTL: Duration = Duration::from_secs(2);
+        self.apply_workspace_overlay_intent(
+            WorkspaceOverlayIntent::RisingNotice {
+                title,
+                description: detail,
+                kind,
+                ttl: SESSION_NOTICE_TTL,
+                foreground: None,
+                persistent: false,
+                flash: true,
+            },
+            cx,
+        );
+    }
+
+    /// Reports a session batch deletion through the rising notice overlay.
+    pub(in crate::workspace) fn show_session_batch_deleted_notice(
+        &self,
+        detail: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_session_rising_notice(
+            RisingNoticeKind::Info,
+            self.i18n.t("common.deleted"),
+            Some(detail),
+            cx,
+        );
+    }
+
     fn remove_selected_active_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rows = self.active_session_sidebar_rows(cx);
         let planned = planned_active_session_removals(&rows, &self.active_session_selection);
         let selected = self.active_session_selection.len();
+        self.remove_active_session_targets(selected, planned, window, cx);
+        self.active_session_selection.clear();
+        self.active_session_selection_anchor = None;
+        self.active_session_context_menu = None;
+        cx.notify();
+    }
+
+    /// Shared removal path for batch multi-select and single row-menu removes:
+    /// guarded subtree teardown plus the aggregated rising-notice outcome.
+    /// `selected` counts targets the user acted on so guarded-away ones report
+    /// as skipped; the caller owns selection cleanup.
+    fn remove_active_session_targets(
+        &mut self,
+        selected: usize,
+        planned: Vec<ActiveSessionSelectionTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut removed = 0usize;
         // Nodes deleted together with an earlier selected ancestor are already
         // gone from the user's view, so they must not count as skipped.
@@ -1217,14 +1261,19 @@ impl WorkspaceApp {
             .filter(|target| self.active_session_selection.contains(target))
             .count();
         let skipped = selected.saturating_sub(removed + covered_selected);
-        self.active_session_selection.clear();
-        self.active_session_selection_anchor = None;
-        self.active_session_context_menu = None;
         if removed > 0 || skipped > 0 {
-            self.active_session_selection_summary =
-                Some(ActiveSessionRemovalOutcome { removed, skipped });
+            let detail = if skipped > 0 {
+                self.i18n
+                    .t("sidebar.session_removed_count_skipped")
+                    .replace("{{removed}}", &removed.to_string())
+                    .replace("{{skipped}}", &skipped.to_string())
+            } else {
+                self.i18n
+                    .t("sidebar.session_removed_count")
+                    .replace("{{count}}", &removed.to_string())
+            };
+            self.show_session_batch_deleted_notice(detail, cx);
         }
-        cx.notify();
     }
 
     /// Right-click menu over the sessions list while a multi-select batch is
@@ -1705,28 +1754,14 @@ impl WorkspaceApp {
             .filter(|runtime| !runtime.cancel.is_cancelled())
             .count();
         let count = active_connection_count(&rows) + standalone_sftp_count + ftp_count;
-        // Deletion outcome takes over the footer label until the next
-        // selection action resets it; otherwise both live counts are shown.
-        let label = if let Some(outcome) = self.active_session_selection_summary {
-            if outcome.skipped > 0 {
-                self.i18n
-                    .t("sidebar.session_removed_count_skipped")
-                    .replace("{{removed}}", &outcome.removed.to_string())
-                    .replace("{{skipped}}", &outcome.skipped.to_string())
-            } else {
-                self.i18n
-                    .t("sidebar.session_removed_count")
-                    .replace("{{count}}", &outcome.removed.to_string())
-            }
-        } else {
-            self.i18n
-                .t("sidebar.session_footer_counts")
-                .replace("{{active}}", &count.to_string())
-                .replace(
-                    "{{selected}}",
-                    &self.active_session_selection.len().to_string(),
-                )
-        };
+        let label = self
+            .i18n
+            .t("sidebar.session_footer_counts")
+            .replace("{{active}}", &count.to_string())
+            .replace(
+                "{{selected}}",
+                &self.active_session_selection.len().to_string(),
+            );
         div()
             .w_full()
             .min_w_0()
@@ -3225,7 +3260,14 @@ impl WorkspaceApp {
                         move |this, event: &MouseDownEvent, window, cx| {
                             match action {
                                 SessionNodeRowAction::Remove => {
-                                    this.remove_inactive_session_tree_node(&id, window, cx)
+                                    // Reuse the batch removal path so the row
+                                    // menu shares its guard and notice.
+                                    this.remove_active_session_targets(
+                                        1,
+                                        vec![ActiveSessionSelectionTarget::Node(id.clone())],
+                                        window,
+                                        cx,
+                                    );
                                 }
                                 SessionNodeRowAction::CancelReconnect => {
                                     this.cancel_reconnect_for_node(&id, cx)
@@ -3364,7 +3406,16 @@ impl WorkspaceApp {
                                 SessionNodeRowAction::Disconnect => this
                                     .disconnect_standalone_connection(&connection_id, window, cx),
                                 SessionNodeRowAction::Remove => {
-                                    this.remove_standalone_connection(&connection_id, window, cx)
+                                    // Reuse the batch removal path so the row
+                                    // menu shares its guard and notice.
+                                    this.remove_active_session_targets(
+                                        1,
+                                        vec![ActiveSessionSelectionTarget::Standalone(
+                                            connection_id.clone(),
+                                        )],
+                                        window,
+                                        cx,
+                                    );
                                 }
                                 _ => {
                                     this.reconnect_standalone_connection(&connection_id, window, cx)

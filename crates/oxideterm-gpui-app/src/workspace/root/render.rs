@@ -367,11 +367,14 @@ impl WorkspaceApp {
         };
         // Rising notices render here so their text can join the workspace
         // selection/copy pipeline instead of being plain labels.
+        let notice_window_height = f32::from(window.viewport_size().height);
         if let Some(notices) =
-            self.render_rising_notices(&self.tokens, f32::from(window.viewport_size().height), cx)
+            self.render_rising_notices(&self.tokens, notice_window_height, window, cx)
         {
             overlay_layers.push(notices);
         }
+        #[cfg(debug_assertions)]
+        overlay_layers.push(self.render_rising_notice_probe(cx));
         let environment = self.shell_environment();
         let settings = self.settings_store.settings();
         let zen_mode = environment.zen_mode;

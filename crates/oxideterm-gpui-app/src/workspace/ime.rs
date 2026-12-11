@@ -182,10 +182,17 @@ pub(super) enum WorkspaceImeTarget {
     AiChatInput,
     AiConversationRename,
     AiMessageEdit,
-    PluginControl { key: u64, secret: bool },
+    PluginControl {
+        key: u64,
+        secret: bool,
+    },
     Sftp(crate::workspace::sftp::SftpSurfaceId, SftpInput),
     NewConnection(NewConnectionField),
     KeyboardInteractive(usize),
+    #[cfg(debug_assertions)]
+    RisingNoticeProbeTitle,
+    #[cfg(debug_assertions)]
+    RisingNoticeProbeDescription,
 }
 
 /// Read-only caret projection shared with render code without exposing timer writes.
@@ -562,6 +569,10 @@ impl WorkspaceImeTarget {
             }
             Self::NewConnection(field) => 2_000 + field as u64,
             Self::KeyboardInteractive(index) => 3_000 + index as u64,
+            #[cfg(debug_assertions)]
+            Self::RisingNoticeProbeTitle => 3_100,
+            #[cfg(debug_assertions)]
+            Self::RisingNoticeProbeDescription => 3_101,
         };
         TextInputAnchorId(id)
     }
@@ -1355,6 +1366,17 @@ impl WorkspaceApp {
             // The blocking rename dialog owns text input ahead of background surfaces.
             return Some(WorkspaceImeTarget::TabRename);
         }
+        // The debug rising-notice probe only owns typing after a click on one
+        // of its inputs, which is recorded as the selected IME target.
+        #[cfg(debug_assertions)]
+        {
+            if self.ime_target_selected(WorkspaceImeTarget::RisingNoticeProbeTitle) {
+                return Some(WorkspaceImeTarget::RisingNoticeProbeTitle);
+            }
+            if self.ime_target_selected(WorkspaceImeTarget::RisingNoticeProbeDescription) {
+                return Some(WorkspaceImeTarget::RisingNoticeProbeDescription);
+            }
+        }
         if let Some(focused_prompt) = self
             .connections
             .flow
@@ -1779,6 +1801,16 @@ impl WorkspaceApp {
             .as_ref()
             .filter(|selection| selection.target == target)
             .cloned()
+    }
+
+    /// A click records the target in the selection range rather than in
+    /// `selected_ime_target`, so both places must agree when reporting focus.
+    pub(super) fn ime_target_selected(&self, target: WorkspaceImeTarget) -> bool {
+        self.selected_ime_target == Some(target)
+            || self
+                .selected_ime_range
+                .as_ref()
+                .is_some_and(|selection| selection.target == target)
     }
 
     pub(super) fn clear_ime_selection(&mut self) -> bool {
@@ -2904,6 +2936,14 @@ impl WorkspaceApp {
                 .read(cx)
                 .keyboard_interactive_response(index)
                 .map(|value| ime_text_snapshot(target, value)),
+            #[cfg(debug_assertions)]
+            WorkspaceImeTarget::RisingNoticeProbeTitle => {
+                Some(self.rising_notice_probe.title.clone())
+            }
+            #[cfg(debug_assertions)]
+            WorkspaceImeTarget::RisingNoticeProbeDescription => {
+                Some(self.rising_notice_probe.description.clone())
+            }
         }
     }
 
@@ -3254,7 +3294,17 @@ impl WorkspaceApp {
     }
 
     pub(super) fn copy_active_text_input(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(target) = self.active_ime_target(cx) else {
+        // A read-only selection is an explicit user selection: the notice or
+        // page text the pointer highlighted. Panels that hold an implicit IME
+        // target (project/git panels, manager tabs, probe fields) otherwise
+        // swallow the copy, so the visible selection takes priority.
+        let target = self
+            .selected_ime_range
+            .as_ref()
+            .map(|selection| selection.target)
+            .filter(|target| ime_target_is_read_only(*target))
+            .or_else(|| self.active_ime_target(cx));
+        let Some(target) = target else {
             return false;
         };
         if self.text_for_ime_target(target, cx).is_none() {
@@ -3268,6 +3318,19 @@ impl WorkspaceApp {
                 if let Some(text) = self.clipboard_text_for_ime_target(target, cx) {
                     let selected = Zeroizing::new(utf16_slice(text.as_str(), range));
                     cx.write_to_clipboard(ClipboardItem::new_string(selected.as_str().to_owned()));
+                    // Confirm the copy visually for read-only selections; the
+                    // notice renderer matches on this group id, so selections
+                    // in other panes keep their static highlight. Only a
+                    // queued notice group can render the pulse, so other
+                    // read-only text must not store one or force a repaint.
+                    if let WorkspaceImeTarget::ReadOnlyText(group_id) = target {
+                        let owned = self.overlay.read(cx).rising_notice_owns_group(group_id);
+                        if owned {
+                            self.rising_notice_copy_pulse =
+                                Some((group_id, std::time::Instant::now()));
+                            cx.notify();
+                        }
+                    }
                 }
                 true
             }
@@ -4141,6 +4204,22 @@ impl WorkspaceApp {
                 if replaced {
                     self.show_active_input_caret(cx);
                 }
+            }
+            #[cfg(debug_assertions)]
+            WorkspaceImeTarget::RisingNoticeProbeTitle => {
+                replace_utf16(&mut self.rising_notice_probe.title, replacement_range, text);
+                self.show_active_input_caret(cx);
+                cx.notify();
+            }
+            #[cfg(debug_assertions)]
+            WorkspaceImeTarget::RisingNoticeProbeDescription => {
+                replace_utf16(
+                    &mut self.rising_notice_probe.description,
+                    replacement_range,
+                    text,
+                );
+                self.show_active_input_caret(cx);
+                cx.notify();
             }
         }
     }

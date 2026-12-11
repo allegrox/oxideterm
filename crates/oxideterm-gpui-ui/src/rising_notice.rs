@@ -55,7 +55,13 @@ const NOTICE_EXTRA_WIDTH: f32 = 64.0;
 /// A docked persistent notice must keep this much clearance below the window
 /// top edge so the protruding close chip and its hover bounds stay inside the
 /// viewport. The chip reaches at most half its diameter above the surface.
-const DOCK_TOP_MARGIN: f32 = CLOSE_CHIP_SIZE / 2.0;
+pub const DOCK_TOP_MARGIN: f32 = CLOSE_CHIP_SIZE / 2.0;
+
+/// The dock line: a transient pill whose painted bottom edge reaches this
+/// window-space y has finished its ascent.
+pub fn rising_notice_dock_line() -> f32 {
+    DOCK_TOP_MARGIN
+}
 /// Extra travel beyond the resting line so an exiting transient notice clears
 /// the top edge before it finishes fading. The dock rise uses the same
 /// reference distance so both motions share one exit speed.
@@ -84,6 +90,10 @@ pub struct RisingNoticeView {
     /// Aggregation generation; embedding it in the flash element id replays
     /// the arrival flash whenever the counter grows.
     pub generation: u64,
+    /// Presence generation of the current exit/recall phase; each exit bumps
+    /// it, so exit element state keyed on it resets per flight instead of
+    /// resuming a recalled notice's previous ascent.
+    pub phase_generation: u64,
     pub kind: RisingNoticeKind,
     /// Whether the arrival flash plays for this notice; the aggregation
     /// generation still replays it while enabled.
@@ -116,6 +126,17 @@ pub struct RisingNoticeView {
     pub on_hover: Option<Box<dyn Fn(&bool, &mut gpui::Window, &mut gpui::App)>>,
 }
 
+/// One flow row's painted geometry, written by `RowGlide` each frame. The exit
+/// needs both the row top and the measured pill height to derive the row's own
+/// landing offset (bottom edge on the dock line).
+#[derive(Default)]
+pub struct RowGeometry {
+    /// Window-space painted row top; NaN until the first paint.
+    pub top: Cell<f32>,
+    /// Measured pill height; 0 until the first paint.
+    pub height: Cell<f32>,
+}
+
 /// Shared motion state for a workspace's rising notices: flow-row positions
 /// keyed by notice id, and the glide pace broadcast by the newest docked row.
 /// Owned by the host and handed to [`rising_notice_stack`], so the view struct
@@ -123,21 +144,23 @@ pub struct RisingNoticeView {
 /// are no longer rendered are pruned each frame.
 #[derive(Clone, Default)]
 pub struct RisingNoticeMotion {
-    rows: Rc<RefCell<std::collections::HashMap<u64, Rc<Cell<f32>>>>>,
+    rows: Rc<RefCell<std::collections::HashMap<u64, Rc<RowGeometry>>>>,
     /// Last painted exit offset per flow row; a reopened row starts its enter
     /// spring from here so an aggregated mid-drift notice descends from where
     /// it visibly was instead of teleporting to the enter line.
     exit_offsets: Rc<RefCell<std::collections::HashMap<u64, Rc<Cell<f32>>>>>,
+    /// `(presence generation, landed)` per exiting row, written by the exit
+    /// surface each frame. The host unmounts a row from this report instead of
+    /// a wall-clock deadline: deep rows follow the queue before their ease-out
+    /// zone, so their flight outlasts one zone duration and a deadline would
+    /// remove them while still visibly rising.
+    finished: Rc<RefCell<std::collections::HashMap<u64, Rc<Cell<(u64, bool)>>>>>,
     glide_hint_ms: Rc<Cell<f32>>,
 }
 
 impl RisingNoticeMotion {
-    fn row(&self, id: u64) -> Rc<Cell<f32>> {
-        self.rows
-            .borrow_mut()
-            .entry(id)
-            .or_insert_with(|| Rc::new(Cell::new(f32::NAN)))
-            .clone()
+    fn row(&self, id: u64) -> Rc<RowGeometry> {
+        self.rows.borrow_mut().entry(id).or_default().clone()
     }
 
     fn exit_offset(&self, id: u64) -> Rc<Cell<f32>> {
@@ -146,6 +169,41 @@ impl RisingNoticeMotion {
             .entry(id)
             .or_insert_with(|| Rc::new(Cell::new(f32::NAN)))
             .clone()
+    }
+
+    fn exit_finished(&self, id: u64) -> Rc<Cell<(u64, bool)>> {
+        self.finished
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(|| Rc::new(Cell::new((0, false))))
+            .clone()
+    }
+
+    /// Painted geometry of a flow row, for host-side measurement of a row's
+    /// live position (the duplicate-recall window classification).
+    pub fn row_geometry(&self, id: u64) -> Rc<RowGeometry> {
+        self.row(id)
+    }
+
+    /// Last painted exit displacement of a flow row, or NaN before the first
+    /// exit frame. Together with [`Self::row_geometry`] this gives the pill's
+    /// live painted top.
+    pub fn exit_painted_offset(&self, id: u64) -> f32 {
+        self.exit_offset(id).get()
+    }
+
+    /// Whether the exit flight `generation` of row `id` has painted its fade
+    /// endpoint, so the host may unmount it.
+    pub fn is_finished(&self, id: u64, generation: u64) -> bool {
+        self.finished
+            .borrow()
+            .get(&id)
+            .is_some_and(|cell| cell.get() == (generation, true))
+    }
+
+    /// Raw `(generation, landed)` report of row `id`, for diagnostics.
+    pub fn finished_cell(&self, id: u64) -> Option<(u64, bool)> {
+        self.finished.borrow().get(&id).map(|cell| cell.get())
     }
 
     /// Glide pace the pile and squeezed rows move at: the hint broadcast by
@@ -161,6 +219,7 @@ impl RisingNoticeMotion {
         self.exit_offsets
             .borrow_mut()
             .retain(|id, _| keep.contains(id));
+        self.finished.borrow_mut().retain(|id, _| keep.contains(id));
     }
 }
 
@@ -240,6 +299,9 @@ pub fn rising_notice(
     view: RisingNoticeView,
     exit_offset: f32,
     motion: &RisingNoticeMotion,
+    exit_paused: bool,
+    exit_hold: Option<f32>,
+    landing_offset: f32,
 ) -> AnyElement {
     let border_color = match view.kind {
         RisingNoticeKind::Info => rgb(tokens.ui.border),
@@ -452,25 +514,54 @@ pub fn rising_notice(
     // Transient exits use the ambient drift tier so the notice floats away
     // slowly; the enter uses the control tier. The row keeps the notice's space
     // until the queue drops it right after the exit ends; the row glide in
-    // `RowGlide` absorbs the resulting column reflow.
+    // `RowGlide` absorbs the resulting column reflow. The landing offset and
+    // hold floor come from the stack, which sees the whole formation.
     let visible = view.phase == ExitPhase::Visible;
+    // A recalled row that already drifted above the departure line parks on
+    // the line (its painted displacement at rest) instead of sliding all the
+    // way back into the pile, so its next departure starts from the line.
+    let geometry = motion.row(view.id);
+    let row_top = geometry.top.get();
+    let resting_top = -exit_offset - EXIT_HEADROOM;
+    let park_offset = row_top
+        .is_finite()
+        .then(|| resting_top - row_top)
+        .filter(|park| park.is_finite());
+    // Per-flight element state: embedding the phase generation in the motion
+    // element id gives every flight a fresh spring/exit state, so GPUI cannot
+    // resume a settled spring from a previous flight on a reopened row.
+    let motion_id = gpui::ElementId::Name(
+        format!("rising-notice-motion-{}-{}", view.id, view.phase_generation).into(),
+    );
     RowGlide {
         id: gpui::ElementId::Name(format!("rising-notice-row-{}", view.id).into()),
-        row_y: motion.row(view.id),
+        geometry: motion.row(view.id),
         child: Some(rise_fade_y(
             tokens,
-            gpui::ElementId::Name(format!("rising-notice-motion-{}", view.id).into()),
+            motion_id,
             pill,
             RiseFadeY {
                 enter_offset: ENTER_OFFSET_Y,
                 exit_offset,
+                // Live glided geometry: prepaint cancels the glide delta so
+                // the flight stays invariant to column reflow.
+                row_top: Some(geometry.clone()),
                 tier: if visible {
                     MotionDuration::Control
                 } else {
                     MotionDuration::Drift
                 },
                 visible,
-                paused: view.hovered,
+                // The enter spring freezes only for the pointer's own row; the
+                // exit freezes only for the hovered row itself — rows behind
+                // it keep rising and queue up one pitch below it
+                // (`hold_floor`).
+                paused: if visible { view.hovered } else { exit_paused },
+                hold_floor: if visible { None } else { exit_hold },
+                landing_offset,
+                park_offset,
+                phase_generation: view.phase_generation,
+                finished_feedback: Some(motion.exit_finished(view.id)),
                 offset_feedback: motion.exit_offset(view.id),
             },
         )),
@@ -514,6 +605,29 @@ pub fn rising_notice_stack(
     // Drop registry entries for notices that left the queue; present ids are
     // re-inserted on demand by the row wrappers below.
     let ids = notices.iter().map(|view| view.id).collect::<Vec<_>>();
+    if std::env::var_os("OXIDETERM_NOTICE_DEBUG").is_some() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static STACK_CALLS: AtomicU64 = AtomicU64::new(0);
+        let gens = notices
+            .iter()
+            .map(|n| {
+                format!(
+                    "{}:{}g{}h{}",
+                    n.id,
+                    if n.hovered { "*" } else { "" },
+                    n.generation,
+                    if n.persistent { 1 } else { 0 }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        eprintln!(
+            "STACK n={} call={} rows={}",
+            notices.len(),
+            STACK_CALLS.fetch_add(1, Ordering::Relaxed),
+            gens
+        );
+    }
     motion.prune_rows(&ids);
     let (docked_all, flowing): (Vec<_>, Vec<_>) = notices
         .into_iter()
@@ -536,7 +650,15 @@ pub fn rising_notice_stack(
                 .flex_col()
                 .items_center()
                 .px(px(tokens.metrics.ui_toast_padding))
-                .child(rising_notice(tokens, notice, exit_offset, motion)),
+                .child(rising_notice(
+                    tokens,
+                    notice,
+                    exit_offset,
+                    motion,
+                    false,
+                    None,
+                    exit_offset,
+                )),
         );
     }
     let mut dock = div()
@@ -551,8 +673,20 @@ pub fn rising_notice_stack(
         .gap(px(tokens.spacing.two))
         .px(px(tokens.metrics.ui_toast_padding));
     for notice in docked {
-        dock = dock.child(rising_notice(tokens, notice, exit_offset, motion));
+        dock = dock.child(rising_notice(
+            tokens,
+            notice,
+            exit_offset,
+            motion,
+            false,
+            None,
+            exit_offset,
+        ));
     }
+    // Row pitch for the rising queue: two-thirds of the dock stack gap. The
+    // layout gap and the hold floor below must share this value or the
+    // formation would settle to a pitch other than the visible spacing.
+    let gap_px = f32::from(tokens.spacing.two);
     let mut flow = div()
         // Named so a notice moving from the flow stack into the dock stack
         // changes its global element-id path: the dock rise must start a fresh
@@ -567,10 +701,81 @@ pub fn rising_notice_stack(
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(tokens.spacing.two))
+        .gap(px(gap_px))
         .px(px(tokens.metrics.ui_toast_padding));
-    for notice in flowing {
-        flow = flow.child(rising_notice(tokens, notice, exit_offset, motion));
+    // Row spacing discipline: every exiting row's floor is one pitch below
+    // the row IMMEDIATELY AHEAD's last-frame painted position (the hovered
+    // row freezes, so its follower anchors on a static position). This is
+    // always-on, not just under hover: rows decelerate inside the curve zone
+    // while followers still run at the follow speed, so without a spacing
+    // floor the follower catches up mid-flight and the queue gaps end up
+    // ragged, sometimes overlapping. The one-frame cell lag makes gaps
+    // settle a hair tighter than the nominal pitch; the hovered anchor is
+    // exact.
+    let mut prev_painted: Option<(f32, f32)> = None;
+    let mut hold_state: Vec<(bool, Option<f32>)> = Vec::new();
+    for notice in flowing.iter() {
+        // The row's own landing offset: where its painted top must end up for
+        // the pill's bottom edge to sit exactly on the dock line. Deep rows
+        // travel farther than the shared exit offset — that extra distance is
+        // covered by the constant-speed follow phase, not by a longer curve.
+        let geometry = motion.row_geometry(notice.id);
+        let row_top = geometry.top.get();
+        let row_height = geometry.height.get();
+        let landing_offset = if row_top.is_finite() && row_height > 0.0 {
+            DOCK_TOP_MARGIN - row_height - row_top
+        } else {
+            exit_offset
+        };
+        let painted_top = row_top + motion.exit_painted_offset(notice.id);
+        let (exit_paused, exit_hold) = if notice.hovered {
+            // The hovered row itself: frozen in place.
+            (true, None)
+        } else {
+            let floor = prev_painted
+                .and_then(|(prev_top, prev_height)| {
+                    (prev_top.is_finite() && prev_height > 0.0 && row_top.is_finite())
+                        .then_some(prev_top + prev_height + gap_px - row_top - landing_offset)
+                })
+                .filter(|floor| floor.is_finite());
+            (false, floor)
+        };
+        prev_painted = Some((painted_top, row_height));
+        hold_state.push((exit_paused, exit_hold));
+    }
+    for (i, notice) in flowing.into_iter().enumerate() {
+        let geometry = motion.row_geometry(notice.id);
+        let row_top = geometry.top.get();
+        let row_height = geometry.height.get();
+        let landing_offset = if row_top.is_finite() && row_height > 0.0 {
+            DOCK_TOP_MARGIN - row_height - row_top
+        } else {
+            exit_offset
+        };
+        let (exit_paused, exit_hold) = hold_state[i];
+        if std::env::var_os("OXIDETERM_NOTICE_DEBUG").is_some() {
+            eprintln!(
+                "NT t={:?} id={} pg={} ph={:?} top={:.1} h={:.1} off={:.1} land={:.1} hold={:?}",
+                std::time::Instant::now(),
+                notice.id,
+                notice.phase_generation,
+                notice.phase,
+                row_top,
+                row_height,
+                motion.exit_painted_offset(notice.id),
+                landing_offset,
+                exit_hold,
+            );
+        }
+        flow = flow.child(rising_notice(
+            tokens,
+            notice,
+            exit_offset,
+            motion,
+            exit_paused,
+            exit_hold,
+            landing_offset,
+        ));
     }
     // The wrapper itself spans the host layer: GPUI positions absolute
     // children against their direct parent, so a zero-height static wrapper
@@ -620,7 +825,7 @@ struct DockRiseElement {
     /// Motion is enabled; otherwise the notice snaps straight to its slot.
     animate: bool,
     /// Window-space row the notice last painted in the flow stack.
-    rise_from_y: Rc<Cell<f32>>,
+    rise_from_y: Rc<RowGeometry>,
     /// Invoked once when the rise lands on its slot, so the queue can evict
     /// the overflow row after the arrival instead of during the flight.
     on_completed: Option<Rc<dyn Fn(&mut App)>>,
@@ -677,7 +882,9 @@ fn rest_row_f32(window: &Window) -> f32 {
 struct RowGlide {
     id: ElementId,
     child: Option<AnyElement>,
-    row_y: Rc<Cell<f32>>,
+    /// Painted geometry cells shared with the exit (landing offset) and the
+    /// dock rise (departure line).
+    geometry: Rc<RowGeometry>,
 }
 
 #[derive(Clone, Copy)]
@@ -748,7 +955,8 @@ impl Element for RowGlide {
             }
             (state.row_y, state)
         });
-        self.row_y.set(row_y);
+        self.geometry.top.set(row_y);
+        self.geometry.height.set(f32::from(bounds.size.height));
         window.with_element_offset(point(px(0.0), px(row_y - layout_y)), |window| {
             child.prepaint(window, cx);
         });
@@ -822,7 +1030,7 @@ impl Element for DockRiseElement {
                     // the flow stack, even though its dock slot sits higher.
                     // The duration scales with the actual travel distance so
                     // the rise speed stays constant as the dock pile grows.
-                    let recorded = self.rise_from_y.get();
+                    let recorded = self.rise_from_y.top.get();
                     let from_y = if recorded.is_finite() {
                         recorded
                     } else {

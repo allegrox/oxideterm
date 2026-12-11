@@ -40,7 +40,7 @@ use super::{
     form_text_input,
 };
 #[cfg(not(target_family = "wasm"))]
-use crate::entity::ConnectionFlowEntity;
+use crate::entity::{ConnectionFlowEntity, ConnectionFlowEvent};
 use crate::form_model::{
     ConnectionTerminalBackspaceSequence, ConnectionTerminalDeleteSequence,
     ConnectionTerminalEncoding, ConnectionX11ForwardingMode, MoshIpFamily, MoshPredictionMode,

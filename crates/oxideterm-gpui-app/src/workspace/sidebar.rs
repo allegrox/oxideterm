@@ -55,9 +55,7 @@ mod ai_transcript;
 mod helpers;
 mod region;
 mod sessions;
-pub(in crate::workspace) use sessions::{
-    ActiveSessionRemovalOutcome, ActiveSessionSelectionTarget,
-};
+pub(in crate::workspace) use sessions::ActiveSessionSelectionTarget;
 mod state;
 mod titlebar;
 mod tools;

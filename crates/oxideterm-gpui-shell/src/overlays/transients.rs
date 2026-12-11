@@ -67,13 +67,19 @@ struct RisingNoticeEntry {
     /// the counter grows; the flash element id embeds it, and a new id remounts
     /// the animation.
     generation: u64,
-    /// Generation recorded when this notice docked; a dock-time remount of the
-    /// flash element must not replay the flash, so the host suppresses it while
-    /// the two generations match.
-    dock_generation: u64,
+    /// Generation recorded when the current exit phase began. Both exits
+    /// remount the flash element (a transient flips its motion ancestor, a
+    /// persistent row moves into the dock stack), so the host suppresses the
+    /// flash while the generations match and only replays it for a count bump
+    /// that happens after the exit started.
+    exit_generation: u64,
     /// When the pointer started resting on this notice; while set the whole
     /// lifecycle is frozen so hovering cannot consume the reading time.
     hovered_at: Option<Instant>,
+    /// When the lifecycle clock started being held, by either the pointer or
+    /// the queue pin. The two holds share one window because a row can be
+    /// hovered and pinned at once; the deadlines shift only when both let go.
+    held_since: Option<Instant>,
 }
 /// Host-supplied display fields for one queued rising notice. Text lives in
 /// `SharedString` so the per-frame render snapshot only bumps refcounts.
@@ -91,13 +97,19 @@ pub struct RisingNoticeViewData {
     /// Aggregation generation; changes whenever the counter grows so the host
     /// can replay the arrival flash.
     pub generation: u64,
+    /// Generation of the current exit/recall phase, used to reset retained
+    /// motion state so a recalled notice starts a fresh ascent.
+    pub phase_generation: u64,
     pub title: SharedString,
     pub description: Option<SharedString>,
     pub kind: RisingNoticeKind,
     pub foreground: Option<u32>,
     pub hovered: bool,
     pub persistent: bool,
-    /// Whether the arrival flash plays for this notice.
+    /// Whether the arrival flash overlay should render right now: the host
+    /// already folds the caller's intent with the replay gate (a docked
+    /// persistent row only replays on a count bump, and a transient exit
+    /// never replays mid-flight).
     pub flash: bool,
     /// Whether the flash overlay should currently render: false only for a
     /// persistent notice whose dock-time remount would otherwise replay the
@@ -151,13 +163,33 @@ struct WorkspaceTooltipPending {
     generation: u64,
     show_at: Instant,
 }
+/// How a duplicate rising notice may merge into the matching row at the queue
+/// tail. The host measures that row's live position; the shell cannot see
+/// layout, so the band arrives precomputed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecallWindow {
+    /// The row is not being read: it is still inside the overflow pile below
+    /// the departure line (drifting), or it is resting below the viewport. Bump
+    /// its counter in place and leave its schedule alone: reopening it would
+    /// drag it back down through the pile, and restarting its reading time
+    /// would let a counted off-screen row block the queue from advancing.
+    CountOnly,
+    /// The row has risen above the departure line but not yet reached the dock
+    /// line: reopen it so it slides back down into the queue, keeping the
+    /// updated counter readable.
+    Recall,
+    /// The row has crossed the dock line and is about to be removed. Showing a
+    /// counter there would be invisible, so the duplicate gets a fresh row.
+    Closed,
+}
+
 pub struct TransientOverlays<N, A> {
     pub control_exit_duration: Duration,
     /// Rising notices drift for much longer than control surfaces; keep their
-    /// removal deadline separate so the queue is not cut mid-flight. `None`
+    /// removal deadline separate so the queue is not cut mid-flight. Zero
     /// until the host configures it: an exit before that removes instantly
     /// instead of cutting a longer animation short.
-    rising_exit_duration: Option<Duration>,
+    rising_exit_duration: Duration,
     next_toast_id: u64,
     pub standard_toasts: Vec<OverlayToast<N, A>>,
     plugin_progress_toasts: HashMap<String, OverlayToast<N, A>>,
@@ -171,7 +203,7 @@ impl<N, A> TransientOverlays<N, A> {
     pub fn new(control_exit_duration: Duration) -> Self {
         Self {
             control_exit_duration,
-            rising_exit_duration: None,
+            rising_exit_duration: Duration::ZERO,
             next_toast_id: 1,
             standard_toasts: Vec::new(),
             plugin_progress_toasts: HashMap::new(),
@@ -183,7 +215,7 @@ impl<N, A> TransientOverlays<N, A> {
         }
     }
     pub fn set_rising_exit_duration(&mut self, duration: Duration) {
-        self.rising_exit_duration = Some(duration);
+        self.rising_exit_duration = duration;
     }
 
     pub fn set_exit_duration(&mut self, duration: Duration) -> bool {
@@ -210,6 +242,14 @@ impl<N, A> TransientOverlays<N, A> {
     /// Queue a top-center notice. Consecutive updates of the same operation
     /// only bump the counter and restart the timer, so a burst of identical
     /// messages stays one pill instead of stacking duplicates.
+    ///
+    /// `recall` is measured by the caller from live layout. A drifting row can
+    /// only be refreshed in place while it is still in the overflow below the
+    /// departure line, and can only be reopened once it has risen above that
+    /// line. A resting row that is still below the viewport is backlog rather
+    /// than something the user is reading, so `CountOnly` also means its
+    /// reading time must not restart. Rows past the dock line are too late to
+    /// update and get a new row.
     pub fn push_rising_notice(
         &mut self,
         key: String,
@@ -218,6 +258,7 @@ impl<N, A> TransientOverlays<N, A> {
         persistent: bool,
         flash: bool,
         ttl: Duration,
+        recall: RecallWindow,
         now: Instant,
     ) {
         let expires_at = now + ttl;
@@ -228,23 +269,72 @@ impl<N, A> TransientOverlays<N, A> {
             // would replay the whole rise from a stale flow row. The new
             // message gets its own row instead.
             && !(entry.persistent && entry.remove_at.is_some())
+            // A drifting row past the dock line is about to be removed; a
+            // counter bump there would be invisible, so it gets a fresh row.
+            && (entry.persistent
+                || entry.presence.phase() != ExitPhase::Exiting
+                || recall != RecallWindow::Closed)
         {
             entry.content = content;
             entry.foreground = foreground;
             entry.count = entry.count.saturating_add(1);
             entry.generation = entry.generation.wrapping_add(1);
+            if std::env::var_os("OXIDETERM_NOTICE_DEBUG").is_some() {
+                eprintln!(
+                    "EV t={:?} merge id={} win={:?} ph={:?} gen={}",
+                    std::time::Instant::now(),
+                    entry.id,
+                    recall,
+                    entry.presence.phase(),
+                    entry.presence.generation(),
+                );
+            }
             // `persistent` is part of the aggregation key, so it already
             // matches this entry.
             entry.flash = flash;
-            entry.ttl = ttl;
-            entry.expires_at = expires_at;
-            entry.remove_at = None;
-            // A docked persistent notice keeps its place at the top;
-            // reopening would send it back down for another rise.
-            if entry.presence.phase() == ExitPhase::Exiting && !entry.persistent {
-                entry.presence.reopen();
+            let exiting = entry.presence.phase() == ExitPhase::Exiting && !entry.persistent;
+            // A duplicate measured below the departure line only bumps the
+            // counter: the row is off screen, so nobody is reading it yet and
+            // its turn in the queue must not move back. Restarting the reading
+            // time here would hold an off-screen resting row at its slot while
+            // the queue above drains, so the counted row would only enter the
+            // viewport after the sends stop. Skipping the restart also keeps
+            // the pin hold a drifting row already accrued behind the pile, so
+            // its shifted removal deadline cannot fire mid-flight.
+            if recall != RecallWindow::CountOnly {
+                entry.ttl = ttl;
+                entry.expires_at = expires_at;
+                // The reading clock restarts now. Re-anchor an active hover
+                // hold to this instant: keeping the original hover start would
+                // bill the time already spent hovering before this duplicate
+                // again when the pointer leaves, pushing the next rise out by
+                // the whole pre-duplicate hover.
+                entry.held_since = entry.hovered_at.map(|_| now);
             }
-            self.enforce_rising_limit(now);
+            if exiting {
+                // Only a row the user can still see rising is worth dragging
+                // back down; below the departure line the counter updates in
+                // place and the exit keeps its existing removal deadline.
+                if recall == RecallWindow::Recall {
+                    entry.remove_at = None;
+                    entry.presence.reopen();
+                    // The reopened row first descends to the departure line
+                    // before its reading time can start, so the exit deadline
+                    // must include that descent: arming the exit at the merge
+                    // instant would turn the row around mid-descent — or the
+                    // moment it lands — instead of letting it dwell for the
+                    // full TTL after settling on the line.
+                    entry.expires_at += self.control_exit_duration;
+                }
+            } else {
+                // A docked persistent notice keeps its place at the top;
+                // reopening would send it back down for another rise.
+                entry.remove_at = None;
+            }
+            // A merge never adds a visible row, so the cap has nothing to trim
+            // here. Running it anyway could evict an unrelated resting row
+            // because of an unpainted backlog, making every duplicate mutate
+            // the queue.
             return;
         }
         let id = self.alloc_id();
@@ -262,10 +352,60 @@ impl<N, A> TransientOverlays<N, A> {
             presence: ExitPresence::visible(),
             presented: false,
             generation: 0,
-            dock_generation: 0,
+            exit_generation: 0,
             hovered_at: None,
+            held_since: None,
         });
         self.enforce_rising_limit(now);
+    }
+
+    /// The id and phase of the row a duplicate would aggregate into when that
+    /// row is a non-persistent notice and its key still matches the queue tail.
+    /// Callers measure its live position to decide whether the recall window is    /// open and whether it is on screen at all.
+    pub fn merge_candidate(&self, key: &str) -> Option<(u64, ExitPhase)> {
+        let entry = self.rising_notices.last()?;
+        (entry.key == key && !entry.persistent).then_some((entry.id, entry.presence.phase()))
+    }
+
+    /// Recall window for a duplicate of `key`, measured from the tail row's
+    /// live painted geometry. A resting or docked row restarts its reading
+    /// time (`Recall`); a drifting row still below the departure line only
+    /// bumps its counter (`CountOnly`) so an off-screen backlog is not dragged
+    /// back; a ghost already past the dock line is too late to update
+    /// (`Closed` — the duplicate gets its own row).
+    pub fn rising_recall_window(
+        &self,
+        key: &str,
+        motion: &oxideterm_gpui_ui::RisingNoticeMotion,
+        resting_top: f32,
+    ) -> RecallWindow {
+        let Some(entry) = self.rising_notices.last() else {
+            return RecallWindow::Closed;
+        };
+        if entry.key != key {
+            return RecallWindow::Closed;
+        }
+        if entry.persistent {
+            return RecallWindow::Recall;
+        }
+        match entry.presence.phase() {
+            ExitPhase::Visible => RecallWindow::Recall,
+            ExitPhase::Exiting => {
+                let geometry = motion.row_geometry(entry.id);
+                let painted_top = geometry.top.get() + motion.exit_painted_offset(entry.id);
+                let height = geometry.height.get();
+                if !painted_top.is_finite() || height <= 0.0 {
+                    return RecallWindow::Recall;
+                }
+                if painted_top + height <= oxideterm_gpui_ui::rising_notice_dock_line() {
+                    RecallWindow::Closed
+                } else if painted_top >= resting_top {
+                    RecallWindow::CountOnly
+                } else {
+                    RecallWindow::Recall
+                }
+            }
+        }
     }
 
     /// Monotonic element id for toast entries; 0 stays reserved so a wrapped
@@ -317,7 +457,24 @@ impl<N, A> TransientOverlays<N, A> {
         // never causes a visible jump. The glide runs at the pile's broadcast
         // pace, so the host passes that duration in; arming from the nominal
         // constant instead unmounted slow glides while the row was on screen.
+        let victim_id = entry.id;
         entry.remove_at = Some(now + squeeze_duration + Duration::from_millis(100));
+        // Rows squeezed by an earlier landing follow this (possibly slower)
+        // broadcast pace for their remaining travel, so their removal must be
+        // pushed out as well; the old faster deadline could otherwise unmount
+        // them mid-glide while still on screen.
+        let rearmed = now + squeeze_duration + Duration::from_millis(100);
+        for other in &mut self.rising_notices {
+            if other.id != victim_id
+                // A persistent row only carries a removal deadline once it was
+                // squeezed out of the dock, so this is the evicted set; live
+                // docked rows and fading transients keep their own clocks.
+                && other.persistent
+                && other.remove_at.is_some_and(|current| current < rearmed)
+            {
+                other.remove_at = Some(rearmed);
+            }
+        }
         true
     }
 
@@ -374,6 +531,25 @@ impl<N, A> TransientOverlays<N, A> {
         }
     }
 
+    /// `(id, presence generation)` of each transient row currently in the
+    /// exit phase. The host matches these against the render's landed report
+    /// so a row is unmounted exactly when its pill reaches the terminal
+    /// offset, regardless of how long the queue clamp or a hover delayed it.
+    pub fn rising_exiting_rows(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.rising_notices
+            .iter()
+            .filter(|entry| !entry.persistent && entry.presence.phase() == ExitPhase::Exiting)
+            .map(|entry| (entry.id, entry.presence.generation()))
+    }
+
+    /// (id, generation) pairs of the currently queued notices: lighter than a
+    /// full render snapshot for membership checks.
+    pub fn rising_notice_group_keys(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.rising_notices
+            .iter()
+            .map(|entry| (entry.id, entry.generation))
+    }
+
     /// Snapshot the queue for the host that renders it; text selection and
     /// copy stay owned by that host instead of this shared state. Clones are
     /// refcount bumps because the cached content holds `SharedString` text.
@@ -391,6 +567,7 @@ impl<N, A> TransientOverlays<N, A> {
                     phase: entry.presence.phase(),
                     count: entry.count,
                     generation: entry.generation,
+                    phase_generation: entry.presence.generation(),
                     title,
                     description,
                     kind,
@@ -400,15 +577,15 @@ impl<N, A> TransientOverlays<N, A> {
                     flash: entry.flash,
                     flash_replay: match entry.presence.phase() {
                         ExitPhase::Visible => true,
-                        // Exiting: only a count bump on a docked persistent
-                        // row may replay the flash. A transient exit remounts
-                        // the flash element (the motion element id changes),
-                        // which would otherwise replay it for free mid-flight;
+                        // Exiting: only a count bump on a docked persistent row
+                        // may replay the flash. A transient exit remounts the
+                        // flash element (the motion element id changes), which
+                        // would otherwise replay it for free mid-flight;
                         // transients never write `dock_generation`, so gating
                         // on the bump alone let any aggregated transient
                         // (generation > 0) flash again once its exit started.
                         ExitPhase::Exiting => {
-                            entry.persistent && entry.generation != entry.dock_generation
+                            entry.persistent && entry.generation != entry.exit_generation
                         }
                     },
                     dock_evicted: is_docked_notice(entry.persistent, entry.presence.phase())
@@ -596,9 +773,59 @@ impl<N, A> TransientOverlays<N, A> {
         changed
     }
 
-    /// Freeze a notice while the pointer rests on it. Deadlines are shifted by
-    /// the hover duration on release so the remaining reading time is preserved
-    /// instead of expiring underneath the pointer.
+    /// Hold or release the lifecycle clocks of rows the render reports as
+    /// pinned at the queue floor, combined with pointer hover and, while
+    /// motion is enabled, the whole exit phase. Both holds freeze the same
+    /// clock, so they share one window and the deadlines shift exactly once
+    /// when neither is active — a row that is hovered while queued cannot
+    /// count its pause twice. Returns whether any hold ended, so the host can
+    /// re-arm the next wake.
+    ///
+    /// Holding every exiting row while motion is enabled keeps the fallback
+    /// deadline from unmounting a row that is still visibly rising: those rows
+    /// are removed by the render that observes their landed motion. With
+    /// reduced motion there is no landed report, so the deadline still owns
+    /// the removal.
+    pub fn sync_rising_holds(
+        &mut self,
+        is_pinned: impl Fn(u64) -> bool,
+        hold_exiting: bool,
+        now: Instant,
+    ) -> bool {
+        let mut changed = false;
+        for entry in &mut self.rising_notices {
+            // Persistent rows never report a queue pin, so the pointer is
+            // their only hold; the dock owns their lifetime after the rise.
+            let held = entry.hovered_at.is_some()
+                || (!entry.persistent
+                    && (is_pinned(entry.id)
+                        || (hold_exiting && entry.presence.phase() == ExitPhase::Exiting)));
+            match (entry.held_since, held) {
+                // Arm from the hover event when the pointer is the reason, so
+                // the sub-frame gap between the event and this render is not
+                // billed as reading time.
+                (None, true) => entry.held_since = Some(entry.hovered_at.unwrap_or(now)),
+                (Some(since), false) => {
+                    let paused = now - since;
+                    entry.expires_at += paused;
+                    if let Some(remove_at) = entry.remove_at.as_mut() {
+                        *remove_at += paused;
+                    }
+                    entry.held_since = None;
+                    // Clearing the flag re-exposes the row to `next_deadline`;
+                    // a wake dropped while it was held must be re-armed even
+                    // when the row has no removal deadline yet.
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        changed
+    }
+
+    /// Freeze a notice while the pointer rests on it. The deadline shift is
+    /// applied by `sync_rising_holds`, which owns the combined hover/pin
+    /// window so a row that is both hovered and queued is not paused twice.
     pub fn set_rising_hovered(&mut self, id: u64, hovered: bool, now: Instant) -> bool {
         let Some(entry) = self.rising_notices.iter_mut().find(|entry| entry.id == id) else {
             return false;
@@ -610,15 +837,7 @@ impl<N, A> TransientOverlays<N, A> {
             entry.hovered_at = Some(now);
             return true;
         }
-        let Some(started) = entry.hovered_at.take() else {
-            return false;
-        };
-        let paused = now.duration_since(started);
-        entry.expires_at += paused;
-        if let Some(remove_at) = entry.remove_at.as_mut() {
-            *remove_at += paused;
-        }
-        true
+        entry.hovered_at.take().is_some()
     }
 
     pub fn begin_rising_exit(&mut self, id: u64, now: Instant) -> bool {
@@ -628,26 +847,21 @@ impl<N, A> TransientOverlays<N, A> {
         if self.rising_notices[index].presence.begin_exit().is_none() {
             return false;
         }
+        // Both exits remount the flash element on their first frame: a
+        // transient flips its motion ancestor and a persistent row moves into
+        // the dock stack. Recording the generation here keeps that remount from
+        // replaying the arrival flash; only a later count bump can differ.
+        self.rising_notices[index].exit_generation = self.rising_notices[index].generation;
         if self.rising_notices[index].persistent {
             // The dock rise carries the notice into the top dock column, but no
             // removal deadline is armed; only the close affordance clears it.
             // Overflow eviction waits for the rise to land (`finish_dock_rise`)
             // so the pile never shifts while the notice is still traveling.
             self.rising_notices[index].remove_at = None;
-            // Record the generation at dock time: the stack move remounts the
-            // flash element, which would replay the arrival flash for free.
-            // Gating replays on `generation != dock_generation` keeps that
-            // remount quiet while aggregate bumps still flash at the top.
-            self.rising_notices[index].dock_generation = self.rising_notices[index].generation;
-        } else if self
-            .rising_exit_duration
-            .as_ref()
-            .is_none_or(Duration::is_zero)
-        {
+        } else if self.rising_exit_duration.is_zero() {
             self.rising_notices.remove(index);
         } else {
-            self.rising_notices[index].remove_at =
-                Some(now + self.rising_exit_duration.expect("checked above"));
+            self.rising_notices[index].remove_at = Some(now + self.rising_exit_duration);
         }
         true
     }
@@ -712,19 +926,30 @@ impl<N, A> TransientOverlays<N, A> {
             .filter(|entry| {
                 entry.presented
                     && entry.hovered_at.is_none()
+                    && entry.held_since.is_none()
                     && entry.expires_at <= now
                     && entry.presence.phase() == ExitPhase::Visible
             })
             .map(|entry| entry.id)
             .collect::<Vec<_>>();
+        // region debug-point notice-trace (temporary; remove after diagnosis)
+        let trace = std::env::var_os("OXIDETERM_NOTICE_DEBUG").is_some();
         for id in rising_expired {
+            if trace {
+                eprintln!("EV begin-exit id={id}");
+            }
             changed |= self.begin_rising_exit(id, now);
         }
         let rising_count = self.rising_notices.len();
         self.rising_notices.retain(|entry| {
-            !(entry.presented
+            let due = entry.presented
                 && entry.hovered_at.is_none()
-                && entry.remove_at.is_some_and(|remove_at| remove_at <= now))
+                && entry.held_since.is_none()
+                && entry.remove_at.is_some_and(|remove_at| remove_at <= now);
+            if due && trace {
+                eprintln!("EV remove-deadline id={}", entry.id);
+            }
+            !due
         });
         changed |= self.rising_notices.len() != rising_count;
 
@@ -779,9 +1004,10 @@ impl<N, A> TransientOverlays<N, A> {
             );
         }
         for entry in &self.rising_notices {
-            // Unpainted and hovered notices have no live deadline; both resume
-            // with a shifted deadline instead of firing early.
-            if !entry.presented || entry.hovered_at.is_some() {
+            // Unpainted and held notices (pointer or queue pin) have no live
+            // deadline; both resume with a shifted deadline instead of
+            // firing early.
+            if !entry.presented || entry.hovered_at.is_some() || entry.held_since.is_some() {
                 continue;
             }
             next = min_deadline(
@@ -999,4 +1225,193 @@ pub fn render_tooltip(
     deferred(anchored_surface)
         .with_priority(oxideterm_gpui_ui::modal::TAURI_TOOLTIP_LAYER_PRIORITY)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn content(title: &str) -> RisingNoticeContent {
+        RisingNoticeContent {
+            title: title.into(),
+            description: None,
+            kind: RisingNoticeKind::Info,
+        }
+    }
+
+    /// One painted notice already drifting out, with a known exit deadline so
+    /// the aggregation can be checked for preserving it.
+    fn drifting_overlay(now: Instant) -> (TransientOverlays<(), ()>, u64) {
+        let mut overlays = TransientOverlays::<(), ()>::new(Duration::ZERO);
+        overlays.set_rising_exit_duration(Duration::from_secs(10));
+        overlays.push_rising_notice(
+            "same".to_string(),
+            content("same"),
+            None,
+            false,
+            // Flash intent is exactly what callers pass; the snapshot gate
+            // decides when it may render.
+            true,
+            Duration::from_secs(5),
+            RecallWindow::Recall,
+            now,
+        );
+        overlays.mark_rising_presented(now);
+        let id = overlays.rising_notice_views()[0].id;
+        assert!(overlays.begin_rising_exit(id, now));
+        (overlays, id)
+    }
+
+    fn push_duplicate(
+        overlays: &mut TransientOverlays<(), ()>,
+        recall: RecallWindow,
+        now: Instant,
+    ) {
+        overlays.push_rising_notice(
+            "same".to_string(),
+            content("same"),
+            None,
+            false,
+            true,
+            Duration::from_secs(5),
+            recall,
+            now,
+        );
+    }
+
+    #[test]
+    fn count_only_duplicate_updates_drifting_row_without_recalling_it() {
+        let now = Instant::now();
+        let (mut overlays, id) = drifting_overlay(now);
+        // The exit's first frame remounts the flash element (its motion
+        // ancestor changes); that remount must stay quiet, or the flash would
+        // replay for free the moment the row starts drifting. The gate lives
+        // on `flash_replay`; `flash` only says the notice wants a flash.
+        assert!(overlays.rising_notice_views()[0].flash);
+        assert!(!overlays.rising_notice_views()[0].flash_replay);
+
+        push_duplicate(
+            &mut overlays,
+            RecallWindow::CountOnly,
+            now + Duration::from_secs(1),
+        );
+
+        let views = overlays.rising_notice_views();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].id, id);
+        assert_eq!(views[0].phase, ExitPhase::Exiting);
+        assert_eq!(views[0].count, 2);
+        // The counter grew after the exit started, so the pill drifting out
+        // from below the departure line must flash like any other arrival.
+        assert!(views[0].flash);
+
+        // The count update must not clear the armed removal deadline, or the
+        // drifting row would linger forever as an invisible ghost.
+        assert!(overlays.process_due_deadlines(now + Duration::from_secs(10)));
+        assert!(overlays.rising_notice_views().is_empty());
+    }
+
+    #[test]
+    fn recall_duplicate_reopens_the_same_row() {
+        let now = Instant::now();
+        let (mut overlays, id) = drifting_overlay(now);
+        push_duplicate(
+            &mut overlays,
+            RecallWindow::Recall,
+            now + Duration::from_secs(1),
+        );
+
+        let views = overlays.rising_notice_views();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].id, id);
+        assert_eq!(views[0].phase, ExitPhase::Visible);
+        assert_eq!(views[0].count, 2);
+    }
+
+    #[test]
+    fn recall_while_hovered_restarts_the_reading_time_from_the_duplicate() {
+        let start = Instant::now();
+        let (mut overlays, id) = drifting_overlay(start);
+        // The pointer catches the drifting pill three seconds before the
+        // duplicate arrives, and the render loop keeps the hold armed.
+        assert!(overlays.set_rising_hovered(id, true, start));
+        overlays.sync_rising_holds(|_| false, false, start);
+
+        let duplicate_at = start + Duration::from_secs(3);
+        push_duplicate(&mut overlays, RecallWindow::Recall, duplicate_at);
+        assert_eq!(overlays.rising_notice_views()[0].phase, ExitPhase::Visible);
+        // The next frame still sees the pointer down; the restarted hold must
+        // anchor at the duplicate, not at the original hover.
+        overlays.sync_rising_holds(|_| false, false, duplicate_at + Duration::from_millis(16));
+
+        // The pointer leaves two seconds later. Only those two seconds may be
+        // added to the restarted five-second reading time.
+        let unhover_at = duplicate_at + Duration::from_secs(2);
+        assert!(overlays.set_rising_hovered(id, false, unhover_at));
+        assert!(overlays.sync_rising_holds(|_| false, false, unhover_at));
+
+        // Four seconds after leaving, one second of the reading time remains.
+        // Counting the whole pre-duplicate hover here would keep the row
+        // resting for another few seconds instead of starting its rise.
+        assert!(!overlays.process_due_deadlines(unhover_at + Duration::from_secs(4)));
+        assert_eq!(overlays.rising_notice_views()[0].phase, ExitPhase::Visible);
+        assert!(overlays.process_due_deadlines(unhover_at + Duration::from_secs(5)));
+        assert_eq!(overlays.rising_notice_views()[0].phase, ExitPhase::Exiting);
+    }
+
+    #[test]
+    fn count_only_duplicate_does_not_postpone_a_resting_rows_reading_time() {
+        let now = Instant::now();
+        let mut overlays = TransientOverlays::<(), ()>::new(Duration::ZERO);
+        overlays.set_rising_exit_duration(Duration::from_secs(10));
+        overlays.push_rising_notice(
+            "same".to_string(),
+            content("same"),
+            None,
+            false,
+            false,
+            Duration::from_secs(2),
+            RecallWindow::Recall,
+            now,
+        );
+        overlays.mark_rising_presented(now);
+        let id = overlays.rising_notice_views()[0].id;
+
+        // Counted while still below the viewport: only the counter changes, so
+        // the row keeps its turn and starts drifting on the original schedule.
+        push_duplicate(
+            &mut overlays,
+            RecallWindow::CountOnly,
+            now + Duration::from_secs(1),
+        );
+        let views = overlays.rising_notice_views();
+        assert_eq!(views[0].id, id);
+        assert_eq!(views[0].count, 2);
+        assert_eq!(views[0].phase, ExitPhase::Visible);
+
+        assert!(overlays.process_due_deadlines(now + Duration::from_secs(2)));
+        let views = overlays.rising_notice_views();
+        assert_eq!(views[0].id, id);
+        assert_eq!(views[0].phase, ExitPhase::Exiting);
+    }
+
+    #[test]
+    fn closed_duplicate_spawns_a_fresh_row_instead_of_counting() {
+        let now = Instant::now();
+        let (mut overlays, first) = drifting_overlay(now);
+        push_duplicate(
+            &mut overlays,
+            RecallWindow::Closed,
+            now + Duration::from_secs(1),
+        );
+
+        let views = overlays.rising_notice_views();
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].id, first);
+        assert_eq!(views[0].phase, ExitPhase::Exiting);
+        assert_eq!(views[0].count, 1);
+        assert_ne!(views[1].id, first);
+        assert_eq!(views[1].phase, ExitPhase::Visible);
+        assert_eq!(views[1].count, 1);
+    }
 }

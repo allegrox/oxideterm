@@ -221,13 +221,19 @@
       "confirm": "Confirm",
       "do_not_ask_again": "Don't ask again",
       "delete": "Delete",
-      "retry": "Retry"
+      "retry": "Retry",
+      "keep_open": "Keep open"
     },
     "cancel": "Cancel",
     "delete": "Delete",
+    "deleted": "Deleted",
     "no": "No",
     "yes": "Yes",
-    "status_connecting": "Connecting"
+    "status_connecting": "Connecting",
+    "probe": {
+      "rising_title": "Title",
+      "rising_description": "Description"
+    }
   },
   "topology": {
     "demo_workspace": "SSH hosts and file endpoints in this demo workspace.",

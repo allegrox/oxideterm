@@ -406,6 +406,20 @@ impl WorkspaceApp {
                         // Window shortcuts and connection cards follow modal presence, not prompt edits.
                         cx.notify();
                     }
+                    ConnectionFlowEvent::ContainerEngineAccessDenied => {
+                        workspace.show_session_rising_notice(
+                            RisingNoticeKind::Error,
+                            workspace
+                                .i18n
+                                .t("modals.new_connection.container_load_failed"),
+                            Some(
+                                workspace
+                                    .i18n
+                                    .t("modals.new_connection.container_access_denied"),
+                            ),
+                            cx,
+                        );
+                    }
                 }
             },
         );
@@ -908,7 +922,8 @@ impl WorkspaceApp {
             main_window_tabs,
             tab_context_menu: None,
             tab_rename_dialog: None,
-            rising_notice_motion: Default::default(),
+            #[cfg(debug_assertions)]
+            rising_notice_probe: Default::default(),
             detached_tab_return_drag: None,
             detached_tab_return_handoff: None,
             next_tab_window_handoff_generation: 0,
@@ -1067,6 +1082,7 @@ impl WorkspaceApp {
                 selectable_text::SelectableTextFrameUpdates::default(),
             )),
             selectable_text_flush_scheduled: Rc::new(Cell::new(false)),
+            rising_notice_copy_pulse: None,
             selectable_text_autoscroll_position: None,
             selectable_text_autoscroll_scheduled: false,
             selectable_text_scroll_handles: RefCell::new(HashMap::new()),
@@ -1112,7 +1128,6 @@ impl WorkspaceApp {
             active_ssh_node_id: None,
             active_session_selection: HashSet::new(),
             active_session_selection_anchor: None,
-            active_session_selection_summary: None,
             active_session_context_menu: None,
             next_ssh_node_id: 1,
             forwarding,

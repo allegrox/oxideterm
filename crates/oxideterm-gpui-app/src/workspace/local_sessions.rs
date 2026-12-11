@@ -302,6 +302,13 @@ impl WorkspaceApp {
             hidden.push(id.to_owned());
             self.persist_sidebar_settings(cx);
         }
+        // The tool-menu remove reports through the same rising notice as the
+        // batch removal so all session removes share one feedback channel.
+        let detail = self
+            .i18n
+            .t("sidebar.session_removed_count")
+            .replace("{{count}}", "1");
+        self.show_session_batch_deleted_notice(detail, cx);
         cx.notify();
     }
 

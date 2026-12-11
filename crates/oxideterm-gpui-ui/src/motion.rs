@@ -38,6 +38,10 @@ pub enum ExitPhase {
 }
 
 const FORM_ENTER_OFFSET_Y: f32 = 12.0;
+/// Pixel band at the end of the transient-exit travel over which the fade
+/// runs. Expressed in absolute distance so every row, no matter how deep it
+/// started in the queue, dissolves at the same height near the dock line.
+const EXIT_FADE_BAND_PX: f32 = 112.0;
 // Six time constants distribute acceleration and deceleration cleanly over the tier window.
 const SETTLE_RESPONSE: f32 = 6.0;
 /// Time constant for absorbing a column reflow into a notice row. Removing a
@@ -67,6 +71,12 @@ impl ExitPresence {
 
     pub fn phase(self) -> ExitPhase {
         self.phase
+    }
+
+    /// Generation of the current phase; advances on every exit and recall so
+    /// callers can key per-flight state on it.
+    pub fn generation(self) -> u64 {
+        self.generation
     }
 
     pub fn begin_exit(&mut self) -> Option<u64> {
@@ -405,23 +415,90 @@ struct VisualSlideSurface {
     rendered: Option<AnyElement>,
 }
 
-/// Time-driven exit surface: an ease-out ascent with a fade starting partway
-/// up. Split from the spring-driven [`VisualSlideSurface`] so the two motion
-/// models own separate element types and state shapes instead of branching on
-/// an `Option` inside one element.
+/// Distance above this row's landing point where the exit fade completes: the
+/// pill is fully transparent here, so the host can unmount it invisibly and
+/// the follower behind never overlaps a visible pill.
+const EXIT_FADE_LAND_PX: f32 = 28.0;
+/// Wall-clock gap cap for one exit advance, so a frozen formation that stops
+/// rendering does not bill the whole idle gap as travel on the frame it
+/// resumes.
+const MAX_EXIT_FRAME_SECONDS: f32 = 0.05;
+
+/// Element state of one row's exit flight: the remaining distance to this
+/// row's landing point, the accumulated time inside the ease-out zone, and the
+/// last advance instant. The flight has two phases — a constant-speed follow
+/// at the curve's departure speed while the row is deeper than one travel
+/// length, then the original ease-out curve over the final travel length — so
+/// deep rows keep up with the queue instead of running out of travel mid
+/// screen, and the curve itself is unchanged from the original design.
+#[derive(Clone, Copy)]
+struct TimeExitState {
+    remaining: f32,
+    curve_elapsed: f32,
+    started: bool,
+    last_seen: Option<std::time::Instant>,
+    finished_reported: bool,
+    phase_generation: u64,
+}
+
+impl Default for TimeExitState {
+    fn default() -> Self {
+        Self {
+            remaining: 0.0,
+            curve_elapsed: 0.0,
+            started: false,
+            last_seen: None,
+            finished_reported: false,
+            phase_generation: 0,
+        }
+    }
+}
+
+/// Time-driven exit surface: constant-speed follow below the departure zone,
+/// the original ease-out over the final travel length, a fade band tied to the
+/// painted distance to the dock line, and a landed report the host unmounts
+/// from. Split from the spring-driven [`VisualSlideSurface`] so the two motion
+/// models own separate element types and state shapes.
 struct TimeExit {
-    /// Element-state key for the motion clock; suffixed so it never collides
+    /// Element-state key for the flight state; suffixed so it never collides
     /// with the enter spring's state at the same tree position.
     state_id: ElementId,
     element: Option<Div>,
+    /// Duration of the original ease-out over the departure zone.
     duration: Duration,
+    /// Length of the departure zone: the original design's shared travel.
     exit_offset_y: f32,
+    /// This row's own landing offset: the painted displacement at which its
+    /// bottom edge sits exactly on the dock line. Deep rows land here instead
+    /// of `exit_offset_y` short of the top, which is what erased them mid
+    /// screen under the original shared travel.
+    landing_offset: f32,
     paused: bool,
+    /// Floor on the remaining distance while a row behind a hover-frozen row
+    /// catches up: the row advances until its painted top reaches one pitch
+    /// below the frozen row's, then holds there (queueing behind it) until the
+    /// hover releases. `None` when no hold applies.
+    hold_floor: Option<f32>,
     /// The theme allows the motion; `App::reduce_motion` wins at run time.
     animate: bool,
+    /// Which exit flight this is; a change resets the flight state so a
+    /// recalled notice starts a fresh ascent instead of resuming the old one.
+    phase_generation: u64,
     /// Receives the current offset each frame so a later enter phase can
     /// resume from the visible position instead of teleporting.
     offset_report: Option<Rc<Cell<f32>>>,
+    /// Reports `(presence generation, landed)` once the pill reaches its fade
+    /// endpoint. The host unmounts the row from this instead of the wall clock,
+    /// so a deep row — whose flight is longer than one zone duration — is
+    /// never removed while it is still visibly rising.
+    finished_report: Option<Rc<Cell<(u64, bool)>>>,
+    /// Live glided top of this row, written by `RowGlide` at prepaint. The
+    /// layout pass reads the previous frame's value, so the difference between
+    /// the two is the glide's frame delta.
+    row_top: Option<Rc<crate::rising_notice::RowGeometry>>,
+    /// Glided top observed at layout time; compared against the live value at
+    /// prepaint to cancel the glide delta (see `row_top`).
+    layout_top: f32,
     opacity: f32,
     offset_y: f32,
     rendered: Option<AnyElement>,
@@ -455,34 +532,167 @@ impl Element for TimeExit {
     ) -> (LayoutId, ()) {
         if let Some(global_id) = global_id {
             // The OS preference outranks the theme: reduced motion renders the
-            // settled end state and schedules no frames.
+            // settled start state and schedules no frames; the wall-clock
+            // deadline in the host owns removal then.
             let animate = self.animate && !cx.reduce_motion();
-            let progress =
-                window.with_element_state(global_id, |clock: Option<MotionClock>, window| {
+            let duration_seconds = self.duration.as_secs_f32().max(0.001);
+            let zone = self.exit_offset_y.abs();
+            // Departure speed of the original curve: the ease-out's initial
+            // slope, `3 * zone / duration`.
+            let follow_speed = 3.0 * zone / duration_seconds;
+            let phase_generation = self.phase_generation;
+            let (offset_y, landed) =
+                window.with_element_state(global_id, |state: Option<TimeExitState>, window| {
                     let now = std::time::Instant::now();
-                    let mut clock = clock.unwrap_or_else(|| MotionClock::started(now));
-                    let progress = clock.advance(
-                        window,
-                        now,
-                        self.duration.as_secs_f32(),
-                        animate,
-                        self.paused,
-                    );
-                    (progress, clock)
+                    let mut state = state.unwrap_or_default();
+                    let reset = state.phase_generation != phase_generation;
+                    if reset {
+                        state = TimeExitState {
+                            phase_generation,
+                            ..TimeExitState::default()
+                        };
+                    }
+                    // Advance by the real frame gap, capped so an idle render
+                    // gap (a frozen formation paints nothing) is not billed as
+                    // travel. A paused row — hovered, or frozen with the rows
+                    // behind it — consumes no time at all.
+                    let dt = if animate && !self.paused {
+                        state
+                            .last_seen
+                            .map_or(0.0, |seen| {
+                                now.saturating_duration_since(seen).as_secs_f32()
+                            })
+                            .min(MAX_EXIT_FRAME_SECONDS)
+                    } else {
+                        0.0
+                    };
+                    if std::env::var_os("OXIDETERM_NOTICE_DEBUG").is_some() {
+                        eprintln!(
+                            "TX t={:?} st={} reset={} dt={:.4} gen={} rem={} floor={:?} paused={} started={} seen={} anim={}",
+                            now,
+                            self.state_id,
+                            reset,
+                            dt,
+                            phase_generation,
+                            state.remaining,
+                            self.hold_floor,
+                            self.paused,
+                            state.started,
+                            state.last_seen.is_some(),
+                            animate
+                        );
+                    }
+                    state.last_seen = Some(now);
+                    if !state.started {
+                        // First frame: continue from the painted position the
+                        // enter spring (or the previous flight) left the pill
+                        // at, so a re-exit mid-recall-descent never snaps back
+                        // to the slot.
+                        let painted = self
+                            .offset_report
+                            .as_ref()
+                            .map_or(f32::NAN, |cell| cell.get());
+                        state.remaining = if painted.is_finite() {
+                            painted - self.landing_offset
+                        } else {
+                            -self.landing_offset
+                        };
+                        state.started = true;
+                        // A row that starts already inside the ease-out zone
+                        // (the common case: its own travel to the dock line is
+                        // shorter than the shared zone) must align the curve
+                        // clock to that start distance, exactly like the
+                        // follow phase does on zone entry; otherwise the first
+                        // curve frame overwrites `remaining` with the full
+                        // zone and the row teleports downward before its
+                        // flight begins.
+                        if zone > 0.0 && state.remaining <= zone {
+                            state.curve_elapsed =
+                                duration_seconds * (1.0 - (state.remaining / zone).cbrt());
+                        }
+                    }
+                    // The follow step, clamped by the spacing floor: a row
+                    // advances within the frame only as far as its formation
+                    // slot allows, so a slower row ahead (decelerating inside
+                    // the curve zone) is never overlapped and the queue gaps
+                    // converge to one pitch. Clamping back to the floor also
+                    // means a frozen span is not billed as travel: the
+                    // remaining distance simply stops moving.
+                    let advance = |state: &mut TimeExitState, dt: f32| {
+                        if state.remaining > zone {
+                            let next = (state.remaining - follow_speed * dt).max(0.0);
+                            state.remaining = next;
+                            if next <= zone && zone > 0.0 {
+                                // Enter the ease-out zone with the curve clock
+                                // aligned to the current remaining distance so
+                                // the trajectory stays continuous across the
+                                // phase switch.
+                                state.curve_elapsed =
+                                    duration_seconds * (1.0 - (next / zone).cbrt());
+                            }
+                        } else if zone > 0.0 {
+                            state.curve_elapsed += dt;
+                            let s = (state.curve_elapsed / duration_seconds).clamp(0.0, 1.0);
+                            state.remaining = zone * (1.0 - s).powi(3);
+                        }
+                    };
+                    if animate && dt > 0.0 {
+                        advance(&mut state, dt);
+                        if let Some(floor) = self.hold_floor {
+                            if state.remaining < floor {
+                                state.remaining = floor;
+                                // The floor must pin the curve clock too: the
+                                // zone branch above recomputes `remaining`
+                                // from `curve_elapsed`, so a held row's clock
+                                // would keep running behind the clamp and on
+                                // release teleport the row to that stale
+                                // position — yanking the formation, or worse
+                                // reporting `landed` while the pill is still
+                                // visibly mid-queue (the host unmounts it at
+                                // once). Above the zone the follow phase has
+                                // no clock, so only re-align inside it.
+                                if zone > 0.0 && floor <= zone {
+                                    state.curve_elapsed =
+                                        duration_seconds * (1.0 - (floor / zone).cbrt());
+                                }
+                            }
+                        }
+                    }
+                    let landed = state.remaining <= EXIT_FADE_LAND_PX;
+                    let offset_y = if animate {
+                        self.landing_offset + state.remaining
+                    } else {
+                        0.0
+                    };
+                    if landed && !state.finished_reported {
+                        // One extra paint lets the host observe the report and
+                        // unmount the invisible pill.
+                        window.request_animation_frame();
+                    }
+                    if landed {
+                        state.finished_reported = true;
+                    } else if animate && !self.paused {
+                        window.request_animation_frame();
+                    }
+                    ((offset_y, landed), state)
                 });
-            // Ease-out front-loads the travel, matching the dock rise.
-            let eased = ease_out_cubic(progress);
-            // Fade tracks the eased distance fraction so the hold-then-fade
-            // window keeps the same meaning it had under the spring exit.
-            let fade = ((eased - 0.45) / 0.55).clamp(0.0, 1.0);
-            self.opacity = 1.0 - ease_in_out_cubic(fade);
-            self.offset_y = if animate {
-                self.exit_offset_y * eased
-            } else {
-                0.0
-            };
-            if let Some(offset_report) = &self.offset_report {
-                offset_report.set(self.offset_y);
+            self.offset_y = offset_y;
+            // Snapshot the glided top this layout pass read; at prepaint
+            // RowGlide has written the current frame's value, and the delta is
+            // the glide step this layout could not see.
+            self.layout_top = self
+                .row_top
+                .as_ref()
+                .map_or(f32::NAN, |g| g.top.get());
+            // Fade over the last band above the landing point: full opacity
+            // while the row is still visibly below it, dissolving as the
+            // painted top approaches the dock line.
+            let remaining = (self.offset_y - self.landing_offset).max(0.0);
+            let fade_progress =
+                1.0 - ((remaining - EXIT_FADE_LAND_PX) / EXIT_FADE_BAND_PX).clamp(0.0, 1.0);
+            self.opacity = 1.0 - ease_in_out_cubic(fade_progress);
+            if let Some(finished_report) = &self.finished_report {
+                finished_report.set((phase_generation, landed));
             }
         }
         let div = surface_opacity(
@@ -505,7 +715,21 @@ impl Element for TimeExit {
         cx: &mut App,
     ) {
         let rendered = self.rendered.as_mut().expect("rendered time exit");
-        window.with_element_offset(point(px(0.0), px(self.offset_y)), |window| {
+        // Cancel the glide delta: RowGlide has already written this frame's
+        // glided top, while `offset_y` was derived from the previous frame's.
+        // Subtracting the difference makes the pill's painted position
+        // invariant to column reflow, and the offset report below now carries
+        // the corrected offset so the follower floors anchor on it.
+        let raw_delta = self
+            .row_top
+            .as_ref()
+            .map_or(f32::NAN, |g| g.top.get() - self.layout_top);
+        let delta = if raw_delta.is_finite() { raw_delta } else { 0.0 };
+        let painted = self.offset_y - delta;
+        if let Some(offset_report) = &self.offset_report {
+            offset_report.set(painted);
+        }
+        window.with_element_offset(point(px(0.0), px(painted)), |window| {
             rendered.prepaint(window, cx);
         });
     }
@@ -742,12 +966,42 @@ pub struct RiseFadeY {
     pub visible: bool,
     /// Freezes the motion in place; the caller resumes it by re-rendering with
     /// `false`, so hovering a notice keeps it readable instead of drifting on.
+    /// Exit-only: the stack passes the G2 freeze — the hovered row and every
+    /// row behind it — so the exit only pauses there.
     pub paused: bool,
+    /// Exit-only: this row's own landing offset (painted displacement at which
+    /// its bottom edge sits on the dock line). The exit's follow phase runs
+    /// until the remaining distance reaches the departure zone, then the
+    /// original ease-out carries the row the rest of the way.
+    pub landing_offset: f32,
+    /// Exit-only: floor on the remaining distance while queued behind a
+    /// hover-frozen row (see [`TimeExit::hold_floor`]). `None` when the row is
+    /// free to advance.
+    pub hold_floor: Option<f32>,
+    /// Enter-only: painted displacement of the departure line relative to this
+    /// row's slot. A recalled row (descending from above the line) parks there
+    /// instead of sliding all the way back into the pile, so its next
+    /// departure starts from the line.
+    pub park_offset: Option<f32>,
+    /// Exit-only: presence generation of this flight; a change resets the
+    /// flight state so a recalled notice starts fresh.
+    pub phase_generation: u64,
+    /// Exit-only: per-frame `(presence generation, landed)` report. The host
+    /// unmounts the row from this instead of a wall clock, so a deep row whose
+    /// flight outlasts one zone duration is never removed while rising.
+    pub finished_feedback: Option<Rc<Cell<(u64, bool)>>>,
     /// Per-frame feedback of the surface's vertical offset: the exit phase
     /// writes it, and a re-entering surface reads it to start its spring from
     /// the position the exit left off at instead of teleporting to the enter
     /// line. Pre-seed with `f32::NAN` for a first arrival.
     pub offset_feedback: Rc<Cell<f32>>,
+    /// Exit-only: live handle on this row's glided geometry. The prepaint pass
+    /// cancels the difference between the glided top it observes and the one
+    /// the layout pass read, keeping the pill's painted position invariant to
+    /// column reflow; without this the flight offset absorbs the glide and the
+    /// row twitches by the glide's frame delta (amplified down the follower
+    /// chain by the hold floors). `None` outside the notice stack.
+    pub row_top: Option<Rc<crate::rising_notice::RowGeometry>>,
 }
 
 /// Distinct element-state key for an exit-phase element, so the enter spring's
@@ -765,7 +1019,7 @@ pub fn rise_fade_y(
     tokens: &ThemeTokens,
     id: impl Into<ElementId>,
     element: Div,
-    params: RiseFadeY,
+    mut params: RiseFadeY,
 ) -> AnyElement {
     let RiseFadeY {
         enter_offset,
@@ -773,14 +1027,21 @@ pub fn rise_fade_y(
         tier,
         visible,
         paused,
+        landing_offset,
+        hold_floor,
+        park_offset,
+        phase_generation,
+        finished_feedback,
         offset_feedback,
+        ..
     } = params;
     let spatial = tokens.motion.spatial_enabled;
     let id = id.into();
     if !visible {
-        // The transient exit shares the dock rise's time-driven ease-out over
-        // the exit-tier duration so both ascents read as the same motion; the
-        // fade is the only difference.
+        // The transient exit follows the queue at the curve's departure speed
+        // until it enters the departure zone, then runs the original ease-out
+        // over the final travel; the fade is tied to the painted distance to
+        // the dock line and the landed report replaces the wall clock.
         return TimeExit {
             // Suffixed so the enter spring's state never lingers under the
             // same element-state key once the phase flips.
@@ -788,9 +1049,15 @@ pub fn rise_fade_y(
             element: Some(element),
             duration: phase_duration(tokens, tier, MotionPhase::Exit),
             exit_offset_y: exit_offset,
+            landing_offset,
             paused,
+            hold_floor,
             animate: tokens.motion.enabled && spatial,
+            phase_generation,
             offset_report: Some(offset_feedback),
+            finished_report: finished_feedback,
+            row_top: params.row_top.take(),
+            layout_top: f32::NAN,
             opacity: 1.0,
             offset_y: 0.0,
             rendered: None,
@@ -807,12 +1074,43 @@ pub fn rise_fade_y(
     } else {
         0.0
     };
-    let travel = phase_spatial_spring(tokens, tier, MotionPhase::Enter, 1.0).from(from);
-    let travel = if paused {
+    // A recall descent always parks on the departure line, no matter how far
+    // the climb had progressed when the duplicate arrived: a tail row recalled
+    // mid-climb still sits far above a deep slot, and sliding back to that
+    // slot re-crosses the departure position the user just watched it leave —
+    // reading as an oversized overshoot below it. Parking on the line keeps
+    // the next departure starting from where the user last saw the row. The
+    // 1px tolerance keeps the decision stable once the spring settles onto
+    // the park line: an exact-equality check flips back to the slot target
+    // and the row would slide down a second time.
+    let target = match park_offset {
+        Some(park) if from > 1.0 => 1.0 - park / enter_offset,
+        _ => 1.0,
+    };
+    if std::env::var_os("OXIDETERM_NOTICE_DEBUG").is_some() && from > 1.0 {
+        eprintln!(
+            "EN id={:?} from={:.3} target={:.3} last={:.2} park={:?} top={:?}",
+            id,
+            from,
+            target,
+            last,
+            park_offset,
+            params.row_top.as_ref().map(|g| g.top.get()),
+        );
+    }
+    let travel = phase_spatial_spring(tokens, tier, MotionPhase::Enter, target)
+        .from(from);
+    // Hover freezes only the fresh-arrival slide-up (from <= 1): a recall
+    // descent (from > 1) must return to the departure position even while the
+    // pointer rests on the row, or the row stays stranded mid-air.
+    let travel = if paused && from <= 1.0 {
         travel.playback(SpringPlayback::Paused)
     } else {
         travel
     };
+    // Publish the spring's painted displacement every frame: a recall descent
+    // may be interrupted by a re-exit, and the exit must continue from the
+    // position the user actually sees instead of snapping back to the slot.
     VisualSlideSurface {
         element: Some(element),
         opacity: 0.0,
@@ -832,6 +1130,11 @@ pub fn rise_fade_y(
             point(px(0.0), px(0.0))
         };
         surface.opacity = progress;
+        offset_feedback.set(if spatial {
+            enter_offset * (1.0 - travel)
+        } else {
+            0.0
+        });
         surface
     })
     .into_any_element()

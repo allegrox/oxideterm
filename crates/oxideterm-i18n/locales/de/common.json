@@ -214,13 +214,19 @@
       "confirm": "Bestätigen",
       "do_not_ask_again": "Nicht erneut fragen",
       "delete": "Löschen",
-      "retry": "Erneut versuchen"
+      "retry": "Erneut versuchen",
+      "keep_open": "Offen halten"
     },
     "cancel": "Abbrechen",
     "delete": "Löschen",
+    "deleted": "Gelöscht",
     "no": "Nein",
     "yes": "Ja",
-    "status_connecting": "Verbindung wird hergestellt"
+    "status_connecting": "Verbindung wird hergestellt",
+    "probe": {
+      "rising_title": "Titel",
+      "rising_description": "Beschreibung"
+    }
   },
   "topology": {
     "demo_workspace": "SSH-Hosts und Dateiendpunkte in diesem Demo-Arbeitsbereich.",

@@ -75,7 +75,7 @@ pub use modal::{modal_body, modal_container, modal_footer, modal_header, modal_o
 pub use rising_notice::{
     DOCK_SQUEEZE_DURATION_MS, EXIT_HEADROOM, RisingNoticeKind, RisingNoticeMotion,
     RisingNoticeView, is_docked_notice, rest_row, rising_notice, rising_notice_close,
-    rising_notice_foreground, rising_notice_icon, rising_notice_stack,
+    rising_notice_dock_line, rising_notice_foreground, rising_notice_icon, rising_notice_stack,
 };
 pub use scroll::{Scrollable, ScrollableElement, Scrollbar, ScrollbarAxis};
 pub use section::{SectionHeaderOptions, page_header, section_header};

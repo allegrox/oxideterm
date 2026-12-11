@@ -45,6 +45,8 @@ mod plugin_ui;
 mod public_mcp;
 mod quick_commands;
 mod remote_desktop;
+#[cfg(debug_assertions)]
+mod rising_notice_probe;
 mod runtime_entity;
 mod root {
     pub(super) mod background;
@@ -156,6 +158,7 @@ use oxideterm_gpui_terminal::{
     TerminalWorkingDirectorySource, detect_custom_privilege_prompt, prune_terminal_session_logs,
     resolved_terminal_semantic_scheme,
 };
+use oxideterm_gpui_ui::rising_notice::RisingNoticeKind;
 use oxideterm_gpui_ui::scroll::ScrollableElement;
 use oxideterm_gpui_ui::{
     ConfirmDialogAction, ConfirmDialogVariant, ConfirmDialogView, checkbox,
@@ -419,9 +422,8 @@ pub(crate) struct WorkspaceApp {
     main_window_tabs: Entity<MeasuredTabStrip>,
     tab_context_menu: Option<(TabId, Entity<oxideterm_gpui_shell::tabs::menu::TabMenu>)>,
     tab_rename_dialog: Option<TabRenameDialog>,
-    /// Shared motion registry for rising notices (flow-row positions and the
-    /// dock glide pace); owned here and handed to the render call each frame.
-    rising_notice_motion: oxideterm_gpui_ui::RisingNoticeMotion,
+    #[cfg(debug_assertions)]
+    rising_notice_probe: rising_notice_probe::RisingNoticeProbe,
     detached_tab_return_drag: Option<DetachedTabReturnDrag>,
     detached_tab_return_handoff: Option<DetachedTabReturnHandoff>,
     next_tab_window_handoff_generation: u64,
@@ -541,6 +543,11 @@ pub(crate) struct WorkspaceApp {
     selectable_text_generation: u64,
     selectable_text_pending_updates: Rc<RefCell<selectable_text::SelectableTextFrameUpdates>>,
     selectable_text_flush_scheduled: Rc<Cell<bool>>,
+    /// Group id and start instant of the most recent notice-text copy. The
+    /// notice renderer inverts that group's selected span briefly to confirm
+    /// the copy. Only groups of queued notices are ever recorded, so a stale
+    /// tuple can neither match a rendered group nor force a repaint.
+    rising_notice_copy_pulse: Option<(u64, std::time::Instant)>,
     selectable_text_autoscroll_position: Option<Point<Pixels>>,
     selectable_text_autoscroll_scheduled: bool,
     selectable_text_scroll_handles: RefCell<HashMap<String, ScrollHandle>>,
@@ -593,7 +600,6 @@ pub(crate) struct WorkspaceApp {
     // sidebar::sessions for the selection semantics.
     active_session_selection: HashSet<sidebar::ActiveSessionSelectionTarget>,
     active_session_selection_anchor: Option<sidebar::ActiveSessionSelectionTarget>,
-    active_session_selection_summary: Option<sidebar::ActiveSessionRemovalOutcome>,
     active_session_context_menu: Option<(f32, f32)>,
     next_ssh_node_id: u64,
     forwarding: Entity<forwards::ForwardingWorkspaceEntity>,

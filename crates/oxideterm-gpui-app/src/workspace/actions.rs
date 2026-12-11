@@ -1778,6 +1778,26 @@ impl WorkspaceApp {
             return;
         }
 
+        // Debug-only probe: Enter submits without clearing the drafts.
+        #[cfg(debug_assertions)]
+        if matches!(
+            self.active_ime_target(cx),
+            Some(
+                ime::WorkspaceImeTarget::RisingNoticeProbeTitle
+                    | ime::WorkspaceImeTarget::RisingNoticeProbeDescription
+            )
+        ) {
+            if event.keystroke.key == "enter"
+                && !event.keystroke.modifiers.platform
+                && !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.alt
+            {
+                self.send_rising_notice_probe(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         if self.connection_form_state(cx).form.is_some() {
             let _ = self.handle_new_connection_key(event, window, cx);
             return;

@@ -70,16 +70,13 @@ impl WorkspaceApp {
         let target = match confirm {
             CatalogDeletion::Single(target) => target,
             CatalogDeletion::Batch(targets) => {
-                return self.delete_selected_session_items(targets, cx);
+                return self.delete_selected_session_items(targets, false, cx);
             }
             CatalogDeletion::Group(group) => return self.delete_session_group(&group, cx),
         };
-        let result = self.remove_catalog_target(&target, true, cx);
-        if self.connections.session_manager.update(cx, |state, cx| {
-            state.finish_single_delete(target, result, &self.i18n, cx)
-        }) {
-            self.queue_cloud_sync_dirty_refresh(cx);
-        }
+        // The row-menu delete reuses the batch removal path so its outcome is
+        // reported through the same rising notice as the batch flow.
+        self.delete_selected_session_items(vec![target], true, cx);
     }
 
     fn remove_catalog_target(
@@ -358,14 +355,20 @@ impl WorkspaceApp {
     pub(super) fn delete_selected_session_items(
         &mut self,
         targets: Vec<SessionManagerSelectionTarget>,
+        single: bool,
         cx: &mut Context<Self>,
     ) {
         let manager = self.connections.session_manager.clone();
         let i18n = self.i18n.clone();
-        if delete_catalog_selection(&manager, targets, &i18n, cx, |target, cx| {
-            self.remove_catalog_target(target, false, cx)
-        }) {
+        let deleted = delete_catalog_selection(&manager, targets, &i18n, cx, |target, cx| {
+            self.remove_catalog_target(target, single, cx)
+        });
+        if deleted > 0 {
             self.queue_cloud_sync_dirty_refresh(cx);
+            self.show_session_batch_deleted_notice(
+                connections_deleted_label(&self.i18n, deleted),
+                cx,
+            );
         }
     }
 

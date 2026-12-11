@@ -5505,6 +5505,7 @@ impl ConnectionFormView {
                 // Only a reply that actually landed on the form repaints it;
                 // a generation-guarded stale reply changed nothing.
                 let mut hydrate = false;
+                let mut access_denied = false;
                 let applied = this.update_connection_form_state(cx, |state| {
                     let Some(form) = state.form.as_mut() else {
                         return false;
@@ -5565,8 +5566,10 @@ impl ConnectionFormView {
                             }
                         }
                         Err(oxideterm_docker::ContainerError::AccessDenied) => {
-                            form.error =
-                                Some(this.i18n.t("modals.new_connection.container_access_denied"));
+                            // Engine socket permission failures go to the host
+                            // as a rising notice; recoverable form issues stay
+                            // in the inline feedback box.
+                            access_denied = true;
                         }
                         Err(error) => {
                             form.error = Some(format!(
@@ -5578,6 +5581,9 @@ impl ConnectionFormView {
                     true
                 });
                 if applied {
+                    if access_denied {
+                        this.emit_container_engine_access_denied(cx);
+                    }
                     cx.notify();
                     // Backfill and the single-container auto-select restore a
                     // selection without a row click, so hydrate the details
@@ -5589,6 +5595,20 @@ impl ConnectionFormView {
             });
         })
         .detach();
+    }
+
+    /// Forwards engine socket permission failures to the host through the flow
+    /// entity so they render as an error rising notice.
+    fn emit_container_engine_access_denied(&self, cx: &mut Context<Self>) {
+        match &self.flow {
+            #[cfg(not(target_family = "wasm"))]
+            FormOwner::Desktop(flow) => {
+                flow.update(cx, |_, cx| {
+                    cx.emit(ConnectionFlowEvent::ContainerEngineAccessDenied);
+                });
+            }
+            FormOwner::Portable(_, _) => {}
+        }
     }
 
     pub(super) fn set_new_connection_container_engine(

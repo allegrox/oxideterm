@@ -176,6 +176,7 @@ fn batch_console_profile_delete_retires_its_history_scope(cx: &mut TestAppContex
             vec![SessionManagerSelectionTarget::Telnet(
                 "shared-profile-id".into(),
             )],
+            false,
             cx,
         );
 
