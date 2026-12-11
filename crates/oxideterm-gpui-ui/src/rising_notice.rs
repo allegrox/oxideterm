@@ -155,6 +155,12 @@ pub struct RisingNoticeMotion {
     /// zone, so their flight outlasts one zone duration and a deadline would
     /// remove them while still visibly rising.
     finished: Rc<RefCell<std::collections::HashMap<u64, Rc<Cell<(u64, bool)>>>>>,
+    /// Notices that mounted while a hover-frozen suffix was held. Their entry
+    /// placement (departure line, or glued to the chain tail) sticks until the
+    /// row departs or is recalled: the pin value is recomputed each frame, but
+    /// eligibility must outlive the hover or a release before the dwell ends
+    /// would drop the row back onto its layout slot mid-dwell.
+    held_entries: Rc<RefCell<std::collections::HashSet<u64>>>,
     glide_hint_ms: Rc<Cell<f32>>,
 }
 
@@ -177,6 +183,18 @@ impl RisingNoticeMotion {
             .entry(id)
             .or_insert_with(|| Rc::new(Cell::new((0, false))))
             .clone()
+    }
+
+    fn held_entry(&self, id: u64) -> bool {
+        self.held_entries.borrow().contains(&id)
+    }
+
+    fn mark_held_entry(&self, id: u64) {
+        self.held_entries.borrow_mut().insert(id);
+    }
+
+    fn clear_held_entry(&self, id: u64) {
+        self.held_entries.borrow_mut().remove(&id);
     }
 
     /// Painted geometry of a flow row, for host-side measurement of a row's
@@ -220,6 +238,9 @@ impl RisingNoticeMotion {
             .borrow_mut()
             .retain(|id, _| keep.contains(id));
         self.finished.borrow_mut().retain(|id, _| keep.contains(id));
+        self.held_entries
+            .borrow_mut()
+            .retain(|id| keep.contains(id));
     }
 }
 
@@ -301,6 +322,8 @@ pub fn rising_notice(
     motion: &RisingNoticeMotion,
     exit_paused: bool,
     exit_hold: Option<f32>,
+    vis_hold: Option<f32>,
+    vis_pin: Option<f32>,
     landing_offset: f32,
 ) -> AnyElement {
     let border_color = match view.kind {
@@ -558,6 +581,8 @@ pub fn rising_notice(
                 // (`hold_floor`).
                 paused: if visible { view.hovered } else { exit_paused },
                 hold_floor: if visible { None } else { exit_hold },
+                vis_hold_offset: if visible { vis_hold } else { None },
+                vis_pin: if visible { vis_pin } else { None },
                 landing_offset,
                 park_offset,
                 phase_generation: view.phase_generation,
@@ -657,6 +682,8 @@ pub fn rising_notice_stack(
                     motion,
                     false,
                     None,
+                    None,
+                    None,
                     exit_offset,
                 )),
         );
@@ -679,6 +706,8 @@ pub fn rising_notice_stack(
             exit_offset,
             motion,
             false,
+            None,
+            None,
             None,
             exit_offset,
         ));
@@ -714,6 +743,13 @@ pub fn rising_notice_stack(
     // exact.
     let mut prev_painted: Option<(f32, f32)> = None;
     let mut hold_state: Vec<(bool, Option<f32>)> = Vec::new();
+    let mut vis_hold_state: Vec<Option<f32>> = Vec::new();
+    let mut vis_pin_state: Vec<Option<f32>> = Vec::new();
+    // The hold suffix starts at the hovered row: it and every row behind it
+    // freeze with the pointer, while rows ahead keep flying.
+    let mut held_suffix = false;
+    // The line a fresh row enters at: the resting line of the shared exit.
+    let resting_line = -exit_offset - EXIT_HEADROOM;
     for notice in flowing.iter() {
         // The row's own landing offset: where its painted top must end up for
         // the pill's bottom edge to sit exactly on the dock line. Deep rows
@@ -740,6 +776,96 @@ pub fn rising_notice_stack(
                 .filter(|floor| floor.is_finite());
             (false, floor)
         };
+        // Visible rows queue on the same painted chain: the column's reflow
+        // keeps lifting their slots while a hold-frozen chain's painted
+        // positions stand still, so an un-exited tail would otherwise glide
+        // up through the pile. Computed from the PREVIOUS row (before
+        // `prev_painted` is updated below): anchoring on the row itself would
+        // feed the row's own published offset back into its clamp, growing
+        // the cell by one pitch per frame and dragging the whole queue off
+        // screen. The floor only binds when the previous row's painted sits
+        // deeper than one pitch above this row's slot — exactly the
+        // frozen-chain case — so free flight is untouched.
+        let vis_hold = prev_painted
+            .and_then(|(prev_top, prev_height)| {
+                // The pitch uses the PREVIOUS row's height only: a row mounting
+                // behind a hold-frozen chain has no measured height on its
+                // first frame, and skipping the clamp there would paint it at
+                // its slot before snapping to the chain tail one frame later —
+                // reading as a row suddenly popping in and jittering into
+                // place. `row_top > 0` still guards the pre-layout placeholder.
+                (prev_top.is_finite()
+                    && prev_top > 0.0
+                    && prev_height > 0.0
+                    && row_top.is_finite()
+                    && row_top > 0.0)
+                    .then_some(prev_top + prev_height + gap_px - row_top)
+            })
+            .filter(|floor| floor.is_finite());
+        // Held-suffix entry: a fresh Visible row (pg 0) that mounted while the
+        // suffix was hover-frozen does not ride its layout slot — the frozen
+        // chain floats far from the slots, so a slot-driven row would render
+        // detached, reading as an extra pill appearing out of nowhere below
+        // the queue. Per the entry rule: if the chain tail floats above the
+        // departure line with room for a full row (heights are per-row
+        // measured; they vary), the row enters at the line and dwells there;
+        // otherwise it sticks to the tail and follows the chain. Eligibility
+        // sticks via `held_entries` until the row departs or is recalled, so
+        // releasing the hover mid-dwell cannot drop it back onto its slot;
+        // recalled rows (pg >= 1) always fall back to the park descent.
+        let was_held = motion.held_entry(notice.id);
+        let held_eligible = notice.phase == ExitPhase::Visible
+            && notice.phase_generation == 0
+            && (was_held || (held_suffix && !notice.hovered));
+        let vis_pin = if held_eligible {
+            if !was_held {
+                motion.mark_held_entry(notice.id);
+            }
+            // Recomputed each frame so a released chain's flight is followed:
+            // a glued row chases the tail, a line-entered row holds the line
+            // while reflow lifts its slot beneath it.
+            prev_painted
+                .and_then(|(prev_top, prev_height)| {
+                    (prev_top.is_finite()
+                        && prev_top > 0.0
+                        && prev_height > 0.0
+                        && row_top.is_finite()
+                        && row_top > 0.0)
+                        .then(|| {
+                            let tail_bottom = prev_top + prev_height;
+                            let own_height = if row_height > 0.0 {
+                                row_height
+                            } else {
+                                // First frame: the row has no measured height
+                                // yet; the tail's height is the best estimate.
+                                prev_height
+                            };
+                            if tail_bottom < resting_line
+                                && resting_line - tail_bottom >= own_height
+                            {
+                                resting_line - row_top
+                            } else {
+                                tail_bottom + gap_px - row_top
+                            }
+                        })
+                })
+                // The chain above has fully flown: a held entry still departs
+                // from the line.
+                .or_else(|| {
+                    (row_top.is_finite() && row_top > 0.0).then_some(resting_line - row_top)
+                })
+                .filter(|pin| pin.is_finite())
+        } else {
+            if was_held {
+                motion.clear_held_entry(notice.id);
+            }
+            None
+        };
+        if notice.hovered {
+            held_suffix = true;
+        }
+        vis_hold_state.push(vis_hold);
+        vis_pin_state.push(vis_pin);
         prev_painted = Some((painted_top, row_height));
         hold_state.push((exit_paused, exit_hold));
     }
@@ -753,9 +879,11 @@ pub fn rising_notice_stack(
             exit_offset
         };
         let (exit_paused, exit_hold) = hold_state[i];
+        let vis_hold = vis_hold_state[i];
+        let vis_pin = vis_pin_state[i];
         if std::env::var_os("OXIDETERM_NOTICE_DEBUG").is_some() {
             eprintln!(
-                "NT t={:?} id={} pg={} ph={:?} top={:.1} h={:.1} off={:.1} land={:.1} hold={:?}",
+                "NT t={:?} id={} pg={} ph={:?} top={:.1} h={:.1} off={:.1} land={:.1} hold={:?} vhold={:?} vpin={:?}",
                 std::time::Instant::now(),
                 notice.id,
                 notice.phase_generation,
@@ -765,6 +893,8 @@ pub fn rising_notice_stack(
                 motion.exit_painted_offset(notice.id),
                 landing_offset,
                 exit_hold,
+                vis_hold,
+                vis_pin,
             );
         }
         flow = flow.child(rising_notice(
@@ -774,6 +904,8 @@ pub fn rising_notice_stack(
             motion,
             exit_paused,
             exit_hold,
+            vis_hold,
+            vis_pin,
             landing_offset,
         ));
     }

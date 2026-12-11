@@ -326,6 +326,14 @@ impl<N, A> TransientOverlays<N, A> {
                     // full TTL after settling on the line.
                     entry.expires_at += self.control_exit_duration;
                 }
+            } else if !entry.persistent && recall == RecallWindow::Recall {
+                // A visible tail parked in a hold-frozen chain sits above the
+                // departure line; a duplicate recalls it just the same: it
+                // descends to the line and dwells there for the full TTL. The
+                // reopen only bumps the presence generation, which is what the
+                // enter path reads to decide on the park descent.
+                entry.presence.reopen();
+                entry.expires_at += self.control_exit_duration;
             } else {
                 // A docked persistent notice keeps its place at the top;
                 // reopening would send it back down for another rise.
@@ -389,7 +397,21 @@ impl<N, A> TransientOverlays<N, A> {
             return RecallWindow::Recall;
         }
         match entry.presence.phase() {
-            ExitPhase::Visible => RecallWindow::Recall,
+            ExitPhase::Visible => {
+                // A visible tail parked in a hold-frozen chain can sit above
+                // the departure line; a duplicate there recalls it onto the
+                // line. A tail resting at its slot below the line only counts,
+                // same as an exiting one below the line. The enter surface
+                // publishes its clamped offset into the same cell the exit
+                // uses, so the painted position is available here.
+                let geometry = motion.row_geometry(entry.id);
+                let painted_top = geometry.top.get() + motion.exit_painted_offset(entry.id);
+                if !painted_top.is_finite() || painted_top >= resting_top {
+                    RecallWindow::CountOnly
+                } else {
+                    RecallWindow::Recall
+                }
+            }
             ExitPhase::Exiting => {
                 let geometry = motion.row_geometry(entry.id);
                 let painted_top = geometry.top.get() + motion.exit_painted_offset(entry.id);
@@ -577,16 +599,16 @@ impl<N, A> TransientOverlays<N, A> {
                     flash: entry.flash,
                     flash_replay: match entry.presence.phase() {
                         ExitPhase::Visible => true,
-                        // Exiting: only a count bump on a docked persistent row
-                        // may replay the flash. A transient exit remounts the
-                        // flash element (the motion element id changes), which
-                        // would otherwise replay it for free mid-flight;
-                        // transients never write `dock_generation`, so gating
-                        // on the bump alone let any aggregated transient
-                        // (generation > 0) flash again once its exit started.
-                        ExitPhase::Exiting => {
-                            entry.persistent && entry.generation != entry.exit_generation
-                        }
+                        // Exiting: the exit's first frame remounts the flash
+                        // element (the motion element id changes), which must
+                        // not replay it for free — `exit_generation` snapshots
+                        // the counter at `begin_exit`, so the remount frame
+                        // matches and stays dark. Any merge after that advances
+                        // the counter past the snapshot, and the flash replays
+                        // for that real count bump — including a transient tail
+                        // frozen mid-exit below the departure line by a held
+                        // queue, where duplicates must keep flashing.
+                        ExitPhase::Exiting => entry.generation != entry.exit_generation,
                     },
                     dock_evicted: is_docked_notice(entry.persistent, entry.presence.phase())
                         && entry.remove_at.is_some(),

@@ -637,25 +637,43 @@ impl Element for TimeExit {
                         }
                     };
                     if animate && dt > 0.0 {
-                        advance(&mut state, dt);
                         if let Some(floor) = self.hold_floor {
                             if state.remaining < floor {
-                                state.remaining = floor;
-                                // The floor must pin the curve clock too: the
-                                // zone branch above recomputes `remaining`
-                                // from `curve_elapsed`, so a held row's clock
-                                // would keep running behind the clamp and on
-                                // release teleport the row to that stale
-                                // position — yanking the formation, or worse
-                                // reporting `landed` while the pill is still
-                                // visibly mid-queue (the host unmounts it at
-                                // once). Above the zone the follow phase has
-                                // no clock, so only re-align inside it.
+                                // Below the formation slot: descend at the
+                                // queue's own pace. Running the upward advance
+                                // in the same frame would cancel the pull
+                                // exactly (same speed) and strand the row
+                                // above the chain forever.
+                                state.remaining =
+                                    (state.remaining + follow_speed * dt).min(floor);
                                 if zone > 0.0 && floor <= zone {
-                                    state.curve_elapsed =
-                                        duration_seconds * (1.0 - (floor / zone).cbrt());
+                                    state.curve_elapsed = duration_seconds
+                                        * (1.0 - (floor / zone).cbrt());
+                                }
+                            } else {
+                                advance(&mut state, dt);
+                                if state.remaining < floor {
+                                    state.remaining = floor;
+                                    // The floor must pin the curve clock too:
+                                    // the zone branch above recomputes
+                                    // `remaining` from `curve_elapsed`, so a
+                                    // held row's clock would keep running
+                                    // behind the clamp and on release teleport
+                                    // the row to that stale position — yanking
+                                    // the formation, or worse reporting
+                                    // `landed` while the pill is still visibly
+                                    // mid-queue (the host unmounts it at
+                                    // once). Above the zone the follow phase
+                                    // has no clock, so only re-align inside
+                                    // it.
+                                    if zone > 0.0 && floor <= zone {
+                                        state.curve_elapsed = duration_seconds
+                                            * (1.0 - (floor / zone).cbrt());
+                                    }
                                 }
                             }
+                        } else {
+                            advance(&mut state, dt);
                         }
                     }
                     let landed = state.remaining <= EXIT_FADE_LAND_PX;
@@ -680,10 +698,7 @@ impl Element for TimeExit {
             // Snapshot the glided top this layout pass read; at prepaint
             // RowGlide has written the current frame's value, and the delta is
             // the glide step this layout could not see.
-            self.layout_top = self
-                .row_top
-                .as_ref()
-                .map_or(f32::NAN, |g| g.top.get());
+            self.layout_top = self.row_top.as_ref().map_or(f32::NAN, |g| g.top.get());
             // Fade over the last band above the landing point: full opacity
             // while the row is still visibly below it, dissolving as the
             // painted top approaches the dock line.
@@ -724,7 +739,11 @@ impl Element for TimeExit {
             .row_top
             .as_ref()
             .map_or(f32::NAN, |g| g.top.get() - self.layout_top);
-        let delta = if raw_delta.is_finite() { raw_delta } else { 0.0 };
+        let delta = if raw_delta.is_finite() {
+            raw_delta
+        } else {
+            0.0
+        };
         let painted = self.offset_y - delta;
         if let Some(offset_report) = &self.offset_report {
             offset_report.set(painted);
@@ -978,6 +997,21 @@ pub struct RiseFadeY {
     /// hover-frozen row (see [`TimeExit::hold_floor`]). `None` when the row is
     /// free to advance.
     pub hold_floor: Option<f32>,
+    /// Enter-only: painted-offset floor while queued behind a hold-frozen
+    /// chain. The column's reflow keeps lifting un-exited rows' slots while
+    /// the frozen chain's painted positions stand still, so without this a
+    /// waiting row glides up through the pile. The surface clamps its offset
+    /// to at least this value and publishes the clamped position, so the
+    /// subsequent exit starts from where the row actually is. `None` when no
+    /// hold applies.
+    pub vis_hold_offset: Option<f32>,
+    /// Enter-only: exact painted displacement for a Visible row queued in a
+    /// hold-frozen suffix. Takes precedence over the slot spring entirely:
+    /// the row either enters at the departure line (dwell) or sticks to the
+    /// frozen chain tail, per the entry rule; a soft floor would only keep it
+    /// from rising, not hold it against the slot's downward pull. `None` when
+    /// no pin applies.
+    pub vis_pin: Option<f32>,
     /// Enter-only: painted displacement of the departure line relative to this
     /// row's slot. A recalled row (descending from above the line) parks there
     /// instead of sliding all the way back into the pile, so its next
@@ -1029,6 +1063,8 @@ pub fn rise_fade_y(
         paused,
         landing_offset,
         hold_floor,
+        vis_hold_offset,
+        vis_pin,
         park_offset,
         phase_generation,
         finished_feedback,
@@ -1069,8 +1105,13 @@ pub fn rise_fade_y(
     // `last` px means starting the spring at `1 - last/enter_offset` (a value
     // above 1 for an offset carried above the resting row).
     let last = offset_feedback.get();
+    // Unclamped: the resume start must map back to the exact painted offset
+    // (`enter_offset * (1 - from) == last`) for both signs. A row frozen below
+    // its slot by a hold floor carries a positive `last`; clamping it to 0
+    // would misread the recall as a fresh arrival and slide the row up to its
+    // slot instead of down to the departure line.
     let from = if spatial && last.is_finite() && last != 0.0 {
-        (1.0 - last / enter_offset).max(0.0)
+        1.0 - last / enter_offset
     } else {
         0.0
     };
@@ -1080,14 +1121,20 @@ pub fn rise_fade_y(
     // slot re-crosses the departure position the user just watched it leave —
     // reading as an oversized overshoot below it. Parking on the line keeps
     // the next departure starting from where the user last saw the row. The
-    // 1px tolerance keeps the decision stable once the spring settles onto
-    // the park line: an exact-equality check flips back to the slot target
-    // and the row would slide down a second time.
+    // gate is the presence generation, not the resumed offset's sign: a
+    // reopen pushes the generation to at least 1 — from a visible hold (0->1)
+    // or from a flight (even, >=2) — while a fresh arrival is 0; the offset
+    // feedback alone cannot tell them apart because the enter spring
+    // publishes into the same cell it resumes from. The 1px
+    // tolerance keeps the decision stable once the spring settles onto the
+    // park line: an exact-equality check flips back to the slot target and
+    // the row would slide down a second time.
+    let recalled = params.phase_generation >= 1 && last.is_finite() && last != 0.0;
     let target = match park_offset {
-        Some(park) if from > 1.0 => 1.0 - park / enter_offset,
+        Some(park) if recalled => 1.0 - park / enter_offset,
         _ => 1.0,
     };
-    if std::env::var_os("OXIDETERM_NOTICE_DEBUG").is_some() && from > 1.0 {
+    if std::env::var_os("OXIDETERM_NOTICE_DEBUG").is_some() && recalled {
         eprintln!(
             "EN id={:?} from={:.3} target={:.3} last={:.2} park={:?} top={:?}",
             id,
@@ -1098,12 +1145,11 @@ pub fn rise_fade_y(
             params.row_top.as_ref().map(|g| g.top.get()),
         );
     }
-    let travel = phase_spatial_spring(tokens, tier, MotionPhase::Enter, target)
-        .from(from);
-    // Hover freezes only the fresh-arrival slide-up (from <= 1): a recall
-    // descent (from > 1) must return to the departure position even while the
-    // pointer rests on the row, or the row stays stranded mid-air.
-    let travel = if paused && from <= 1.0 {
+    let travel = phase_spatial_spring(tokens, tier, MotionPhase::Enter, target).from(from);
+    // Hover freezes only the fresh-arrival slide-up (0..=1): a recall descent
+    // (outside that range) must return to the departure position even while
+    // the pointer rests on the row, or the row stays stranded mid-air.
+    let travel = if paused && (0.0..=1.0).contains(&from) {
         travel.playback(SpringPlayback::Paused)
     } else {
         travel
@@ -1120,21 +1166,38 @@ pub fn rise_fade_y(
         rendered: None,
     }
     .with_spring(id, travel, move |mut surface, travel| {
-        let progress = travel.clamp(0.0, 1.0);
-        surface.offset = if spatial {
-            // Unclamped: a resumed spring starts above 1 (the exit offset the
-            // surface carried), and clamping would snap it to the resting row.
-            point(px(0.0), px(enter_offset * (1.0 - travel)))
+        // A resumed (recalled) row was fully visible when the duplicate
+        // arrived, so its opacity stays 1 regardless of where the spring
+        // starts; only a fresh arrival fades in with its slide-up.
+        let progress = if recalled {
+            1.0
         } else {
-            // Reduced motion keeps the surface in place and only fades it.
-            point(px(0.0), px(0.0))
+            travel.clamp(0.0, 1.0)
         };
-        surface.opacity = progress;
-        offset_feedback.set(if spatial {
+        // Hold floor: while the row queues behind a frozen chain, its painted
+        // offset may not rise above the chain tail's slot. The clamp also
+        // feeds the offset report, so the exit that eventually starts picks
+        // up from the clamped position instead of the unclamped slot.
+        let mut y = if let Some(pin) = vis_pin {
+            // Exact pin overrides the slot spring in both directions: the row
+            // must sit precisely on the departure line or glued to the frozen
+            // chain tail, not merely below it.
+            pin
+        } else if spatial {
+            // Unclamped spring: a resumed spring starts above 1 (the exit
+            // offset the surface carried), and clamping would snap it to the
+            // resting row.
             enter_offset * (1.0 - travel)
         } else {
+            // Reduced motion keeps the surface in place and only fades it.
             0.0
-        });
+        };
+        if let Some(floor) = vis_hold_offset {
+            y = y.max(floor);
+        }
+        surface.offset = point(px(0.0), px(y));
+        surface.opacity = progress;
+        offset_feedback.set(y);
         surface
     })
     .into_any_element()
