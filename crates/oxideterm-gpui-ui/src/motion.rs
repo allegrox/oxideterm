@@ -41,18 +41,24 @@ const FORM_ENTER_OFFSET_Y: f32 = 12.0;
 /// Pixel band at the end of the transient-exit travel over which the fade
 /// runs. Expressed in absolute distance so every row, no matter how deep it
 /// started in the queue, dissolves at the same height near the dock line.
-const EXIT_FADE_BAND_PX: f32 = 112.0;
+pub const EXIT_FADE_BAND_PX: f32 = 112.0;
 // Six time constants distribute acceleration and deceleration cleanly over the tier window.
 const SETTLE_RESPONSE: f32 = 6.0;
 /// Time constant for absorbing a column reflow into a notice row. Removing a
 /// row above shifts every row below it in a single frame; without this glide a
 /// notice still mid-flight would snap by a whole row height.
-const ROW_REFLOW_TAU_SECONDS: f32 = 0.22;
+pub(crate) const ROW_REFLOW_TAU_SECONDS: f32 = 0.22;
 
 /// Share of one frame's reflow a row should cover, derived from the frame's
 /// active time so a paused drive also freezes the glide.
 pub(crate) fn reflow_blend(dt_seconds: f32) -> f32 {
-    1.0 - (-dt_seconds.max(0.0) / ROW_REFLOW_TAU_SECONDS).exp()
+    reflow_blend_tau(dt_seconds, ROW_REFLOW_TAU_SECONDS)
+}
+
+/// Exponential blend with an explicit time constant: the same glide stretched
+/// over a longer travel keeps the speed profile of one reflow pitch.
+pub(crate) fn reflow_blend_tau(dt_seconds: f32, tau_seconds: f32) -> f32 {
+    1.0 - (-dt_seconds.max(0.0) / tau_seconds.max(0.001)).exp()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -566,22 +572,6 @@ impl Element for TimeExit {
                     } else {
                         0.0
                     };
-                    if std::env::var_os("OXIDETERM_NOTICE_DEBUG").is_some() {
-                        eprintln!(
-                            "TX t={:?} st={} reset={} dt={:.4} gen={} rem={} floor={:?} paused={} started={} seen={} anim={}",
-                            now,
-                            self.state_id,
-                            reset,
-                            dt,
-                            phase_generation,
-                            state.remaining,
-                            self.hold_floor,
-                            self.paused,
-                            state.started,
-                            state.last_seen.is_some(),
-                            animate
-                        );
-                    }
                     state.last_seen = Some(now);
                     if !state.started {
                         // First frame: continue from the painted position the
@@ -644,11 +634,10 @@ impl Element for TimeExit {
                                 // in the same frame would cancel the pull
                                 // exactly (same speed) and strand the row
                                 // above the chain forever.
-                                state.remaining =
-                                    (state.remaining + follow_speed * dt).min(floor);
+                                state.remaining = (state.remaining + follow_speed * dt).min(floor);
                                 if zone > 0.0 && floor <= zone {
-                                    state.curve_elapsed = duration_seconds
-                                        * (1.0 - (floor / zone).cbrt());
+                                    state.curve_elapsed =
+                                        duration_seconds * (1.0 - (floor / zone).cbrt());
                                 }
                             } else {
                                 advance(&mut state, dt);
@@ -667,8 +656,8 @@ impl Element for TimeExit {
                                     // has no clock, so only re-align inside
                                     // it.
                                     if zone > 0.0 && floor <= zone {
-                                        state.curve_elapsed = duration_seconds
-                                            * (1.0 - (floor / zone).cbrt());
+                                        state.curve_elapsed =
+                                            duration_seconds * (1.0 - (floor / zone).cbrt());
                                     }
                                 }
                             }
@@ -1113,7 +1102,18 @@ pub fn rise_fade_y(
     let from = if spatial && last.is_finite() && last != 0.0 {
         1.0 - last / enter_offset
     } else {
-        0.0
+        // A row mounting behind a hold-frozen or gliding chain must not paint
+        // at its slot first and jump down to the chain tail on the next frame
+        // (the per-frame floor clamp would slam it there): start the slide-up
+        // from the tail itself. `start_offset` stays at the enter offset when
+        // the floor is inert or below it, leaving the fresh-arrival start
+        // unchanged.
+        let start_offset = if spatial {
+            vis_hold_offset.unwrap_or(0.0).max(enter_offset)
+        } else {
+            0.0
+        };
+        1.0 - start_offset / enter_offset
     };
     // A recall descent always parks on the departure line, no matter how far
     // the climb had progressed when the duplicate arrived: a tail row recalled
@@ -1134,17 +1134,6 @@ pub fn rise_fade_y(
         Some(park) if recalled => 1.0 - park / enter_offset,
         _ => 1.0,
     };
-    if std::env::var_os("OXIDETERM_NOTICE_DEBUG").is_some() && recalled {
-        eprintln!(
-            "EN id={:?} from={:.3} target={:.3} last={:.2} park={:?} top={:?}",
-            id,
-            from,
-            target,
-            last,
-            park_offset,
-            params.row_top.as_ref().map(|g| g.top.get()),
-        );
-    }
     let travel = phase_spatial_spring(tokens, tier, MotionPhase::Enter, target).from(from);
     // Hover freezes only the fresh-arrival slide-up (0..=1): a recall descent
     // (outside that range) must return to the departure position even while

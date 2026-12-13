@@ -25,8 +25,10 @@ pub const RISING_NOTICE_VISIBLE_LIMIT: usize = 3;
 /// Docked persistent notices never expire, so the dock column is capped: once
 /// a new arrival lands (`finish_dock_rise`) and the cap is exceeded, the
 /// oldest docked notice glides up past the window top (no fade: these are
-/// opaque persistent rows) while the remaining rows glide up one slot.
-pub const RISING_NOTICE_DOCK_LIMIT: usize = 3;
+/// opaque persistent rows) while the remaining rows glide up one slot. Single
+/// source of truth with the UI's visible pile cap: deeper rows hold below the
+/// pile instead of docking into lower flex slots.
+pub use oxideterm_gpui_ui::rising_notice::DOCK_PILE_ROWS as RISING_NOTICE_DOCK_LIMIT;
 /// A window that never paints (occluded or minimized) cannot start any dwell
 /// clocks, and `enforce_rising_limit` may only evict rows the host has already
 /// painted. This ceiling bounds that backlog; the oldest never-painted rows go
@@ -56,6 +58,11 @@ struct RisingNoticeEntry {
     persistent: bool,
     /// Whether the arrival flash plays for this notice.
     flash: bool,
+    /// Whether the dock rise has landed this row into its pile slot. The
+    /// overflow eviction prefers docked victims: during a burst the oldest
+    /// live row may still be mid-climb, and squeezing it out mid-flight would
+    /// send its exit gliding across the whole pile.
+    docked: bool,
     ttl: Duration,
     expires_at: Instant,
     remove_at: Option<Instant>,
@@ -105,6 +112,12 @@ pub struct RisingNoticeViewData {
     pub kind: RisingNoticeKind,
     pub foreground: Option<u32>,
     pub hovered: bool,
+    /// The row has completed its dock rise and sits in the pile. Pile rows
+    /// own no hover authority: the pointer only reveals the close chip and
+    /// never freezes their motion or blocks the queue feed. A row still
+    /// climbing (Exiting but not yet docked) is queue territory and stays
+    /// holdable.
+    pub in_pile: bool,
     pub persistent: bool,
     /// Whether the arrival flash overlay should render right now: the host
     /// already folds the caller's intent with the replay gate (a docked
@@ -279,16 +292,6 @@ impl<N, A> TransientOverlays<N, A> {
             entry.foreground = foreground;
             entry.count = entry.count.saturating_add(1);
             entry.generation = entry.generation.wrapping_add(1);
-            if std::env::var_os("OXIDETERM_NOTICE_DEBUG").is_some() {
-                eprintln!(
-                    "EV t={:?} merge id={} win={:?} ph={:?} gen={}",
-                    std::time::Instant::now(),
-                    entry.id,
-                    recall,
-                    entry.presence.phase(),
-                    entry.presence.generation(),
-                );
-            }
             // `persistent` is part of the aggregation key, so it already
             // matches this entry.
             entry.flash = flash;
@@ -317,6 +320,7 @@ impl<N, A> TransientOverlays<N, A> {
                 // place and the exit keeps its existing removal deadline.
                 if recall == RecallWindow::Recall {
                     entry.remove_at = None;
+                    entry.docked = false;
                     entry.presence.reopen();
                     // The reopened row first descends to the departure line
                     // before its reading time can start, so the exit deadline
@@ -354,6 +358,7 @@ impl<N, A> TransientOverlays<N, A> {
             foreground,
             persistent,
             flash,
+            docked: false,
             ttl,
             expires_at,
             remove_at: None,
@@ -438,31 +443,49 @@ impl<N, A> TransientOverlays<N, A> {
         id
     }
 
-    /// A docked notice finished rising into its slot. If the pile now exceeds
-    /// the depth limit, squeeze out the oldest live docked row: its removal
-    /// deadline is armed and the UI immediately drops it from the dock
-    /// column's layout — rendering it as a gliding overlay instead — so the
-    /// remaining rows glide up one slot while the squeezed row exits past the
-    /// window top. Evicting at dock time instead would shift the pile while
-    /// the arriving notice is still mid-flight.
-    pub fn finish_dock_rise(&mut self, now: Instant, squeeze_duration: Duration) -> bool {
-        // Live rows exclude ones already leaving, so repeated landings can
-        // never squeeze the pile below the cap. One scan counts them and
+    /// Marks a persistent row whose dock rise has landed in its pile slot, so
+    /// the overflow eviction can prefer docked victims over mid-climb rows.
+    pub fn mark_rising_docked(&mut self, id: u64) {
+        if let Some(entry) = self.rising_notices.iter_mut().find(|e| e.id == id) {
+            entry.docked = true;
+        }
+    }
+
+    /// A row arrived at its slot line. If the pile already holds the depth
+    /// limit of settled rows, evict the oldest settled row: its dock clamp
+    /// lifts inside the same rise element and the shared exit curve carries
+    /// it out past the window top, so the pile slides open one slot for the
+    /// arriving notice, which climbs into the freed slot and settles there.
+    /// Only settled rows count toward the cap — mid-climb rows have not
+    /// arrived yet, and evicting them (worst case: the arriving row itself,
+    /// when nothing is settled) would leave the pile permanently empty.
+    pub fn finish_dock_rise(&mut self, now: Instant) -> bool {
+        // Settled rows exclude ones already leaving, so repeated arrivals
+        // can never squeeze the pile below the cap. One scan counts them and
         // records the oldest (push order) as the victim.
-        let is_live_docked = |entry: &RisingNoticeEntry| {
-            is_docked_notice(entry.persistent, entry.presence.phase()) && entry.remove_at.is_none()
+        let is_settled = |entry: &RisingNoticeEntry| {
+            is_docked_notice(entry.persistent, entry.presence.phase())
+                && entry.remove_at.is_none()
+                && entry.docked
         };
-        let mut live = 0usize;
+        let mut settled = 0usize;
         let mut victim = None;
         for (index, entry) in self.rising_notices.iter().enumerate() {
-            if is_live_docked(entry) {
-                live += 1;
+            if is_settled(entry) {
+                settled += 1;
+                // Hover on a docked row only reveals the close chip; it owns
+                // no motion and grants no eviction immunity, so the pile
+                // rolls at a steady rate regardless of the pointer.
                 if victim.is_none() {
                     victim = Some(index);
                 }
             }
         }
-        if live <= RISING_NOTICE_DOCK_LIMIT {
+        // Rows settle only when they have a free slot (queue index below the
+        // cap), so the settled count never exceeds the limit. Reaching the
+        // limit while a new row arrives at the pile's bottom edge is exactly
+        // the overflow: release one settled row for it.
+        if settled < RISING_NOTICE_DOCK_LIMIT {
             return false;
         }
         let Some(index) = victim else {
@@ -474,29 +497,11 @@ impl<N, A> TransientOverlays<N, A> {
         // hover-exit for a removed handler, which would leave `hovered_at` set
         // and block the removal deadline forever.
         entry.hovered_at = None;
-        // Drop the row right after the squeeze glide finishes (+frame slack);
-        // by then it is fully translated out of the window, so unmounting it
-        // never causes a visible jump. The glide runs at the pile's broadcast
-        // pace, so the host passes that duration in; arming from the nominal
-        // constant instead unmounted slow glides while the row was on screen.
-        let victim_id = entry.id;
-        entry.remove_at = Some(now + squeeze_duration + Duration::from_millis(100));
-        // Rows squeezed by an earlier landing follow this (possibly slower)
-        // broadcast pace for their remaining travel, so their removal must be
-        // pushed out as well; the old faster deadline could otherwise unmount
-        // them mid-glide while still on screen.
-        let rearmed = now + squeeze_duration + Duration::from_millis(100);
-        for other in &mut self.rising_notices {
-            if other.id != victim_id
-                // A persistent row only carries a removal deadline once it was
-                // squeezed out of the dock, so this is the evicted set; live
-                // docked rows and fading transients keep their own clocks.
-                && other.persistent
-                && other.remove_at.is_some_and(|current| current < rearmed)
-            {
-                other.remove_at = Some(rearmed);
-            }
-        }
+        // The evicted row's own element reports its flight as finished (the
+        // same channel the poll uses for transient rows), so the primary
+        // unmount path needs no deadline. The long deadline is only a safety
+        // net for a row whose element somehow stops animating.
+        entry.remove_at = Some(now + Duration::from_secs(10));
         true
     }
 
@@ -595,6 +600,7 @@ impl<N, A> TransientOverlays<N, A> {
                     kind,
                     foreground: entry.foreground,
                     hovered: entry.hovered_at.is_some(),
+                    in_pile: entry.docked,
                     persistent: entry.persistent,
                     flash: entry.flash,
                     flash_replay: match entry.presence.phase() {
@@ -942,6 +948,18 @@ impl<N, A> TransientOverlays<N, A> {
             .retain(|toast| !toast.remove_at.is_some_and(|remove_at| remove_at <= now));
         changed |= self.standard_toasts.len() != standard_count;
 
+        // A hovered row not yet in the pile is a reading stop for the WHOLE
+        // queue: every handoff lifts the flex slots one pitch, which yanks
+        // the row out from under a stationary pointer within one frame (the
+        // hover then chases up the stack row by row and nothing ever holds).
+        // "In the pile" is the `docked` flag, not the Exiting phase — a row
+        // still climbing to the dock is queue territory and stays holdable.
+        // Pile rows reveal the close chip on hover but own no queue
+        // authority, so a pointer resting on the pile never blocks the feed.
+        let hovered_queue_index = self
+            .rising_notices
+            .iter()
+            .position(|entry| entry.hovered_at.is_some() && !entry.docked);
         let rising_expired = self
             .rising_notices
             .iter()
@@ -949,17 +967,13 @@ impl<N, A> TransientOverlays<N, A> {
                 entry.presented
                     && entry.hovered_at.is_none()
                     && entry.held_since.is_none()
+                    && hovered_queue_index.is_none()
                     && entry.expires_at <= now
                     && entry.presence.phase() == ExitPhase::Visible
             })
             .map(|entry| entry.id)
             .collect::<Vec<_>>();
-        // region debug-point notice-trace (temporary; remove after diagnosis)
-        let trace = std::env::var_os("OXIDETERM_NOTICE_DEBUG").is_some();
         for id in rising_expired {
-            if trace {
-                eprintln!("EV begin-exit id={id}");
-            }
             changed |= self.begin_rising_exit(id, now);
         }
         let rising_count = self.rising_notices.len();
@@ -968,9 +982,6 @@ impl<N, A> TransientOverlays<N, A> {
                 && entry.hovered_at.is_none()
                 && entry.held_since.is_none()
                 && entry.remove_at.is_some_and(|remove_at| remove_at <= now);
-            if due && trace {
-                eprintln!("EV remove-deadline id={}", entry.id);
-            }
             !due
         });
         changed |= self.rising_notices.len() != rising_count;

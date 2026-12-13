@@ -10,8 +10,8 @@ use gpui::{
 use oxideterm_theme::ThemeTokens;
 
 use crate::motion::{
-    ExitPhase, MotionClock, MotionDuration, MotionPhase, RiseFadeY, ease_out_cubic, phase_duration,
-    reflow_blend, rise_fade_y,
+    EXIT_FADE_BAND_PX, ExitPhase, MotionDuration, MotionPhase, RiseFadeY, phase_duration,
+    reflow_blend, rise_fade_y, surface_opacity,
 };
 
 const ENTER_OFFSET_Y: f32 = 14.0;
@@ -56,6 +56,27 @@ const NOTICE_EXTRA_WIDTH: f32 = 64.0;
 /// top edge so the protruding close chip and its hover bounds stay inside the
 /// viewport. The chip reaches at most half its diameter above the surface.
 pub const DOCK_TOP_MARGIN: f32 = CLOSE_CHIP_SIZE / 2.0;
+
+/// Pace hint (ms) the pile broadcasts once a row lands: the flow queue's
+/// reflow blending reads it so queue rows glide at the dock region's rhythm.
+const DOCK_SHIFT_HINT_MS: f32 = 400.0;
+
+/// Seconds a slot shift glides at: the landed pile's broadcast hint, or the
+/// nominal shift pace before any landing broadcasts one. One mapping keeps
+/// the element durations and the queue's slot-shift deadline consistent.
+fn glide_seconds_from_hint(hint_ms: f32) -> f32 {
+    if hint_ms > 0.0 {
+        hint_ms / 1000.0
+    } else {
+        DOCK_SHIFT_HINT_MS / 1000.0
+    }
+}
+
+/// Rows that may rest in the dock pile at once. A deeper row holds at the
+/// pile's measured bottom edge instead of docking into a lower flex slot, so
+/// the backlog queue slides up in order as evictions free slots. Must match
+/// the host's eviction limit, which re-exports this constant.
+pub const DOCK_PILE_ROWS: usize = 3;
 
 /// The dock line: a transient pill whose painted bottom edge reaches this
 /// window-space y has finished its ascent.
@@ -107,6 +128,10 @@ pub struct RisingNoticeView {
     /// Pointer rests on this notice: freeze the drift and reveal the close
     /// affordance. The host tracks it because hover must outlive a frame.
     pub hovered: bool,
+    /// The row sits in the settled dock pile. Pile rows own no hover
+    /// authority (chip only); a climbing row is queue territory and its
+    /// hover still freezes the rise.
+    pub in_pile: bool,
     /// Host-rendered text so callers can plug in their own selection/copy
     /// pipeline instead of accepting a plain label string here.
     pub title: AnyElement,
@@ -122,6 +147,11 @@ pub struct RisingNoticeView {
     /// Called once the dock rise lands in its slot so the queue can squeeze
     /// out the overflow row after the arrival, not during the flight.
     pub on_dock_complete: Option<Rc<dyn Fn(&mut App)>>,
+    /// Called once when the climbing row first touches the pile's measured
+    /// bottom edge; runs the same overflow eviction without marking the row
+    /// docked (it is still mid-climb, so it must not become an eviction
+    /// victim).
+    pub on_reach_pile: Option<Rc<dyn Fn(&mut App)>>,
     /// Host hover hook so the owner can persist the hovered state.
     pub on_hover: Option<Box<dyn Fn(&bool, &mut gpui::Window, &mut gpui::App)>>,
 }
@@ -161,6 +191,16 @@ pub struct RisingNoticeMotion {
     /// eligibility must outlive the hover or a release before the dwell ends
     /// would drop the row back onto its layout slot mid-dwell.
     held_entries: Rc<RefCell<std::collections::HashSet<u64>>>,
+    /// Painted geometry of rows living in the dock stack, recorded by a
+    /// probe inside the dock rise element. The pile's bottom edge — the
+    /// depth-cap squeeze trigger — is derived from these cells so rows of
+    /// varying heights are measured, never assumed.
+    dock_rows: Rc<RefCell<std::collections::HashMap<u64, Rc<RowGeometry>>>>,
+    /// Eviction fade opacity per dock row, written by the rise element's
+    /// prepaint and applied by its request_layout one frame later: layout
+    /// style must be final before prepaint, so the fresh alpha cannot be
+    /// applied in the same frame it is computed.
+    dock_alphas: Rc<RefCell<std::collections::HashMap<u64, Rc<Cell<f32>>>>>,
     glide_hint_ms: Rc<Cell<f32>>,
 }
 
@@ -195,6 +235,18 @@ impl RisingNoticeMotion {
 
     fn clear_held_entry(&self, id: u64) {
         self.held_entries.borrow_mut().remove(&id);
+    }
+
+    fn dock_row(&self, id: u64) -> Rc<RowGeometry> {
+        self.dock_rows.borrow_mut().entry(id).or_default().clone()
+    }
+
+    fn dock_alpha(&self, id: u64) -> Rc<Cell<f32>> {
+        self.dock_alphas
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(|| Rc::new(Cell::new(1.0)))
+            .clone()
     }
 
     /// Painted geometry of a flow row, for host-side measurement of a row's
@@ -241,6 +293,12 @@ impl RisingNoticeMotion {
         self.held_entries
             .borrow_mut()
             .retain(|id| keep.contains(id));
+        self.dock_rows
+            .borrow_mut()
+            .retain(|id, _| keep.contains(id));
+        self.dock_alphas
+            .borrow_mut()
+            .retain(|id, _| keep.contains(id));
     }
 }
 
@@ -324,6 +382,8 @@ pub fn rising_notice(
     exit_hold: Option<f32>,
     vis_hold: Option<f32>,
     vis_pin: Option<f32>,
+    pile_bottom_cell: Option<Rc<RowGeometry>>,
+    dock_queue_index: usize,
     landing_offset: f32,
 ) -> AnyElement {
     let border_color = match view.kind {
@@ -336,10 +396,9 @@ pub fn rising_notice(
     let foreground = view
         .foreground
         .unwrap_or_else(|| rising_notice_foreground(tokens, view.kind));
-    let has_close = view.close.is_some();
     // Place the chip centre on the 45° point of the corner arc: the arc sits
-    // `radius - radius/√2` inside each edge, so the body grows by whatever the
-    // chip needs beyond that to keep its whole circle hoverable.
+    // `radius - radius/√2` inside each edge, so the chip's negative offsets
+    // reach exactly that point while the row's hit area stays the pill.
     // Match the bottom-right toast card radius (radii.md) so the two notice
     // surfaces read as one family; the close chip centre derives from this
     // radius to stay on the 45° arc.
@@ -464,14 +523,10 @@ pub fn rising_notice(
         // the reading freeze; hit-testing must stay independent of input
         // modality while the pointer has not moved.
         .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
-        // Grow the hover bounds around the protruding chip without moving the
-        // surface: the negative margins cancel the padding in layout.
-        .when(has_close, |body| {
-            body.pt(px(close_reach))
-                .pr(px(close_reach))
-                .mt(px(-close_reach))
-                .mr(px(-close_reach))
-        })
+        // The hover hit area is the pill itself: the pointer on the gap above
+        // a row must not hold the queue. The chip keeps its corner-overlap
+        // look via negative offsets, which extend only the chip's own hit
+        // area, not the row's.
         .child(surface)
         .when_some(view.close, |body, close| {
             // The chip overlaps the rounded corner instead of taking row space;
@@ -480,8 +535,8 @@ pub fn rising_notice(
             body.child(
                 div()
                     .absolute()
-                    .top(px(0.0))
-                    .right(px(0.0))
+                    .top(px(-close_reach))
+                    .right(px(-close_reach))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -499,37 +554,50 @@ pub fn rising_notice(
         });
     let pill = div().child(body);
     if is_docked_notice(view.persistent, view.phase) {
-        if view.dock_evicted {
-            // Squeezed out by the depth cap once the newest arrival landed:
-            // the row already left the dock column's layout (so the pile can
-            // glide up at the same time) and glides up by exactly one row
-            // plus the column gap — the same motion the pile makes — until it
-            // clears the window top. No fade: these are opaque persistent
-            // notices being pushed out, not fading transients.
-            return DockSqueezeElement {
-                id: gpui::ElementId::Name(format!("rising-notice-squeeze-{}", view.id).into()),
-                child: Some(pill.into_any_element()),
-                gap: tokens.spacing.two,
-                animate: tokens.motion.enabled && tokens.motion.spatial_enabled,
-                glide_hint_ms: motion.glide_hint_ms.clone(),
-            }
-            .into_any_element();
-        }
-        // The notice now lives in the dock stack; its travel is a bounds-aware
+        // The notice lives in the dock stack; its travel is a bounds-aware
         // opaque rise that starts where it left the flow stack and lands on
-        // its own dock slot, staying visible until it is explicitly closed.
+        // its own dock slot. An evicted row renders through the very same
+        // element: its dock clamp lifts and the shared curve carries it out
+        // past the window top, fading over the transient's band — one
+        // element, one state, one probe chain, exactly like the flow queue.
+        // The probe records the painted geometry so the pile's bottom edge is
+        // measured per row, and the row behind it can trigger the depth-cap
+        // squeeze exactly when it reaches that edge.
         return DockRiseElement {
             id: gpui::ElementId::Name(format!("rising-notice-dock-{}", view.id).into()),
-            child: Some(pill.into_any_element()),
-            paused: view.hovered,
-            // The exit tier keeps the dock rise as brisk as the transient
-            // fade-out ascent instead of drifting at the slower enter pace.
+            child: Some(
+                GeometryProbe {
+                    geometry: motion.dock_row(view.id),
+                    child: Some(pill.into_any_element()),
+                }
+                .into_any_element(),
+            ),
+            // No hover freeze in the dock region: a pointer resting on the
+            // pile must not stall the arrival climb or the post-close slot
+            // glides (the row rising under a stationary cursor would freeze
+            // mid-shift and only finish when the pointer leaves).
+            gap: tokens.spacing.two,
             base_seconds: phase_duration(tokens, MotionDuration::Drift, MotionPhase::Exit)
                 .as_secs_f32(),
             animate: tokens.motion.enabled && tokens.motion.spatial_enabled,
             rise_from_y: motion.row(view.id),
-            on_completed: view.on_dock_complete,
-            gap: tokens.spacing.two,
+            on_completed: view.on_dock_complete.clone(),
+            // Hover freeze applies to a row still climbing (not yet in the
+            // pile): the pointer catches it mid-rise and the queue piles up
+            // behind the frozen probe, exactly like the flow hold. A settled
+            // pile row owns no hover authority — the dock roll must not
+            // stall under a stationary cursor.
+            paused: view.hovered && !view.in_pile,
+            // The pile-reach trigger runs the same eviction: when the climb
+            // touches the pile's measured bottom edge, the overflow row starts
+            // sliding out and the pile glides up to receive this row.
+            on_reach_pile: view.on_reach_pile.clone(),
+            queue_index: dock_queue_index,
+            evicted: view.dock_evicted,
+            generation: view.phase_generation,
+            finished_cell: motion.exit_finished(view.id),
+            fade_alpha: motion.dock_alpha(view.id),
+            pile_bottom_cell,
             glide_hint_ms: motion.glide_hint_ms.clone(),
         }
         .into_any_element();
@@ -630,64 +698,10 @@ pub fn rising_notice_stack(
     // Drop registry entries for notices that left the queue; present ids are
     // re-inserted on demand by the row wrappers below.
     let ids = notices.iter().map(|view| view.id).collect::<Vec<_>>();
-    if std::env::var_os("OXIDETERM_NOTICE_DEBUG").is_some() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static STACK_CALLS: AtomicU64 = AtomicU64::new(0);
-        let gens = notices
-            .iter()
-            .map(|n| {
-                format!(
-                    "{}:{}g{}h{}",
-                    n.id,
-                    if n.hovered { "*" } else { "" },
-                    n.generation,
-                    if n.persistent { 1 } else { 0 }
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        eprintln!(
-            "STACK n={} call={} rows={}",
-            notices.len(),
-            STACK_CALLS.fetch_add(1, Ordering::Relaxed),
-            gens
-        );
-    }
     motion.prune_rows(&ids);
     let (docked_all, flowing): (Vec<_>, Vec<_>) = notices
         .into_iter()
         .partition(|view| is_docked_notice(view.persistent, view.phase));
-    // Squeezed rows are already leaving: they must not occupy dock slots, or
-    // the remaining rows could not glide up while they fade. They render in an
-    // absolute layer pinned to the dock column's top slot, which is where the
-    // oldest row always sat.
-    let (squeezed, docked): (Vec<_>, Vec<_>) =
-        docked_all.into_iter().partition(|view| view.dock_evicted);
-    let mut squeeze_layer = div().absolute().top_0().left_0().right_0();
-    for notice in squeezed {
-        squeeze_layer = squeeze_layer.child(
-            div()
-                .absolute()
-                .top(px(DOCK_TOP_MARGIN))
-                .left_0()
-                .right_0()
-                .flex()
-                .flex_col()
-                .items_center()
-                .px(px(tokens.metrics.ui_toast_padding))
-                .child(rising_notice(
-                    tokens,
-                    notice,
-                    exit_offset,
-                    motion,
-                    false,
-                    None,
-                    None,
-                    None,
-                    exit_offset,
-                )),
-        );
-    }
     let mut dock = div()
         .id("rising-notice-dock-stack")
         .absolute()
@@ -699,8 +713,23 @@ pub fn rising_notice_stack(
         .items_center()
         .gap(px(tokens.spacing.two))
         .px(px(tokens.metrics.ui_toast_padding));
-    for notice in docked {
-        dock = dock.child(rising_notice(
+    // One chain, one element type: evicted rows stay in this loop and render
+    // through the same DockRiseElement (an absolute wrapper inside the dock
+    // column — no new element id, so their retained flight state survives),
+    // freeing their flex slots while the shared curve carries them out past
+    // the window top. Every row floors against the row ahead's live probe
+    // cell, so the victims lead and the pile follows one pitch behind.
+    let mut prev_dock_cell: Option<Rc<RowGeometry>> = None;
+    let mut queue_seen = 0usize;
+    for notice in docked_all {
+        let evicted = notice.dock_evicted;
+        let queue_index = queue_seen;
+        if !evicted {
+            queue_seen += 1;
+        }
+        let pile_bottom_cell = prev_dock_cell.clone();
+        let notice_id = notice.id;
+        let row = rising_notice(
             tokens,
             notice,
             exit_offset,
@@ -709,8 +738,25 @@ pub fn rising_notice_stack(
             None,
             None,
             None,
+            pile_bottom_cell,
+            queue_index,
             exit_offset,
-        ));
+        );
+        dock = dock.child(if evicted {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(row)
+                .into_any_element()
+        } else {
+            row
+        });
+        prev_dock_cell = Some(motion.dock_row(notice_id));
     }
     // Row pitch for the rising queue: two-thirds of the dock stack gap. The
     // layout gap and the hold floor below must share this value or the
@@ -741,7 +787,24 @@ pub fn rising_notice_stack(
     // ragged, sometimes overlapping. The one-frame cell lag makes gaps
     // settle a hair tighter than the nominal pitch; the hovered anchor is
     // exact.
+    // Seed candidate from the last dock row's LIVE probe: that row no longer
+    // renders in the flow stack, so its flow probe froze at the handoff
+    // position while its dock element climbs away. Applied below to the
+    // first PERSISTENT flow row only — a transient must overtake the pile at
+    // its own curve speed, and flooring it under the dock tail would pin it
+    // there for the pile's whole lifetime.
+    let dock_tail_probe: Option<(f32, f32)> = prev_dock_cell.as_ref().and_then(|cell| {
+        let top = cell.top.get();
+        let height = cell.height.get();
+        (top.is_finite() && top > 0.0 && height > 0.0).then_some((top, height))
+    });
+    // Same-frame chain propagation: the previous row's expected painted
+    // bottom this coming frame, and its measured height (fresh rows reuse
+    // the chain's height until their own pill is measured).
     let mut prev_painted: Option<(f32, f32)> = None;
+    let mut chain_bottom: Option<f32> = None;
+    let mut chain_height: f32 = 0.0;
+    let mut flow_first = true;
     let mut hold_state: Vec<(bool, Option<f32>)> = Vec::new();
     let mut vis_hold_state: Vec<Option<f32>> = Vec::new();
     let mut vis_pin_state: Vec<Option<f32>> = Vec::new();
@@ -751,6 +814,20 @@ pub fn rising_notice_stack(
     // The line a fresh row enters at: the resting line of the shared exit.
     let resting_line = -exit_offset - EXIT_HEADROOM;
     for notice in flowing.iter() {
+        // The dock-tail seed binds only a dock-bound row: the first
+        // persistent row continues the dock column's formation chain, while
+        // a transient in that position is departing and must be free to
+        // climb past the pile.
+        if flow_first {
+            flow_first = false;
+            if notice.persistent {
+                if let Some((top, height)) = dock_tail_probe {
+                    prev_painted = Some((top, height));
+                    chain_bottom = Some(top + height);
+                    chain_height = height;
+                }
+            }
+        }
         // The row's own landing offset: where its painted top must end up for
         // the pill's bottom edge to sit exactly on the dock line. Deep rows
         // travel farther than the shared exit offset — that extra distance is
@@ -779,29 +856,47 @@ pub fn rising_notice_stack(
         // Visible rows queue on the same painted chain: the column's reflow
         // keeps lifting their slots while a hold-frozen chain's painted
         // positions stand still, so an un-exited tail would otherwise glide
-        // up through the pile. Computed from the PREVIOUS row (before
-        // `prev_painted` is updated below): anchoring on the row itself would
-        // feed the row's own published offset back into its clamp, growing
-        // the cell by one pitch per frame and dragging the whole queue off
-        // screen. The floor only binds when the previous row's painted sits
-        // deeper than one pitch above this row's slot — exactly the
-        // frozen-chain case — so free flight is untouched.
-        let vis_hold = prev_painted
-            .and_then(|(prev_top, prev_height)| {
-                // The pitch uses the PREVIOUS row's height only: a row mounting
-                // behind a hold-frozen chain has no measured height on its
-                // first frame, and skipping the clamp there would paint it at
-                // its slot before snapping to the chain tail one frame later —
-                // reading as a row suddenly popping in and jittering into
-                // place. `row_top > 0` still guards the pre-layout placeholder.
-                (prev_top.is_finite()
-                    && prev_top > 0.0
-                    && prev_height > 0.0
-                    && row_top.is_finite()
-                    && row_top > 0.0)
-                    .then_some(prev_top + prev_height + gap_px - row_top)
-            })
-            .filter(|floor| floor.is_finite());
+        // up through the pile. The floor binds when this row's slot sits
+        // closer than one gap under the previous row's expected painted
+        // bottom — exactly the frozen-chain case and the fresh-row-inside-a-
+        // gliding-column case — so free flight is untouched.
+        //
+        // The chain is propagated WITHIN this frame (`chain_bottom`): each
+        // row's expected painted bottom feeds the next row's floor, so a
+        // cluster of fresh rows mounting behind a gliding column floors in
+        // one pass. Reading only the previous row's LAST published cell made
+        // the clamp ripple one frame per row, visibly colliding the cluster
+        // before it snapped into formation.
+        // A hovered row is pinned by the user: neither chain may drag it.
+        // Without this guard the dock-tail seed keeps feeding a live floor
+        // into `vis_hold` and the pointer's frozen row gets hauled along by
+        // the climbing dock tail, defeating the hold entirely.
+        let vis_hold = if notice.hovered {
+            None
+        } else {
+            chain_bottom
+                .and_then(|bottom| {
+                    (bottom.is_finite() && row_top.is_finite() && row_top > 0.0)
+                        .then(|| bottom + gap_px - row_top)
+                })
+                .or_else(|| {
+                    prev_painted.and_then(|(prev_top, prev_height)| {
+                        // The pitch uses the PREVIOUS row's height only: a row
+                        // mounting behind a hold-frozen chain has no measured
+                        // height on its first frame, and skipping the clamp there
+                        // would paint it at its slot before snapping to the chain
+                        // tail one frame later. `row_top > 0` guards the
+                        // pre-layout placeholder.
+                        (prev_top.is_finite()
+                            && prev_top > 0.0
+                            && prev_height > 0.0
+                            && row_top.is_finite()
+                            && row_top > 0.0)
+                            .then_some(prev_top + prev_height + gap_px - row_top)
+                    })
+                })
+                .filter(|floor| floor.is_finite())
+        };
         // Held-suffix entry: a fresh Visible row (pg 0) that mounted while the
         // suffix was hover-frozen does not ride its layout slot — the frozen
         // chain floats far from the slots, so a slot-driven row would render
@@ -867,6 +962,35 @@ pub fn rising_notice_stack(
         vis_hold_state.push(vis_hold);
         vis_pin_state.push(vis_pin);
         prev_painted = Some((painted_top, row_height));
+        // Expected painted top this coming frame: the last published
+        // displacement on this row's slot, or the full enter offset for a row
+        // that has never painted; then floored by this row's own vis_hold,
+        // because the enter surface will publish the clamped position.
+        let expected_top = if row_top.is_finite() && row_top > 0.0 {
+            let published = motion.exit_painted_offset(notice.id);
+            let spring_top = if published.is_finite() {
+                painted_top
+            } else {
+                row_top + ENTER_OFFSET_Y
+            };
+            match vis_hold {
+                Some(floor) => spring_top.max(row_top + floor),
+                None => spring_top,
+            }
+        } else {
+            f32::NAN
+        };
+        let est_height = if row_height > 0.0 {
+            row_height
+        } else {
+            chain_height
+        };
+        chain_bottom = if expected_top.is_finite() && est_height > 0.0 {
+            Some(expected_top + est_height)
+        } else {
+            None
+        };
+        chain_height = est_height;
         hold_state.push((exit_paused, exit_hold));
     }
     for (i, notice) in flowing.into_iter().enumerate() {
@@ -881,22 +1005,6 @@ pub fn rising_notice_stack(
         let (exit_paused, exit_hold) = hold_state[i];
         let vis_hold = vis_hold_state[i];
         let vis_pin = vis_pin_state[i];
-        if std::env::var_os("OXIDETERM_NOTICE_DEBUG").is_some() {
-            eprintln!(
-                "NT t={:?} id={} pg={} ph={:?} top={:.1} h={:.1} off={:.1} land={:.1} hold={:?} vhold={:?} vpin={:?}",
-                std::time::Instant::now(),
-                notice.id,
-                notice.phase_generation,
-                notice.phase,
-                row_top,
-                row_height,
-                motion.exit_painted_offset(notice.id),
-                landing_offset,
-                exit_hold,
-                vis_hold,
-                vis_pin,
-            );
-        }
         flow = flow.child(rising_notice(
             tokens,
             notice,
@@ -906,6 +1014,8 @@ pub fn rising_notice_stack(
             exit_hold,
             vis_hold,
             vis_pin,
+            None,
+            0,
             landing_offset,
         ));
     }
@@ -920,20 +1030,11 @@ pub fn rising_notice_stack(
         .bottom_0()
         .child(dock)
         .child(flow)
-        // Last so the squeezed rows paint above the gliding pile.
-        .child(squeeze_layer)
 }
 
 /// Floor for the distance-scaled duration. A short hop must still read as a
 /// motion rather than a snap, but it must not stretch into a slow crawl that
 /// breaks the constant-speed feel.
-const DOCK_RISE_MIN_SECONDS: f32 = 0.12;
-/// Bounds for the glide pace a landing row broadcasts. The pile may slow for
-/// a long rise or quicken for a short hop, but the squeeze and slot glides
-/// must stay within this readable range.
-const GLIDE_HINT_MIN_SECONDS: f32 = 0.3;
-const GLIDE_HINT_MAX_SECONDS: f32 = 2.0;
-
 /// Bounds-aware dock rise for a persistent notice. The notice's layout slot in
 /// the dock column depends on the rendered heights of the rows docked before
 /// it, which the host cannot predict, so this element reads its real laid-out
@@ -949,10 +1050,11 @@ const GLIDE_HINT_MAX_SECONDS: f32 = 2.0;
 struct DockRiseElement {
     id: ElementId,
     child: Option<AnyElement>,
-    /// Pointer rests on this notice: freeze the travel mid-flight.
-    paused: bool,
-    /// Exit-tier duration for the reference travel distance, matching the
-    /// transient exit speed.
+    /// Spacing between dock rows; the climb queue-up limit and the pile-reach
+    /// trigger both measure the previous row's bottom edge plus this gap.
+    gap: f32,
+    /// Drift-exit tier duration, the same base the transient exit curve runs
+    /// on, so the dock climb and the squeeze flight share its speed field.
     base_seconds: f32,
     /// Motion is enabled; otherwise the notice snaps straight to its slot.
     animate: bool,
@@ -961,37 +1063,55 @@ struct DockRiseElement {
     /// Invoked once when the rise lands on its slot, so the queue can evict
     /// the overflow row after the arrival instead of during the flight.
     on_completed: Option<Rc<dyn Fn(&mut App)>>,
-    /// Spacing between dock rows; part of the final-approach distance used for
-    /// the glide hint.
-    gap: f32,
-    /// Shared glide pace written at landing; see
-    /// [`RisingNoticeMotion::glide_duration`].
+    /// Invoked once when the row first queues up against the previous row's
+    /// painted bottom edge; runs the depth cap's release so the pile opens
+    /// one slot for the arriving row.
+    on_reach_pile: Option<Rc<dyn Fn(&mut App)>>,
+    /// Painted geometry of the row docked immediately before this one; its
+    /// bottom edge is the squeeze trigger line. `None` for the pile head.
+    pile_bottom_cell: Option<Rc<RowGeometry>>,
+    /// Zero-based position of this row among the live dock rows (push order).
+    /// Rows beyond the visible pile cap never dock: they hold at the pile's
+    /// measured bottom edge and slide up in order as evictions free slots, so
+    /// the pile itself never grows past the cap during a backlog.
+    queue_index: usize,
+    /// Whether the depth cap evicted this row: its dock clamp lifts and the
+    /// shared curve carries it out past the window top with a fade.
+    evicted: bool,
+    /// Presence generation of the current exit, reported with the finished
+    /// flag so the host's poll unmounts the row exactly when its flight ends.
+    generation: u64,
+    /// `(generation, landed)` report cell the host's poll reads; the evicted
+    /// row's flight sets it instead of a wall-clock removal deadline.
+    finished_cell: Rc<Cell<(u64, bool)>>,
+    /// Eviction fade opacity shared with the motion registry: prepaint writes
+    /// the fresh value, request_layout applies the previous frame's one.
+    fade_alpha: Rc<Cell<f32>>,
+    /// Hover freeze for a row still climbing: the hovered row's curve
+    /// consumes no time and the followers pile up against its frozen probe
+    /// cell. Settled pile rows never pause.
+    paused: bool,
     glide_hint_ms: Rc<Cell<f32>>,
 }
 
 #[derive(Clone, Copy)]
 struct DockRiseState {
-    /// Smoothed dock slot. Shifts of the slot (the depth-cap squeeze, or a row
-    /// closed by the user) glide over the arriving rise's final-approach pace
-    /// instead of snapping or outrunning it.
-    slot_y: f32,
-    /// Travel still owed at the first frame, released by the eased progress.
-    distance: f32,
-    /// Duration scaled to the travel distance, in seconds.
-    duration: f32,
-    clock: MotionClock,
+    /// Remaining travel to the shared window-exit landing (the row's bottom
+    /// edge clearing the window top), driven by the same follow + aligned
+    /// cubic curve as a transient exit. The row docks by clamping at its slot
+    /// — it never enters the curve's crawl tail, which is exactly the part a
+    /// fading transient hides and a docked row (opaque) cannot.
+    remaining: f32,
+    /// Ease-out curve clock inside the shared zone.
+    curve_elapsed: f32,
+    /// Docked: the flight is frozen at the slot; slot shifts glide on the
+    /// flow reflow blend instead.
+    docked: bool,
+    /// Painted top while docked, gliding to slot shifts on the reflow blend.
     /// The completion callback has fired; it must run exactly once per mount.
     completed: bool,
-    /// In-progress slot glide, if the slot moved away from the visual position.
-    glide: Option<DockSlotGlide>,
-}
-
-#[derive(Clone, Copy)]
-struct DockSlotGlide {
-    from_y: f32,
-    to_y: f32,
-    started_at: std::time::Instant,
-    duration: f32,
+    /// Last frame seen, for the real frame gap.
+    last_seen: Option<std::time::Instant>,
 }
 
 /// Resting row position in window space for a viewport height. The host's
@@ -1108,6 +1228,76 @@ impl Element for RowGlide {
     }
 }
 
+/// Records a row's painted geometry (offset-applied top and measured height)
+/// into a shared cell each frame, applying no motion of its own. Dock rows
+/// use it so the pile's bottom edge — the depth-cap squeeze trigger — comes
+/// from measured, per-row values instead of a fixed pitch assumption.
+struct GeometryProbe {
+    geometry: Rc<RowGeometry>,
+    child: Option<AnyElement>,
+}
+
+impl IntoElement for GeometryProbe {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for GeometryProbe {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut child = self.child.take().expect("geometry probe renders once");
+        let layout_id = child.request_layout(window, cx);
+        (layout_id, child)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        // Ancestor element offsets are baked into prepaint bounds, so this is
+        // the row's painted position including any dock-rise displacement.
+        self.geometry.top.set(f32::from(bounds.origin.y));
+        self.geometry.height.set(f32::from(bounds.size.height));
+        child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        child.paint(window, cx);
+    }
+}
+
 impl IntoElement for DockRiseElement {
     type Element = Self;
     fn into_element(self) -> Self {
@@ -1134,7 +1324,17 @@ impl Element for DockRiseElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut child = self.child.take().expect("dock rise element renders once");
+        let child = self.child.take().expect("dock rise element renders once");
+        // Apply the fade opacity the last prepaint published: layout style is
+        // final before prepaint runs, so the fresh alpha lands one frame later
+        // — imperceptible at 60fps and only active inside the short eviction
+        // fade band. The wrapper mirrors the dock column's flex centering so
+        // the pill keeps the exact sizing it has as a direct child.
+        let mut child = surface_opacity(
+            div().flex().flex_col().items_center().child(child),
+            self.fade_alpha.get(),
+        )
+        .into_any_element();
         let layout_id = child.request_layout(window, cx);
         (layout_id, child)
     }
@@ -1153,249 +1353,188 @@ impl Element for DockRiseElement {
         let animate = self.animate && !cx.reduce_motion();
         let slot_y = f32::from(bounds.origin.y);
         let on_completed = self.on_completed.clone();
+        let on_reach_pile = self.on_reach_pile.clone();
+        let pile_bottom_cell = self.pile_bottom_cell.clone();
         let glide_hint_ms = self.glide_hint_ms.clone();
-        let gap = self.gap;
+        let fade_alpha = self.fade_alpha.clone();
         let offset_y =
             window.with_element_state(global_id, |state: Option<DockRiseState>, window| {
+                let zone = (rest_row_f32(window) + EXIT_HEADROOM).max(1.0);
+                // The shared window-exit landing: the row's bottom edge
+                // clears the window top, the same endpoint a fading
+                // transient flies to. Anchoring the curve here — not at
+                // the dock slot — makes the dock climb's speed at every
+                // height identical to the transient's.
+                let end_y = -f32::from(bounds.size.height) - self.gap;
+                let finished_cell = self.finished_cell.clone();
                 let mut state = state.unwrap_or_else(|| {
-                    // The first frame starts on the row the notice occupied in
-                    // the flow stack, even though its dock slot sits higher.
-                    // The duration scales with the actual travel distance so
-                    // the rise speed stays constant as the dock pile grows.
+                    // The first frame starts on the row the notice occupied
+                    // in the flow stack — never on its flex slot: an overflow
+                    // row's slot sits deep below the departure line, and
+                    // starting there teleports the row down through its
+                    // followers. The formation floor bounds it from above
+                    // instead: the predecessor has already been climbing in
+                    // the dock while this row finished its flow rise, so the
+                    // measured gap can be tighter than one pitch, and
+                    // mounting above the floor line would get slammed down a
+                    // frame later — visible as a collision cascade.
                     let recorded = self.rise_from_y.top.get();
+                    let floor_y = self
+                        .pile_bottom_cell
+                        .as_ref()
+                        .map(|cell| cell.top.get() + cell.height.get() + self.gap)
+                        .filter(|v| v.is_finite() && *v > 0.0);
                     let from_y = if recorded.is_finite() {
                         recorded
                     } else {
                         slot_y
                     };
-                    let distance = if animate {
-                        (from_y - slot_y).max(0.0)
+                    let painted0 = if animate {
+                        from_y.max(floor_y.unwrap_or(f32::NEG_INFINITY))
                     } else {
-                        0.0
+                        slot_y
                     };
-                    // The reference travel is the transient exit distance
-                    // (resting row plus headroom): shorter hops shorten the
-                    // duration so the rise speed matches the fade-out ascent.
-                    let reference = (rest_row_f32(window) + EXIT_HEADROOM).max(1.0);
-                    let ratio = (distance / reference).clamp(0.0, 1.0);
+                    let remaining0 = painted0 - end_y;
                     DockRiseState {
-                        slot_y,
-                        distance,
-                        duration: (self.base_seconds * ratio).max(DOCK_RISE_MIN_SECONDS),
-                        clock: MotionClock::started(now),
+                        remaining: remaining0,
+                        curve_elapsed: if zone > 0.0 && remaining0 <= zone {
+                            self.base_seconds * (1.0 - (remaining0 / zone).cbrt())
+                        } else {
+                            0.0
+                        },
+                        docked: !animate,
                         completed: false,
-                        glide: None,
+                        last_seen: None,
                     }
                 });
-                let progress =
+                // A paused (climbing, hovered) row consumes no time — the same
+                // contract as the flow hold, so the queue piles up behind it
+                // and resumes without a time jump on release.
+                let dt = if animate && !self.paused {
                     state
-                        .clock
-                        .advance(window, now, state.duration, animate, self.paused);
-                // Ease-out front-loads the travel so the visible completion
-                // matches the transient exit, which fades out early.
-                let eased = ease_out_cubic(progress);
-                // Slot reflow (depth-cap squeeze, or a row closed by the user):
-                // glide to the new slot over the pace the last landing row
-                // broadcast, so the pile moves as one block without ever
-                // outrunning the notice that just arrived.
-                let target_y = slot_y;
-                if (target_y - state.slot_y).abs() < 0.5 {
-                    state.slot_y = target_y;
-                    state.glide = None;
+                        .last_seen
+                        .map_or(0.0, |at| (now - at).as_secs_f32())
+                        .min(0.05)
                 } else {
-                    let keep = state
-                        .glide
-                        .is_some_and(|glide| (target_y - glide.to_y).abs() < 0.5);
-                    if !keep {
-                        let duration = glide_seconds_from_hint(glide_hint_ms.get());
-                        state.glide = Some(DockSlotGlide {
-                            from_y: state.slot_y,
-                            to_y: target_y,
-                            started_at: now,
-                            duration,
-                        });
-                    }
-                    let glide = state.glide.expect("glide just ensured");
-                    let glide_progress =
-                        ((now - glide.started_at).as_secs_f32() / glide.duration).clamp(0.0, 1.0);
-                    state.slot_y =
-                        glide.from_y + (glide.to_y - glide.from_y) * ease_out_cubic(glide_progress);
-                    if glide_progress >= 1.0 {
-                        state.slot_y = target_y;
-                        state.glide = None;
-                    } else {
-                        // Keep frames coming until the glide settles.
+                    0.0
+                };
+                state.last_seen = Some(now);
+                // Rest test: a docked, un-evicted row rests while its slot
+                // sits at/below its frozen curve position. When the row
+                // ahead departs, the flex slot shifts up, the rest
+                // condition breaks and the very same curve resumes from
+                // the frozen remaining — the pin/unpin pair replaces any
+                // separate shift glide.
+                let curve_painted = end_y + state.remaining;
+                let resting =
+                    !self.evicted && state.docked && animate && curve_painted <= slot_y + 0.5;
+                if !resting && animate && !self.paused {
+                    if state.remaining > zone {
+                        // Follow segment: the transient's departure speed.
+                        let follow_speed = 3.0 * zone / self.base_seconds.max(0.001);
+                        let next = state.remaining - follow_speed * dt;
+                        state.remaining = next;
+                        if next <= zone && zone > 0.0 {
+                            state.curve_elapsed = self.base_seconds * (1.0 - (next / zone).cbrt());
+                        }
+                        window.request_animation_frame();
+                    } else if zone > 0.0 {
+                        // Ease-out segment: the aligned cubic curve,
+                        // identical to the transient fade-out's.
+                        state.curve_elapsed += dt;
+                        let s = (state.curve_elapsed / self.base_seconds).clamp(0.0, 1.0);
+                        state.remaining = zone * (1.0 - s).powi(3);
                         window.request_animation_frame();
                     }
                 }
-                if progress >= 1.0 && !state.completed {
-                    state.completed = true;
-                    // Broadcast this rise's final-approach pace: the time it
-                    // took to cover its last row height, derived from its own
-                    // duration and distance. Squeezes and slot glides use it so
-                    // the pile moves at (or just below) the arriving row's
-                    // landing speed.
-                    let row_travel = f32::from(bounds.size.height) + gap;
-                    let hint_seconds = if state.distance > 1.0 {
-                        let ratio = row_travel / state.distance;
-                        let tail = if ratio <= 1.0 {
-                            state.duration * ratio.powf(1.0 / 3.0)
-                        } else {
-                            // A shorter hop than a row: match its cruise speed.
-                            state.duration * ratio
-                        };
-                        tail.clamp(GLIDE_HINT_MIN_SECONDS, GLIDE_HINT_MAX_SECONDS)
+                let mut painted = end_y + state.remaining;
+                if !animate {
+                    // Reduced motion snaps: a docked row sits on its slot,
+                    // an evicted row is already gone.
+                    painted = if self.evicted {
+                        end_y
                     } else {
-                        SQUEEZE_RISE_SECONDS
+                        painted.min(slot_y)
                     };
-                    glide_hint_ms.set(hint_seconds * 1000.0);
+                    state.remaining = painted - end_y;
+                }
+                // Formation floor, the same clamp the flow exit uses: the
+                // painted top may never overlap the row ahead's painted
+                // bottom plus the gap. This chains the whole dock region —
+                // victims lead, the pile follows one pitch behind — and
+                // the frozen span is not billed as travel, so the curve
+                // resumes smoothly when the floor lifts.
+                if let Some((prev_top, prev_height)) = pile_bottom_cell
+                    .as_ref()
+                    .map(|cell| (cell.top.get(), cell.height.get()))
+                    .filter(|(top, height)| {
+                        top.is_finite() && *top > 0.0 && height.is_finite() && *height > 0.0
+                    })
+                {
+                    let floor = prev_top + prev_height + self.gap;
+                    if painted < floor {
+                        painted = floor;
+                        state.remaining = floor - end_y;
+                        if zone > 0.0 && state.remaining <= zone {
+                            state.curve_elapsed =
+                                self.base_seconds * (1.0 - (state.remaining / zone).cbrt());
+                        }
+                    }
+                }
+                // Dock pin: an un-evicted row at/below its slot rests
+                // there — the curve's crawl tail below this height is
+                // what a fading transient hides and a docked row (opaque)
+                // cannot enter.
+                // The 1px tolerance absorbs the sub-pixel gap between the
+                // predecessor's measured probe (which drives the formation
+                // floor) and the flex pitch (which defines this row's slot):
+                // without it a floored row rests ~0.5px below its slot line,
+                // never pins, and the settled count never reaches the cap.
+                // Clamping also finishes the reflow glide's asymptotic tail.
+                if !self.evicted && painted <= slot_y + 1.0 && self.queue_index < DOCK_PILE_ROWS {
+                    painted = slot_y;
+                    state.remaining = slot_y - end_y;
+                    if zone > 0.0 && state.remaining <= zone {
+                        state.curve_elapsed =
+                            self.base_seconds * (1.0 - (state.remaining / zone).cbrt());
+                    }
+                    state.docked = true;
+                }
+                // Evicted rows fade over the transient's band and report
+                // completion so the host's poll unmounts them exactly when
+                // their flight ends — no separate removal deadline.
+                let alpha = if self.evicted {
+                    (state.remaining / EXIT_FADE_BAND_PX).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                if self.evicted && state.remaining <= 0.5 {
+                    state.remaining = 0.0;
+                    finished_cell.set((self.generation, true));
+                }
+                if state.docked && !state.completed {
+                    state.completed = true;
+                    // Broadcast the pile's advance pace for the flow
+                    // queue's reflow blending.
+                    glide_hint_ms.set(DOCK_SHIFT_HINT_MS);
                     if let Some(on_completed) = on_completed {
                         on_completed(cx);
                     }
                 }
-                (
-                    (state.slot_y - slot_y) + state.distance * (1.0 - eased),
-                    state,
-                )
-            });
-        window.with_element_offset(point(px(0.0), px(offset_y)), |window| {
-            child.prepaint(window, cx);
-        });
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        child: &mut Self::RequestLayoutState,
-        _: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        child.paint(window, cx);
-    }
-}
-
-/// Nominal pace for the depth-cap squeeze before any landing has broadcast a
-/// glide hint. Once a row has landed, the squeeze glide and the queue's removal
-/// deadline both arm from that hint (see [`RisingNoticeMotion::glide_duration`])
-/// so the row is never dropped while it is still visible.
-pub const DOCK_SQUEEZE_DURATION_MS: u64 = 250;
-const SQUEEZE_RISE_SECONDS: f32 = DOCK_SQUEEZE_DURATION_MS as f32 / 1000.0;
-
-/// Hint milliseconds translated to seconds, falling back to the nominal
-/// squeeze pace before the first landing broadcasts one. One mapping keeps the
-/// element durations and the queue's removal deadline consistent.
-fn glide_seconds_from_hint(hint_ms: f32) -> f32 {
-    if hint_ms > 0.0 {
-        hint_ms / 1000.0
-    } else {
-        SQUEEZE_RISE_SECONDS
-    }
-}
-
-/// Exit motion for a row squeezed out of the dock column by the depth cap. The
-/// row glides up past the window top — its slot offset plus its own height and
-/// the column gap — matching the pile's upward glide until the visible travel
-/// is done. Bounds-aware because the row height depends on wrapped text, and
-/// the dock column's top margin means one row height alone would leave a thin
-/// strip on screen. Opaque by design: persistent notices are pushed out, not
-/// faded.
-struct DockSqueezeElement {
-    id: ElementId,
-    child: Option<AnyElement>,
-    /// Spacing between dock rows, added so the row exits past the gap too.
-    gap: f32,
-    /// Motion is enabled; otherwise the row is out of the window immediately.
-    animate: bool,
-    /// Shared glide pace written by the newest landed row; the squeezed row
-    /// moves with the pile, never faster.
-    glide_hint_ms: Rc<Cell<f32>>,
-}
-
-#[derive(Clone, Copy)]
-struct DockSqueezeState {
-    height: f32,
-    duration: f32,
-    clock: MotionClock,
-}
-
-impl IntoElement for DockSqueezeElement {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
-impl Element for DockSqueezeElement {
-    type RequestLayoutState = AnyElement;
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        Some(self.id.clone())
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut child = self.child.take().expect("dock squeeze renders once");
-        let layout_id = child.request_layout(window, cx);
-        (layout_id, child)
-    }
-
-    fn prepaint(
-        &mut self,
-        global_id: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        child: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let now = std::time::Instant::now();
-        let global_id = global_id.expect("dock squeeze requires an element id");
-        let animate = self.animate && !cx.reduce_motion();
-        let offset_y =
-            window.with_element_state(global_id, |state: Option<DockSqueezeState>, window| {
-                let mut state = state.unwrap_or(DockSqueezeState {
-                    height: f32::from(bounds.size.height),
-                    // Move with the pile: the same hint-driven pace the other
-                    // rows glide at, not an independent fixed duration.
-                    duration: glide_seconds_from_hint(self.glide_hint_ms.get()),
-                    clock: MotionClock::started(now),
-                });
-                state.height = f32::from(bounds.size.height);
-                let progress = state.clock.advance(
-                    window,
-                    now,
-                    state.duration,
-                    animate,
-                    // The row is already leaving; a stray pointer must not
-                    // freeze it over the gliding pile.
-                    false,
-                );
-                let eased = if animate {
-                    ease_out_cubic(progress)
-                } else {
-                    1.0
-                };
-                // Travel far enough that the row's bottom edge clears the
-                // window top: the slot's own offset (dock top margin) plus the
-                // row and the gap. Anything shorter leaves a thin strip of the
-                // pill on screen until the queue drops it.
-                (
-                    -(f32::from(bounds.origin.y) + state.height + self.gap) * eased,
-                    state,
-                )
+                // Pile-overflow release: the first overflow row (queue index
+                // == cap) rests at the pile's bottom edge. While it waits
+                // there, release one settled row per frame so the pile opens
+                // a slot for it; its queue index then drops below the cap and
+                // it climbs in. Continuous firing replaces the one-shot
+                // arrival: a mounted queue starts exactly on its slot lines,
+                // which would spend a one-shot before the pile ever fills.
+                if !self.evicted && self.queue_index == DOCK_PILE_ROWS && painted <= slot_y + 1.0 {
+                    if let Some(on_reach_pile) = on_reach_pile.as_ref() {
+                        on_reach_pile(cx);
+                    }
+                }
+                fade_alpha.set(alpha);
+                (painted - slot_y, state)
             });
         window.with_element_offset(point(px(0.0), px(offset_y)), |window| {
             child.prepaint(window, cx);

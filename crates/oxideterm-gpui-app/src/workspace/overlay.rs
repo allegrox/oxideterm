@@ -166,6 +166,7 @@ impl WorkspaceApp {
                     kind,
                     foreground,
                     hovered,
+                    in_pile,
                     persistent,
                     flash,
                     flash_replay,
@@ -245,22 +246,34 @@ impl WorkspaceApp {
                     },
                 )
                     as Box<dyn Fn(&bool, &mut gpui::Window, &mut gpui::App)>);
+                let reach_owner = dock_owner.clone();
                 let on_dock_complete: Option<std::rc::Rc<dyn Fn(&mut gpui::App)>> = if persistent {
+                    let id = id;
                     Some(std::rc::Rc::new(move |cx: &mut gpui::App| {
                         let _ = dock_owner.update(cx, |this, cx| {
-                            // The squeeze glide runs at the pace the landing
-                            // row just broadcast, so the queue must arm the
-                            // removal from that same value.
-                            let squeeze =
-                                this.overlay.read(cx).rising_notice_motion.glide_duration();
+                            this.overlay.update(cx, |overlay, cx| {
+                                // Mark the row docked so the arrival-time
+                                // eviction always prefers settled pile rows.
+                                // No release runs here: a row docking into a
+                                // free slot never overflows the pile, and
+                                // counting mid-flight rows would evict the
+                                // row the moment it lands.
+                                overlay.transients.mark_rising_docked(id);
+                                cx.notify();
+                            });
+                        });
+                    }))
+                } else {
+                    None
+                };
+                let on_reach_pile: Option<std::rc::Rc<dyn Fn(&mut gpui::App)>> = if persistent {
+                    Some(std::rc::Rc::new(move |cx: &mut gpui::App| {
+                        let _ = reach_owner.update(cx, |this, cx| {
                             this.overlay.update(cx, |overlay, cx| {
                                 if overlay
                                     .transients
-                                    .finish_dock_rise(std::time::Instant::now(), squeeze)
+                                    .finish_dock_rise(std::time::Instant::now())
                                 {
-                                    // Docked rows carry no deadline, so no
-                                    // timer is pending: the freshly armed
-                                    // removal needs one or the row leaks.
                                     overlay.schedule_next_deadline(cx);
                                 }
                                 cx.notify();
@@ -279,6 +292,7 @@ impl WorkspaceApp {
                     kind,
                     foreground,
                     hovered,
+                    in_pile,
                     title,
                     description,
                     close: if dock_evicted { None } else { Some(close) },
@@ -287,6 +301,7 @@ impl WorkspaceApp {
                     flash_replay,
                     dock_evicted,
                     on_dock_complete: if dock_evicted { None } else { on_dock_complete },
+                    on_reach_pile: if dock_evicted { None } else { on_reach_pile },
                     // A row that is being squeezed out must not react to the
                     // pointer: hovering it would freeze the queue's removal
                     // deadline over the gliding pile.
@@ -1333,20 +1348,9 @@ impl WorkspaceOverlayEntity {
         // remove it while it is still visibly rising.
         let finished = {
             let motion = &self.rising_notice_motion;
-            let trace = std::env::var_os("OXIDETERM_NOTICE_DEBUG").is_some();
             self.transients
                 .rising_exiting_rows()
-                .filter(|(id, generation)| {
-                    let done = motion.is_finished(*id, *generation);
-                    if trace {
-                        let cell = motion.finished_cell(*id);
-                        eprintln!(
-                            "EV poll-finished id={} gen={} done={} cell={:?}",
-                            id, generation, done, cell
-                        );
-                    }
-                    done
-                })
+                .filter(|(id, generation)| motion.is_finished(*id, *generation))
                 .map(|(id, _)| id)
                 .collect::<Vec<_>>()
         };
