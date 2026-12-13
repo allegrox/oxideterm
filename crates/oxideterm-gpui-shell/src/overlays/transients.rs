@@ -67,6 +67,12 @@ struct RisingNoticeEntry {
     expires_at: Instant,
     remove_at: Option<Instant>,
     presence: ExitPresence,
+    /// The row was recalled by a duplicate (presence reopened). Its fresh TTL
+    /// expresses the user's intent to see it again, so the held-queue gate
+    /// must not trap its re-exit: a pointer resting somewhere else in the
+    /// queue cannot hold a freshly re-presented row past its reading time.
+    /// Cleared once the exit begins.
+    recall_exempt: bool,
     /// Whether the host has painted this notice at least once; the dwell clock
     /// stays stopped until then so a busy UI thread cannot eat the reading time.
     presented: bool,
@@ -293,9 +299,11 @@ impl<N, A> TransientOverlays<N, A> {
             entry.count = entry.count.saturating_add(1);
             entry.generation = entry.generation.wrapping_add(1);
             // `persistent` is part of the aggregation key, so it already
-            // matches this entry.
+            // matches this entry. A recalled persistent row follows the same
+            // choreography as a transient one: reopen, descend to the
+            // departure line, dwell a fresh TTL, then re-enter the dock queue.
             entry.flash = flash;
-            let exiting = entry.presence.phase() == ExitPhase::Exiting && !entry.persistent;
+            let exiting = entry.presence.phase() == ExitPhase::Exiting;
             // A duplicate measured below the departure line only bumps the
             // counter: the row is off screen, so nobody is reading it yet and
             // its turn in the queue must not move back. Restarting the reading
@@ -321,6 +329,7 @@ impl<N, A> TransientOverlays<N, A> {
                 if recall == RecallWindow::Recall {
                     entry.remove_at = None;
                     entry.docked = false;
+                    entry.recall_exempt = true;
                     entry.presence.reopen();
                     // The reopened row first descends to the departure line
                     // before its reading time can start, so the exit deadline
@@ -330,17 +339,20 @@ impl<N, A> TransientOverlays<N, A> {
                     // full TTL after settling on the line.
                     entry.expires_at += self.control_exit_duration;
                 }
-            } else if !entry.persistent && recall == RecallWindow::Recall {
+            } else if recall == RecallWindow::Recall {
                 // A visible tail parked in a hold-frozen chain sits above the
-                // departure line; a duplicate recalls it just the same: it
-                // descends to the line and dwells there for the full TTL. The
-                // reopen only bumps the presence generation, which is what the
-                // enter path reads to decide on the park descent.
+                // departure line; a duplicate recalls it just the same —
+                // persistent rows included, matching the transient behaviour:
+                // it descends to the line and dwells there for the full TTL.
+                // The reopen only bumps the presence generation, which is what
+                // the enter path reads to decide on the park descent.
                 entry.presence.reopen();
+                entry.recall_exempt = true;
                 entry.expires_at += self.control_exit_duration;
             } else {
-                // A docked persistent notice keeps its place at the top;
-                // reopening would send it back down for another rise.
+                // CountOnly or Closed: the row keeps its place; a docked
+                // persistent notice stays at the top and only its counter and
+                // flash update.
                 entry.remove_at = None;
             }
             // A merge never adds a visible row, so the cap has nothing to trim
@@ -363,6 +375,7 @@ impl<N, A> TransientOverlays<N, A> {
             expires_at,
             remove_at: None,
             presence: ExitPresence::visible(),
+            recall_exempt: false,
             presented: false,
             generation: 0,
             exit_generation: 0,
@@ -880,6 +893,8 @@ impl<N, A> TransientOverlays<N, A> {
         // the dock stack. Recording the generation here keeps that remount from
         // replaying the arrival flash; only a later count bump can differ.
         self.rising_notices[index].exit_generation = self.rising_notices[index].generation;
+        // The recall exemption is spent: the re-presented row is leaving.
+        self.rising_notices[index].recall_exempt = false;
         if self.rising_notices[index].persistent {
             // The dock rise carries the notice into the top dock column, but no
             // removal deadline is armed; only the close affordance clears it.
@@ -948,14 +963,15 @@ impl<N, A> TransientOverlays<N, A> {
             .retain(|toast| !toast.remove_at.is_some_and(|remove_at| remove_at <= now));
         changed |= self.standard_toasts.len() != standard_count;
 
-        // A hovered row not yet in the pile is a reading stop for the WHOLE
-        // queue: every handoff lifts the flex slots one pitch, which yanks
-        // the row out from under a stationary pointer within one frame (the
-        // hover then chases up the stack row by row and nothing ever holds).
-        // "In the pile" is the `docked` flag, not the Exiting phase — a row
-        // still climbing to the dock is queue territory and stays holdable.
-        // Pile rows reveal the close chip on hover but own no queue
-        // authority, so a pointer resting on the pile never blocks the feed.
+        // A hovered row not yet in the pile is a reading stop. Only rows AT OR
+        // ABOVE it are gated: their departures would lift the flex slots and
+        // yank the pinned row out from under the pointer. Rows BEHIND it may
+        // still begin their exit on their own TTL — the exit's hold_floor
+        // parks them one pitch below the hovered row, so the queue visibly
+        // waits its turn instead of stalling forever. "In the pile" is the
+        // `docked` flag, not the Exiting phase — a row still climbing to the
+        // dock is queue territory and stays holdable. Pile rows reveal the
+        // close chip on hover but own no queue authority.
         let hovered_queue_index = self
             .rising_notices
             .iter()
@@ -963,15 +979,16 @@ impl<N, A> TransientOverlays<N, A> {
         let rising_expired = self
             .rising_notices
             .iter()
-            .filter(|entry| {
+            .enumerate()
+            .filter(|(index, entry)| {
                 entry.presented
                     && entry.hovered_at.is_none()
                     && entry.held_since.is_none()
-                    && hovered_queue_index.is_none()
+                    && hovered_queue_index.is_none_or(|stop| *index > stop || entry.recall_exempt)
                     && entry.expires_at <= now
                     && entry.presence.phase() == ExitPhase::Visible
             })
-            .map(|entry| entry.id)
+            .map(|(_, entry)| entry.id)
             .collect::<Vec<_>>();
         for id in rising_expired {
             changed |= self.begin_rising_exit(id, now);

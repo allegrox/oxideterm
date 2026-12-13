@@ -385,6 +385,7 @@ pub fn rising_notice(
     pile_bottom_cell: Option<Rc<RowGeometry>>,
     dock_queue_index: usize,
     landing_offset: f32,
+    pinned: bool,
 ) -> AnyElement {
     let border_color = match view.kind {
         RisingNoticeKind::Info => rgb(tokens.ui.border),
@@ -627,6 +628,9 @@ pub fn rising_notice(
     RowGlide {
         id: gpui::ElementId::Name(format!("rising-notice-row-{}", view.id).into()),
         geometry: motion.row(view.id),
+        // `pinned` covers the hovered row and every row behind it — exactly
+        // the span the pointer's freeze must hold still.
+        pinned,
         child: Some(rise_fade_y(
             tokens,
             motion_id,
@@ -741,6 +745,7 @@ pub fn rising_notice_stack(
             pile_bottom_cell,
             queue_index,
             exit_offset,
+            false,
         );
         dock = dock.child(if evicted {
             div()
@@ -808,6 +813,7 @@ pub fn rising_notice_stack(
     let mut hold_state: Vec<(bool, Option<f32>)> = Vec::new();
     let mut vis_hold_state: Vec<Option<f32>> = Vec::new();
     let mut vis_pin_state: Vec<Option<f32>> = Vec::new();
+    let mut pinned_state: Vec<bool> = Vec::new();
     // The hold suffix starts at the hovered row: it and every row behind it
     // freeze with the pointer, while rows ahead keep flying.
     let mut held_suffix = false;
@@ -959,6 +965,7 @@ pub fn rising_notice_stack(
         if notice.hovered {
             held_suffix = true;
         }
+        pinned_state.push(held_suffix);
         vis_hold_state.push(vis_hold);
         vis_pin_state.push(vis_pin);
         prev_painted = Some((painted_top, row_height));
@@ -1005,6 +1012,7 @@ pub fn rising_notice_stack(
         let (exit_paused, exit_hold) = hold_state[i];
         let vis_hold = vis_hold_state[i];
         let vis_pin = vis_pin_state[i];
+        let pinned = pinned_state[i];
         flow = flow.child(rising_notice(
             tokens,
             notice,
@@ -1017,6 +1025,7 @@ pub fn rising_notice_stack(
             None,
             0,
             landing_offset,
+            pinned,
         ));
     }
     // The wrapper itself spans the host layer: GPUI positions absolute
@@ -1137,6 +1146,11 @@ struct RowGlide {
     /// Painted geometry cells shared with the exit (landing offset) and the
     /// dock rise (departure line).
     geometry: Rc<RowGeometry>,
+    /// Row belongs to a hover-held suffix. Its glide base freezes so a slot
+    /// reflow — rows above still flying out — cannot drag the pinned row or
+    /// the queue behind it away from under the pointer; on release the base
+    /// glides to its (possibly lifted) slot as usual.
+    pinned: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1197,7 +1211,10 @@ impl Element for RowGlide {
                 .saturating_duration_since(state.updated_at)
                 .as_secs_f32();
             state.updated_at = now;
-            if (layout_y - state.row_y).abs() < 0.5 {
+            if self.pinned {
+                // Hover-held: keep the glide base where the pointer caught it;
+                // the flight inside is reflow-invariant, so the row stays put.
+            } else if (layout_y - state.row_y).abs() < 0.5 {
                 state.row_y = layout_y;
             } else {
                 state.row_y += (layout_y - state.row_y) * reflow_blend(dt);
