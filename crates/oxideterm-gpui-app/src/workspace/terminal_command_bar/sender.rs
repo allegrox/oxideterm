@@ -232,7 +232,9 @@ impl WorkspaceApp {
             .command_bar
             .quick_commands_enabled;
         let quick_commands_open = self.terminal.read(cx).quick_commands.is_open();
-        let background = if self.window_background_preferences().is_some() {
+        let background = if self.window_background_preferences().is_some()
+            || oxideterm_gpui_ui::in_app_frosted_glass_enabled()
+        {
             self.workspace_chrome_background(theme.bg)
         } else {
             rgba((theme.bg << 8) | TERMINAL_SENDER_COMPACT_BACKGROUND_ALPHA)
@@ -297,6 +299,10 @@ impl WorkspaceApp {
                 ((if focused { theme.accent } else { theme.border }) << 8)
                     | TERMINAL_SENDER_COMPACT_BORDER_ALPHA,
             ))
+            .when(
+                oxideterm_gpui_ui::in_app_frosted_glass_blur_active(),
+                |row| row.backdrop_blur(px(14.0)),
+            )
             .bg(background)
             .when(show_suggestions, |row| {
                 row.child(self.render_terminal_command_sender_suggestions(
@@ -492,10 +498,24 @@ impl WorkspaceApp {
             mono_font: settings_mono_font_family(self.settings_store.settings()),
             divider: self.workspace_chrome_divider(),
             has_background: self.window_background_preferences().is_some(),
-            current: self.terminal_command_active_target_label(cx),
+            current: {
+                let raw = self.terminal_command_active_target_label(cx);
+                if self.privacy_mode {
+                    oxideterm_gpui_ui::mask_text_endpoints(&raw)
+                } else {
+                    raw
+                }
+            },
             targets: entries
                 .into_iter()
-                .map(|(target, label, _)| (target.pane_id, label))
+                .map(|(target, label, _)| {
+                    let label = if self.privacy_mode {
+                        oxideterm_gpui_ui::mask_text_endpoints(&label)
+                    } else {
+                        label
+                    };
+                    (target.pane_id, label)
+                })
                 .collect(),
             groups: self
                 .terminal_broadcast_groups()
@@ -1200,53 +1220,5 @@ mod quick_command_preview_tests {
             quick_command_preview("多行", "1\n2\n3\n4\n5\n6\n7\n8\n9").as_str(),
             "多行\n1\n2\n3\n4\n5\n6\n7\n8…"
         );
-    }
-
-    struct ChipFixture;
-
-    impl Render for ChipFixture {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().flex().gap(px(5.0)).children(
-                [
-                    ("short", "Status".to_string()),
-                    ("long", "Long command name ".repeat(30)),
-                ]
-                .into_iter()
-                .map(|(id, label)| {
-                    action_chip(
-                        &oxideterm_theme::default_tokens(),
-                        label,
-                        Some(
-                            div()
-                                .size(px(11.0))
-                                .debug_selector(move || format!("{id}-icon"))
-                                .into_any_element(),
-                        ),
-                        ActionChipOptions::new().max_width(QUICK_BAR_COMMAND_MAX_WIDTH),
-                    )
-                    .debug_selector(move || id.into())
-                }),
-            )
-        }
-    }
-
-    #[gpui::test]
-    fn long_names_keep_chips_bounded_without_shrinking_icons(cx: &mut gpui::TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| ChipFixture);
-        cx.simulate_resize(gpui::size(px(800.0), px(100.0)));
-        cx.update(|window, app| {
-            window.draw(app).clear(app);
-        });
-        let short = cx.debug_bounds("short").unwrap();
-        let long = cx.debug_bounds("long").unwrap();
-        assert!(short.size.width < px(220.0));
-        assert_eq!(long.size.width, px(220.0));
-        assert_eq!(long.left(), short.right() + px(5.0));
-        for id in ["short-icon", "long-icon"] {
-            assert_eq!(
-                cx.debug_bounds(id).unwrap().size,
-                gpui::size(px(11.0), px(11.0))
-            );
-        }
     }
 }

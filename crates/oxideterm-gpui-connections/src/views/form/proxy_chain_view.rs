@@ -3,6 +3,7 @@ use crate::form_model::{ConnectionTerminalBellPolicy, ConnectionTerminalSessionL
 use gpui::AnimationExt;
 
 struct JumpServerRenderSnapshot {
+    shared_credential_id: Option<String>,
     totp_credential_id: Option<String>,
     totp_picker_expanded: bool,
     saved_connection_id: String,
@@ -26,6 +27,7 @@ struct JumpServerRenderSnapshot {
 impl JumpServerRenderSnapshot {
     fn from_hop(hop: &NewConnectionProxyHop) -> Self {
         Self {
+            shared_credential_id: hop.shared_credential_id.clone(),
             totp_credential_id: hop.totp_credential_id.clone(),
             totp_picker_expanded: hop.totp_picker_expanded,
             saved_connection_id: hop.saved_connection_id.clone(),
@@ -49,6 +51,7 @@ impl JumpServerRenderSnapshot {
 }
 
 struct ProxyHopSummarySnapshot {
+    shared_credential_id: Option<String>,
     saved_connection_name: Option<String>,
     host: String,
     port: String,
@@ -81,27 +84,57 @@ impl ConnectionFormView {
 
         let mut popup = select_overlay_popup_with_max_height(&self.tokens, width, max_height);
         match select_id {
-            NewConnectionSelect::Totp | NewConnectionSelect::JumpTotp => {
+            NewConnectionSelect::LoginCredential
+            | NewConnectionSelect::SecondaryLoginCredential
+            | NewConnectionSelect::JumpLoginCredential
+            | NewConnectionSelect::Totp
+            | NewConnectionSelect::JumpTotp => {
+                let login = matches!(
+                    select_id,
+                    NewConnectionSelect::LoginCredential
+                        | NewConnectionSelect::JumpLoginCredential
+                        | NewConnectionSelect::SecondaryLoginCredential
+                );
+                let jump = matches!(
+                    select_id,
+                    NewConnectionSelect::JumpLoginCredential | NewConnectionSelect::JumpTotp
+                );
                 let current = self
                     .connection_form_state(cx)
                     .form
                     .as_ref()
                     .and_then(|form| {
-                        if select_id == NewConnectionSelect::JumpTotp {
-                            form.jump_server_form
-                                .as_ref()
-                                .and_then(|hop| hop.totp_credential_id.clone())
+                        if select_id == NewConnectionSelect::SecondaryLoginCredential {
+                            form.standalone_sftp_secondary.shared_credential_id.clone()
+                        } else if jump {
+                            form.jump_server_form.as_ref().and_then(|hop| {
+                                if login {
+                                    hop.shared_credential_id.clone()
+                                } else {
+                                    hop.totp_credential_id.clone()
+                                }
+                            })
                         } else {
-                            form.totp_credential_id.clone()
+                            if login {
+                                form.shared_credential_id.clone()
+                            } else {
+                                form.totp_credential_id.clone()
+                            }
                         }
                     });
-                let choices = std::iter::once((None, self.i18n.t("settings_view.totp.none")))
-                    .chain(
-                        self.environment
-                            .totp
-                            .iter()
-                            .map(|entry| (Some(entry.id.clone()), entry.name.clone())),
-                    );
+                let (options, empty) = if login {
+                    (
+                        &self.environment.login_credentials,
+                        "settings_view.ssh_login.independent",
+                    )
+                } else {
+                    (&self.environment.totp, "settings_view.totp.none")
+                };
+                let choices = std::iter::once((None, self.i18n.t(empty))).chain(
+                    options
+                        .iter()
+                        .map(|entry| (Some(entry.id.clone()), entry.name.clone())),
+                );
                 for (id, label) in choices {
                     popup = popup.child(select_option_action(
                         select_option(&self.tokens, label, id == current),
@@ -111,12 +144,23 @@ impl ConnectionFormView {
                             this.close_new_connection_select(cx);
                             this.update_connection_form_state(cx, |state| {
                                 if let Some(form) = &mut state.form {
-                                    if select_id == NewConnectionSelect::JumpTotp {
+                                    if select_id == NewConnectionSelect::SecondaryLoginCredential {
+                                        form.standalone_sftp_secondary
+                                            .select_login_credential(id.clone());
+                                    } else if jump {
                                         if let Some(hop) = &mut form.jump_server_form {
-                                            hop.totp_credential_id = id.clone();
+                                            if login {
+                                                hop.select_login_credential(id.clone());
+                                            } else {
+                                                hop.totp_credential_id = id.clone();
+                                            }
                                         }
                                     } else {
-                                        form.totp_credential_id = id.clone();
+                                        if login {
+                                            form.select_login_credential(id.clone());
+                                        } else {
+                                            form.totp_credential_id = id.clone();
+                                        }
                                     }
                                 }
                             });
@@ -237,7 +281,12 @@ impl ConnectionFormView {
                         cx.stop_propagation();
                     }),
                 ));
-                for connection in self.environment.connections.clone() {
+                let shared_logins = self.offers_login_credentials(cx);
+                for connection in
+                    self.environment.connections.iter().filter(|connection| {
+                        shared_logins || connection.shared_credential_id.is_none()
+                    })
+                {
                     let selected = connection.id == selected_connection_id;
                     let connection_id = connection.id.clone();
                     let label = format!(
@@ -772,6 +821,39 @@ impl ConnectionFormView {
                     ));
                 }
             }
+            NewConnectionSelect::SftpOnConnect => {
+                use crate::form_model::ConnectionSftpOnConnectPolicy::{
+                    Disabled, Enabled, Inherit,
+                };
+                let selected = self
+                    .connection_form_state(cx)
+                    .form
+                    .as_ref()
+                    .map(|form| form.sftp_on_connect_policy)
+                    .unwrap_or_default();
+                for policy in [Inherit, Enabled, Disabled] {
+                    popup = popup.child(select_option_action(
+                        select_option(
+                            &self.tokens,
+                            self.sftp_on_connect_label(policy),
+                            selected == policy,
+                        ),
+                        false,
+                        false,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.close_new_connection_select(cx);
+                            this.update_connection_form_state(cx, |state| {
+                                if let Some(form) = state.form.as_mut() {
+                                    form.sftp_on_connect_policy = policy;
+                                    form.error = None;
+                                }
+                            });
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ));
+                }
+            }
             NewConnectionSelect::TerminalSessionLogPolicy => {
                 let selected = self
                     .connection_form_state(cx)
@@ -855,6 +937,24 @@ impl ConnectionFormView {
                         ConnectionTerminalBellPolicy::TabHighlight,
                         self.i18n.t("ssh.form.terminal_bell_tab_highlight"),
                     ),
+                    (
+                        ConnectionTerminalBellPolicy::SoftFlash,
+                        self.i18n.t("settings_view.terminal.bell_style_soft_flash"),
+                    ),
+                    (
+                        ConnectionTerminalBellPolicy::EdgeGlow,
+                        self.i18n.t("settings_view.terminal.bell_style_edge_glow"),
+                    ),
+                    (
+                        ConnectionTerminalBellPolicy::CursorPulse,
+                        self.i18n
+                            .t("settings_view.terminal.bell_style_cursor_pulse"),
+                    ),
+                    (
+                        ConnectionTerminalBellPolicy::HeaderStrip,
+                        self.i18n
+                            .t("settings_view.terminal.bell_style_header_strip"),
+                    ),
                 ] {
                     popup = popup.child(select_option_action(
                         select_option(&self.tokens, label, selected == policy),
@@ -932,7 +1032,10 @@ impl ConnectionFormView {
                 }
             }
             #[cfg(target_family = "wasm")]
-            NewConnectionSelect::BleAdapter => return None,
+            NewConnectionSelect::BleAdapter
+            | NewConnectionSelect::ContainerEngine
+            | NewConnectionSelect::ContainerNamespace
+            | NewConnectionSelect::ContainerPodContainer => return None,
             #[cfg(not(target_family = "wasm"))]
             NewConnectionSelect::BleAdapter => {
                 let selected_index = self
@@ -975,6 +1078,7 @@ impl ConnectionFormView {
                     }
                 }
             }
+            #[cfg(not(target_family = "wasm"))]
             NewConnectionSelect::ContainerEngine => {
                 let selected_index = self
                     .connection_form_state(cx)
@@ -1016,6 +1120,87 @@ impl ConnectionFormView {
                     }
                 }
             }
+            #[cfg(not(target_family = "wasm"))]
+            NewConnectionSelect::ContainerNamespace => {
+                let (selected_namespace, context_default, fetched) = self
+                    .connection_form_state(cx)
+                    .form
+                    .as_ref()
+                    .map(|form| {
+                        let current = if form.container.kube_namespace.is_empty() {
+                            "default".to_string()
+                        } else {
+                            form.container.kube_namespace.clone()
+                        };
+                        let context_default = form
+                            .container
+                            .selected_engine_index
+                            .and_then(|i| form.container.engines.get(i))
+                            .and_then(|engine| engine.kube_context_namespace.clone());
+                        (
+                            current,
+                            context_default,
+                            form.container.kube_namespaces.clone(),
+                        )
+                    })
+                    .unwrap_or_else(|| ("default".to_string(), None, Vec::new()));
+
+                let all_selected = selected_namespace == oxideterm_docker::KUBE_ALL_NAMESPACES;
+                popup = popup.child(select_option_action(
+                    select_option(
+                        &self.tokens,
+                        self.i18n
+                            .t("modals.new_connection.container_all_namespaces"),
+                        all_selected,
+                    ),
+                    false,
+                    false,
+                    cx.listener(|this, _event, _window, cx| {
+                        this.close_new_connection_select(cx);
+                        this.set_new_connection_container_namespace(
+                            oxideterm_docker::KUBE_ALL_NAMESPACES.to_string(),
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                ));
+
+                let mut namespaces = fetched;
+                if !namespaces.iter().any(|ns| ns == "default") {
+                    namespaces.push("default".to_string());
+                }
+                if let Some(default_ns) = context_default
+                    && !default_ns.is_empty()
+                    && !namespaces.iter().any(|ns| ns == &default_ns)
+                {
+                    namespaces.push(default_ns);
+                }
+                if selected_namespace != oxideterm_docker::KUBE_ALL_NAMESPACES
+                    && !namespaces.iter().any(|ns| ns == &selected_namespace)
+                {
+                    namespaces.push(selected_namespace.clone());
+                }
+                namespaces.sort();
+                namespaces.dedup();
+                for namespace in namespaces {
+                    let selected = namespace == selected_namespace;
+                    let target_namespace = namespace.clone();
+                    popup = popup.child(select_option_action(
+                        select_option(&self.tokens, namespace, selected),
+                        false,
+                        false,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.close_new_connection_select(cx);
+                            this.set_new_connection_container_namespace(
+                                target_namespace.clone(),
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    ));
+                }
+            }
+            #[cfg(not(target_family = "wasm"))]
             NewConnectionSelect::ContainerPodContainer => {
                 // Options come from the selected pod's spec-order containers;
                 // the picker only opens for multi-container pods, so a missing
@@ -1425,13 +1610,14 @@ impl ConnectionFormView {
                     .form
                     .as_ref()
                     .map(|form| {
-                        if matches!(
-                            form.transport,
-                            NewConnectionTransport::LocalTerminal
-                                | NewConnectionTransport::Serial
-                                | NewConnectionTransport::Ble
-                                | NewConnectionTransport::Container
-                        ) {
+                        if crate::form_state::is_container_transport(form.transport)
+                            || matches!(
+                                form.transport,
+                                NewConnectionTransport::LocalTerminal
+                                    | NewConnectionTransport::Serial
+                                    | NewConnectionTransport::Ble
+                            )
+                        {
                             self.i18n.t("modals.new_connection.local_open")
                         } else if form.transport == NewConnectionTransport::StandaloneSftp {
                             self.i18n.t("sftp.standalone.open")
@@ -1561,8 +1747,12 @@ impl ConnectionFormView {
                 inset: false,
             },
         ];
+        let shared = jump_form.shared_credential_id.is_some();
+        let method = (!shared).then_some(jump_form.auth_tab);
+        let offer_login_credential = self.offers_login_credentials(cx)
+            && (shared || !self.environment.login_credentials.is_empty());
         let add_disabled = !jump_form.complete
-            || (jump_form.auth_tab == SshAuthTab::ManagedKey
+            || (method == Some(SshAuthTab::ManagedKey)
                 && jump_form.managed_key_id.trim().is_empty());
         let viewport = window.viewport_size();
         let modal_width = JUMP_STUDIO_MODAL_WIDTH.min((f32::from(viewport.width) - 32.0).max(0.0));
@@ -1776,30 +1966,41 @@ impl ConnectionFormView {
                                     )),
                             )
                             .child(div().w_full().h(px(1.0)).bg(rgb(theme.border)))
+                            .when(offer_login_credential, |content| {
+                                content.child(self.render_connection_credential_select(
+                                    NewConnectionSelect::JumpLoginCredential,
+                                    cx,
+                                ))
+                            })
                             .child(
                                 div()
                                     .flex()
                                     .items_end()
                                     .gap(px(10.0))
-                                    .child(div().flex_1().min_w_0().child(
-                                        self.render_auth_selector(
-                                            jump_form.auth_tab,
-                                            AuthSelectorContext::Jump,
-                                            true,
-                                            cx,
-                                        ),
-                                    ))
+                                    .when(!shared, |row| {
+                                        row.child(div().flex_1().min_w_0().child(
+                                            self.render_auth_selector(
+                                                jump_form.auth_tab,
+                                                AuthSelectorContext::Jump,
+                                                true,
+                                                cx,
+                                            ),
+                                        ))
+                                    })
                                     .child(totp_toggle_chip),
                             )
                             .when(show_totp_select, |content| {
-                                content.child(self.render_connection_totp_select(true, cx))
+                                content.child(self.render_connection_credential_select(
+                                    NewConnectionSelect::JumpTotp,
+                                    cx,
+                                ))
                             })
-                            .when(jump_form.auth_tab == SshAuthTab::DefaultKey, |content| {
+                            .when(method == Some(SshAuthTab::DefaultKey), |content| {
                                 content.child(self.render_connection_hint(
                                     self.i18n.t("ssh.form.default_key_desc"),
                                 ))
                             })
-                            .when(jump_form.auth_tab == SshAuthTab::SshKey, |content| {
+                            .when(method == Some(SshAuthTab::SshKey), |content| {
                                 content
                                     .child(self.render_connection_field_with_browse(
                                         self.i18n.t("ssh.form.proxy_jump_key_path"),
@@ -1815,7 +2016,7 @@ impl ConnectionFormView {
                                         cx,
                                     ))
                             })
-                            .when(jump_form.auth_tab == SshAuthTab::ManagedKey, |content| {
+                            .when(method == Some(SshAuthTab::ManagedKey), |content| {
                                 content
                                     .child(self.render_managed_key_select(
                                         self.i18n.t("ssh.form.managed_key"),
@@ -1833,7 +2034,7 @@ impl ConnectionFormView {
                                         self.i18n.t("ssh.form.managed_key_hint"),
                                     ))
                             })
-                            .when(jump_form.auth_tab == SshAuthTab::Certificate, |content| {
+                            .when(method == Some(SshAuthTab::Certificate), |content| {
                                 content
                                     .child(self.render_connection_field_with_browse(
                                         self.i18n.t("ssh.form.private_key"),
@@ -1856,7 +2057,7 @@ impl ConnectionFormView {
                                         cx,
                                     ))
                             })
-                            .when(jump_form.auth_tab == SshAuthTab::Password, |content| {
+                            .when(method == Some(SshAuthTab::Password), |content| {
                                 content
                                     .child(self.render_connection_secret_field(
                                         self.i18n.t("ssh.form.password"),
@@ -1880,7 +2081,7 @@ impl ConnectionFormView {
                                         cx,
                                     ))
                             })
-                            .when(jump_form.auth_tab == SshAuthTab::Agent, |content| {
+                            .when(method == Some(SshAuthTab::Agent), |content| {
                                 content
                                     .child(self.render_connection_hint(
                                         self.i18n.t("ssh.form.proxy_jump_agent_desc"),
@@ -2103,6 +2304,7 @@ impl ConnectionFormView {
                 let summaries = proxy_hops
                     .iter()
                     .map(|hop| ProxyHopSummarySnapshot {
+                        shared_credential_id: hop.shared_credential_id.clone(),
                         saved_connection_name: self
                             .environment
                             .connections
@@ -2454,14 +2656,23 @@ impl ConnectionFormView {
             .clone()
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| self.i18n.t("ssh.form.proxy_chain_jump_server"));
-        let auth_label = match hop.auth_tab {
-            SshAuthTab::DefaultKey => self.i18n.t("ssh.auth.default_key"),
-            SshAuthTab::SshKey => self.i18n.t("ssh.auth.ssh_key"),
-            SshAuthTab::ManagedKey => self.i18n.t("ssh.auth.managed_key"),
-            SshAuthTab::Certificate => self.i18n.t("ssh.auth.certificate"),
-            SshAuthTab::Password => self.i18n.t("ssh.auth.password"),
-            SshAuthTab::Agent => self.i18n.t("ssh.auth.agent"),
-            SshAuthTab::TwoFactor => self.i18n.t("ssh.auth.two_factor"),
+        let auth_label = if let Some(id) = &hop.shared_credential_id {
+            self.environment
+                .login_credentials
+                .iter()
+                .find(|entry| &entry.id == id)
+                .map(|entry| entry.name.clone())
+                .unwrap_or_else(|| self.i18n.t("settings_view.ssh_login.unavailable"))
+        } else {
+            match hop.auth_tab {
+                SshAuthTab::DefaultKey => self.i18n.t("ssh.auth.default_key"),
+                SshAuthTab::SshKey => self.i18n.t("ssh.auth.ssh_key"),
+                SshAuthTab::ManagedKey => self.i18n.t("ssh.auth.managed_key"),
+                SshAuthTab::Certificate => self.i18n.t("ssh.auth.certificate"),
+                SshAuthTab::Password => self.i18n.t("ssh.auth.password"),
+                SshAuthTab::Agent => self.i18n.t("ssh.auth.agent"),
+                SshAuthTab::TwoFactor => self.i18n.t("ssh.auth.two_factor"),
+            }
         };
         let endpoint = if hop.username.trim().is_empty() {
             format!("{}:{}", hop.host.trim(), hop.port.trim())

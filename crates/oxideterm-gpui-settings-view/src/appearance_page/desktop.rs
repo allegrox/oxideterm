@@ -83,8 +83,14 @@ impl AppearancePage<'_> {
         use oxideterm_settings_model::SettingsSectionId::*;
         match section {
             AppearanceTheme => {
-                let mut rows = self.appearance_theme_controls_with_hints(settings, true, cx);
-                rows.extend(preview);
+                // Keep the live preview above the theme selectors so palette
+                // edits reflect immediately without scrolling down the card.
+                let mut rows = Vec::new();
+                if let Some(preview) = preview {
+                    rows.push(preview);
+                }
+                let controls = self.appearance_theme_controls_with_hints(settings, false, cx);
+                rows.extend(self.separated_settings_rows(controls));
                 self.appearance_card(self.i18n.t("settings_view.appearance.theme"), None, rows)
             }
             AppearanceLayout => self.appearance_layout_card(settings, cx),
@@ -95,7 +101,7 @@ impl AppearancePage<'_> {
     }
 
     pub fn appearance_effects_card(&self, settings: &PersistedSettings, cx: &App) -> AnyElement {
-        let mut rows = self.separated_settings_rows(vec![
+        let mut rows = vec![
             self.appearance_row(
                 "settings_view.appearance.window_opacity",
                 "settings_view.appearance.window_opacity_hint",
@@ -129,17 +135,68 @@ impl AppearancePage<'_> {
                     cx,
                 ),
             ),
-            self.appearance_row(
-                "settings_view.appearance.frosted_glass",
-                "settings_view.appearance.frosted_glass_hint",
-                self.appearance_select_control(
-                    SettingsSelect::AppearanceFrostedGlass,
-                    frosted_glass_label(settings.appearance.frosted_glass, &self.i18n),
-                    self.tokens.metrics.settings_select_width,
+        ];
+        if cfg!(target_os = "linux") {
+            rows.extend([
+                self.appearance_row(
+                    "settings_view.appearance.gpu_backend",
+                    "settings_view.appearance.gpu_backend_hint",
+                    self.appearance_select_control(
+                        SettingsSelect::AppearanceGpuBackend,
+                        gpu_backend_label(settings.appearance.gpu_backend, &self.i18n),
+                        self.tokens.metrics.settings_select_width,
+                        cx,
+                    ),
+                ),
+                self.appearance_row(
+                    "settings_view.appearance.display_protocol",
+                    "settings_view.appearance.display_protocol_hint",
+                    self.appearance_select_control(
+                        SettingsSelect::AppearanceDisplayProtocol,
+                        display_protocol_label(settings.appearance.display_protocol, &self.i18n),
+                        self.tokens.metrics.settings_select_width,
+                        cx,
+                    ),
+                ),
+            ]);
+        }
+        rows.push(self.appearance_row(
+            "settings_view.appearance.frosted_glass",
+            "settings_view.appearance.frosted_glass_hint",
+            self.appearance_select_control(
+                SettingsSelect::AppearanceFrostedGlass,
+                frosted_glass_label(settings.appearance.frosted_glass, &self.i18n),
+                self.tokens.metrics.settings_select_width,
+                cx,
+            ),
+        ));
+        rows.push(self.bool_row(
+            "settings_view.appearance.in_app_frosted_glass",
+            "settings_view.appearance.in_app_frosted_glass_hint",
+            settings.appearance.in_app_frosted_glass,
+            |settings, enabled| settings.appearance.in_app_frosted_glass = enabled,
+            cx,
+        ));
+        if settings.appearance.in_app_frosted_glass {
+            let glass_opacity = settings
+                .appearance
+                .in_app_frosted_glass_opacity
+                .clamp(0.0, 1.0);
+            rows.push(self.appearance_row(
+                "settings_view.appearance.in_app_frosted_glass_opacity",
+                "settings_view.appearance.in_app_frosted_glass_opacity_hint",
+                self.appearance_slider_labeled_control(
+                    SettingsSlider::AppearanceFrostedGlassOpacity,
+                    SelectAnchorId::SettingsAppearanceFrostedGlassOpacitySlider,
+                    0.0,
+                    1.0,
+                    glass_opacity as f32,
+                    format!("{}%", (glass_opacity * 100.0).round() as i64),
                     cx,
                 ),
-            ),
-        ]);
+            ));
+        }
+        let mut rows = self.separated_settings_rows(rows);
         rows.push(self.appearance_vibrancy_status());
         self.appearance_card(self.i18n.t("settings_view.appearance.effects"), None, rows)
     }

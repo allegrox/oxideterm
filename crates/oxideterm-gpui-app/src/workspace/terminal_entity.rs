@@ -79,6 +79,7 @@ pub(in crate::workspace) struct WorkspaceTerminalEntity {
     pub(super) cwd_rx: std::sync::mpsc::Receiver<terminal_cwd::TerminalCwdDelivery>,
     pub(super) cwd_picker: terminal_cwd::TerminalCwdPickerState,
     pub(super) last_ssh_terminal_panes: HashMap<NodeId, PaneId>,
+    pub(super) sftp_focus_pane: Option<PaneId>,
     pub(super) cast_player: Option<terminal_cast::TerminalCastPlayerState>,
     pub(super) cast_seek_dragging: bool,
     pub(super) cast_tick_generation: u64,
@@ -159,6 +160,7 @@ impl WorkspaceTerminalEntity {
             cwd_rx,
             cwd_picker: terminal_cwd::TerminalCwdPickerState::default(),
             last_ssh_terminal_panes: HashMap::new(),
+            sftp_focus_pane: None,
             cast_player: None,
             cast_seek_dragging: false,
             cast_tick_generation: 0,
@@ -803,18 +805,22 @@ impl WorkspaceTerminalEntity {
 }
 
 impl WorkspaceApp {
-    pub(in crate::workspace) fn remember_ssh_terminal_pane(&mut self, pane: PaneId, cx: &mut App) {
+    pub(in crate::workspace) fn remember_ssh_terminal_pane(
+        &mut self,
+        pane: PaneId,
+        cx: &mut App,
+    ) -> bool {
         let Some(node) = self.session_id_for_pane(pane, cx).and_then(|session| {
             self.workspace_runtime
                 .read(cx)
                 .ssh_terminal_node_id(session)
         }) else {
-            return;
+            return false;
         };
         self.terminal.update(cx, |terminal, _cx| {
             // Store only an identity; the file browser never retains a terminal or SSH node.
-            terminal.last_ssh_terminal_panes.insert(node, pane);
-        });
+            terminal.last_ssh_terminal_panes.insert(node, pane) != Some(pane)
+        })
     }
 
     pub(in crate::workspace) fn sync_active_terminal_metadata_context(&mut self, cx: &mut App) {
@@ -1150,13 +1156,8 @@ pub(super) mod tests {
             terminal.retain_live_broadcast_targets(&HashSet::from([a, outside]));
             assert_eq!(terminal.filter_broadcast_targets(a, vec![outside]), vec![]);
             assert!(!terminal.broadcast_enabled());
-        });
-    }
 
-    #[gpui::test]
-    fn empty_named_broadcast_group_stays_disabled(cx: &mut TestAppContext) {
-        let terminal = new_terminal_entity(cx);
-        terminal.update(cx, |terminal, _cx| {
+            // An empty named broadcast group cannot be enabled.
             terminal.select_broadcast_group(uuid::Uuid::new_v4(), &[]);
             assert!(!terminal.broadcast_enabled());
             terminal.toggle_broadcast();

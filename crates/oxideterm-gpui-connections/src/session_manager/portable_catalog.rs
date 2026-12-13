@@ -116,11 +116,13 @@ impl From<PortableCatalogData> for DisplayFrame {
         }
         let mut stored_groups: Vec<_> = paths.iter().cloned().collect();
         stored_groups.sort();
+        let connectable_groups = catalog::connectable_group_paths(&data.items);
         Self {
             items: data.items,
             tunnel_status: data.tunnel_status,
             groups: catalog::group_tree_from_paths(paths),
             group_counts: counts,
+            connectable_groups,
             stored_groups,
             ..Default::default()
         }
@@ -160,6 +162,7 @@ impl PortableCatalogView {
             items,
             groups,
             group_counts: self.data.group_counts.clone(),
+            connectable_groups: self.data.connectable_groups.clone(),
             stored_groups: self.data.stored_groups.clone(),
             tunnel_status: self.data.tunnel_status.clone(),
             ui_font: self.environment.tokens.metrics.font_family.into(),
@@ -169,22 +172,17 @@ impl PortableCatalogView {
     }
 }
 
-impl CatalogRow {
-    fn in_group(&self, group: Option<&str>) -> bool {
-        group.is_none_or(|g| {
-            self.group
-                .as_ref()
-                .is_some_and(|p| session_group_path_is_within(p, g))
-        })
-    }
-}
-
 #[derive(Clone, Debug)]
 pub enum PortableCatalogEvent {
     Connect {
         target: SessionManagerOpenTarget,
         open_sftp: bool,
     },
+    /// One event for a whole Connect Group click. The host applies its batch
+    /// policy instead of racing per-row `Connect` events (for example the web
+    /// host pairs BLE only with already paired devices, because a second
+    /// `requestDevice` call would dismiss the first browser chooser).
+    ConnectGroup(Vec<SessionManagerOpenTarget>),
     Edit(SessionManagerOpenTarget),
     Delete(Vec<SessionManagerSelectionTarget>),
     Duplicate(String),
@@ -312,6 +310,7 @@ impl PortableCatalogView {
         self.manager.update(cx, |s, cx| {
             let has_group = |path: &String| self.data.stored_groups.binary_search(path).is_ok();
             s.expanded_groups.retain(has_group);
+            s.collapsed_groups.retain(has_group);
             if s.selected_group
                 .as_ref()
                 .is_some_and(|group| !has_group(group))
@@ -357,7 +356,12 @@ impl PortableCatalogView {
                 .drain()
                 .map(|g| renamed_session_group_path(&g, old, new).unwrap_or(g))
                 .collect();
-            expand_group_path(new, &mut state.expanded_groups);
+            state.collapsed_groups = state
+                .collapsed_groups
+                .drain()
+                .map(|g| renamed_session_group_path(&g, old, new).unwrap_or(g))
+                .collect();
+            state.expand_group_path_in_state(new);
         });
         self.set_catalog_data(data, cx);
     }
@@ -365,7 +369,7 @@ impl PortableCatalogView {
     pub fn set_group_filter(&mut self, group: Option<String>, cx: &mut Context<Self>) {
         self.manager.update(cx, |state, cx| {
             if let Some(path) = &group {
-                add_group_path_segments(path, &mut state.expanded_groups);
+                state.expand_group_path_in_state(path);
             }
             state.selected_group = group;
             cx.notify();
@@ -472,6 +476,10 @@ impl PortableCatalogView {
                 E::StartTunnel(id)
             }
             A::Open { target, open_sftp } => E::Connect { target, open_sftp },
+            A::OpenSftpConsole(target) => E::Connect {
+                target,
+                open_sftp: true,
+            },
             A::Edit(target) => E::Edit(target),
             A::Duplicate(id) => E::Duplicate(id),
             A::Test(id) => E::Test(id),
@@ -485,6 +493,7 @@ impl PortableCatalogView {
             A::EditDiscoverySource(source) => E::EditDiscoverySource(source),
             A::OpenImporters => E::OpenImporters,
             A::ShowBatchAdd => E::BatchAdd,
+            A::TogglePrivacyMode => return,
             A::StopTunnel(id) => E::StopTunnel(id),
             A::StartTunnels(ids) => {
                 for id in ids {
@@ -498,6 +507,19 @@ impl PortableCatalogView {
                     }
                 }
                 return;
+            }
+            A::ConnectGroup(group) => {
+                let targets: Vec<SessionManagerOpenTarget> = self
+                    .data
+                    .items
+                    .iter()
+                    .filter(|row| row.is_group_connect_member(&group))
+                    .map(|row| row.target.clone())
+                    .collect();
+                if targets.is_empty() {
+                    return;
+                }
+                E::ConnectGroup(targets)
             }
             A::Move { targets, group } => E::MoveToGroup { targets, group },
             A::MoveSelected(group) => {

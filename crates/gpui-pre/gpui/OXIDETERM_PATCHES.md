@@ -1,7 +1,7 @@
 # OxideTerm GPUI Vendor Ledger
 
-OxideTerm uses Longbridge's crates.io `gpui-pre` 0.3.12 publication, the version
-pinned by GPUI Kit v0.9.1. The seven locally patched packages retain
+OxideTerm uses Longbridge's crates.io `gpui-pre` 0.3.16 publication, the version
+pinned by GPUI Kit v0.13.0. The eight locally patched packages retain
 OxideTerm framework changes and selected capabilities inherited from GPUI-CE.
 This is not an unmodified Zed tree.
 
@@ -9,7 +9,7 @@ The authoritative provenance record is [`UPSTREAM_BASELINE.toml`](./UPSTREAM_BAS
 It records the published package names and versions, pristine registry archive
 checksums, and each package's `package.metadata.gpui-pre` Zed crate, version,
 and revision. The recorded Zed revision is
-`d2a4fb6ded7c470be25d1541281da3882495b65b`.
+`344bcda06a42124147911e689684d48a8853ef6b`.
 
 The previous hybrid inputs remain historical provenance:
 Zed `0969b0dba3f3411592fce801d00f8d81b8dcf902`, GPUI-CE
@@ -24,21 +24,22 @@ samples with that graph.
 
 ## Local Patch Boundary
 
-Seven published GPUI packages are patched to local workspace members:
+Eight published GPUI packages are patched to local workspace members:
 
 | Published package | Local directory |
 | --- | --- |
 | `gpui-pre` | `crates/gpui-pre/gpui` |
 | `gpui-pre-apple` | `crates/gpui-pre/gpui_apple` |
 | `gpui-pre-macos` | `crates/gpui-pre/gpui_macos` |
+| `gpui-pre-d3d11` | `crates/gpui-pre/gpui_d3d11` |
 | `gpui-pre-windows` | `crates/gpui-pre/gpui_windows` |
 | `gpui-pre-linux` | `crates/gpui-pre/gpui_linux` |
 | `gpui-pre-wgpu` | `crates/gpui-pre/gpui_wgpu` |
 | `gpui-pre-web` | `crates/gpui-pre/gpui_web` |
 
 The root `[patch.crates-io]` mapping makes the product and registry platform
-packages use the same seven patched packages. Other gpui-pre dependencies are
-resolved from crates.io, including utility, collection, macro, scheduling,
+packages use the same eight patched packages. Other gpui-pre dependencies are
+resolved from crates.io, including utility, macro, scheduling,
 platform, and metrics packages. Their registry checksums are enforced by Cargo.
 The old 18-directory CE closure is not the new dependency boundary.
 
@@ -46,18 +47,47 @@ The old 18-directory CE closure is not the new dependency boundary.
 
 | Category | Disposition |
 | --- | --- |
-| Six package sources and manifests | Adopt the published 0.3.12 source and package metadata; reconcile local integration changes against that source |
+| Eight package sources and manifests | Adopt the published 0.3.16 source and package metadata; reconcile local integration changes against that source |
 | CE backdrop/content filters, extended colors, and window capabilities | Retain as community-derived local patches; preserve their original license and attribution |
 | Framework and native fixes described below | Preserve the product contract in the corresponding patched core/backend; use upstream equivalents only when the complete contract is present |
-| Utility/platform dependencies outside the six packages | Use registry implementations instead of carrying the old local CE package layout |
-| Product API differences | Adapt product call sites to 0.3.12; do not introduce unused framework compatibility code |
+| Utility/platform dependencies outside the eight packages | Use registry implementations instead of carrying the old local CE package layout |
+| Product API differences | Adapt product call sites to 0.3.16; do not introduce unused framework compatibility code |
 | Platform qualification | Native compilation, framework tests, and manual renderer/input checks remain separate verification gates |
 
 The inventory below describes the required semantics, not a claim that a source
 merge has already passed platform validation. Review the final diff for each
 category and record any upstream-equivalent replacement explicitly.
 
-### 0.3.12 integration
+### Window prompt ownership
+
+`Window::has_pending_prompt` includes platform-native prompts until the platform
+answers, even if the original caller stops waiting. A rendered prompt restores
+focus and closes only if its own view still occupies the window's prompt slot.
+This lets a cancelled discovery request dismiss its account picker without
+interrupting another interaction in the same window.
+
+### 0.3.16 integration
+
+- Follow the GPUI Kit v0.13.0 release as a unit, including the registry platform
+  facade and the extracted Direct3D renderer. The preceding baseline was
+  0.3.12 (`d2a4fb6ded7c470be25d1541281da3882495b65b`). Use Rust 1.100.1
+  for the upstream macros, Linux code and entity lease guards.
+- Opening a window now returns a cancellable task. The shell waits for native
+  construction before confirming an update or closing the bootstrap window.
+  Tab detachment revalidates both the window registration and mount before
+  publishing its handle. GPUI test-context construction remains synchronous.
+- The blanket element conversion replaces product identity implementations.
+  Glyph position edits retain upstream index ordering; reserved glyph capacity
+  remains visible to the editor's bounded layout cache.
+- Upstream curve binning, native view ordering and image reclamation replace
+  the old triangle and image-frame paths. Preserve filter barriers, mutable
+  texture ownership, queued partial writes, GPU completion, and the compact
+  braille and prepared text operations across replay. The tiny upstream
+  `GpuiTestColor.ttf` fixture is only referenced by font tests.
+- macOS uses the view display link rather than retaining a drawable between
+  ticks. Closing a window still cancels pending frames and pointer capture.
+
+### Previous integration (November 2026)
 
 - Apple text shaping moved from `gpui_macos/src/text_system.rs` to
   `gpui_apple/src/text_system.rs`; the letter-spacing and duplicate-font logging
@@ -95,7 +125,12 @@ The renderer layout is now:
 
 - Linux and FreeBSD: `gpui_wgpu`, using WGPU with Vulkan and GL backends;
 - macOS: `gpui_macos` with the extracted `gpui_apple` Metal renderer;
-- Windows: `gpui_windows`, using Direct3D 11;
+- Windows: `gpui_windows` with `gpui_d3d11` owning graphics sessions, shaders and presentation;
+
+The native WGPU path accepts `OXIDETERM_GPU_BACKEND=auto|vulkan|opengl|software`.
+Software mode selects CPU adapters. On Linux, `OXIDETERM_DISPLAY_PROTOCOL=auto|wayland|x11`
+selects the display protocol. If the requested protocol was not built in or its
+display environment variable is unset or empty, GPUI uses automatic selection.
 
 Backdrop and content filtering, extended color support, and the associated
 window capabilities originated in the prior GPUI-CE layer. They must remain
@@ -201,18 +236,17 @@ DirectWrite alone, without requiring a GPU or optional language font packs.
 
 ### Windows DirectX blur state restoration
 
-`crates/gpui-pre/gpui_windows/src/directx_renderer.rs` restores the scene batch constant buffer
+`crates/gpui-pre/gpui_d3d11/src/directx_renderer.rs` restores the scene batch constant buffer
 after each completed blur composite. The blur shaders and ordinary scene vertex shaders both use
 constant-buffer slot `b1`; leaving `BlurParams` bound makes primitives after a backdrop read an
 invalid batch offset, so a modal backdrop can appear while its foreground panel is blank. Preserve
 the restoration when changing blur passes or batch submission.
 
-`gpui_windows/build.rs` precompiles the retained `blur_downsample`, `blur`, and
-`blur_composite` vertex/fragment entry points for release builds. Debug builds
-compile these at runtime, so the Windows platform check also checks the release
-backend to catch missing generated shader bindings before packaging.
+`gpui_d3d11/build.rs` compiles both stages of all twelve modules for debug and release
+on Windows, including native video and the three filter passes. Non-Windows release
+builders need matching precompiled shader objects via `GPUI_SHADERS_DIR`.
 
-`DirectXRenderer::render_to_image` is available under either `cfg(test)` or
+`D3D11Renderer::render_to_image` is available under either `cfg(test)` or
 `test-support`. The renderer's own pixel tests compile in ordinary library test
 builds, even when a test-name filter skips their execution.
 
@@ -251,7 +285,7 @@ Preserve the following parts together during framework refreshes:
   equal- and unequal-width borders, image clipping, rounded subtree clipping,
   and blur compositing use that choice. Blurred shadows use a horizontal
   intersection of the same curve rather than the circular shadow formula.
-- `gpui_apple/src/metal_renderer.rs`, `gpui_windows/src/directx_renderer.rs`, and
+- `gpui_apple/src/metal_renderer.rs`, `gpui_d3d11/src/directx_renderer.rs`, and
   `gpui_wgpu/src/wgpu_renderer.rs` pass the shape through their scene and blur
   uploads. Keep their corresponding shader declarations synchronized with the
   core structures and WGPU transfer structures.
@@ -362,6 +396,25 @@ The behavior is an independent implementation informed by `zed-industries/zed#60
 reduce it to a window-local boolean because the safety invariant spans arena allocation, generic
 frame dispatch, presentation, IME updates, and multiple windows.
 
+### Bounded path animation and WGPU scene reuse
+
+The terminal owns cursor appearance, motion settings and state. Starting and continuing
+a trail require a focused pane, a visible active window and no reduced-motion request.
+GPUI's `Window::paint_animated_path` reserves the whole nonempty mask even when the
+geometry is clipped. It splits enclosing `paint_layer` groups: later primitives resume
+bounds-based ordering rather than sharing the earlier layer order. Cached replay keeps
+the reservation and reapplies parent transforms. Only callbacks surviving a redraw
+step that frame; repainted owners supply fresh geometry instead. Returning `None` or
+omitting the path releases the callback and prevents replay from restoring it.
+
+WGPU retains commands for one solid animated triangle or two triangles sharing a full
+edge with opposite interiors. The storage and WebGL transports use the same 144-byte
+record. Filters, external surfaces and other meshes use the regular encoder. A single-
+sample backdrop precedes the path and live foreground batches. Atlas allocation
+generations protect both bundles; flushed texture content versions also invalidate
+cached backdrop pixels. Resizing, a new paint, path removal or resource replacement
+invalidates retention. Other native renderers use their existing path implementations.
+
 ### Metal intermediate texture lifetime
 
 `crates/gpui-pre/gpui_apple/src/metal_renderer.rs` allocates its full-window intermediate
@@ -371,13 +424,13 @@ textures lazily. Preserve these lifecycle rules:
   previous size, but does not immediately allocate replacements;
 - an ordinary scene renders directly to the drawable without path, scene-color, blur, or filter
   group intermediates;
-- path and multisample intermediates are allocated only when the scene contains paths;
+- winding tiles need no path or multisample intermediates; the depth attachment follows the render target;
 - the full-resolution scene-color target, half-resolution blur ping/pong targets, and bounded
   full-resolution filter-group targets are allocated together only when a scene contains a
   backdrop filter or content-filter boundary;
 - headless rendering follows the same allocation and size-invalidation rules;
 - `intermediate_textures_follow_scene_demand_and_resize` must continue to cover an ordinary
-  scene, independent path and filter allocation, resize invalidation, and recreation at the new
+  scene, independent depth and filter allocation, resize invalidation, and recreation at the new
   size.
 
 The reason for this patch is memory proportional to the drawable area. The previous lifecycle
@@ -414,6 +467,17 @@ must also remain one replay operation so GPUI view caching does not expand them
 into persistent per-glyph paint operations. `LineLayout::paint_cached_in_current_layer` lets the
 terminal group adjacent style runs under one row-scoped layer; callers must establish a bounded
 layer before using it so draw ordering does not collapse across unrelated rows.
+
+### Procedural braille strips
+
+`scene.rs` and `window.rs` replay a run of braille strips as one operation
+with live translation, clipping, opacity and tint. Scene inspection is available
+to test-support as well as benchmarks. The three trailing words of the existing
+quad record store eight Unicode masks (low byte first), then the base width,
+extra-pixel bitset, height and square dot side as four bytes. A zero final word
+selects ordinary quads. Preserve these words in `wgpu_renderer.rs` and the
+WebGL decoder. Metal, HLSL and WGSL evaluate the same pixel-aligned pattern
+in the quad fragment stage without glyph textures or an extra render pass.
 
 ### Scheduler-owned animation clock
 
@@ -592,7 +656,7 @@ Backend changes:
   - uses exact-size dedicated Metal textures and relative region uploads;
   - currently returns generation `0` because the Metal atlas is not recreated
     by the current backend;
-- `crates/gpui-pre/gpui_windows/src/directx_atlas.rs`
+- `crates/gpui-pre/gpui_d3d11/src/directx_atlas.rs`
   - uses exact-size dedicated Direct3D textures and `UpdateSubresource`-style
     relative region uploads;
   - clears ordinary and dynamic atlas resources through one reset path on
@@ -665,6 +729,26 @@ implemented selection behavior. It does not implement the previously described
 fallback or claim that a missing Wayland global is recovered through X11.
 Any future startup fallback is a separate behavioral change requiring native
 evidence and an explicit patch.
+
+### Linux file picker without a desktop portal
+
+`gpui_linux/src/linux/platform.rs` keeps the XDG FileChooser portal first. A
+missing portal, missing FileChooser interface/backend (common on minimal window
+managers such as i3 under `xdg-desktop-portal` 1.18+), or a D-Bus
+transport/activation failure falls back to Zenity, KDialog, then YAD, in the
+active graphical session, continuing to the next tool if an installed fallback
+fails to launch or exits with an error. Zenity receives the prompt via `--title`
+rather than `--ok-label` because `--file-selection` rejects `--ok-label`, and
+both portals and fallbacks omit hardcoded English titles when no prompt is
+supplied so dialogs follow the active system locale. A cancelled or dismissed dialog ends the request. KDialog is skipped for
+multiple-folder selection because its directory picker returns only one path.
+
+### Linux fonts on minimal desktops
+
+`gpui/src/text_system.rs` tries Liberation Sans and locally available CJK
+families after the upstream Latin defaults. This lets GPUI resolve fonts on
+desktops that ship Noto Sans CJK SC, Source Han Sans, WenQuanYi, or Droid Sans
+Fallback but lack the upstream families.
 
 ### Wayland window-state restoration
 
@@ -750,7 +834,7 @@ rasterizers and physical GPUs.
   `GpuSpecs::is_virtual_gpu` field;
 - `crates/gpui-pre/gpui_wgpu/src/wgpu_renderer.rs` maps WGPU
   `DeviceType::VirtualGpu` directly;
-- `crates/gpui-pre/gpui_windows/src/directx_renderer.rs` recognizes the maintained PCI
+- `crates/gpui-pre/gpui_d3d11/src/directx_renderer.rs` recognizes the maintained PCI
   vendor ID set for common hypervisor adapters;
 - `crates/oxideterm-gpui-platform/src/rendering.rs` converts the metadata into
   product render-policy input;
@@ -784,7 +868,7 @@ gpui-pre API and the full workspace builds without it.
 
 ### Web platform (`gpui_web`) compatibility
 
-`crates/gpui-pre/gpui_web` adapts the upstream `gpui-pre-web` 0.3.12 backend to OxideTerm's local `gpui-pre` extensions and stable single-threaded WASM builds:
+`crates/gpui-pre/gpui_web` adapts the upstream `gpui-pre-web` 0.3.16 backend to OxideTerm's local `gpui-pre` extensions and stable single-threaded WASM builds:
 
 - `src/text_system.rs` forwards `FontRun.letter_spacing` when mapping canvas fallback runs to the underlying `CosmicTextSystem`;
 - `src/platform.rs` maps `CursorStyle::None` to CSS `"none"`;
@@ -818,11 +902,11 @@ framebuffer uses `DynamicTexture`.
 
 Refresh only in an isolated migration branch or worktree.
 
-1. Select the gpui-pre publication version and obtain the seven pristine registry
+1. Select the gpui-pre publication version and obtain the eight pristine registry
    archives. Verify their registry checksums and Zed metadata before importing.
-2. Update only the seven recorded local patch directories. Keep other package
+2. Update only the eight recorded local patch directories. Keep other package
    dependencies registry-resolved; do not import unrelated application crates,
-   examples, font assets, Blade code, or an assumed fixed dependency closure.
+   examples, product font assets, Blade code, or an assumed fixed dependency closure.
 3. Reconcile each local patch above with the candidate source and preserve
    GPUI-CE attribution for carried community features. Record a verified
    upstream equivalent instead of silently losing a product contract.
@@ -846,7 +930,7 @@ python3 scripts/quality/verify_gpui_vendor.py
 python3 scripts/quality/verify_gpui_vendor.py --registry-archives /path/to/pristine-archives
 ```
 
-The archive directory contains `<package-name>.crate` files for the six listed
+The archive directory contains `<package-name>.crate` files for the eight listed
 packages. The optional `--gpui-ce-checkout` argument verifies the retained
 historical root and Apache licenses against the recorded CE commit.
 

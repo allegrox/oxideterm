@@ -9,6 +9,7 @@ pub const GLOBAL_UPSTREAM_PROXY_PASSWORD_KEYCHAIN_ID: &str = "oxide_global_upstr
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthType {
+    Shared,
     Password,
     Key,
     ManagedKey,
@@ -20,6 +21,7 @@ pub enum AuthType {
 impl AuthType {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Shared => "shared",
             Self::Password => "password",
             Self::Key => "key",
             Self::ManagedKey => "managed_key",
@@ -30,9 +32,12 @@ impl AuthType {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SavedAuth {
+    Shared {
+        credential_id: String,
+    },
     Password {
         #[serde(default, skip_serializing_if = "is_false")]
         empty_password: bool,
@@ -112,6 +117,7 @@ impl SavedAuth {
 
     pub fn auth_type(&self) -> AuthType {
         match self {
+            Self::Shared { .. } => AuthType::Shared,
             Self::Password { .. } => AuthType::Password,
             Self::Key { .. } => AuthType::Key,
             Self::ManagedKey { .. } => AuthType::ManagedKey,
@@ -143,6 +149,14 @@ impl SavedAuth {
             Self::ManagedKey { key_id, .. } => Some(key_id),
             Self::KerberosPreferred { fallback, .. } => fallback.managed_key_id(),
             _ => None,
+        }
+    }
+
+    pub fn shared_credential_id(&self) -> Option<&str> {
+        if let Self::Shared { credential_id } = self.conventional_fallback() {
+            Some(credential_id)
+        } else {
+            None
         }
     }
 
@@ -236,6 +250,10 @@ pub enum ConnectionTerminalBellPolicy {
     Inherit,
     Silent,
     TabHighlight,
+    SoftFlash,
+    EdgeGlow,
+    CursorPulse,
+    HeaderStrip,
 }
 
 impl ConnectionTerminalBellPolicy {
@@ -384,8 +402,46 @@ impl SshAlgorithmPreferences {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ConnectionSshTools {
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub sftp: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub ide: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub port_forwarding: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub drill_down: bool,
+}
+
+impl Default for ConnectionSshTools {
+    fn default() -> Self {
+        Self {
+            sftp: true,
+            ide: true,
+            port_forwarding: true,
+            drill_down: true,
+        }
+    }
+}
+
+impl ConnectionSshTools {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn disabled_count(&self) -> usize {
+        [self.sftp, self.ide, self.port_forwarding, self.drill_down]
+            .into_iter()
+            .filter(|enabled| !enabled)
+            .count()
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ConnectionOptions {
+    #[serde(default, skip_serializing_if = "ConnectionSshTools::is_default")]
+    pub ssh_tools: ConnectionSshTools,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_credential_id: Option<String>,
     /// Overrides the SSH TCP and protocol-handshake timeout for this host.
@@ -418,6 +474,8 @@ pub struct ConnectionOptions {
     /// Open SFTP alongside the terminal when this connection is opened.
     #[serde(default, skip_serializing_if = "is_false")]
     pub open_sftp_on_connect: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disable_sftp_on_connect: bool,
     /// Single-channel appliances require every concurrent consumer to use its own transport.
     #[serde(default, skip_serializing_if = "SshChannelStrategy::is_default")]
     pub ssh_channel_strategy: SshChannelStrategy,
@@ -429,6 +487,8 @@ pub struct ConnectionOptions {
     pub x11_forwarding: ConnectionX11ForwardingOptions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_connect_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_project_directory: Option<String>,
     /// Local command that must succeed before this profile opens a transport.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_connect_command: Option<String>,
@@ -459,7 +519,51 @@ impl SshChannelStrategy {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ConnectionSftpOnConnectPolicy {
+    #[default]
+    Inherit,
+    Enabled,
+    Disabled,
+}
+
+impl ConnectionSftpOnConnectPolicy {
+    pub fn from_flags(open: bool, disable: bool) -> Self {
+        if open {
+            Self::Enabled
+        } else if disable {
+            Self::Disabled
+        } else {
+            Self::Inherit
+        }
+    }
+
+    pub fn resolve(self, global_default: bool) -> bool {
+        match self {
+            Self::Inherit => global_default,
+            Self::Enabled => true,
+            Self::Disabled => false,
+        }
+    }
+}
+
 impl ConnectionOptions {
+    pub fn sftp_on_connect_policy(&self) -> ConnectionSftpOnConnectPolicy {
+        ConnectionSftpOnConnectPolicy::from_flags(
+            self.open_sftp_on_connect,
+            self.disable_sftp_on_connect,
+        )
+    }
+
+    pub fn set_sftp_on_connect_policy(&mut self, policy: ConnectionSftpOnConnectPolicy) {
+        self.open_sftp_on_connect = policy == ConnectionSftpOnConnectPolicy::Enabled;
+        self.disable_sftp_on_connect = policy == ConnectionSftpOnConnectPolicy::Disabled;
+    }
+
+    pub fn resolves_open_sftp_on_connect(&self, global_default: bool) -> bool {
+        self.ssh_tools.sftp && self.sftp_on_connect_policy().resolve(global_default)
+    }
+
     pub fn effective_connect_timeout_seconds(&self) -> u64 {
         self.connect_timeout_seconds
             .filter(|seconds| *seconds > 0)
@@ -789,6 +893,8 @@ impl<'de> Deserialize<'de> for SavedPrivilegeCredential {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProxyHopInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_credential_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_credential_id: Option<String>,
     pub host: String,
     pub port: u16,
@@ -823,6 +929,7 @@ impl From<&SavedProxyHop> for ProxyHopInfo {
             host: hop.host.clone(),
             port: hop.port,
             username: hop.username.clone(),
+            shared_credential_id: hop.auth.shared_credential_id().map(str::to_owned),
             auth_type: hop.auth.auth_type(),
             empty_password: hop.auth.uses_empty_password(),
             key_path: hop.auth.key_path().map(ToOwned::to_owned),
@@ -932,10 +1039,16 @@ impl SavedConnection {
             .as_deref()
             .or(self.options.post_connect_command.as_deref())
     }
+
+    pub fn default_project_directory(&self) -> Option<&str> {
+        self.options.default_project_directory.as_deref()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConnectionInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_credential_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_credential_id: Option<String>,
     pub id: String,
@@ -980,6 +1093,8 @@ pub struct ConnectionInfo {
     pub ssh_algorithms: SshAlgorithmPreferences,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_connect_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_project_directory: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_connect_command: Option<String>,
 }
@@ -1077,6 +1192,7 @@ impl From<&SavedConnection> for ConnectionInfo {
             host: conn.host.clone(),
             port: conn.port,
             username: conn.username.clone(),
+            shared_credential_id: conn.auth.shared_credential_id().map(str::to_owned),
             auth_type: conn.auth.auth_type(),
             empty_password: conn.auth.uses_empty_password(),
             key_path: conn.auth.key_path().map(ToOwned::to_owned),
@@ -1106,6 +1222,7 @@ impl From<&SavedConnection> for ConnectionInfo {
             legacy_ssh_compatibility: conn.options.legacy_ssh_compatibility,
             ssh_algorithms: conn.options.ssh_algorithms.clone(),
             post_connect_command: conn.post_connect_command().map(ToOwned::to_owned),
+            default_project_directory: conn.default_project_directory().map(ToOwned::to_owned),
             pre_connect_command: conn.options.pre_connect_command.clone(),
         }
     }
@@ -1286,6 +1403,12 @@ pub struct ContainerProfile {
     /// Kube only: target container inside a multi-container pod.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod_container: Option<String>,
+    /// Docker/Podman only: optional exec user (`-u`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Docker/Podman only: optional exec working directory (`-w`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
     pub launch: oxideterm_docker::ContainerLaunchMode,
     #[serde(
         default,
@@ -1320,6 +1443,8 @@ impl ContainerProfile {
             container_name: container_name.into(),
             namespace,
             pod_container,
+            user: None,
+            working_dir: None,
             launch,
             terminal: ConnectionTerminalOptions::default(),
             created_at: now,
@@ -1364,6 +1489,8 @@ pub struct SaveContainerProfileRequest {
     pub container_name: String,
     pub namespace: Option<String>,
     pub pod_container: Option<String>,
+    pub user: Option<String>,
+    pub working_dir: Option<String>,
     pub launch: oxideterm_docker::ContainerLaunchMode,
     pub terminal: ConnectionTerminalOptions,
 }
@@ -1549,6 +1676,15 @@ pub enum MoshIpFamily {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EtIpFamily {
+    #[default]
+    Auto,
+    Ipv4,
+    Ipv6,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum MoshUdpPortSelection {
     #[default]
@@ -1623,6 +1759,8 @@ pub struct MoshProfile {
     /// Local command that must succeed before the SSH bootstrap starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_connect_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_project_directory: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1658,6 +1796,7 @@ pub struct SaveMoshProfileRequest {
     pub ssh_algorithms: SshAlgorithmPreferences,
     pub terminal: ConnectionTerminalOptions,
     pub pre_connect_command: Option<String>,
+    pub default_project_directory: Option<String>,
 }
 
 /// Carries a newly saved Mosh auth secret directly into one bootstrap attempt.
@@ -1678,6 +1817,169 @@ impl fmt::Debug for SavedMoshProfileRuntimeSecrets {
                     .iter()
                     .map(|secret| secret.as_ref().map(|_| "[redacted secret]"))
                     .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SavedEtTunnelEndpoint {
+    Tcp { host: Option<String>, port: u16 },
+    Unix { path: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SavedEtTunnel {
+    pub id: String,
+    pub source: SavedEtTunnelEndpoint,
+    pub destination: SavedEtTunnelEndpoint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_variable: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SavedEtJumphost {
+    pub host: String,
+    #[serde(default = "default_port")]
+    pub ssh_port: u16,
+    #[serde(default = "default_et_port")]
+    pub et_port: u16,
+    pub username: String,
+    pub auth: SavedAuth,
+    #[serde(default = "default_et_server_executable")]
+    pub server_executable: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_fifo: Option<String>,
+}
+
+fn default_et_port() -> u16 {
+    crate::ET_DEFAULT_PORT
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SavedEtProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Free-form user metadata. UI copy warns against storing credentials here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_background_color: Option<String>,
+    pub host: String,
+    #[serde(default = "default_port")]
+    pub ssh_port: u16,
+    pub username: String,
+    pub auth: SavedAuth,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxy_chain: Vec<SavedProxyHop>,
+    #[serde(default = "default_et_port")]
+    pub et_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub et_host_override: Option<String>,
+    #[serde(default = "default_et_server_executable")]
+    pub server_executable: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_fifo: Option<String>,
+    #[serde(default)]
+    pub ip_family: EtIpFamily,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disconnect_timeout_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jumphost: Option<SavedEtJumphost>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnels: Vec<SavedEtTunnel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reverse_tunnels: Vec<SavedEtTunnel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub legacy_ssh_compatibility: bool,
+    #[serde(default)]
+    pub ssh_algorithms: SshAlgorithmPreferences,
+    #[serde(
+        default,
+        skip_serializing_if = "ConnectionTerminalOptions::inherits_application_defaults"
+    )]
+    pub terminal: ConnectionTerminalOptions,
+    /// Local command that must succeed before the SSH bootstrap starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_connect_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_connect_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_project_directory: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+fn default_et_server_executable() -> String {
+    "etterminal".to_string()
+}
+
+#[derive(Clone)]
+pub struct SaveEtProfileRequest {
+    pub id: Option<String>,
+    pub name: String,
+    pub group: Option<String>,
+    pub notes: Option<String>,
+    pub icon: Option<String>,
+    pub color: Option<String>,
+    pub icon_background_color: Option<String>,
+    pub host: String,
+    pub ssh_port: u16,
+    pub username: String,
+    pub auth: SavedAuth,
+    pub proxy_chain: Vec<SavedProxyHop>,
+    pub et_port: u16,
+    pub et_host_override: Option<String>,
+    pub server_executable: String,
+    pub server_fifo: Option<String>,
+    pub ip_family: EtIpFamily,
+    pub disconnect_timeout_secs: Option<u32>,
+    pub jumphost: Option<SavedEtJumphost>,
+    pub tunnels: Vec<SavedEtTunnel>,
+    pub reverse_tunnels: Vec<SavedEtTunnel>,
+    pub identity_agent: Option<String>,
+    pub legacy_ssh_compatibility: bool,
+    pub ssh_algorithms: SshAlgorithmPreferences,
+    pub terminal: ConnectionTerminalOptions,
+    pub pre_connect_command: Option<String>,
+    pub post_connect_command: Option<String>,
+    pub default_project_directory: Option<String>,
+}
+
+/// Carries ET authentication secrets directly into one bootstrap attempt.
+pub struct SavedEtProfileRuntimeSecrets {
+    pub auth: Option<SecretString>,
+    pub proxy_chain: Vec<Option<SecretString>>,
+    pub jumphost_auth: Option<SecretString>,
+}
+
+impl fmt::Debug for SavedEtProfileRuntimeSecrets {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SavedEtProfileRuntimeSecrets")
+            .field("auth", &self.auth.as_ref().map(|_| "[redacted secret]"))
+            .field(
+                "proxy_chain",
+                &self
+                    .proxy_chain
+                    .iter()
+                    .map(|secret| secret.as_ref().map(|_| "[redacted secret]"))
+                    .collect::<Vec<_>>(),
+            )
+            .field(
+                "jumphost_auth",
+                &self.jumphost_auth.as_ref().map(|_| "[redacted secret]"),
             )
             .finish()
     }
@@ -2196,6 +2498,13 @@ impl TelnetProfile {
 }
 
 impl MoshProfile {
+    pub fn ssh_auths(&self) -> impl Iterator<Item = &SavedAuth> {
+        std::iter::once(&self.auth).chain(self.proxy_chain.iter().map(|p| &p.auth))
+    }
+    pub(crate) fn ssh_auths_mut(&mut self) -> impl Iterator<Item = &mut SavedAuth> {
+        std::iter::once(&mut self.auth).chain(self.proxy_chain.iter_mut().map(|p| &mut p.auth))
+    }
+
     pub fn new(
         name: impl Into<String>,
         host: impl Into<String>,
@@ -2228,6 +2537,7 @@ impl MoshProfile {
             ssh_algorithms: SshAlgorithmPreferences::default(),
             terminal: ConnectionTerminalOptions::default(),
             pre_connect_command: None,
+            default_project_directory: None,
             created_at: now,
             updated_at: now,
             last_used_at: None,
@@ -2280,7 +2590,153 @@ impl MoshProfile {
     }
 }
 
+impl fmt::Debug for SavedEtProfile {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SavedEtProfile")
+            .field("id", &self.id)
+            .field("ssh_port", &self.ssh_port)
+            .field("et_port", &self.et_port)
+            .field("has_jumphost", &self.jumphost.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SavedEtProfile {
+    fn et_credential_auth_mut(&mut self, slot: &CredentialSlot) -> Result<&mut SavedAuth> {
+        match *slot {
+            CredentialSlot::Primary => Ok(&mut self.auth),
+            CredentialSlot::Hop(index) => self
+                .proxy_chain
+                .get_mut(index)
+                .map(|hop| &mut hop.auth)
+                .context("ET proxy hop credential slot not found"),
+            CredentialSlot::Jumphost => self
+                .jumphost
+                .as_mut()
+                .map(|jump| &mut jump.auth)
+                .context("ET jumphost credential slot not found"),
+            _ => bail!("Invalid ET credential slot"),
+        }
+    }
+
+    pub fn new(
+        name: impl Into<String>,
+        host: impl Into<String>,
+        ssh_port: u16,
+        username: impl Into<String>,
+        auth: SavedAuth,
+    ) -> Self {
+        let now = Utc::now();
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: name.into(),
+            group: None,
+            notes: None,
+            icon: None,
+            color: None,
+            icon_background_color: None,
+            host: host.into(),
+            ssh_port,
+            username: username.into(),
+            auth,
+            proxy_chain: Vec::new(),
+            et_port: default_et_port(),
+            et_host_override: None,
+            server_executable: default_et_server_executable(),
+            server_fifo: None,
+            ip_family: EtIpFamily::Auto,
+            disconnect_timeout_secs: None,
+            jumphost: None,
+            tunnels: Vec::new(),
+            reverse_tunnels: Vec::new(),
+            identity_agent: None,
+            legacy_ssh_compatibility: false,
+            ssh_algorithms: SshAlgorithmPreferences::default(),
+            terminal: ConnectionTerminalOptions::default(),
+            pre_connect_command: None,
+            post_connect_command: None,
+            default_project_directory: None,
+            created_at: now,
+            updated_at: now,
+            last_used_at: None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.id.trim().is_empty() {
+            bail!("ET profile id is required");
+        }
+        if self.name.trim().is_empty() {
+            bail!("ET profile name is required");
+        }
+        if self.host.trim().is_empty() {
+            bail!("ET host is required");
+        }
+        if self.ssh_port == 0 {
+            bail!("ET SSH port must be greater than zero");
+        }
+        if self.username.trim().is_empty() {
+            bail!("ET username is required");
+        }
+        if self.server_executable.trim().is_empty() {
+            bail!("ET server executable is required");
+        }
+        if self.et_port == 0 {
+            bail!("ET port must be greater than zero");
+        }
+        if let Some(jump) = &self.jumphost {
+            if jump.host.trim().is_empty()
+                || jump.username.trim().is_empty()
+                || jump.ssh_port == 0
+                || jump.et_port == 0
+                || jump.server_executable.trim().is_empty()
+            {
+                bail!("Invalid ET jumphost");
+            }
+        }
+        let mut ids = std::collections::HashSet::new();
+        for tunnel in self.tunnels.iter().chain(&self.reverse_tunnels) {
+            if tunnel.id.trim().is_empty() || !ids.insert(&tunnel.id) {
+                bail!("ET tunnel IDs must be nonempty and unique");
+            }
+        }
+        self.ssh_algorithms.validate()?;
+        for hop in &self.proxy_chain {
+            hop.ssh_algorithms.validate()?;
+        }
+        Ok(())
+    }
+}
+
 impl StandaloneSftpProfile {
+    pub fn ssh_auths(&self) -> impl Iterator<Item = &SavedAuth> {
+        std::iter::once(&self.auth)
+            .chain(self.proxy_chain.iter().map(|p| &p.auth))
+            .chain(
+                self.secondary_endpoint
+                    .iter()
+                    .filter(|_| self.transfer_mode == StandaloneSftpTransferMode::RemoteRemote)
+                    .flat_map(|p| {
+                        std::iter::once(&p.auth).chain(p.proxy_chain.iter().map(|h| &h.auth))
+                    }),
+            )
+    }
+    pub(crate) fn ssh_auths_mut(&mut self) -> impl Iterator<Item = &mut SavedAuth> {
+        let remote_remote = self.transfer_mode == StandaloneSftpTransferMode::RemoteRemote;
+        std::iter::once(&mut self.auth)
+            .chain(self.proxy_chain.iter_mut().map(|p| &mut p.auth))
+            .chain(
+                self.secondary_endpoint
+                    .iter_mut()
+                    .filter(move |_| remote_remote)
+                    .flat_map(|p| {
+                        std::iter::once(&mut p.auth)
+                            .chain(p.proxy_chain.iter_mut().map(|h| &mut h.auth))
+                    }),
+            )
+    }
+
     pub fn new(
         name: impl Into<String>,
         host: impl Into<String>,
@@ -2451,7 +2907,7 @@ fn is_true(value: &bool) -> bool {
 }
 
 #[derive(Clone, Debug)]
-pub struct SaveConnectionRequest {
+pub struct SaveConnectionRequest<Sftp = bool> {
     pub totp_credential_id: Option<String>,
     pub id: Option<String>,
     pub name: String,
@@ -2477,12 +2933,66 @@ pub struct SaveConnectionRequest {
     pub legacy_ssh_compatibility: bool,
     pub ssh_algorithms: SshAlgorithmPreferences,
     pub dedicated_new_terminal_connection: bool,
-    pub open_sftp_on_connect: bool,
+    pub open_sftp_on_connect: Sftp,
     pub ssh_channel_strategy: SshChannelStrategy,
     pub x11_forwarding: ConnectionX11ForwardingOptions,
     pub post_connect_command: Option<String>,
+    pub default_project_directory: Option<String>,
     pub pre_connect_command: Option<String>,
     pub terminal: ConnectionTerminalOptions,
+}
+
+pub type SaveConnectionWithSftpPolicy =
+    SaveConnectionRequest<SshToolPreferences<ConnectionSftpOnConnectPolicy>>;
+
+/// Carries explicit SSH tool preferences without changing legacy request literals.
+#[derive(Clone, Debug)]
+pub struct SshToolPreferences<Sftp> {
+    pub sftp_on_connect: Sftp,
+    pub ssh_tools: ConnectionSshTools,
+}
+
+/// Legacy editors only know the enable flag; editing another field must preserve Never.
+pub trait SftpOnConnectUpdate {
+    fn ssh_tools(&self) -> Option<ConnectionSshTools> {
+        None
+    }
+
+    fn policy_on_save(
+        self,
+        existing: ConnectionSftpOnConnectPolicy,
+    ) -> ConnectionSftpOnConnectPolicy;
+}
+
+impl SftpOnConnectUpdate for bool {
+    fn policy_on_save(
+        self,
+        existing: ConnectionSftpOnConnectPolicy,
+    ) -> ConnectionSftpOnConnectPolicy {
+        ConnectionSftpOnConnectPolicy::from_flags(
+            self,
+            existing == ConnectionSftpOnConnectPolicy::Disabled,
+        )
+    }
+}
+
+impl SftpOnConnectUpdate for ConnectionSftpOnConnectPolicy {
+    fn policy_on_save(self, _existing: Self) -> Self {
+        self
+    }
+}
+
+impl<Sftp: SftpOnConnectUpdate> SftpOnConnectUpdate for SshToolPreferences<Sftp> {
+    fn ssh_tools(&self) -> Option<ConnectionSshTools> {
+        Some(self.ssh_tools)
+    }
+
+    fn policy_on_save(
+        self,
+        existing: ConnectionSftpOnConnectPolicy,
+    ) -> ConnectionSftpOnConnectPolicy {
+        self.sftp_on_connect.policy_on_save(existing)
+    }
 }
 
 /// Returns the original plaintext allocations after persistence for one runtime handoff.
@@ -2530,6 +3040,8 @@ impl fmt::Debug for SavedConnectionRuntimeSecrets {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConnectionStoreData {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_login_credentials: Vec<SshLoginCredential>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub ssh_identity_generations: std::collections::BTreeMap<String, Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2587,6 +3099,10 @@ pub struct ConnectionStoreData {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mosh_tombstones: Vec<DeletedConnectionTombstone>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub et_profiles: Vec<SavedEtProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub et_tombstones: Vec<DeletedConnectionTombstone>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub standalone_sftp_profiles: Vec<StandaloneSftpProfile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub standalone_sftp_tombstones: Vec<DeletedConnectionTombstone>,
@@ -2607,6 +3123,7 @@ pub struct ConnectionStoreData {
 impl Default for ConnectionStoreData {
     fn default() -> Self {
         Self {
+            ssh_login_credentials: Vec::new(),
             plugin_tombstones: Vec::new(),
             ssh_identity_generations: Default::default(),
             plugin_profiles: Vec::new(),
@@ -2634,7 +3151,9 @@ impl Default for ConnectionStoreData {
             ftp_profiles: Vec::new(),
             ftp_tombstones: Vec::new(),
             mosh_profiles: Vec::new(),
+            et_profiles: Vec::new(),
             mosh_tombstones: Vec::new(),
+            et_tombstones: Vec::new(),
             standalone_sftp_profiles: Vec::new(),
             standalone_sftp_tombstones: Vec::new(),
             remote_desktop_profiles: Vec::new(),
@@ -2698,6 +3217,17 @@ pub struct MoshProfilesSyncSnapshot {
     pub exported_at: String,
     #[serde(default)]
     pub records: Vec<MoshProfile>,
+    #[serde(default)]
+    pub tombstones: Vec<DeletedConnectionTombstone>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EtProfilesSyncSnapshot {
+    pub revision: String,
+    pub exported_at: String,
+    #[serde(default)]
+    pub records: Vec<SavedEtProfile>,
     #[serde(default)]
     pub tombstones: Vec<DeletedConnectionTombstone>,
 }
@@ -2786,6 +3316,8 @@ pub struct SavedConnectionSyncRecord {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedConnectionsSyncSnapshot {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_login_credentials: Vec<SshLoginCredential>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugin_profiles: Vec<PluginConnectionProfile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

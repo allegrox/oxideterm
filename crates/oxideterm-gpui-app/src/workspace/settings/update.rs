@@ -26,16 +26,22 @@ impl WorkspaceApp {
                     SettingsInputDraftApply::Applied
                 ) && &next != self.settings_store.settings()
                 {
-                    if let Ok(saved) = self.settings_store.replace_and_save(next) {
-                        settings.update(cx, |settings, cx| {
-                            settings.acknowledge_external_store_state();
-                            settings.queue_highlight_preferences_refresh(cx);
-                        });
-                        if let Ok(value) = serde_json::to_value(saved.settings) {
-                            self.emit_native_plugin_app_settings_changed(value, cx);
+                    match self.settings_store.replace_and_save(next) {
+                        Ok(saved) => {
+                            settings.update(cx, |settings, cx| {
+                                settings.acknowledge_external_store_state();
+                                settings.queue_highlight_preferences_refresh(cx);
+                            });
+                            if let Ok(value) = serde_json::to_value(saved.settings) {
+                                self.emit_native_plugin_app_settings_changed(value, cx);
+                            }
                         }
-                    } else {
-                        eprintln!("failed to save terminal highlight settings");
+                        Err(error) => {
+                            tracing::warn!(
+                                error = %format!("{error:#}"),
+                                "failed to save terminal highlight settings"
+                            );
+                        }
                     }
                 }
             }
@@ -138,20 +144,75 @@ impl WorkspaceApp {
         );
     }
 
+    pub(in crate::workspace) fn skip_native_update_version(&mut self, cx: &mut Context<Self>) {
+        let skipped = self
+            .settings_workspace
+            .update(cx, |settings, cx| settings.skip_available_native_update(cx));
+        if let Some(version) = skipped {
+            self.edit_settings(
+                |settings| settings.general.skipped_update_version = Some(version),
+                cx,
+            );
+        }
+    }
+
+    pub(in crate::workspace) fn is_offline_mode(&self) -> bool {
+        self.settings_store
+            .settings()
+            .general
+            .effective_offline_mode()
+    }
+
+    pub(in crate::workspace) fn notify_offline_mode_blocked(&mut self, cx: &mut Context<Self>) {
+        self.send_settings_notice(
+            self.i18n.t("settings_view.general.offline_mode_blocked"),
+            TerminalNoticeVariant::Warning,
+            cx,
+        );
+    }
+
     pub(in crate::workspace) fn schedule_automatic_native_update_check(
         &mut self,
         cx: &mut Context<Self>,
     ) {
+        if self.is_offline_mode() {
+            return;
+        }
         self.settings_workspace.update(cx, |settings, cx| {
-            settings.schedule_automatic_native_update_check(cx);
+            settings
+                .schedule_automatic_native_update_check(self.settings_store.path().to_owned(), cx);
         });
     }
 
     pub(in crate::workspace) fn apply_native_update_action(
-        &self,
+        &mut self,
         action: NativeUpdateAction,
         cx: &mut Context<Self>,
     ) {
+        if self.is_offline_mode() {
+            match action {
+                NativeUpdateAction::Check(NativeUpdateCheckKind::Automatic) => return,
+                NativeUpdateAction::Check(NativeUpdateCheckKind::Manual)
+                | NativeUpdateAction::Download => {
+                    self.notify_offline_mode_blocked(cx);
+                    return;
+                }
+                NativeUpdateAction::Install | NativeUpdateAction::Cancel => {}
+            }
+        }
+        if matches!(action, NativeUpdateAction::Download)
+            && self
+                .settings_store
+                .settings()
+                .general
+                .skipped_update_version
+                .is_some()
+        {
+            self.edit_settings(
+                |settings| settings.general.skipped_update_version = None,
+                cx,
+            );
+        }
         self.settings_workspace.update(cx, |settings, cx| {
             settings.apply_native_update_action(
                 action,

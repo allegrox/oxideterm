@@ -31,7 +31,11 @@ use super::page::{KnowledgeDocumentsChanged, KnowledgePage};
 
 mod navigation;
 mod operations;
+#[cfg(not(target_family = "wasm"))]
+mod runbook;
 mod state;
+#[cfg(not(target_family = "wasm"))]
+pub use runbook::{KnowledgeRunResult, KnowledgeRunTarget, KnowledgeRunTargetOption};
 use state::KnowledgeNavigatorSnapshot;
 pub use state::{KnowledgeWorkspaceEntity, knowledge_preview_group};
 
@@ -116,6 +120,13 @@ pub struct KnowledgeBindings {
     pub input: Rc<dyn Fn(KnowledgeInputRequest, &mut Window, &mut App)>,
     pub request: Rc<dyn Fn(KnowledgeRequest, Option<&mut Window>, &mut App)>,
     pub embedding_job: Rc<dyn Fn(&App) -> Option<Result<super::page::EmbeddingJob, String>>>,
+    #[cfg(not(target_family = "wasm"))]
+    pub run_targets: Rc<dyn Fn(&App) -> Vec<KnowledgeRunTargetOption>>,
+    #[cfg(not(target_family = "wasm"))]
+    pub execute_runbook:
+        Rc<dyn Fn(KnowledgeRunTarget, String, &mut App) -> Task<KnowledgeRunResult>>,
+    #[cfg(not(target_family = "wasm"))]
+    pub open_runbook_in_terminal: Rc<dyn Fn(KnowledgeRunTarget, String, &mut Window, &mut App)>,
 }
 
 #[derive(Clone)]
@@ -205,6 +216,8 @@ pub struct KnowledgeWorkspaceView {
     i18n: I18n,
     has_background: bool,
     knowledge_workspace_list_state: ListState,
+    #[cfg(not(target_family = "wasm"))]
+    runbook: runbook::KnowledgeRunbookState,
 }
 
 impl Render for KnowledgeWorkspaceView {
@@ -286,6 +299,8 @@ impl KnowledgeWorkspaceView {
                 .overdraw(),
             )
             .measure_all(),
+            #[cfg(not(target_family = "wasm"))]
+            runbook: runbook::KnowledgeRunbookState::default(),
         }
     }
 
@@ -1075,7 +1090,7 @@ impl KnowledgeWorkspaceView {
         let navigator_error = if let Some(error) = self.state.read(cx).metadata_error.clone() {
             Some(error)
         } else if let Some(error) = self.status(cx).error {
-            Some(error.to_owned())
+            Some(error)
         } else if navigator_snapshot.error.is_some() {
             Some(labels.navigator_load_failed.clone())
         } else {
@@ -1252,6 +1267,8 @@ impl KnowledgeWorkspaceView {
                     .text_color(rgb(self.tokens.ui.text_muted))
                     .child(message)
             });
+        #[cfg(not(target_family = "wasm"))]
+        let editor_pane = editor_pane.children(self.render_runbook_drawer(cx));
         let leave_labels = labels;
         let leave_confirmation = (pending_switch || pending_close || pending_app_quit).then(|| {
             let title = if pending_app_quit {

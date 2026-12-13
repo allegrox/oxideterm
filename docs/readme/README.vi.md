@@ -1,30 +1,26 @@
 <div align="center">
 
-<img src="../../docs/media/oxideterm-native-hero.png" alt="OxideTerm: các máy chủ của bạn, một không gian làm việc" width="920">
+<img src="../../docs/media/readme-header/vi.png" alt="OxideTerm — Ứng dụng SSH gốc, miễn phí để làm việc với máy chủ từ xa." width="920">
 
-# ⚡ OxideTerm
-
-**Ứng dụng SSH gốc, miễn phí để làm việc với máy chủ từ xa.**
-
-SSH · Mosh · Telnet · cổng nối tiếp · RDP/VNC · SFTP · chuyển tiếp cổng · trình soạn thảo mã
-
-Không cần tài khoản. Không cần đăng ký thuê bao. Không thu thập dữ liệu đo từ xa. Không dùng Electron.
+---
 
 [![Bản phát hành mới nhất](https://img.shields.io/github/v/release/AnalyseDeCircuit/oxideterm?label=release)](https://github.com/AnalyseDeCircuit/oxideterm/releases/latest)
 [![Lượt tải xuống](https://img.shields.io/github/downloads/AnalyseDeCircuit/oxideterm/total)](https://github.com/AnalyseDeCircuit/oxideterm/releases)
 [![Nền tảng](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-blue)](#install)
 [![Giấy phép](https://img.shields.io/badge/license-GPL--3.0-blue)](../../LICENSE)
 [![Cộng đồng LINUX DO](https://img.shields.io/badge/LINUX-DO-FFB003.svg)](https://linux.do/)
+[![WeChat](https://img.shields.io/badge/WeChat-Join-07C160?logo=wechat&logoColor=white)](https://github.com/AnalyseDeCircuit/oxideterm/issues/752)
+[![OxideTerm Mobile](https://img.shields.io/badge/OxideTerm%20Mobile-iOS%20%26%20Android-E26722?logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbD0iI2ZmZmZmZiIgZD0iTTguNSAyaDdsMS44IDEuOC00LjEgNC4xSDkuOEw2LjIgNC4zIDguNSAyem0xMC4yIDMuMkwyMC41IDd2OC41bC00LjItMi40VjguNWwyLjQtMy4zek0zLjUgOC41bDQuMiAyLjR2NC42bC0yLjQgMy4zTDMuNSAxN1Y4LjV6bTE0LjMgMTEuMkwxNS41IDIyaC03bC0xLjgtMS44IDQuMS00LjFoMy40bDMuNiAzLjZ6Ii8%2BPC9zdmc%2B)](https://github.com/AnalyseDeCircuit/OxideTerm-mobile)
 [![Lượt gắn sao](https://img.shields.io/github/stars/AnalyseDeCircuit/oxideterm?style=social)](https://github.com/AnalyseDeCircuit/oxideterm/stargazers)
 
 [**Tải xuống**](https://github.com/AnalyseDeCircuit/oxideterm/releases/latest) ·
 [**Tài liệu**](https://oxideterm.app) ·
 [**Lịch sử thay đổi**](../../.github/release-notes/stable-changelog.md) ·
-[**Báo cáo sự cố**](https://github.com/AnalyseDeCircuit/oxideterm/issues) ·
-[**Nhóm WeChat**](https://github.com/AnalyseDeCircuit/oxideterm/issues/752) ·
-[**OxideTerm Mobile**](https://github.com/AnalyseDeCircuit/OxideTerm-mobile)
+[**Báo cáo sự cố**](https://github.com/AnalyseDeCircuit/oxideterm/issues)
 
 [English](../../README.md) | [简体中文](README.zh-Hans.md) | [繁體中文](README.zh-Hant.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Français](README.fr.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Italiano](README.it.md) | [Português](README.pt-BR.md) | [Tiếng Việt](README.vi.md)
+
+<img src="../../docs/screenshots/dashboard.png" alt="Bảng điều khiển cấu trúc kết nối trực tiếp hiển thị thống kê pool cục bộ và các nút SSH, Mosh, RDP đang hoạt động" width="920">
 
 </div>
 
@@ -32,15 +28,17 @@ Không cần tài khoản. Không cần đăng ký thuê bao. Không thu thập 
 
 ## OxideTerm là gì?
 
-OxideTerm là ứng dụng SSH cho macOS, Windows và Linux. Mỗi máy chủ có không gian làm việc riêng trong cùng một cửa sổ: terminal, quản lý tệp, chuyển tiếp cổng, soạn thảo mã, giám sát và trợ lý AI tùy chọn. OxideTerm miễn phí và mã nguồn mở theo GPL-3.0.
+OxideTerm là một trình khách SSH gốc, miễn phí và mã nguồn mở cho macOS, Windows và Linux. Làm việc với một máy chủ thường phải mở cùng lúc nhiều công cụ: PuTTY hoặc Xshell cho terminal, WinSCP để truyền tệp, VS Code để sửa cấu hình và thêm một công cụ khác để theo dõi tải. Chuyển qua lại liên tục, bộ nhớ cũng tăng dần. OxideTerm gom tất cả vào một cửa sổ. Kết nối tới máy chủ là có ngay terminal, tệp, chuyển tiếp cổng, trình soạn thảo mã và giám sát máy chủ, cùng trợ lý AI khi bạn cần. Ứng dụng được vẽ trực tiếp trên GPU, dùng dưới 100 MB bộ nhớ khi rảnh, mở, chuyển và cuộn đều nhanh.
 
 ## Vì sao chọn OxideTerm
 
-- **Kết nối một lần, dùng nhiều công cụ.** Terminal, SFTP, chuyển tiếp cổng và trình soạn thảo của một máy chủ mặc định dùng chung kết nối SSH, không phải đăng nhập lại khi mở công cụ khác.
-- **Chịu được gián đoạn ngắn.** Khi kết nối ngừng phản hồi, OxideTerm tiếp tục kiểm tra trong 30 giây trước khi thay thế, giúp vim, htop và các chương trình toàn màn hình tiếp tục từ trạng thái cũ.
-- **Ít tốn bộ nhớ.** Giao diện được vẽ trên GPU bằng [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), framework của Zed. Khi rảnh dùng khoảng 81 MB trên macOS và 24 MB trên Windows.
-- **AI do bạn chọn.** OxideSens dùng nhà cung cấp và khóa API bạn chọn, không cần mua tín dụng OxideTerm.
-- **SSH thuần Rust.** Dựa trên russh và ring, không cần OpenSSL hay libssh2.
+- **Mang theo máy chủ của bạn.** Nhập từ `~/.ssh/config` hoặc từ SecureCRT, Xshell, Termius, MobaXterm, WindTerm, Electerm, FinalShell và XTerminal, có xem trước trước khi lưu.
+- **Bảo trì tích cực, gần một năm dùng hằng ngày.** Gần một năm phát triển liên tục, hơn 3.000 commit và hơn 170 bản phát hành.
+- **Nhẹ bộ nhớ.** Vẽ trên GPU bằng [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), framework đứng sau Zed. Không Electron, không WebView, không GC. Khoảng 81 MB khi rảnh trên macOS và 24 MB trên Windows, kèm nén lịch sử cuộn.
+- **Theo ý bạn.** Chủ đề riêng cho ứng dụng và terminal, trình chỉnh sửa chủ đề tích hợp, kính mờ, hình nền ảnh và video, và tối đa 16 ngăn chia trong một thẻ.
+- **Chạy mọi nơi, kết nối mọi thứ.** macOS, Windows và Linux trên x64, ARM64, RISC-V và LoongArch64. SSH, Mosh, Eternal Terminal, SFTP, Docker, cổng nối tiếp, Telnet, BLE và RDP/VNC/SPICE, từ máy chủ OpenSSH đời cũ đến KEX hậu lượng tử và SM2/SM3/SM4 (GMSSL).
+- **Dùng được ngoại tuyến, AI tùy chọn.** Một công tắc, hoặc cờ `--offline`, tắt kiểm tra cập nhật, lịch sử phiên bản và yêu cầu tới kho plugin, trong khi kết nối cục bộ và mạng nội bộ vẫn hoạt động, phù hợp với mạng cách ly. AI luôn tắt cho đến khi bạn tự bật. Dù thế nào cũng không cần tài khoản và không có telemetry.
+- **Dành cho tác nhân lập trình.** Claude Code và Codex kết nối qua ACP, các CLI tác nhân khác mở bằng một cú nhấp, và qua MCP các tác nhân có thể đọc terminal đang mở và kết nối máy chủ, với quyền có thể thu hồi. Kèm kỹ năng `SKILL.md` và IDE từ xa tích hợp.
 
 <details>
 <summary><b>So sánh bộ nhớ với OxideTerm 1.x</b></summary>
@@ -183,6 +181,7 @@ Các mục đánh dấu *(plugin)* được cài từ chợ plugin trong ứng d
 - Chuyển tiếp X11 tin cậy hoặc không tin cậy
 - Kết nối tạm không lưu và liên kết `ssh://`, `telnet://`, `mosh://`, `rdp://`, `vnc://` mở trong ứng dụng
 - Mosh với dự đoán phản hồi cục bộ thích ứng *(plugin)*
+- Eternal Terminal (ET) với khởi tạo qua SSH, duy trì phiên khi đổi mạng, jump host và chuyển tiếp cổng cục bộ/ngược *(plugin)*
 - Telnet với thương lượng tùy chọn, định tuyến proxy và kết thúc dòng tùy chỉnh
 - Nối tiếp: baud, bit dữ liệu, parity, bit dừng, điều khiển luồng, nhập/xuất hex, Break, DTR và RTS
 - Terminal Bluetooth LE qua Nordic UART Service hoặc đặc tính GATT riêng
@@ -329,12 +328,6 @@ Trang phát hành còn có bản nén di động, chữ ký và `sha256sums.txt`
 brew install --cask AnalyseDeCircuit/tap/oxideterm
 ```
 
-Nếu bạn cài đặt thủ công từ DMG và Gatekeeper chặn ứng dụng, hãy xóa cờ cách ly:
-
-```bash
-xattr -cr /Applications/OxideTerm.app
-```
-
 ### Windows
 
 ```powershell
@@ -466,7 +459,7 @@ Cảm ơn tất cả những người giúp OxideTerm ngày càng tốt hơn.
 
 OxideTerm sử dụng các dự án mã nguồn mở sau:
 
-- [russh](https://github.com/warp-tech/russh) và [ring](https://github.com/briansmith/ring): SSH và mật mã
+- [russh](https://github.com/warp-tech/russh) và [aws-lc-rs](https://github.com/aws/aws-lc-rs): SSH và mật mã
 - [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui): framework giao diện GPU của Zed
 - [alacritty_terminal](https://github.com/alacritty/alacritty): mô phỏng terminal (VT100–VT500)
 - [portable-pty](https://github.com/wez/wezterm/tree/main/pty): shell cục bộ, dùng ConPTY trên Windows

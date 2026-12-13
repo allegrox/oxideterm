@@ -6,7 +6,8 @@ use oxideterm_settings::{
     AiThinkingStyle, AnimationSpeed, BackgroundFit, ConflictAction,
     CursorStyle as SettingsCursorStyle, FontFamily, IdeAgentMode, Language, PersistedSettings,
     TerminalBackspaceSequence, TerminalDeleteSequence, TerminalEncoding, TerminalRightClickAction,
-    TerminalSessionLogFileMode, UiDensity, UpdateChannel, UpdateProxyMode, UpdateProxyProtocol,
+    TerminalSessionLogFileMode, TerminalUnicodeWidthMode, UiDensity, UpdateChannel,
+    UpdateProxyMode, UpdateProxyProtocol, UpdateSource,
 };
 pub use oxideterm_settings_model::{background_tab_options, theme_display_name};
 use oxideterm_theme::BUILT_IN_THEMES;
@@ -15,6 +16,10 @@ use crate::SettingsSlider;
 
 pub fn set_terminal_cursor_blink(settings: &mut PersistedSettings, value: bool) {
     settings.terminal.cursor_blink = value;
+}
+
+pub fn set_terminal_cursor_trail_enabled(settings: &mut PersistedSettings, value: bool) {
+    settings.terminal.cursor_trail.enabled = value;
 }
 
 pub fn set_show_terminal_performance_overlay(settings: &mut PersistedSettings, value: bool) {
@@ -113,6 +118,10 @@ pub fn set_free_type_mode(settings: &mut PersistedSettings, value: bool) {
 
 pub fn set_font_ligatures(settings: &mut PersistedSettings, value: bool) {
     settings.terminal.font_ligatures = value;
+}
+
+pub fn set_terminal_session_log_ask_directory(settings: &mut PersistedSettings, value: bool) {
+    settings.terminal.session_log.ask_directory = value;
 }
 
 pub fn set_terminal_session_log_automatic(settings: &mut PersistedSettings, value: bool) {
@@ -222,6 +231,14 @@ pub fn terminal_encoding_options() -> &'static [TerminalEncoding] {
         TerminalEncoding::EucJp,
         TerminalEncoding::EucKr,
         TerminalEncoding::Windows1252,
+    ]
+}
+
+pub fn terminal_unicode_width_options() -> &'static [TerminalUnicodeWidthMode] {
+    &[
+        TerminalUnicodeWidthMode::Codepoint,
+        TerminalUnicodeWidthMode::Auto,
+        TerminalUnicodeWidthMode::Grapheme,
     ]
 }
 
@@ -480,12 +497,23 @@ pub fn set_diagnostics_debug_logging(settings: &mut PersistedSettings, value: bo
     settings.diagnostics.debug_logging = value;
 }
 
+pub fn set_auto_check_updates(settings: &mut PersistedSettings, value: bool) {
+    settings.general.auto_check_updates = value;
+}
+
 pub fn set_terminal_autosuggest_enabled(settings: &mut PersistedSettings, value: bool) {
     settings.terminal.autosuggest.enabled = value;
 }
 
 pub fn set_autosuggest_local_history(settings: &mut PersistedSettings, value: bool) {
     settings.terminal.autosuggest.local_shell_history = value;
+}
+
+pub fn set_autosuggest_ssh_fallback(settings: &mut PersistedSettings, value: bool) {
+    settings
+        .terminal
+        .autosuggest
+        .ssh_client_side_history_fallback = value;
 }
 
 pub fn set_save_command_history(settings: &mut PersistedSettings, value: bool) {
@@ -545,6 +573,9 @@ pub fn settings_slider_anchor_id(slider: SettingsSlider) -> SelectAnchorId {
         }
         SettingsSlider::AppearanceWindowOpacity => {
             SelectAnchorId::SettingsAppearanceWindowOpacitySlider
+        }
+        SettingsSlider::AppearanceFrostedGlassOpacity => {
+            SelectAnchorId::SettingsAppearanceFrostedGlassOpacitySlider
         }
         SettingsSlider::AppearanceBackgroundOpacity => {
             SelectAnchorId::SettingsAppearanceBackgroundOpacitySlider
@@ -624,6 +655,13 @@ pub fn update_channel_label(channel: UpdateChannel, i18n: &I18n) -> String {
     }
 }
 
+pub fn update_source_label(source: UpdateSource, i18n: &I18n) -> String {
+    match source {
+        UpdateSource::Github => i18n.t("settings_view.help.source_github"),
+        UpdateSource::Atomgit => i18n.t("settings_view.help.source_atomgit"),
+    }
+}
+
 pub fn update_proxy_mode_label(mode: UpdateProxyMode, i18n: &I18n) -> String {
     match mode {
         UpdateProxyMode::Direct => i18n.t("settings_view.help.update_proxy_mode_direct"),
@@ -653,6 +691,18 @@ pub fn terminal_encoding_label(encoding: TerminalEncoding) -> String {
         TerminalEncoding::Windows1252 => "Windows-1252",
     }
     .to_string()
+}
+
+pub fn terminal_unicode_width_label(mode: TerminalUnicodeWidthMode, i18n: &I18n) -> String {
+    match mode {
+        TerminalUnicodeWidthMode::Auto => i18n.t("settings_view.terminal.unicode_width_auto"),
+        TerminalUnicodeWidthMode::Codepoint => {
+            i18n.t("settings_view.terminal.unicode_width_codepoint")
+        }
+        TerminalUnicodeWidthMode::Grapheme => {
+            i18n.t("settings_view.terminal.unicode_width_grapheme")
+        }
+    }
 }
 
 pub fn terminal_backspace_sequence_label(sequence: TerminalBackspaceSequence) -> &'static str {

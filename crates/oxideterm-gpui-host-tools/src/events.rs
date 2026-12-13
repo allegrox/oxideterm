@@ -61,6 +61,7 @@ pub enum HostToolsWindowIntent {
         input: HostToolsTextInput,
         event: MouseDownEvent,
     },
+    BeginRedisPasswordSelection(MouseDownEvent),
     /// Gives the workspace focus to a secret-capable tmux input without moving its value.
     PrepareTmuxInputDialog,
     /// Resets the shared confirmation focus before showing an Entity-owned tmux action.
@@ -75,6 +76,11 @@ pub enum HostToolsWindowIntent {
     SetMonitoringEnabled {
         tool: ContextSidebarTool,
         enabled: bool,
+    },
+    /// Persists the container inventory cadence; the sampler restarts through
+    /// the settings observer so the panel never owns a second timer.
+    SetContainerSamplingInterval {
+        secs: u64,
     },
 }
 
@@ -135,10 +141,8 @@ pub enum HostToolsNotice {
         succeeded: bool,
     },
     DockerActionAlreadyRunning,
-    DockerLogsAlreadyRunning,
     DockerConnectionMissing,
     DockerActionFailed,
-    DockerLogsFailed,
     DockerActionFinished {
         container_name: String,
         succeeded: bool,

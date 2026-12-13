@@ -210,13 +210,15 @@ impl WorkspaceApp {
                     // frame boundary.
                     return;
                 };
-                self.terminal_command_sender.update(cx, |sender, cx| {
-                    sender.set_compact_focused(false, cx);
-                });
-                self.ime_marked_text = None;
-                self.show_active_input_caret(cx);
-                window.focus(&self.focus_handle, cx);
-                self.begin_ime_selection_from_mouse_down(target, &event, window, cx);
+                self.begin_host_tools_ime_selection(target, &event, window, cx);
+            }
+            HostToolsWindowIntent::BeginRedisPasswordSelection(event) => {
+                self.begin_host_tools_ime_selection(
+                    WorkspaceImeTarget::HostRedisPassword,
+                    &event,
+                    window,
+                    cx,
+                );
             }
             HostToolsWindowIntent::PrepareTmuxInputDialog => {
                 // Only focus state crosses this boundary; the zeroizing input stays in the Entity.
@@ -244,6 +246,9 @@ impl WorkspaceApp {
             }
             HostToolsWindowIntent::SetMonitoringEnabled { tool, enabled } => {
                 self.set_host_tool_monitoring_enabled(tool, enabled, cx);
+            }
+            HostToolsWindowIntent::SetContainerSamplingInterval { secs } => {
+                self.set_host_tool_container_sampling_interval(secs, cx);
             }
         }
     }
@@ -335,21 +340,12 @@ impl WorkspaceApp {
                     .t("sidebar.host_docker.toast.action_already_running"),
                 TerminalNoticeVariant::Warning,
             ),
-            HostToolsNotice::DockerLogsAlreadyRunning => (
-                self.i18n
-                    .t("sidebar.host_docker.toast.logs_already_running"),
-                TerminalNoticeVariant::Warning,
-            ),
             HostToolsNotice::DockerConnectionMissing => (
                 self.i18n.t("sidebar.host_docker.toast.connection_missing"),
                 TerminalNoticeVariant::Error,
             ),
             HostToolsNotice::DockerActionFailed => (
                 self.i18n.t("sidebar.host_docker.toast.action_failed"),
-                TerminalNoticeVariant::Error,
-            ),
-            HostToolsNotice::DockerLogsFailed => (
-                self.i18n.t("sidebar.host_docker.toast.logs_failed"),
                 TerminalNoticeVariant::Error,
             ),
             HostToolsNotice::DockerActionFinished {
@@ -903,15 +899,11 @@ impl WorkspaceApp {
                 (text, TerminalNoticeVariant::Error)
             }
             HostToolsNotice::RedisValueEditCapped => (
-                self.i18n
-                    .t("sidebar.host_redis.value.edit_capped")
-                    .to_string(),
+                self.i18n.t("sidebar.host_redis.value.edit_capped"),
                 TerminalNoticeVariant::Error,
             ),
             HostToolsNotice::RedisValueEditUnsupported => (
-                self.i18n
-                    .t("sidebar.host_redis.value.edit_unsupported")
-                    .to_string(),
+                self.i18n.t("sidebar.host_redis.value.edit_unsupported"),
                 TerminalNoticeVariant::Error,
             ),
         };

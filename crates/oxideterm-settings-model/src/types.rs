@@ -85,6 +85,7 @@ pub enum SettingsSelect {
     PluginMarketplaceSort,
     Language,
     UpdateChannel,
+    UpdateSource,
     UpdateProxyMode,
     UpdateProxyProtocol,
     AppearanceTheme,
@@ -96,6 +97,8 @@ pub enum SettingsSelect {
     AppearanceDensity,
     AppearanceAnimation,
     AppearanceRenderProfile,
+    AppearanceGpuBackend,
+    AppearanceDisplayProtocol,
     AppearanceFrostedGlass,
     AppearanceBackgroundFit,
     CustomThemeDuplicate,
@@ -104,6 +107,7 @@ pub enum SettingsSelect {
     TerminalFontFamily,
     TerminalCjkFontFamily,
     TerminalEncoding,
+    TerminalUnicodeWidth,
     SshLatencyInterval,
     TerminalBackspaceSequence,
     TerminalDeleteSequence,
@@ -112,6 +116,7 @@ pub enum SettingsSelect {
     TerminalCursorStyle,
     TerminalBellStyle,
     RemoteShellIntegrationMode,
+    TerminalDropFallback,
     XmodemBlockSize,
     TerminalTriggerMatchMode,
     TerminalTriggerAction,
@@ -126,6 +131,8 @@ pub enum SettingsSelect {
     LocalPrivilegePromptType,
     LocalPrivilegeResponseMode,
     LocalPrivilegeTotpCredential,
+    LoginKeySource,
+    LoginManagedKey,
     ConnectionIdleTimeout,
     ClosedSessionRetention,
     ReconnectMaxAttempts,
@@ -206,6 +213,11 @@ pub enum SettingsInput {
     TerminalLineHeight,
     TerminalPaddingHorizontal,
     TerminalPaddingVertical,
+    TerminalCursorTrailColor,
+    TerminalCursorTrailOpacity,
+    TerminalCursorTrailFastDecayMs,
+    TerminalCursorTrailSlowDecayMs,
+    TerminalCursorTrailStartThreshold,
     IdeFontWeight,
     IdeCustomFontFamily,
     IdeCjkFontFamily,
@@ -223,6 +235,11 @@ pub enum SettingsInput {
     LocalPrivilegeLabel,
     LocalPrivilegeUsernameHint,
     LocalPrivilegeSecret,
+    LoginName,
+    LoginKey,
+    LoginCertificate,
+    LoginAgentEndpoint,
+    LoginSecret,
     TotpName,
     TotpSecret,
     TotpPattern,
@@ -235,6 +252,9 @@ pub enum SettingsInput {
     ConnectionDefaultPort,
     ConnectionImportTargetGroup,
     ConnectionImportMasterPassword,
+    ConnectionImportAiText,
+    ConnectionImportAiDocUrl,
+    ConnectionImportAiDocText,
     KnownHostsSearch,
     NetworkProxyHost,
     NetworkProxyPort,
@@ -333,6 +353,9 @@ pub enum SettingsInput {
     PortableCurrentPassword,
     PortableNewPassword,
     PortableConfirmPassword,
+    VaultCurrentPassword,
+    VaultNewPassword,
+    VaultConfirmPassword,
     AppLockCurrentPassword,
     AppLockNewPassword,
     AppLockConfirmPassword,
@@ -365,6 +388,7 @@ pub enum SettingsSlider {
     OnboardingBorderRadius,
     VersionMigrationBorderRadius,
     AppearanceWindowOpacity,
+    AppearanceFrostedGlassOpacity,
     AppearanceBackgroundOpacity,
     AppearanceBackgroundBlur,
     BackgroundSurfaceOpacity,
@@ -625,6 +649,8 @@ impl SettingsInput {
                 | Self::LocalPrivilegeHostPatterns
                 | Self::LocalPrivilegeSecondFactorPatterns
                 | Self::ManagedKeyPastePrivateKey
+                | Self::ConnectionImportAiText
+                | Self::ConnectionImportAiDocText
         )
     }
 
@@ -641,7 +667,9 @@ impl SettingsInput {
             | Self::LocalPrivilegePromptPatterns
             | Self::LocalPrivilegeHostPatterns
             | Self::LocalPrivilegeSecondFactorPatterns
-            | Self::ManagedKeyPastePrivateKey => 20.0,
+            | Self::ManagedKeyPastePrivateKey
+            | Self::ConnectionImportAiText
+            | Self::ConnectionImportAiDocText => 20.0,
             _ => DEFAULT_SETTINGS_TEXTAREA_LINE_HEIGHT,
         }
     }
@@ -659,6 +687,11 @@ impl SettingsInput {
             Self::TerminalLineHeight => 2,
             Self::TerminalPaddingHorizontal => 22,
             Self::TerminalPaddingVertical => 23,
+            Self::TerminalCursorTrailColor => 36_000,
+            Self::TerminalCursorTrailOpacity => 36_001,
+            Self::TerminalCursorTrailFastDecayMs => 36_002,
+            Self::TerminalCursorTrailSlowDecayMs => 36_003,
+            Self::TerminalCursorTrailStartThreshold => 36_004,
             Self::IdeFontWeight => 34_010,
             Self::IdeCustomFontFamily => 34_011,
             Self::IdeCjkFontFamily => 34_012,
@@ -676,6 +709,11 @@ impl SettingsInput {
             Self::LocalPrivilegeLabel => 31_000,
             Self::LocalPrivilegeUsernameHint => 31_001,
             Self::LocalPrivilegeSecret => 31_002,
+            Self::LoginName => 31_014,
+            Self::LoginKey => 31_015,
+            Self::LoginCertificate => 31_016,
+            Self::LoginSecret => 31_017,
+            Self::LoginAgentEndpoint => 31_018,
             Self::TotpName => 31_010,
             Self::TotpSecret => 31_011,
             Self::TotpPattern => 31_012,
@@ -688,6 +726,9 @@ impl SettingsInput {
             Self::ConnectionDefaultPort => 10,
             Self::ConnectionImportTargetGroup => 20,
             Self::ConnectionImportMasterPassword => 31_021,
+            Self::ConnectionImportAiText => 31_022,
+            Self::ConnectionImportAiDocUrl => 31_023,
+            Self::ConnectionImportAiDocText => 31_024,
             Self::KnownHostsSearch => 31_020,
             Self::NetworkProxyHost => 32_000,
             Self::NetworkProxyPort => 32_001,
@@ -788,6 +829,9 @@ impl SettingsInput {
             Self::PortableCurrentPassword => 28_000,
             Self::PortableNewPassword => 28_001,
             Self::PortableConfirmPassword => 28_002,
+            Self::VaultCurrentPassword => 28_200,
+            Self::VaultNewPassword => 28_201,
+            Self::VaultConfirmPassword => 28_202,
             Self::AppLockCurrentPassword => 28_100,
             Self::AppLockNewPassword => 28_101,
             Self::AppLockConfirmPassword => 28_102,
@@ -813,6 +857,13 @@ impl SettingsInput {
         }
     }
 
+    pub fn is_vault_password(self) -> bool {
+        matches!(
+            self,
+            Self::VaultCurrentPassword | Self::VaultNewPassword | Self::VaultConfirmPassword
+        )
+    }
+
     pub fn is_secret(self) -> bool {
         matches!(
             self,
@@ -830,10 +881,14 @@ impl SettingsInput {
                 | Self::PortableCurrentPassword
                 | Self::PortableNewPassword
                 | Self::PortableConfirmPassword
+                | Self::VaultCurrentPassword
+                | Self::VaultNewPassword
+                | Self::VaultConfirmPassword
                 | Self::AppLockCurrentPassword
                 | Self::AppLockNewPassword
                 | Self::AppLockConfirmPassword
                 | Self::LocalPrivilegeSecret
+                | Self::LoginSecret
                 | Self::TotpSecret
                 | Self::ManagedKeyFilePassphrase
                 | Self::ManagedKeyPastePrivateKey

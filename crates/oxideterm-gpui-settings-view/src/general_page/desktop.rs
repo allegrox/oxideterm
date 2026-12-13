@@ -211,8 +211,9 @@ impl GeneralPage<'_> {
     pub fn settings_general_section(&self, section: SettingsSectionId, cx: &App) -> AnyElement {
         match section {
             SettingsSectionId::GeneralLanguage
+            | SettingsSectionId::GeneralOfflineMode
             | SettingsSectionId::GeneralExternalConnectionUris => {
-                self.general_preference_section(section, cx)
+                self.general_preference_section(section, false, cx)
             }
             SettingsSectionId::GeneralDataDirectory => {
                 let Some(data_dir_info) = self.data_dir.as_ref() else {
@@ -482,11 +483,11 @@ impl GeneralPage<'_> {
                 self.settings_card("settings_view.general.cli_companion", "", rows)
             }
             SettingsSectionId::GeneralStartup => self.launch_at_login_settings_card(cx),
-            SettingsSectionId::GeneralWindowBehavior
-                if cfg!(any(target_os = "windows", target_os = "macos")) =>
-            {
-                self.general_preference_section(section, cx)
-            }
+            SettingsSectionId::GeneralWindowBehavior => self.general_preference_section(
+                section,
+                cfg!(any(target_os = "windows", target_os = "macos")),
+                cx,
+            ),
             _ => div().into_any_element(),
         }
     }
@@ -784,6 +785,16 @@ impl GeneralPage<'_> {
                         "settings_view.terminal.autosuggest_local_history_hint",
                         settings.terminal.autosuggest.local_shell_history,
                         set_autosuggest_local_history,
+                        cx,
+                    ),
+                    self.bool_row(
+                        "settings_view.terminal.autosuggest_ssh_fallback",
+                        "settings_view.terminal.autosuggest_ssh_fallback_hint",
+                        settings
+                            .terminal
+                            .autosuggest
+                            .ssh_client_side_history_fallback,
+                        set_autosuggest_ssh_fallback,
                         cx,
                     ),
                     self.bool_row(

@@ -20,6 +20,7 @@ pub fn ai_terminal_environment(
         TerminalSessionKind::LocalPty => format!("Local ({local_os}; shell unverified)"),
         TerminalSessionKind::SshPty => "SSH (remote OS and shell unverified)".to_string(),
         TerminalSessionKind::Mosh => "Mosh (remote OS and shell unverified)".to_string(),
+        TerminalSessionKind::Et => "Eternal Terminal (remote OS and shell unverified)".to_string(),
         TerminalSessionKind::Telnet => "Telnet (remote OS and shell unverified)".to_string(),
         TerminalSessionKind::Serial => {
             "Serial device (OS and command interface unverified)".to_string()
@@ -27,6 +28,9 @@ pub fn ai_terminal_environment(
         TerminalSessionKind::Ble => "BLE device (OS and command interface unverified)".to_string(),
         TerminalSessionKind::ContainerExec => {
             "Container exec (in-container shell, guest OS unverified)".to_string()
+        }
+        TerminalSessionKind::SftpConsole => {
+            "Interactive SFTP console (built-in SFTP commands only, no remote shell)".to_string()
         }
     }
 }
@@ -100,6 +104,9 @@ fn terminal_ai_inline_os_context(kind: oxideterm_terminal::TerminalSessionKind) 
         oxideterm_terminal::TerminalSessionKind::Mosh => {
             format!("Mosh terminal (remote OS unknown, local: {local_os})")
         }
+        oxideterm_terminal::TerminalSessionKind::Et => {
+            format!("Eternal Terminal (remote OS unknown, local: {local_os})")
+        }
         oxideterm_terminal::TerminalSessionKind::LocalPty => {
             format!("Local terminal on {local_os}")
         }
@@ -112,6 +119,9 @@ fn terminal_ai_inline_os_context(kind: oxideterm_terminal::TerminalSessionKind) 
         }
         oxideterm_terminal::TerminalSessionKind::ContainerExec => {
             "Container exec shell (guest OS unknown)".into()
+        }
+        oxideterm_terminal::TerminalSessionKind::SftpConsole => {
+            "Interactive SFTP console (SFTP commands only, no remote shell)".into()
         }
     }
 }

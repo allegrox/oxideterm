@@ -26,6 +26,7 @@ pub mod label;
 pub mod menu;
 pub mod modal;
 pub mod motion;
+pub mod privacy;
 pub mod progress;
 pub mod radio_group;
 pub mod rising_notice;
@@ -53,7 +54,8 @@ pub mod virtual_list;
 pub use action_row::{ActionSlotRowAlignment, ActionSlotRowOptions, action_slot_row};
 pub use badge::{
     IconBadgeMetrics, StatusPillColors, StatusPillOptions, StatusPillSize, StatusTone, icon_badge,
-    icon_badge_metrics_from_tokens, status_pill, status_pill_colors, status_pill_element,
+    icon_badge_metrics_from_tokens, protocol_micro_badge, status_pill, status_pill_colors,
+    status_pill_element,
 };
 pub use bounds_probe::BoundsProbe;
 pub use button::{
@@ -66,12 +68,20 @@ pub use checkbox::{CheckboxOptions, CheckboxState, checkbox, checkbox_with, chec
 pub use command_panel::{CommandPanelOptions, command_panel, command_panel_body};
 pub use confirm::{
     ConfirmDialogAction, ConfirmDialogVariant, ConfirmDialogView, confirm_dialog,
-    confirm_dialog_with_focus,
+    confirm_dialog_with_focus, confirm_dialog_with_focus_motion,
 };
 pub use entity_row::{EntityListRowDensity, EntityListRowOptions, entity_list_row};
 pub use form_field::form_field;
 pub use menu::{estimate_menu_width, estimate_menu_width_with_shortcuts, estimate_text_width};
-pub use modal::{modal_body, modal_container, modal_footer, modal_header, modal_overlay};
+pub use modal::{
+    in_app_frosted_glass_blur_active, in_app_frosted_glass_enabled, in_app_frosted_glass_opacity,
+    modal_body, modal_container, modal_footer, modal_header, modal_overlay,
+    set_in_app_frosted_glass_state,
+};
+pub use privacy::{
+    MASKED_ENDPOINT, MASKED_PLACEHOLDER, looks_like_endpoint_or_host, mask_display_name,
+    mask_endpoint, mask_text_endpoints, privacy_mode_enabled, set_privacy_mode,
+};
 pub use rising_notice::{
     EXIT_HEADROOM, RisingNoticeKind, RisingNoticeMotion, RisingNoticeView, is_docked_notice,
     rest_row, rising_notice, rising_notice_close, rising_notice_dock_line,
@@ -107,8 +117,9 @@ pub use tabs::{segmented_tab, segmented_tabs};
 pub use text_input::{TextInputView, text_input, text_input_anchor_probe};
 pub use tree::{TreeBranchMetrics, tree_child};
 pub use typography::{
-    MonospaceDatumOptions, MonospaceDatumTone, css_font_family_head, css_font_family_stack,
-    gpui_font_family_name, middle_truncate_text, monospace_datum, monospace_datum_color,
-    tabular_nums_features, tauri_cjk_ui_font_family, tauri_ui_font_family,
+    MonospaceDatumOptions, MonospaceDatumTone, apply_ui_font, css_font_family_head,
+    css_font_family_stack, gpui_font_family_name, middle_truncate_text, monospace_datum,
+    monospace_datum_color, tabular_nums_features, tauri_cjk_ui_font_family,
+    tauri_ui_font_fallbacks, tauri_ui_font_family,
 };
 pub mod breadcrumb_scroll;

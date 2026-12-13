@@ -17,11 +17,13 @@ pub const CONNECTION_KEY_SSH_PREFIX: &str = "ssh:";
 pub const CONNECTION_KEY_SERIAL_PREFIX: &str = "serial:";
 pub const CONNECTION_KEY_TELNET_PREFIX: &str = "telnet:";
 pub const CONNECTION_KEY_MOSH_PREFIX: &str = "mosh:";
+pub const CONNECTION_KEY_ET_PREFIX: &str = "et:";
 pub const CONNECTION_KEY_DESKTOP_PREFIX: &str = "desktop:";
 pub const CONNECTION_TYPE_SSH: &str = "ssh";
 pub const CONNECTION_TYPE_SERIAL: &str = "serial";
 pub const CONNECTION_TYPE_TELNET: &str = "telnet";
 pub const CONNECTION_TYPE_MOSH: &str = "mosh";
+pub const CONNECTION_TYPE_ET: &str = "et";
 
 pub struct PublicMcpHost {
     pub(crate) endpoint_url: Option<String>,
@@ -37,11 +39,15 @@ pub struct PublicMcpHost {
     // Public connection references are client-scoped and never encode saved connection IDs.
     pub(crate) connection_refs: HashMap<(ClientRef, String), ConnectionRef>,
     pub(crate) connection_ids: HashMap<ConnectionRef, (ClientRef, String)>,
+    pub(crate) discovery_directories:
+        Mutex<HashMap<ClientRef, Arc<Mutex<crate::discovered_directory::DirectoryHandles>>>>,
     pub(crate) quick_commands: Arc<Mutex<quick_commands::QuickCommandDirectory>>,
     pub(crate) addon_refs: HashMap<(ClientRef, String), AddonRef>,
     pub(crate) addon_ids: HashMap<AddonRef, (ClientRef, String)>,
     pub(crate) sync_handles: Arc<Mutex<sync_handles::SyncHandles>>,
     pub(crate) terminals: Arc<Mutex<HashMap<TerminalRef, PublicMcpTerminalRecord>>>,
+    pub(crate) terminal_pages:
+        HashMap<ClientRef, (oxideterm_public_mcp::DirectoryCursor, u64, usize)>,
     pub pending_terminal_opens: HashMap<String, PublicMcpPendingTerminalOpen>,
     pub(crate) recordings: Arc<Mutex<HashMap<RecordingRef, PublicMcpRecordingRecord>>>,
     pub history: Arc<Mutex<oxideterm_public_mcp::history::HistoryStore>>,
@@ -64,6 +70,7 @@ pub(crate) struct PublicMcpRuntimeHandles {
 #[derive(Clone)]
 /// Maps a generic operation handle to a typed domain handle without exposing internal IDs.
 pub(crate) enum PublicMcpOperationTarget {
+    Discovery(crate::DiscoveryTerminalOpen),
     Command(CommandRef),
     Transfer(TransferRef),
 }
@@ -202,11 +209,23 @@ pub(crate) struct PublicMcpWorkspaceRevision {
 
 #[derive(Clone)]
 pub struct PublicMcpTerminalRecord {
+    /// Replacing the transport invalidates work already targeting the previous backend.
+    pub backend_lifetime: CancellationToken,
+    pub borrowed_backend: Option<std::sync::Weak<Mutex<oxideterm_terminal::TerminalSession>>>,
+    pub discovered: bool,
+    pub input_state: Option<(oxideterm_public_mcp::TerminalInputState, [u64; 4])>,
     pub client_ref: ClientRef,
     pub session_id: TerminalSessionId,
     pub transport: &'static str,
     pub title: String,
     pub node_ref: Option<NodeRef>,
+}
+
+impl PublicMcpTerminalRecord {
+    pub fn requires_node_session(&self) -> bool {
+        self.borrowed_backend.is_none()
+            && (self.node_ref.is_some() || (self.discovered && self.transport == "ssh"))
+    }
 }
 
 pub struct PublicMcpPendingTerminalOpen {
@@ -281,6 +300,16 @@ impl PublicMcpHost {
 
     pub fn set_suspended(&self, suspended: bool) {
         *self.admission.lock() = suspended;
+        if suspended {
+            self.discovery_directories.lock().clear();
+            self.runtime_handles.lock().operations.retain(|_, record| {
+                if let PublicMcpOperationTarget::Discovery(open) = &record.target {
+                    open.cancel();
+                    return false;
+                }
+                true
+            });
+        }
     }
 
     pub fn node_lease(&self, client: &ClientRef, node: &NodeRef) -> Option<PublicMcpNodeLease> {

@@ -74,6 +74,22 @@ fn read_bounds(cursor: ptr<function, InstanceCursor>) -> Bounds {
     return Bounds(read_vec2_f32(cursor), read_vec2_f32(cursor));
 }
 
+fn load_simple_path(instance_id: u32) -> SimplePath {
+    var cursor = instance_cursor(instance_id * 36u);
+    var path: SimplePath;
+    path.content_mask = read_bounds(&cursor);
+    path.color = read_hsla(&cursor);
+    for (var index = 0u; index < 6u; index += 1u) {
+        path.vertices[index] = read_vec2_f32(&cursor);
+    }
+    for (var index = 0u; index < 6u; index += 1u) {
+        path.expanded_vertices[index] = read_vec2_f32(&cursor);
+    }
+    path.boundary_edges = read_word(&cursor);
+    path.pad = array<u32, 3>(read_word(&cursor), read_word(&cursor), read_word(&cursor));
+    return path;
+}
+
 fn read_corners(cursor: ptr<function, InstanceCursor>) -> Corners {
     return Corners(
         read_f32(cursor),
@@ -209,19 +225,43 @@ fn load_shadow(instance_id: u32) -> Shadow {
     );
 }
 
-fn load_path_vertex(vertex_id: u32) -> PathRasterizationVertex {
-    var cursor = instance_cursor(vertex_id * 26u);
-    return PathRasterizationVertex(
+fn load_path_tile(instance_id: u32) -> PathTile {
+    var cursor = instance_cursor(instance_id * 14u);
+    return PathTile(
+        read_word(&cursor),
+        read_word(&cursor),
+        read_word(&cursor),
+        read_i32(&cursor),
         read_vec2_f32(&cursor),
         read_vec2_f32(&cursor),
-        read_background(&cursor),
-        read_bounds(&cursor),
+        read_vec2_f32(&cursor),
+        read_vec2_f32(&cursor),
+        read_vec2_f32(&cursor),
     );
 }
 
-fn load_path_sprite(instance_id: u32) -> PathSprite {
-    var cursor = instance_cursor(instance_id * 4u);
-    return PathSprite(read_bounds(&cursor));
+// Tiles index this frame's paint and curve arrays, which start at the bases in `globals`.
+fn load_path_curve(index: u32) -> PathCurve {
+    var cursor = instance_cursor((globals.path_curve_base + index) * 10u);
+    return PathCurve(
+        read_vec2_f32(&cursor),
+        read_vec2_f32(&cursor),
+        read_vec2_f32(&cursor),
+        read_vec2_f32(&cursor),
+        read_f32(&cursor),
+        read_word(&cursor),
+    );
+}
+
+fn load_path_paint(index: u32) -> PathPaint {
+    var cursor = instance_cursor((globals.path_paint_base + index) * 28u);
+    return PathPaint(
+        read_bounds(&cursor),
+        read_bounds(&cursor),
+        read_background(&cursor),
+        read_word(&cursor),
+        read_word(&cursor),
+    );
 }
 
 fn load_underline(instance_id: u32) -> Underline {

@@ -297,6 +297,7 @@ pub fn oxide_export_has_selected_content(dialog: &OxideExportDialogState) -> boo
         || dialog.include_serial_profiles
         || dialog.include_telnet_profiles
         || dialog.include_mosh_profiles
+        || dialog.include_et_profiles
         || dialog.include_remote_desktop_profiles
         || dialog.include_ble_profiles
         || (dialog.include_plugin_settings
@@ -316,6 +317,7 @@ pub fn oxide_import_has_selected_content(dialog: &OxideImportDialogState) -> boo
         || (preview.serial_profiles_count > 0 && dialog.import_serial_profiles)
         || (preview.telnet_profiles_count > 0 && dialog.import_telnet_profiles)
         || (preview.mosh_profiles_count > 0 && dialog.import_mosh_profiles)
+        || (preview.et_profiles_count > 0 && dialog.import_et_profiles)
         || (preview.plugin_settings_count > 0
             && dialog.import_plugin_settings
             && !dialog.selected_plugin_ids.is_empty())
@@ -489,6 +491,7 @@ pub fn oxide_settings_field_label(field: &str, i18n: &oxideterm_i18n::I18n) -> S
             i18n.t("settings_view.connections.retention.label")
         }
         "connectionPool.idleTimeoutSecs" => i18n.t("settings_view.connections.idle_timeout.label"),
+        "sftp.consoleEnabled" => i18n.t("settings_view.sftp.console_enabled"),
         "sftp.maxConcurrentTransfers" => i18n.t("settings_view.sftp.concurrent"),
         "sftp.directoryParallelism" => i18n.t("settings_view.sftp.directory_parallelism"),
         "sftp.speedLimitEnabled" => i18n.t("settings_view.sftp.bandwidth"),

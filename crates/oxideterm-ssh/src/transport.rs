@@ -20,7 +20,7 @@ use oxideterm_x11_forwarding::{
 };
 use parking_lot::RwLock;
 use russh::{
-    AgentAuthError, Channel, ChannelMsg, MethodKind, Pty, Signer as RusshSigner, client,
+    Channel, ChannelMsg, MethodKind, Pty, Signer as RusshSigner, client,
     keys::{
         Algorithm, Certificate, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyBase64,
         agent::{
@@ -101,7 +101,7 @@ const NONE_AUTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const SHELL_OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 const SHELL_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 const PASSWORD_RETRY_DELAY: Duration = Duration::from_millis(500);
-const PASSWORD_AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+const AUTH_NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
 const GSSAPI_AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 const KBI_USER_PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PASSWORD_KBI_FALLBACK_ROUNDS: usize = 5;
@@ -211,7 +211,8 @@ pub enum SshTransportError {
     #[error("SSH connection failed: {0}")]
     Protocol(#[source] russh::Error),
     #[error(
-        "SSH algorithm negotiation failed: no common {kind} algorithm. Client offered: {client_algorithms:?}; server offered: {server_algorithms:?}"
+        "SSH algorithm negotiation failed: no common {kind} algorithm. Client offered: {client_algorithms:?}; server offered: {server_algorithms:?}{hint}",
+        hint = crate::connection_trace::guomi_negotiation_hint(.server_algorithms)
     )]
     AlgorithmNegotiationFailed {
         kind: SshAlgorithmKind,
@@ -349,11 +350,39 @@ impl std::fmt::Debug for SshSecretCommandOutput {
     }
 }
 
-#[derive(Debug)]
+// The guard runs around a synchronous poll of the first write. A pending writer must
+// revalidate when woken, and no parser lock is held across a network await.
+pub type SshWriteGuard = Box<dyn FnMut(&mut dyn FnMut() -> bool) -> bool + Send>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SshTrackedWriteOutcome {
+    Rejected,
+    PartiallyDelivered(usize),
+    Completed,
+}
+
 pub enum SshTransportCommand {
     Data(Vec<u8>),
-    Resize { cols: u16, rows: u16 },
+    TrackedData {
+        bytes: Zeroizing<Vec<u8>>,
+        guard: Option<(tokio_util::sync::CancellationToken, SshWriteGuard)>,
+        completed: Box<dyn FnOnce(SshTrackedWriteOutcome) + Send>,
+    },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
     Close,
+}
+
+impl std::fmt::Debug for SshTransportCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Data(_) | Self::TrackedData { .. } => f.write_str("SSH terminal data"),
+            Self::Resize { cols, rows } => f.debug_tuple("Resize").field(cols).field(rows).finish(),
+            Self::Close => f.write_str("Close"),
+        }
+    }
 }
 
 fn ssh_channel_error_is_transport_lost(error: &str) -> bool {
@@ -446,6 +475,8 @@ pub struct SshPasswordPrompt {
     pub host: String,
     pub port: u16,
     pub username: String,
+    /// Shared credentials can only be changed in the credential manager.
+    pub allow_profile_save: bool,
 }
 
 impl SshPasswordPrompt {
@@ -525,11 +556,74 @@ pub trait SshPromptHandler: Send + Sync {
     >;
 }
 
+// Close bypasses the data queue so a stalled channel cannot delay consumer teardown.
+#[derive(Clone)]
+pub struct SshCommandSender {
+    tx: mpsc::Sender<SshTransportCommand>,
+    shutdown: Option<Arc<ChannelShutdown>>,
+}
+
+struct ChannelShutdown(tokio_util::sync::CancellationToken);
+impl Drop for ChannelShutdown {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+impl From<mpsc::Sender<SshTransportCommand>> for SshCommandSender {
+    fn from(tx: mpsc::Sender<SshTransportCommand>) -> Self {
+        Self { tx, shutdown: None }
+    }
+}
+
+impl SshCommandSender {
+    fn close_channel(&self, command: &SshTransportCommand) -> bool {
+        if matches!(command, SshTransportCommand::Close)
+            && let Some(shutdown) = &self.shutdown
+        {
+            shutdown.0.cancel();
+            return true;
+        }
+        false
+    }
+
+    pub async fn send(
+        &self,
+        command: SshTransportCommand,
+    ) -> Result<(), mpsc::error::SendError<SshTransportCommand>> {
+        if self.close_channel(&command) {
+            Ok(())
+        } else {
+            self.tx.send(command).await
+        }
+    }
+
+    pub fn try_send(
+        &self,
+        command: SshTransportCommand,
+    ) -> Result<(), mpsc::error::TrySendError<SshTransportCommand>> {
+        if self.close_channel(&command) {
+            Ok(())
+        } else {
+            self.tx.try_send(command)
+        }
+    }
+
+    pub fn try_reserve(
+        &self,
+    ) -> Result<mpsc::Permit<'_, SshTransportCommand>, mpsc::error::TrySendError<()>> {
+        self.tx.try_reserve()
+    }
+    pub async fn wait_writable(&self) {
+        let _ = self.tx.reserve().await;
+    }
+}
+
 pub struct SshPtyHandle {
     terminal_route: Option<Arc<crate::ConnectionConsumerLease>>,
     audit: Option<oxideterm_audit::AuditContext>,
     pub session_id: String,
-    pub command_tx: mpsc::Sender<SshTransportCommand>,
+    pub command_tx: SshCommandSender,
     pub output_rx: SshOutputReceiver,
     auth_banners: AuthBannerSink,
     shell_started: Arc<AtomicBool>,
@@ -578,7 +672,7 @@ impl SshOutputBoundary {
 pub struct SshOutputReceiver {
     published: Arc<std::sync::atomic::AtomicU64>,
     byte_permits: Arc<tokio::sync::Semaphore>,
-    cancelled: Arc<tokio::sync::Notify>,
+    cancelled: tokio_util::sync::CancellationToken,
     receiver: mpsc::Receiver<SshOutputChunk>,
     activity_callback: SshOutputActivityCallbackSlot,
 }
@@ -626,13 +720,13 @@ impl Drop for SshOutputReceiver {
 #[derive(Clone)]
 pub struct SshOutputCancellation {
     permits: Arc<tokio::sync::Semaphore>,
-    cancelled: Arc<tokio::sync::Notify>,
+    cancelled: tokio_util::sync::CancellationToken,
 }
 
 impl SshOutputCancellation {
     pub fn cancel(&self) {
         self.permits.close();
-        self.cancelled.notify_waiters();
+        self.cancelled.cancel();
     }
 }
 
@@ -641,7 +735,7 @@ struct SshOutputSender {
     published: Arc<std::sync::atomic::AtomicU64>,
     sender: Option<mpsc::Sender<SshOutputChunk>>,
     byte_permits: Arc<tokio::sync::Semaphore>,
-    cancelled: Arc<tokio::sync::Notify>,
+    cancelled: tokio_util::sync::CancellationToken,
     activity_callback: SshOutputActivityCallbackSlot,
 }
 
@@ -650,23 +744,21 @@ impl SshOutputSender {
         let Ok(byte_count) = u32::try_from(bytes.len()) else {
             return Err(bytes);
         };
-        let permit = match self
-            .byte_permits
-            .clone()
-            .acquire_many_owned(byte_count)
-            .await
-        {
+        let permit = match tokio::select! {
+            biased;
+            _ = self.cancelled.cancelled() => return Err(bytes),
+            permit = self.byte_permits.clone().acquire_many_owned(byte_count) => permit,
+        } {
             Ok(permit) => permit,
             Err(_) => return Err(bytes),
         };
-        let cancelled = self.cancelled.notified();
-        tokio::pin!(cancelled);
-        cancelled.as_mut().enable();
+
         if self.byte_permits.is_closed() {
             return Err(bytes);
         }
         let slot = tokio::select! {
-            _ = &mut cancelled => return Err(bytes),
+            biased;
+            _ = self.cancelled.cancelled() => return Err(bytes),
             slot = self.sender.as_ref().expect("live SSH publisher").reserve() => match slot {
                 Ok(slot) => slot,
                 Err(_) => return Err(bytes),
@@ -702,7 +794,7 @@ fn ssh_output_channel() -> (SshOutputSender, SshOutputReceiver) {
     let byte_permits = Arc::new(tokio::sync::Semaphore::new(SSH_OUTPUT_BACKLOG_BYTES));
     let activity_callback = Arc::new(RwLock::new(None));
     let published = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let cancelled = Arc::new(tokio::sync::Notify::new());
+    let cancelled = tokio_util::sync::CancellationToken::new();
     (
         SshOutputSender {
             published: published.clone(),
@@ -949,6 +1041,7 @@ impl SshPtyHandle {
 
 impl Drop for SshPtyHandle {
     fn drop(&mut self) {
+        self.output_rx.close();
         if let Some((registry, connection_id, consumer)) = self.registry_release.take() {
             registry.release(&connection_id, &consumer);
         }
@@ -1004,6 +1097,14 @@ mod transport_lost_tests {
             (
                 russh::Error::InvalidConfig("synthetic-token=do-not-log".into()),
                 "invalid_configuration",
+            ),
+            (
+                russh::Error::InvalidServerKeyLength {
+                    bits: 1000,
+                    min_bits: 1024,
+                    max_bits: 8192,
+                },
+                "Unsupported server RSA host key length (1000 bits; supported range is 1024..=8192 bits)",
             ),
         ] {
             let super::SshTransportError::Protocol(source) = source.into() else {
@@ -1073,14 +1174,13 @@ mod transport_error_tests {
     use super::{SshAlgorithmKind, SshTransportError};
 
     #[test]
-    fn no_common_kex_error_keeps_algorithm_lists_structured() {
-        let error = SshTransportError::from(russh::Error::NoCommonAlgo {
+    fn transport_errors_preserve_algorithm_negotiation_details_and_context() {
+        let kex = SshTransportError::from(russh::Error::NoCommonAlgo {
             kind: russh::AlgorithmKind::Kex,
             ours: vec!["curve25519-sha256".to_string()],
             theirs: vec!["diffie-hellman-group1-sha1".to_string()],
         });
-
-        match error {
+        match kex {
             SshTransportError::AlgorithmNegotiationFailed {
                 kind,
                 client_algorithms,
@@ -1092,50 +1192,58 @@ mod transport_error_tests {
             }
             other => panic!("unexpected error mapping: {other:?}"),
         }
-    }
 
-    #[test]
-    fn no_common_mac_error_keeps_display_actionable() {
-        let error = SshTransportError::from(russh::Error::NoCommonAlgo {
+        let mac = SshTransportError::from(russh::Error::NoCommonAlgo {
             kind: russh::AlgorithmKind::Mac,
             ours: vec!["hmac-sha2-256-etm@openssh.com".to_string()],
             theirs: vec!["umac-64-etm@openssh.com".to_string()],
-        });
+        })
+        .to_string();
+        assert!(mac.contains("no common MAC algorithm"));
+        assert!(mac.contains("hmac-sha2-256-etm@openssh.com"));
+        assert!(mac.contains("umac-64-etm@openssh.com"));
+        assert!(!mac.contains("Guomi"));
 
-        let message = error.to_string();
-
-        assert!(message.contains("no common MAC algorithm"));
-        assert!(message.contains("hmac-sha2-256-etm@openssh.com"));
-        assert!(message.contains("umac-64-etm@openssh.com"));
-    }
-
-    #[test]
-    fn contextual_prefix_keeps_negotiation_errors_structured() {
-        let error = SshTransportError::from(russh::Error::NoCommonAlgo {
+        // Contextual prefixes keep structured negotiation errors intact and prefix plain failures.
+        let cipher = SshTransportError::from(russh::Error::NoCommonAlgo {
             kind: russh::AlgorithmKind::Cipher,
             ours: vec!["aes256-gcm@openssh.com".to_string()],
             theirs: vec!["aes128-cbc".to_string()],
         })
         .with_context("proxy stream");
-
         assert!(matches!(
-            error,
+            cipher,
             SshTransportError::AlgorithmNegotiationFailed {
                 kind: SshAlgorithmKind::Cipher,
                 ..
             }
         ));
+
+        let plain =
+            SshTransportError::ConnectionFailed("unexpected eof".to_string()).with_context("proxy");
+        assert_eq!(
+            plain.to_string(),
+            "SSH connection failed: proxy: unexpected eof"
+        );
     }
 
     #[test]
-    fn contextual_prefix_keeps_plain_connection_errors_actionable() {
-        let error =
-            SshTransportError::ConnectionFailed("unexpected eof".to_string()).with_context("proxy");
-
-        assert_eq!(
-            error.to_string(),
-            "SSH connection failed: proxy: unexpected eof"
-        );
+    fn guomi_negotiation_failure_points_to_per_connection_preferences() {
+        let error = SshTransportError::from(russh::Error::NoCommonAlgo {
+            kind: russh::AlgorithmKind::Cipher,
+            ours: vec!["aes256-gcm@openssh.com".to_string()],
+            theirs: vec!["sm4-cbc".to_string()],
+        })
+        .to_string();
+        assert!(error.contains(
+            "Select the matching algorithms in this connection's SSH algorithm preferences"
+        ));
+        assert!(error.contains("Legacy Mode does not enable Guomi"));
+        let diagnostic = crate::parse_algorithm_negotiation_error(&error).unwrap();
+        assert_eq!(diagnostic.server_algorithms, ["sm4-cbc"]);
+        assert!(!crate::server_offers_legacy_cipher(
+            &diagnostic.server_algorithms
+        ));
     }
 }
 

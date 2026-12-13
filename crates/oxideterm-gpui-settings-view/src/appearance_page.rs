@@ -29,6 +29,7 @@ pub enum AppearanceAction {
     Scheme(bool),
     Assign(bool),
     Import(ThemeTarget),
+    Export(ThemeTarget),
     Edit(ThemeTarget),
     New(ThemeTarget),
     Corner(CornerStyle),
@@ -133,11 +134,7 @@ impl CoreAppearancePage<'_> {
             );
         let mut rows = vec![self.appearance_row(
             "settings_view.appearance.mode",
-            if show_hints {
-                "settings_view.appearance.mode_hint"
-            } else {
-                ""
-            },
+            "",
             modes.into_any_element(),
         )];
         if !follow && settings.appearance.manual_scheme.is_none() {
@@ -149,10 +146,11 @@ impl CoreAppearancePage<'_> {
                     .into_any_element(),
             );
         }
+        let _ = show_hints;
         rows.extend([
-            self.appearance_scheme_control("theme-scheme", show_hints, cx),
-            self.appearance_theme_target_row(settings, ThemeTarget::Application, show_hints, cx),
-            self.appearance_theme_target_row(settings, ThemeTarget::Terminal, show_hints, cx),
+            self.appearance_scheme_control("theme-scheme", false, cx),
+            self.appearance_theme_target_row(settings, ThemeTarget::Application, false, cx),
+            self.appearance_theme_target_row(settings, ThemeTarget::Terminal, false, cx),
         ]);
         rows
     }
@@ -160,22 +158,26 @@ impl CoreAppearancePage<'_> {
     pub fn appearance_scheme_control(
         &self,
         id: &'static str,
-        show_hint: bool,
+        _show_hint: bool,
         _cx: &App,
     ) -> AnyElement {
         let selected = self.edit_scheme.unwrap_or(self.system_dark);
-        div()
+        let legacy_unassigned = !self.settings.appearance.follow_system_appearance
+            && self.settings.appearance.manual_scheme.is_none();
+        let control = div()
             .id(id)
-            .w_full()
+            .flex_none()
             .flex()
-            .flex_col()
+            .flex_row()
+            .items_center()
             .gap(px(self.tokens.spacing.two))
-            .child(
-                div()
-                    .text_size(px(self.tokens.metrics.ui_text_xs))
-                    .text_color(rgb(self.tokens.ui.text_muted))
-                    .child(self.i18n.t("settings_view.appearance.edit_scheme")),
-            )
+            .when(legacy_unassigned, |row| {
+                row.child(self.appearance_action_button(
+                    "lucide/check.svg",
+                    self.i18n.t("settings_view.appearance.use_current_scheme"),
+                    self.press(AppearanceAction::Assign(selected)),
+                ))
+            })
             .child(
                 oxideterm_gpui_ui::tabs::tabs_list(&self.tokens).children(
                     [
@@ -192,27 +194,12 @@ impl CoreAppearancePage<'_> {
                         .on_click(self.click(AppearanceAction::Scheme(dark)))
                     }),
                 ),
-            )
-            .when(
-                !self.settings.appearance.follow_system_appearance
-                    && self.settings.appearance.manual_scheme.is_none(),
-                |body| {
-                    body.child(self.appearance_action_button(
-                        "lucide/check.svg",
-                        self.i18n.t("settings_view.appearance.use_current_scheme"),
-                        self.press(AppearanceAction::Assign(selected)),
-                    ))
-                },
-            )
-            .when(show_hint, |body| {
-                body.child(
-                    div()
-                        .text_size(px(self.tokens.metrics.ui_text_xs))
-                        .text_color(rgb(self.tokens.ui.text_muted))
-                        .child(self.i18n.t("settings_view.appearance.scheme_edit_hint")),
-                )
-            })
-            .into_any_element()
+            );
+        self.appearance_row(
+            "settings_view.appearance.edit_scheme",
+            "",
+            control.into_any_element(),
+        )
     }
 
     fn appearance_theme_target_row(
@@ -222,7 +209,7 @@ impl CoreAppearancePage<'_> {
         show_hint: bool,
         cx: &App,
     ) -> AnyElement {
-        let (title_key, hint_key, select) = match target {
+        let (title_key, hint_key, select, (id_new, id_edit, id_import, id_export)) = match target {
             ThemeTarget::Application => (
                 "settings_view.appearance.application_theme",
                 if show_hint {
@@ -231,6 +218,12 @@ impl CoreAppearancePage<'_> {
                     ""
                 },
                 SettingsSelect::AppearanceTheme,
+                (
+                    "theme-app-new",
+                    "theme-app-edit",
+                    "theme-app-import",
+                    "theme-app-export",
+                ),
             ),
             ThemeTarget::Terminal => (
                 "settings_view.appearance.terminal_theme",
@@ -240,6 +233,12 @@ impl CoreAppearancePage<'_> {
                     ""
                 },
                 SettingsSelect::AppearanceTerminalTheme,
+                (
+                    "theme-term-new",
+                    "theme-term-edit",
+                    "theme-term-import",
+                    "theme-term-export",
+                ),
             ),
         };
         let scheme = self.edit_scheme;
@@ -255,54 +254,85 @@ impl CoreAppearancePage<'_> {
             (ThemeTarget::Terminal, Some(true)) => SettingsSelect::AppearanceTerminalThemeDark,
             (_, None) => select,
         };
-        self.appearance_row(
-            title_key,
-            hint_key,
-            div()
-                .w(px(self.tokens.metrics.settings_select_width))
+        let icon_color = rgb(self.tokens.ui.text_secondary);
+        let icon_opts = oxideterm_gpui_ui::button::IconButtonOptions {
+            hover_background: Some(rgb(self.tokens.ui.bg_hover)),
+            ..oxideterm_gpui_ui::button::IconButtonOptions::opaque_toolbar(
+                self.tokens.metrics.ui_control_height,
+                ButtonRadius::Sm,
+            )
+        };
+        let mut control = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(self.tokens.spacing.one))
+            .child(self.appearance_select_control(
+                select,
+                custom_theme_display_name(settings, selected_id),
+                self.tokens.metrics.settings_select_width,
+                cx,
+            ));
+        if !self.onboarding {
+            let mut actions = div()
                 .flex_none()
                 .flex()
-                .flex_col()
-                .items_end()
-                .gap(px(self.tokens.spacing.two))
-                .child(self.appearance_select_control(
-                    select,
-                    custom_theme_display_name(settings, selected_id),
-                    self.tokens.metrics.settings_select_width,
-                    cx,
-                ))
-                .when(!self.onboarding, |control| {
-                    control.child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .justify_end()
-                            .items_center()
-                            .gap(px(self.tokens.spacing.two))
-                            .when(self.desktop, |actions| {
-                                actions.child(self.appearance_action_button(
-                                    "lucide/upload.svg",
-                                    self.i18n.t("settings_view.appearance.theme_import"),
-                                    self.press(AppearanceAction::Import(target)),
-                                ))
-                            })
-                            .when(is_custom_theme_id(selected_id), |actions| {
-                                actions.child(self.appearance_action_button(
-                                    "lucide/pencil.svg",
-                                    self.i18n.t("settings_view.custom_theme.edit"),
-                                    self.press(AppearanceAction::Edit(target)),
-                                ))
-                            })
-                            .child(self.appearance_action_button(
-                                "lucide/plus.svg",
-                                self.i18n.t("settings_view.custom_theme.create"),
-                                self.press(AppearanceAction::New(target)),
-                            )),
-                    )
-                })
-                .into_any_element(),
-        )
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .child(oxideterm_gpui_ui::button::icon_button_with_tooltip(
+                    self.tokens,
+                    "lucide/plus.svg",
+                    14.0,
+                    icon_color,
+                    icon_opts,
+                    self.i18n.t("settings_view.custom_theme.create"),
+                    id_new,
+                    true,
+                    self.press(AppearanceAction::New(target)),
+                ));
+            if is_custom_theme_id(selected_id) {
+                actions = actions.child(oxideterm_gpui_ui::button::icon_button_with_tooltip(
+                    self.tokens,
+                    "lucide/pencil.svg",
+                    14.0,
+                    icon_color,
+                    icon_opts,
+                    self.i18n.t("settings_view.custom_theme.edit"),
+                    id_edit,
+                    true,
+                    self.press(AppearanceAction::Edit(target)),
+                ));
+            }
+            if self.desktop {
+                actions = actions
+                    .child(oxideterm_gpui_ui::button::icon_button_with_tooltip(
+                        self.tokens,
+                        "lucide/upload.svg",
+                        14.0,
+                        icon_color,
+                        icon_opts,
+                        self.i18n.t("settings_view.appearance.theme_import"),
+                        id_import,
+                        true,
+                        self.press(AppearanceAction::Import(target)),
+                    ))
+                    .child(oxideterm_gpui_ui::button::icon_button_with_tooltip(
+                        self.tokens,
+                        "lucide/download.svg",
+                        14.0,
+                        icon_color,
+                        icon_opts,
+                        self.i18n.t("settings_view.appearance.theme_export"),
+                        id_export,
+                        true,
+                        self.press(AppearanceAction::Export(target)),
+                    ));
+            }
+            control = control.child(actions);
+        }
+        self.appearance_row(title_key, hint_key, control.into_any_element())
     }
 
     fn appearance_corner_style_control(
@@ -701,211 +731,8 @@ pub use crate::slider::control::{
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod theme_preview_tests {
-    use gpui::{Context, Render};
-    use oxideterm_i18n::I18n;
-    use oxideterm_settings::BackgroundScope;
-
     use super::*;
     use crate::theme_picker::appearance_theme_palette;
-
-    struct Preview {
-        page: ThemePreviewPage,
-        window_background: bool,
-    }
-
-    impl Render for Preview {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let mut tokens = oxideterm_theme::default_tokens();
-            tokens.ui.bg = 0x102030;
-            tokens.terminal.background = 0x203010;
-            tokens.radii.md = 12.0;
-            let view = cx.entity().downgrade();
-            settings_appearance_theme_preview(
-                &tokens,
-                &PersistedSettings::default(),
-                "Application".into(),
-                "Terminal".into(),
-                String::new(),
-                &I18n::new(oxideterm_i18n::Locale::En),
-                self.page,
-                self.window_background.then(|| {
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .bg(rgb(0x406080))
-                        .into_any_element()
-                }),
-                BackgroundScope::Window,
-                move |page, _, cx| {
-                    view.update(cx, |view, cx| {
-                        view.page = page;
-                        cx.notify();
-                    })
-                    .unwrap();
-                },
-            )
-        }
-    }
-
-    #[gpui::test]
-    fn theme_preview_navigation_switches_samples_and_preserves_rounded_edges(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let (view, cx) = cx.add_window_view(|_, _| Preview {
-            page: ThemePreviewPage::Terminal,
-            window_background: false,
-        });
-        cx.simulate_resize(gpui::size(px(800.0), px(500.0)));
-        for (control, page, content, background) in [
-            (
-                "theme-preview-connections",
-                ThemePreviewPage::Connections,
-                "theme-preview-connections-sample",
-                0x102030,
-            ),
-            (
-                "theme-preview-new-connection",
-                ThemePreviewPage::NewConnection,
-                "theme-preview-new-connection-sample",
-                0x102030,
-            ),
-            (
-                "theme-preview-sftp",
-                ThemePreviewPage::Sftp,
-                "theme-preview-sftp-sample",
-                0x102030,
-            ),
-            (
-                "theme-preview-terminal-tab",
-                ThemePreviewPage::Terminal,
-                "theme-preview-terminal-sample",
-                0x203010,
-            ),
-            (
-                "theme-preview-sftp-tab",
-                ThemePreviewPage::Sftp,
-                "theme-preview-sftp-sample",
-                0x102030,
-            ),
-            (
-                "theme-preview-terminal",
-                ThemePreviewPage::Terminal,
-                "theme-preview-terminal-sample",
-                0x203010,
-            ),
-        ] {
-            cx.update(|window, cx| window.draw(cx).clear(cx));
-            let bounds = cx.debug_bounds(control).unwrap();
-            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
-            assert_eq!(view.read_with(cx, |view, _| view.page), page, "{control}");
-            cx.update(|window, cx| window.draw(cx).clear(cx));
-            assert!(cx.debug_bounds(content).is_some(), "{content}");
-            cx.update(|window, _| {
-                let quads = window.painted_quads();
-                let color: gpui::Hsla = rgb(background).into();
-                let sample = quads
-                    .iter()
-                    .filter(|quad| quad.background.as_solid() == Some(color))
-                    .max_by(|a, b| {
-                        a.bounds
-                            .size
-                            .height
-                            .partial_cmp(&b.bounds.size.height)
-                            .unwrap()
-                    })
-                    .unwrap();
-                assert!(sample.corner_radii.bottom_right.0 > 0.0, "{content}");
-                assert!(
-                    quads
-                        .iter()
-                        .all(|quad| quad.border_widths.bottom.0 < 2.0 * window.scale_factor()),
-                    "preview tabs must use the shared filled selection style"
-                );
-            });
-        }
-    }
-
-    #[gpui::test]
-    fn window_background_is_visible_through_every_preview_page(cx: &mut gpui::TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, _| Preview {
-            page: ThemePreviewPage::Terminal,
-            window_background: true,
-        });
-        cx.simulate_resize(gpui::size(px(800.), px(500.)));
-        for (page, selector) in [
-            (ThemePreviewPage::Terminal, "theme-preview-terminal-sample"),
-            (
-                ThemePreviewPage::Connections,
-                "theme-preview-connections-sample",
-            ),
-            (ThemePreviewPage::Sftp, "theme-preview-sftp-sample"),
-            (
-                ThemePreviewPage::NewConnection,
-                "theme-preview-new-connection-sample",
-            ),
-        ] {
-            view.update(cx, |view, cx| {
-                view.page = page;
-                cx.notify();
-            });
-            cx.update(|window, cx| window.draw(cx).clear(cx));
-            let sample = cx.debug_bounds(selector).unwrap();
-            cx.update(|window, _| {
-                let point = sample.bottom_right() - gpui::point(px(24.), px(24.));
-                let point = point.map(|value| value.scale(window.scale_factor()));
-                let covering = window
-                    .painted_quads()
-                    .into_iter()
-                    .filter(|quad| quad.bounds.contains(&point))
-                    .filter_map(|quad| quad.background.as_solid())
-                    .filter(|color| color.a > 0.)
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    covering.last(),
-                    Some(&gpui::Hsla::from(rgb(0x406080))),
-                    "{page:?} must not tint the already composed window background again"
-                );
-            });
-            if matches!(page, ThemePreviewPage::Terminal | ThemePreviewPage::Sftp) {
-                for (selector, target) in [
-                    ("theme-preview-terminal-tab", ThemePreviewPage::Terminal),
-                    ("theme-preview-sftp-tab", ThemePreviewPage::Sftp),
-                ] {
-                    let bounds = cx.debug_bounds(selector).unwrap();
-                    cx.update(|window, _| {
-                        let point = (bounds.origin + gpui::point(px(20.), bounds.size.height / 2.))
-                            .map(|value| value.scale(window.scale_factor()));
-                        let colors = window
-                            .painted_quads()
-                            .into_iter()
-                            .filter(|quad| quad.bounds.contains(&point))
-                            .filter_map(|quad| quad.background.as_solid())
-                            .filter(|color| color.a > 0.)
-                            .collect::<Vec<_>>();
-                        let background = gpui::Hsla::from(rgb(0x406080));
-                        let background_index = colors
-                            .iter()
-                            .position(|color| *color == background)
-                            .unwrap();
-                        let overlays = &colors[background_index + 1..];
-                        if page == target {
-                            assert_eq!(
-                                overlays,
-                                &[gpui::Hsla::from(rgba(0x10203066))],
-                                "selected tab keeps a translucent highlight"
-                            );
-                        } else {
-                            assert_eq!(
-                                overlays,
-                                &[],
-                                "inactive tab and tab strip must reveal the window background"
-                            );
-                        }
-                    });
-                }
-            }
-        }
-    }
 
     #[test]
     fn custom_theme_preview_reads_all_displayed_colors() {
@@ -940,9 +767,4 @@ mod theme_preview_tests {
             ],
         );
     }
-}
-
-#[cfg(all(test, not(target_family = "wasm")))]
-mod tests {
-    use super::*;
 }

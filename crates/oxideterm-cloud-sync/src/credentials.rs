@@ -22,6 +22,13 @@ pub(crate) fn credential_selection(
 ) -> CredentialSyncSelection {
     let mut result = CredentialSyncSelection::default();
     if scope.sync_connections {
+        if filter.connection_ids.is_none() {
+            result.ssh_login_ids = store
+                .ssh_login_credentials()
+                .iter()
+                .map(|p| p.id.clone())
+                .collect();
+        }
         result.plugin_connection_ids = store
             .plugin_profiles()
             .iter()
@@ -58,6 +65,19 @@ pub(crate) fn credential_selection(
             .filter(|p| {
                 filter
                     .mosh_profile_ids
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&p.id))
+            })
+            .map(|p| p.id.clone())
+            .collect();
+    }
+    if scope.sync_et_profiles {
+        result.et_ids = store
+            .et_profiles()
+            .iter()
+            .filter(|p| {
+                filter
+                    .et_profile_ids
                     .as_ref()
                     .is_none_or(|ids| ids.contains(&p.id))
             })

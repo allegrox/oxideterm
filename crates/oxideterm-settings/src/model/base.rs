@@ -164,8 +164,16 @@ pub enum UpdateChannel {
 impl Default for UpdateChannel {
     fn default() -> Self {
         // Stable builds follow Stable while all prerelease builds follow Beta.
-        default_update_channel_for_version(env!("CARGO_PKG_VERSION"))
+        default_update_channel_for_version(oxideterm_environment::app_version())
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpdateSource {
+    #[default]
+    Github,
+    Atomgit,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -275,6 +283,18 @@ pub enum TerminalDeleteSequence {
     Csi3Tilde,
     Delete,
     ControlH,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TerminalUnicodeWidthMode {
+    /// Keeps legacy codepoint widths and reports Mode 2027 as permanently reset.
+    #[default]
+    Codepoint,
+    /// Starts in legacy codepoint width mode and toggles grapheme clustering on DEC Mode 2027.
+    Auto,
+    /// Forces Unicode grapheme cluster widths on regardless of Mode 2027 toggles.
+    Grapheme,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

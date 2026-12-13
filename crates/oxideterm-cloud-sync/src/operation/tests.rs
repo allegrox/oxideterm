@@ -29,6 +29,7 @@ fn partial_profile_upload_filters_deletions_with_the_selected_ids() {
     check!(filter_ble_profiles_snapshot);
     check!(filter_telnet_profiles_snapshot);
     check!(filter_mosh_profiles_snapshot);
+    check!(filter_et_profiles_snapshot);
     check!(filter_remote_desktop_profiles_snapshot);
     check!(filter_standalone_sftp_deletions);
 }
@@ -93,6 +94,7 @@ fn connection_sync_record(
             port: 22,
             username: "ops".to_string(),
             auth_type: oxideterm_connections::AuthType::Agent,
+            shared_credential_id: None,
             empty_password: false,
             key_path: None,
             cert_path: None,
@@ -115,6 +117,7 @@ fn connection_sync_record(
             legacy_ssh_compatibility: false,
             ssh_algorithms: oxideterm_connections::SshAlgorithmPreferences::default(),
             post_connect_command: None,
+            default_project_directory: None,
             pre_connect_command: None,
         }),
         options: Some(options),
@@ -170,6 +173,7 @@ fn remote_desktop_apply_preserves_local_credentials_and_valid_gateway_refs() {
     let incoming_connections = oxideterm_connections::SavedConnectionsSyncSnapshot {
         plugin_profiles: Vec::new(),
         plugin_tombstones: Vec::new(),
+        ssh_login_credentials: Vec::new(),
         totp_credentials: Vec::new(),
         local_terminal_profiles: Vec::new(),
         local_terminal_tombstones: Vec::new(),
@@ -258,6 +262,7 @@ fn connection_merge_preserves_independent_full_option_changes() {
     remote_record.options.as_mut().unwrap().ssh_algorithms.mac =
         vec!["hmac-sha2-512-etm@openssh.com".to_string()];
     let base = SavedConnectionsSyncSnapshot {
+        ssh_login_credentials: Vec::new(),
         totp_credentials: Vec::new(),
         plugin_profiles: Vec::new(),
         plugin_tombstones: Vec::new(),
@@ -268,6 +273,7 @@ fn connection_merge_preserves_independent_full_option_changes() {
         records: vec![base_record],
     };
     let local = SavedConnectionsSyncSnapshot {
+        ssh_login_credentials: Vec::new(),
         totp_credentials: Vec::new(),
         plugin_profiles: Vec::new(),
         plugin_tombstones: Vec::new(),
@@ -278,6 +284,7 @@ fn connection_merge_preserves_independent_full_option_changes() {
         records: vec![local_record],
     };
     let mut remote = SavedConnectionsSyncSnapshot {
+        ssh_login_credentials: Vec::new(),
         totp_credentials: Vec::new(),
         plugin_profiles: Vec::new(),
         plugin_tombstones: Vec::new(),
@@ -522,6 +529,7 @@ fn local_profile_cloud_merge_and_selection_preserve_independent_edits() {
         revision: "base".into(),
         plugin_profiles: Vec::new(),
         plugin_tombstones: Vec::new(),
+        ssh_login_credentials: Vec::new(),
         totp_credentials: Vec::new(),
         exported_at: now.to_rfc3339(),
         records: vec![],

@@ -33,8 +33,6 @@ mod notification_center;
 mod onboarding;
 mod overlay;
 mod pane_tree;
-#[cfg(test)]
-mod path_completion;
 mod plugin_connections;
 mod plugin_entity;
 mod plugin_lifecycle;
@@ -121,12 +119,12 @@ use gpui::{
     UniformListScrollHandle, Window, anchored, canvas, deferred, div, prelude::*, px, relative,
     rgb, rgba, svg,
 };
-use oxideterm_connection_monitor::{ConnectionPoolEntryState, ConnectionPoolEntrySummary};
+use oxideterm_connection_monitor::ConnectionPoolEntryState;
 use oxideterm_connections::{
     ConnectionStore, ConnectionTerminalBellPolicy, ConnectionTerminalOptions,
     ConnectionTerminalSessionLogPolicy, MoshIpFamily as SavedMoshIpFamily, MoshPredictionMode,
     MoshUdpPortSelection as SavedMoshUdpPortSelection, PrivilegePromptType, PrivilegeResponseMode,
-    SaveConnectionRequest, SavedPrivilegeCredential, SshConfigSyncService,
+    SaveConnectionWithSftpPolicy, SavedPrivilegeCredential, SshConfigSyncService,
 };
 use oxideterm_forwarding::{
     ForwardEventDeliverySender, ForwardStatus, ForwardingRegistry, SavedForwardStore,
@@ -150,10 +148,11 @@ use oxideterm_gpui_terminal::{
     TerminalHistoryStore, TerminalInputBroadcaster, TerminalInputInterceptor,
     TerminalInputInterceptorResult, TerminalKittyFileTransmissionLabels, TerminalModemLabels,
     TerminalNotice, TerminalNoticeVariant, TerminalOutputProcessor, TerminalPane,
-    TerminalPaneEvent, TerminalPasteLabels, TerminalRecordingState, TerminalRecordingStatus,
-    TerminalSearchStatus, TerminalSerialControlLabels, TerminalSessionLogContext,
-    TerminalSessionLogLabels, TerminalSessionLogOptions, TerminalSessionLogState,
-    TerminalSessionLogStatus, TerminalTmuxLabels, TerminalToolbarActionSpec, TerminalTrzszLabels,
+    TerminalPaneEvent, TerminalPasteLabels, TerminalPerformanceOverlayLabels,
+    TerminalRecordingState, TerminalRecordingStatus, TerminalSearchStatus,
+    TerminalSerialControlLabels, TerminalSessionLogContext, TerminalSessionLogLabels,
+    TerminalSessionLogOptions, TerminalSessionLogState, TerminalSessionLogStatus,
+    TerminalTmuxLabels, TerminalToolbarActionSpec, TerminalTrzszLabels,
     TerminalUiPreferenceOverrides, TerminalUiPreferences, TerminalUiTheme,
     TerminalWorkingDirectorySource, detect_custom_privilege_prompt, prune_terminal_session_logs,
     resolved_terminal_semantic_scheme,
@@ -162,7 +161,7 @@ use oxideterm_gpui_ui::rising_notice::RisingNoticeKind;
 use oxideterm_gpui_ui::scroll::ScrollableElement;
 use oxideterm_gpui_ui::{
     ConfirmDialogAction, ConfirmDialogVariant, ConfirmDialogView, checkbox,
-    modal::{popover_backdrop, set_tauri_backdrop_blur_allowed},
+    modal::{popover_backdrop, set_in_app_frosted_glass_state, set_tauri_backdrop_blur_allowed},
     text_input::TextInputView,
     toast::ToastVariant,
 };
@@ -212,13 +211,14 @@ use oxideterm_ssh::{
     SshConnectionRegistry, SshPromptHandler, SshTransportClient, TerminalEndpoint,
 };
 use oxideterm_ssh_launch::{
-    NativeConnectionLaunch, TemporaryMoshLaunch, TemporarySshLaunch, TemporaryTelnetLaunch,
+    NativeConnectionLaunch, TemporaryEtLaunch, TemporaryMoshLaunch, TemporarySshLaunch,
+    TemporaryTelnetLaunch,
 };
 use oxideterm_terminal::{
-    BleGattHandle, BleSessionConfig, LocalPtyConfig, MoshTerminalConfig,
+    BleGattHandle, BleSessionConfig, EtTerminalConfig, LocalPtyConfig, MoshTerminalConfig,
     RemoteShellIntegrationStatus, SerialSessionConfig, ShellInfo, SshSessionConfig,
     TelnetSessionConfig, TerminalCommandMarkDetectionSource, TerminalCursorShape,
-    TerminalLifecycle, scan_shells,
+    TerminalLifecycle, scan_shells_fast,
 };
 use oxideterm_theme::{ThemeTokens, UiDensityProfile, UiMotionProfile, UiRadii};
 use oxideterm_workspace::{
@@ -227,8 +227,8 @@ use oxideterm_workspace::{
 };
 
 use self::connection_monitor::{
-    ConnectionRuntimeSection, HostToolsEntity, HostToolsEvent, HostToolsMessages,
-    HostToolsWindowIntent, HostToolsWindowRequest,
+    ConnectionRuntimeSection, HostToolsEntity, HostToolsEvent, HostToolsKeyRoute,
+    HostToolsMessages, HostToolsWindowIntent, HostToolsWindowRequest,
 };
 use self::graphics::GraphicsWorkspaceEntity;
 use self::ime::{
@@ -247,7 +247,9 @@ use self::overlay::{
     WorkspaceOverlayEntity, WorkspaceOverlayIntent,
 };
 use self::pane_tree::SplitDrag;
-pub(crate) use self::root::helpers::tokens_from_settings as portable_bootstrap_tokens_from_settings;
+pub(crate) use self::root::helpers::{
+    render_profile_from_env, tokens_from_settings as portable_bootstrap_tokens_from_settings,
+};
 use self::root::state::{ReconnectWorkerResult, WorkspaceSshNode, WorkspaceSshNodeEndpoint};
 use self::root::{background::*, helpers::*};
 use self::session_manager::{SessionManagerInput, SessionManagerWorkspaceEvent};
@@ -266,9 +268,11 @@ use crate::{
     SwitchLocaleEnglish, SwitchLocaleFrench, SwitchLocaleGerman, SwitchLocaleItalian,
     SwitchLocaleJapanese, SwitchLocaleKorean, SwitchLocalePortugueseBrazil, SwitchLocaleSpanish,
     SwitchLocaleTraditionalChinese, SwitchLocaleVietnamese, TerminalAiPanel, TerminalClearScreen,
-    TerminalFreeTypeMode, TerminalRecording, ToggleFullscreen, ToggleSidebar, ZenMode,
+    TerminalFreeTypeMode, TerminalRecording, ToggleFullscreen, TogglePrivacyMode, ToggleSidebar,
+    ZenMode,
 };
 use crate::{assets::LucideIcon, bundled_fonts};
+use oxideterm_gpui_connections::form_state::TerminalLaunchOrigin;
 use oxideterm_gpui_file_manager::FileManagerViews;
 use oxideterm_gpui_markdown::{
     MarkdownCodeBlockActions, MarkdownMermaidZoomHandler, MarkdownOptions,
@@ -495,6 +499,7 @@ pub(crate) struct WorkspaceApp {
     zen_exit: zen_exit::ZenExitAffordance,
     ai: AiWorkspaceViews,
     mosh_plugin_sessions: Arc<oxideterm_mosh::MoshPluginSessions>,
+    et_plugin_sessions: Arc<oxideterm_et::EtPluginSessions>,
     // Panes whose plugin toolbar state currently declares `overlay`; one
     // member per pane, in-memory only, never persisted. The single physical
     // card binds to whichever member is the active pane; the binding is
@@ -518,6 +523,8 @@ pub(crate) struct WorkspaceApp {
     context_tools_menu_scroll: ScrollHandle,
     session_search_open: bool,
     session_search_query: String,
+    // Session-only presentation toggle; resets to false on restart.
+    privacy_mode: bool,
     // Session manager sidebar search disclosure and sort menu open state.
     // These are sidebar-only flags so the tab's toolbar menus don't conflict.
     // Set only across the tabbar's "show in sidebar" handoff: it closes the
@@ -609,7 +616,10 @@ pub(crate) struct WorkspaceApp {
     sftp_surface_leases: HashMap<sftp::SftpSurfaceId, sftp::SftpSurfaceLease>,
     standalone_sftp_tabs: HashMap<TabId, sftp::StandaloneSftpTabBinding>,
     standalone_sftp_sessions: HashMap<String, sftp::StandaloneSftpRuntime>,
+    sftp_consoles: HashMap<TerminalSessionId, sftp::console::SftpConsoleRuntime>,
+    pending_sftp_console_standalone_profiles: HashSet<String>,
     ftp_sessions: HashMap<String, Arc<sftp::ftp::FtpRuntime>>,
+    container_file_sessions: HashMap<String, Arc<oxideterm_sftp::ContainerRuntime>>,
     dedicated_sftp_connections:
         Arc<parking_lot::Mutex<HashMap<NodeId, sftp::DedicatedSftpRouteSlot>>>,
     ssh_consumer_prompt_handler: Arc<dyn SshPromptHandler>,
@@ -630,6 +640,7 @@ pub(crate) struct WorkspaceApp {
     graphics_surface: Entity<graphics::GraphicsSurfaceView>,
     _graphics_subscription: Subscription,
     host_tools: Entity<HostToolsEntity>,
+    host_tools_panel: Entity<oxideterm_gpui_host_tools::HostToolsContextPanelView>,
     host_tool_dialogs: Entity<oxideterm_gpui_host_tools::HostToolsDialogs>,
     _host_tools_subscription: Subscription,
     cloud_sync: Entity<cloud_sync::CloudSyncWorkspaceEntity>,
@@ -658,6 +669,8 @@ pub(crate) struct WorkspaceApp {
     _session_manager_subscription: Subscription,
     remote_desktop: Entity<remote_desktop::RemoteDesktopWorkspaceEntity>,
     local_shells: Vec<ShellInfo>,
+    #[cfg(target_os = "windows")]
+    local_shells_scan: Option<Task<()>>,
     local_shell_launcher_open: bool,
     local_shell_launcher_selected_id: Option<String>,
     archive_command: Option<terminal_archive::ArchiveCommandPreview>,

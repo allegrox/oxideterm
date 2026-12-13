@@ -115,10 +115,40 @@ pub enum NativeInstallStatus {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NativeInstallDetail {
+    /// Plan-driven install message identified by strategy and exit requirement.
+    PlanStrategy {
+        strategy: InstallStrategy,
+        requires_app_exit: bool,
+    },
+    /// Windows NSIS installer staged and helper launched for post-exit replacement.
+    WindowsExeStaged,
+    /// Elevated Windows installer launched; retains package path for manual retry.
+    WindowsInstallerLaunched { package_path: PathBuf },
+    /// Current macOS binary is outside an `.app` bundle; opened package manually.
+    MacBundleUnavailable,
+    /// Target macOS `.app` bundle is not writable; opened verified package manually.
+    MacBundleNotWritable {
+        bundle_path: PathBuf,
+        package_path: PathBuf,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeInstallOutcome {
     pub status: NativeInstallStatus,
+    pub detail: NativeInstallDetail,
     pub message: String,
     pub should_quit_app: bool,
+}
+
+impl NativeInstallPlan {
+    pub fn detail(&self) -> NativeInstallDetail {
+        NativeInstallDetail::PlanStrategy {
+            strategy: self.strategy,
+            requires_app_exit: self.requires_app_exit,
+        }
+    }
 }
 
 pub fn plan_native_install(
@@ -250,6 +280,7 @@ pub fn execute_install_plan(
             open_package(&plan.package_path)?;
             Ok(NativeInstallOutcome {
                 status: NativeInstallStatus::InstallerLaunched,
+                detail: plan.detail(),
                 message: plan.summary.clone(),
                 should_quit_app: false,
             })
@@ -362,6 +393,12 @@ fn execute_windows_installer(
         status: match plan.package_kind {
             InstallPackageKind::WindowsExe => NativeInstallStatus::ReplacementScheduled,
             _ => NativeInstallStatus::InstallerLaunched,
+        },
+        detail: match plan.package_kind {
+            InstallPackageKind::WindowsExe => NativeInstallDetail::WindowsExeStaged,
+            _ => NativeInstallDetail::WindowsInstallerLaunched {
+                package_path: plan.package_path.clone(),
+            },
         },
         message: windows_installer_launched_message(&plan.package_path, plan.package_kind),
         should_quit_app: true,
@@ -508,6 +545,7 @@ fn execute_windows_installer(
     open_package(&plan.package_path)?;
     Ok(NativeInstallOutcome {
         status: NativeInstallStatus::InstallerLaunched,
+        detail: plan.detail(),
         message: plan.summary.clone(),
         should_quit_app: false,
     })
@@ -571,6 +609,7 @@ fn execute_windows_archive_installer(
     open_package(&plan.package_path)?;
     Ok(NativeInstallOutcome {
         status: NativeInstallStatus::InstallerLaunched,
+        detail: plan.detail(),
         message: plan.summary.clone(),
         should_quit_app: false,
     })
@@ -624,6 +663,7 @@ fi"#,
             open_package(&plan.package_path)?;
             return Ok(NativeInstallOutcome {
                 status: NativeInstallStatus::InstallerLaunched,
+                detail: plan.detail(),
                 message: plan.summary.clone(),
                 should_quit_app: false,
             });
@@ -678,6 +718,7 @@ fi
         })?;
     Ok(NativeInstallOutcome {
         status: NativeInstallStatus::ReplacementScheduled,
+        detail: plan.detail(),
         message: plan.summary.clone(),
         should_quit_app: true,
     })
@@ -690,9 +731,38 @@ fn execute_linux_appimage_replacement(
     open_package(&plan.package_path)?;
     Ok(NativeInstallOutcome {
         status: NativeInstallStatus::InstallerLaunched,
+        detail: plan.detail(),
         message: plan.summary.clone(),
         should_quit_app: false,
     })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn directory_is_writable_by_current_user(directory: &Path) -> bool {
+    let probe = directory.join(format!(
+        ".oxideterm-update-write-probe-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn bundle_supports_inplace_replacement(bundle: &Path) -> bool {
+    let Some(parent) = bundle.parent() else {
+        return false;
+    };
+    directory_is_writable_by_current_user(parent) && directory_is_writable_by_current_user(bundle)
 }
 
 #[cfg(target_os = "macos")]
@@ -703,10 +773,30 @@ fn execute_macos_app_replacement(
         open_package(&plan.package_path)?;
         return Ok(NativeInstallOutcome {
             status: NativeInstallStatus::ManualActionRequired,
+            detail: NativeInstallDetail::MacBundleUnavailable,
             message: "Current executable is not inside an .app bundle.".to_string(),
             should_quit_app: false,
         });
     };
+
+    // Preflight both /Applications (needed for mv + .old backup) and the existing
+    // .app bundle before quitting so non-admin users are not left with a silent rollback.
+    if !bundle_supports_inplace_replacement(&current_bundle) {
+        open_package(&plan.package_path)?;
+        return Ok(NativeInstallOutcome {
+            status: NativeInstallStatus::ManualActionRequired,
+            detail: NativeInstallDetail::MacBundleNotWritable {
+                bundle_path: current_bundle.clone(),
+                package_path: plan.package_path.clone(),
+            },
+            message: format!(
+                "Cannot write to {}; opened the verified update package for manual installation: {}",
+                current_bundle.display(),
+                plan.package_path.display()
+            ),
+            should_quit_app: false,
+        });
+    }
 
     let script_path = plan.package_path.with_extension("install.sh");
     let backup_bundle = current_bundle.with_extension("old");
@@ -750,6 +840,7 @@ fi"#,
             open_package(&plan.package_path)?;
             return Ok(NativeInstallOutcome {
                 status: NativeInstallStatus::InstallerLaunched,
+                detail: plan.detail(),
                 message: plan.summary.clone(),
                 should_quit_app: false,
             });
@@ -799,6 +890,7 @@ fi
         })?;
     Ok(NativeInstallOutcome {
         status: NativeInstallStatus::ReplacementScheduled,
+        detail: plan.detail(),
         message: plan.summary.clone(),
         should_quit_app: true,
     })
@@ -811,6 +903,7 @@ fn execute_macos_app_replacement(
     open_package(&plan.package_path)?;
     Ok(NativeInstallOutcome {
         status: NativeInstallStatus::InstallerLaunched,
+        detail: plan.detail(),
         message: plan.summary.clone(),
         should_quit_app: false,
     })

@@ -343,7 +343,10 @@ where
     // Connection archives can contain authentication material, so every
     // serializer supplied here must return a buffer that is wiped on drop.
     if payload.version <= 1
+        && payload.ssh_login_credentials.is_empty()
         && payload.plugin_profiles.is_empty()
+        && payload.et_profiles.is_empty()
+        && payload.et_tombstones.is_empty()
         && payload.app_settings_json.is_none()
         && payload.plugin_settings.is_empty()
         && payload.portable_secrets.is_empty()
@@ -382,9 +385,23 @@ where
         hasher.update(encoded.as_slice());
     }
 
+    if !payload.ssh_login_credentials.is_empty() {
+        hasher.update(b"ssh-login-credentials-v1");
+        hasher.update(
+            Zeroizing::new(rmp_serde::to_vec_named(&payload.ssh_login_credentials)?).as_slice(),
+        );
+    }
     if !payload.plugin_profiles.is_empty() {
         hasher.update(b"plugin-connections-v1");
         let encoded = Zeroizing::new(rmp_serde::to_vec_named(&payload.plugin_profiles)?);
+        hasher.update(encoded.as_slice());
+    }
+    if !payload.et_profiles.is_empty() || !payload.et_tombstones.is_empty() {
+        hasher.update(b"et-profiles-v1");
+        let encoded = Zeroizing::new(rmp_serde::to_vec_named(&(
+            &payload.et_profiles,
+            &payload.et_tombstones,
+        ))?);
         hasher.update(encoded.as_slice());
     }
     Ok(format!("sha256:{:x}", hasher.finalize()))
@@ -410,7 +427,12 @@ fn verify_checksum(payload: &EncryptedPayload) -> Result<(), OxideFileError> {
         .all(|connection| connection.options.ssh_algorithms.is_default());
     // Archives written before SSH algorithm preferences existed authenticate
     // the same connection data without that later defaulted field.
-    if has_only_default_ssh_algorithm_preferences
+    if payload.version <= 2
+        && payload.ssh_login_credentials.is_empty()
+        && has_only_default_ssh_algorithm_preferences
+        && payload.connections.iter().all(|connection| {
+            !connection.options.disable_sftp_on_connect && connection.options.ssh_tools.is_default()
+        })
         && compute_checksum_before_ssh_algorithms(payload)? == payload.checksum
     {
         return Ok(());
@@ -499,6 +521,8 @@ struct ConnectionOptionsBeforeSshAlgorithms<'a> {
     x11_forwarding: &'a ConnectionX11ForwardingOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
     post_connect_command: Option<&'a str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_project_directory: Option<&'a str>,
     #[serde(skip_serializing_if = "terminal_options_are_inherited")]
     terminal: &'a ConnectionTerminalOptions,
 }
@@ -519,6 +543,7 @@ impl<'a> From<&'a ConnectionOptions> for ConnectionOptionsBeforeSshAlgorithms<'a
             open_sftp_on_connect: options.open_sftp_on_connect,
             x11_forwarding: &options.x11_forwarding,
             post_connect_command: options.post_connect_command.as_deref(),
+            default_project_directory: options.default_project_directory.as_deref(),
             terminal: &options.terminal,
         }
     }
@@ -551,6 +576,7 @@ mod tests {
     fn payload_with_default_ssh_algorithms() -> EncryptedPayload {
         EncryptedPayload {
             plugin_profiles: Vec::new(),
+            ssh_login_credentials: Vec::new(),
             totp_credentials: Vec::new(),
             version: 1,
             connections: vec![EncryptedConnection {
@@ -577,6 +603,8 @@ mod tests {
             serial_profiles_json: None,
             telnet_profiles_json: None,
             mosh_profiles_json: None,
+            et_profiles: Vec::new(),
+            et_tombstones: Vec::new(),
             standalone_sftp_profiles_json: None,
             remote_desktop_profiles_json: None,
             ble_profiles_json: None,
@@ -596,6 +624,13 @@ mod tests {
         // the authenticated historical schema remains accepted.
         assert_ne!(compute_checksum(&payload).unwrap(), payload.checksum);
         assert!(verify_checksum(&payload).is_ok());
+
+        payload.connections[0].options.ssh_tools.port_forwarding = false;
+        assert!(matches!(
+            verify_checksum(&payload),
+            Err(OxideFileError::ChecksumMismatch)
+        ));
+        payload.connections[0].options.ssh_tools.port_forwarding = true;
 
         payload.connections[0].host.push_str(".modified");
         assert!(matches!(

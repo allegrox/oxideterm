@@ -2,23 +2,10 @@ use oxideterm_gpui_platform::vibrancy::NativeVibrancyMode;
 use oxideterm_i18n::I18n;
 use oxideterm_render_policy::RenderProfile;
 use oxideterm_settings::{
-    AiThinkingStyle, AnimationSpeed, ConflictAction, FileTransferProtocolPreference, FontFamily,
-    FrostedGlassMode, IdeAgentMode, RemoteShellIntegrationMode, UiDensity,
+    AiThinkingStyle, AnimationSpeed, ConflictAction, DisplayProtocolPreference,
+    FileTransferProtocolPreference, FontFamily, FrostedGlassMode, GpuBackendPreference,
+    IdeAgentMode, RemoteShellIntegrationMode, UiDensity,
 };
-use oxideterm_theme::{AppUiColors, BUILT_IN_THEMES};
-
-pub fn application_theme_description(id: &str, ui: AppUiColors, i18n: &I18n) -> String {
-    if BUILT_IN_THEMES.iter().any(|theme| theme.id == id) {
-        return i18n.t(&format!(
-            "settings_view.appearance.application_theme_descriptions.{id}"
-        ));
-    }
-
-    // Custom palettes have no fixed color names; describe the colors being previewed.
-    i18n.t("settings_view.appearance.application_theme_custom_description")
-        .replace("{{background}}", &format!("#{:06X}", ui.bg))
-        .replace("{{accent}}", &format!("#{:06X}", ui.accent))
-}
 
 pub fn file_transfer_protocol_label(
     protocol: FileTransferProtocolPreference,
@@ -53,6 +40,23 @@ pub fn remote_shell_integration_mode_label(
         }
         RemoteShellIntegrationMode::Disabled => {
             i18n.t("settings_view.connections.shell_integration.mode_disabled")
+        }
+    }
+}
+
+pub fn terminal_drop_fallback_label(
+    fallback: oxideterm_settings::TerminalDropFallback,
+    i18n: &I18n,
+) -> String {
+    match fallback {
+        oxideterm_settings::TerminalDropFallback::Off => {
+            i18n.t("settings_view.terminal.in_band_transfer.drop_fallback_off")
+        }
+        oxideterm_settings::TerminalDropFallback::Zmodem => {
+            i18n.t("settings_view.terminal.in_band_transfer.drop_fallback_zmodem")
+        }
+        oxideterm_settings::TerminalDropFallback::Trzsz => {
+            i18n.t("settings_view.terminal.in_band_transfer.drop_fallback_trzsz")
         }
     }
 }
@@ -156,6 +160,42 @@ pub fn render_profile_label(profile: RenderProfile, i18n: &I18n) -> String {
         RenderProfile::Compatibility => {
             i18n.t("settings_view.appearance.render_profile_compatibility")
         }
+    }
+}
+
+pub fn gpu_backend_options() -> &'static [GpuBackendPreference] {
+    &[
+        GpuBackendPreference::Auto,
+        GpuBackendPreference::Vulkan,
+        GpuBackendPreference::OpenGl,
+        GpuBackendPreference::Software,
+    ]
+}
+
+pub fn gpu_backend_label(backend: GpuBackendPreference, i18n: &I18n) -> String {
+    match backend {
+        GpuBackendPreference::Auto => i18n.t("settings_view.appearance.gpu_backend_auto"),
+        GpuBackendPreference::Vulkan => i18n.t("settings_view.appearance.gpu_backend_vulkan"),
+        GpuBackendPreference::OpenGl => i18n.t("settings_view.appearance.gpu_backend_opengl"),
+        GpuBackendPreference::Software => i18n.t("settings_view.appearance.gpu_backend_software"),
+    }
+}
+
+pub fn display_protocol_options() -> &'static [DisplayProtocolPreference] {
+    &[
+        DisplayProtocolPreference::Auto,
+        DisplayProtocolPreference::Wayland,
+        DisplayProtocolPreference::X11,
+    ]
+}
+
+pub fn display_protocol_label(protocol: DisplayProtocolPreference, i18n: &I18n) -> String {
+    match protocol {
+        DisplayProtocolPreference::Auto => i18n.t("settings_view.appearance.display_protocol_auto"),
+        DisplayProtocolPreference::Wayland => {
+            i18n.t("settings_view.appearance.display_protocol_wayland")
+        }
+        DisplayProtocolPreference::X11 => i18n.t("settings_view.appearance.display_protocol_x11"),
     }
 }
 

@@ -281,7 +281,7 @@ pub fn native_plugin_returnable_host_api_response(
         )),
         ("app", "getVersion") => Some(plugin_runtime::PluginResponse::ok(
             call.request_id,
-            json!(env!("CARGO_PKG_VERSION")),
+            json!(oxideterm_environment::app_version()),
         )),
         ("app", "getPlatform") => Some(plugin_runtime::PluginResponse::ok(
             call.request_id,
@@ -746,7 +746,7 @@ fn quick_command_upsert_args_are_valid(args: &Value) -> bool {
             protocols.iter().all(|protocol| {
                 matches!(
                     protocol.as_str(),
-                    Some("local" | "ssh" | "mosh" | "telnet" | "serial" | "tmux")
+                    Some("local" | "ssh" | "mosh" | "et" | "telnet" | "serial" | "tmux")
                 )
             })
         })
@@ -1550,7 +1550,7 @@ mod tests {
             "name": "Deploy",
             "command": "deploy {{param.service}}",
             "hostPatterns": ["*.prod", "bastion.*"],
-            "protocols": ["ssh", "mosh"],
+            "protocols": ["ssh", "mosh", "et"],
             "confirmation": "always",
             "parameters": [{
                 "name": "service",

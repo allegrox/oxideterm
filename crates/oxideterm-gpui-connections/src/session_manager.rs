@@ -11,6 +11,8 @@ mod catalog;
 #[cfg(not(target_family = "wasm"))]
 mod catalog_native;
 pub(crate) mod catalog_view;
+#[cfg(not(target_family = "wasm"))]
+mod group_connect;
 mod group_editor;
 #[cfg(not(target_family = "wasm"))]
 mod groups;
@@ -37,7 +39,10 @@ mod state;
 pub use batch_state::*;
 #[cfg(not(target_family = "wasm"))]
 pub use batch_templates::*;
-use catalog::{CatalogEntry, session_manager_tree_with_sources};
+use catalog::{
+    CatalogEntry, group_selection_targets, selection_checkbox_state,
+    session_manager_tree_with_sources,
+};
 pub use catalog::{
     CatalogRow, DiscoveryCatalogGroup, SessionManagerGridRow, SessionManagerItemPointerAction,
     SessionManagerTreeRow, TunnelDisplayStatus, collect_session_group_paths, group_display_name,
@@ -46,6 +51,10 @@ pub use catalog::{
 #[cfg(not(target_family = "wasm"))]
 pub use catalog_native::*;
 pub use catalog_view::{CatalogAction, CatalogEnvironment};
+#[cfg(not(target_family = "wasm"))]
+pub use group_connect::{
+    GroupConnectDecision, GroupConnectLaunch, KnownHostsIndex, plan_group_connect,
+};
 pub use group_editor::CatalogDeletion;
 #[cfg(not(target_family = "wasm"))]
 pub use groups::*;

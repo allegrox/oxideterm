@@ -30,7 +30,10 @@ use super::session_manager::{SessionManagerInput, SessionManagerState};
 use super::sftp::SftpInput;
 use super::sidebar::{ai_input_line_index_for_offset, ai_input_visual_lines};
 use super::terminal_git::TerminalGitPanelSection;
-use oxideterm_gpui_host_tools::HostToolsPlainTextImeFrame;
+use oxideterm_gpui_host_tools::{
+    HOST_REDIS_VALUE_EDITOR_LINE_HEIGHT, HOST_REDIS_VALUE_EDITOR_VERTICAL_PADDING,
+    HostToolsPlainTextImeFrame,
+};
 use oxideterm_gpui_settings_view::SettingsInput;
 use oxideterm_gpui_ui::{
     tauri_ui_font_family,
@@ -143,7 +146,6 @@ pub(super) enum WorkspaceImeTarget {
     TerminalCastSearch,
     HostProcessSearch,
     HostProcessRenice,
-    HostDockerSearch,
     HostServiceSearch,
     HostLogSearch,
     HostTmuxSearch,
@@ -225,6 +227,7 @@ struct WorkspaceCaretState {
     active_target: Option<WorkspaceImeTarget>,
     visibility: WorkspaceCaretVisibility,
     pause: Option<CaretBlinkPause>,
+    window_active_and_visible: bool,
 }
 
 impl WorkspaceCaretState {
@@ -234,7 +237,17 @@ impl WorkspaceCaretState {
             active_target: None,
             visibility,
             pause: None,
+            window_active_and_visible: true,
         }
+    }
+
+    fn set_window_active_and_visible(&mut self, active_and_visible: bool) -> bool {
+        if self.window_active_and_visible == active_and_visible {
+            return false;
+        }
+        self.window_active_and_visible = active_and_visible;
+        self.visibility.set_visible(true);
+        true
     }
 
     fn sync_active_target(&mut self, target: Option<WorkspaceImeTarget>) -> bool {
@@ -263,6 +276,9 @@ impl WorkspaceCaretState {
     }
 
     fn next_tick_delay(&self, now: Instant) -> Option<std::time::Duration> {
+        if !self.window_active_and_visible {
+            return None;
+        }
         let target = self
             .active_target
             .filter(|target| ime_target_should_blink_caret(*target))?;
@@ -334,6 +350,17 @@ impl WorkspaceInputEntity {
         }
     }
 
+    pub(super) fn set_window_active_and_visible(
+        &mut self,
+        active_and_visible: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.caret.set_window_active_and_visible(active_and_visible) {
+            self.restart_blink_task(cx);
+            cx.notify();
+        }
+    }
+
     fn restart_blink_task(&mut self, cx: &mut Context<Self>) {
         self.blink_generation = self.blink_generation.wrapping_add(1);
         self.blink_task = None;
@@ -380,7 +407,6 @@ pub(super) fn workspace_ime_target_for_plain_host_tools_input(
     match input {
         HostToolsTextInput::ProcessSearch => Some(WorkspaceImeTarget::HostProcessSearch),
         HostToolsTextInput::ProcessRenice => Some(WorkspaceImeTarget::HostProcessRenice),
-        HostToolsTextInput::DockerSearch => Some(WorkspaceImeTarget::HostDockerSearch),
         HostToolsTextInput::ServiceSearch => Some(WorkspaceImeTarget::HostServiceSearch),
         HostToolsTextInput::LogSearch => Some(WorkspaceImeTarget::HostLogSearch),
         HostToolsTextInput::TmuxSearch => Some(WorkspaceImeTarget::HostTmuxSearch),
@@ -405,7 +431,7 @@ pub(super) fn workspace_ime_target_for_plain_host_tools_input(
         HostToolsTextInput::ContainerRunCommand => {
             Some(WorkspaceImeTarget::HostContainerRunCommand)
         }
-        HostToolsTextInput::RedisPassword => Some(WorkspaceImeTarget::HostRedisPassword),
+        HostToolsTextInput::RedisPassword => None,
         HostToolsTextInput::RedisRename => Some(WorkspaceImeTarget::HostRedisRename),
         HostToolsTextInput::RedisSetValue => Some(WorkspaceImeTarget::HostRedisSetValue),
         HostToolsTextInput::RedisSetValueField => Some(WorkspaceImeTarget::HostRedisSetValueField),
@@ -519,12 +545,11 @@ impl WorkspaceImeTarget {
             Self::TerminalCastSearch => 3,
             Self::HostProcessSearch => 6,
             Self::HostProcessRenice => 7,
-            Self::HostDockerSearch => 8,
             Self::HostServiceSearch => 9,
             Self::HostLogSearch => 10,
             Self::HostTmuxSearch => 11,
             Self::HostTmuxDialogInput => 12,
-            Self::HostMuxDialog => 28,
+            Self::HostMuxDialog => 45,
             Self::HostPortSearch => 13,
             Self::HostScheduleSearch => 14,
             Self::HostFilesystemSearch => 15,
@@ -578,11 +603,6 @@ impl WorkspaceImeTarget {
     }
 }
 
-/// Redis value editor renders one line per value line, so hit-testing must use
-/// the same line box and top inset as the renderer.
-pub(crate) const HOST_REDIS_VALUE_EDITOR_LINE_HEIGHT: f32 = 18.0;
-pub(crate) const HOST_REDIS_VALUE_EDITOR_VERTICAL_PADDING: f32 = 8.0;
-
 pub(super) struct WorkspaceImeElement {
     view: Entity<WorkspaceApp>,
     focus_handle: FocusHandle,
@@ -600,14 +620,6 @@ impl WorkspaceImeElement {
             focus_handle,
             window_id,
         }
-    }
-}
-
-impl gpui::IntoElement for WorkspaceImeElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -1249,16 +1261,6 @@ impl WorkspaceApp {
         })
     }
 
-    pub(super) fn host_filesystem_search_frame(
-        &self,
-        cx: &App,
-    ) -> oxideterm_gpui_host_tools::FilesystemSearchFrame {
-        let input = HostToolsTextInput::FilesystemSearch;
-        self.host_tools_plain_text_ime_frame(input, cx)
-            .expect("filesystem search is a non-secret Host Tools input")
-            .into_filesystem_search(self.host_tools.read(cx).ui.input_is_focused(input))
-    }
-
     pub(super) fn show_active_input_caret(&mut self, cx: &mut Context<Self>) {
         self.workspace_input
             .update(cx, |input, cx| input.show_caret(cx));
@@ -1266,6 +1268,40 @@ impl WorkspaceApp {
 
     pub(super) fn notify_ime_target(&self, target: WorkspaceImeTarget, cx: &mut Context<Self>) {
         match target {
+            WorkspaceImeTarget::HostProcessSearch
+            | WorkspaceImeTarget::HostProcessRenice
+            | WorkspaceImeTarget::HostServiceSearch
+            | WorkspaceImeTarget::HostLogSearch
+            | WorkspaceImeTarget::HostTmuxSearch
+            | WorkspaceImeTarget::HostPortSearch
+            | WorkspaceImeTarget::HostScheduleSearch
+            | WorkspaceImeTarget::HostFilesystemSearch
+            | WorkspaceImeTarget::HostPackageSearch
+            | WorkspaceImeTarget::HostContainerSearch
+            | WorkspaceImeTarget::HostRedisSearch
+            | WorkspaceImeTarget::HostRedisPassword => {
+                App::notify(cx, self.host_tools_panel.entity_id());
+                return;
+            }
+            WorkspaceImeTarget::HostContainerDialog
+            | WorkspaceImeTarget::HostContainerDialogRegistry
+            | WorkspaceImeTarget::HostContainerRunName
+            | WorkspaceImeTarget::HostContainerRunPorts
+            | WorkspaceImeTarget::HostContainerRunVolumes
+            | WorkspaceImeTarget::HostContainerRunCommand
+            | WorkspaceImeTarget::HostTmuxDialogInput
+            | WorkspaceImeTarget::HostMuxDialog
+            | WorkspaceImeTarget::HostRedisRename
+            | WorkspaceImeTarget::HostRedisTtl
+            | WorkspaceImeTarget::HostRedisSetValue
+            | WorkspaceImeTarget::HostRedisSetValueField
+            | WorkspaceImeTarget::HostRedisCreateKeyName
+            | WorkspaceImeTarget::HostRedisCreateKeyValue
+            | WorkspaceImeTarget::HostRedisCreateKeyField
+            | WorkspaceImeTarget::HostRedisCreateKeyTtl => {
+                App::notify(cx, self.host_tool_dialogs.entity_id());
+                return;
+            }
             WorkspaceImeTarget::CommandPalette => {
                 App::notify(cx, self.palette_surface.entity_id());
                 return;
@@ -2308,6 +2344,10 @@ impl WorkspaceApp {
                 | SettingsInput::TerminalLineHeight
                 | SettingsInput::TerminalPaddingHorizontal
                 | SettingsInput::TerminalPaddingVertical
+                | SettingsInput::TerminalCursorTrailOpacity
+                | SettingsInput::TerminalCursorTrailFastDecayMs
+                | SettingsInput::TerminalCursorTrailSlowDecayMs
+                | SettingsInput::TerminalCursorTrailStartThreshold
                 | SettingsInput::IdeFontWeight
                 | SettingsInput::IdeFontSize
                 | SettingsInput::IdeLineHeight,
@@ -2662,12 +2702,6 @@ impl WorkspaceApp {
                 .read(cx)
                 .ui
                 .input_value(HostToolsTextInput::ProcessRenice)
-                .map(str::to_string),
-            WorkspaceImeTarget::HostDockerSearch => self
-                .host_tools
-                .read(cx)
-                .ui
-                .input_value(HostToolsTextInput::DockerSearch)
                 .map(str::to_string),
             WorkspaceImeTarget::HostServiceSearch => self
                 .host_tools
@@ -3606,12 +3640,15 @@ impl WorkspaceApp {
         text: &str,
         cx: &mut Context<Self>,
     ) {
-        let changed = self.host_tools.update(cx, |host_tools, _cx| {
-            host_tools.replace_text_input(input, replacement_range, text)
+        let changed = self.host_tools.update(cx, |host_tools, cx| {
+            let changed = host_tools.replace_text_input(input, replacement_range, text);
+            if changed {
+                cx.notify();
+            }
+            changed
         });
         if changed {
             self.show_active_input_caret(cx);
-            cx.notify();
         }
     }
 
@@ -3788,14 +3825,6 @@ impl WorkspaceApp {
             WorkspaceImeTarget::HostProcessRenice => {
                 self.replace_host_tools_text_input(
                     HostToolsTextInput::ProcessRenice,
-                    replacement_range,
-                    text,
-                    cx,
-                );
-            }
-            WorkspaceImeTarget::HostDockerSearch => {
-                self.replace_host_tools_text_input(
-                    HostToolsTextInput::DockerSearch,
                     replacement_range,
                     text,
                     cx,
@@ -4231,6 +4260,7 @@ fn is_terminal_tab(tab: &oxideterm_workspace::Tab) -> bool {
         oxideterm_workspace::TabKind::LocalTerminal
             | oxideterm_workspace::TabKind::SshTerminal
             | oxideterm_workspace::TabKind::MoshTerminal
+            | oxideterm_workspace::TabKind::EtTerminal
     )
 }
 
@@ -4292,16 +4322,7 @@ fn ime_target_is_read_only(target: WorkspaceImeTarget) -> bool {
 fn ime_target_is_secret(target: WorkspaceImeTarget) -> bool {
     matches!(
         target,
-        WorkspaceImeTarget::NewConnection(
-            NewConnectionField::Password
-                | NewConnectionField::Passphrase
-                | NewConnectionField::UpstreamProxyPassword
-                | NewConnectionField::JumpPassword
-                | NewConnectionField::JumpPassphrase
-                | NewConnectionField::StandaloneSftpSecondaryPassword
-                | NewConnectionField::StandaloneSftpSecondaryPassphrase
-                | NewConnectionField::StandaloneSftpSecondaryUpstreamProxyPassword,
-        ) | WorkspaceImeTarget::KeyboardInteractive(_)
+        WorkspaceImeTarget::KeyboardInteractive(_)
             | WorkspaceImeTarget::HostTmuxDialogInput
             | WorkspaceImeTarget::HostMuxDialog
             // Every Redis editor buffer that holds server data is zeroizing;
@@ -4314,7 +4335,8 @@ fn ime_target_is_secret(target: WorkspaceImeTarget) -> bool {
             | WorkspaceImeTarget::HostRedisCreateKeyValue
             | WorkspaceImeTarget::HostRedisCreateKeyField
             | WorkspaceImeTarget::HostRedisCreateKeyTtl
-    ) || matches!(target, WorkspaceImeTarget::Settings(input) if input.is_secret())
+    ) || matches!(target, WorkspaceImeTarget::NewConnection(field) if field.is_secret())
+        || matches!(target, WorkspaceImeTarget::Settings(input) if input.is_secret())
         || matches!(target, WorkspaceImeTarget::SessionManager(input) if input.is_secret())
         || matches!(
             target,
@@ -4817,7 +4839,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_host_tools_ime_frame_rejects_secret_dialog_inputs() {
+    fn plain_host_tools_ime_frame_rejects_credential_and_command_inputs() {
         assert_eq!(
             workspace_ime_target_for_plain_host_tools_input(HostToolsTextInput::ProcessRenice),
             Some(WorkspaceImeTarget::HostProcessRenice)
@@ -4825,6 +4847,7 @@ mod tests {
         for input in [
             HostToolsTextInput::TmuxDialog,
             HostToolsTextInput::MuxDialog,
+            HostToolsTextInput::RedisPassword,
         ] {
             assert_eq!(workspace_ime_target_for_plain_host_tools_input(input), None);
         }
@@ -5007,11 +5030,11 @@ mod tests {
         let inputs = [
             HostToolsTextInput::ProcessSearch,
             HostToolsTextInput::ProcessRenice,
-            HostToolsTextInput::DockerSearch,
             HostToolsTextInput::ServiceSearch,
             HostToolsTextInput::LogSearch,
             HostToolsTextInput::TmuxSearch,
             HostToolsTextInput::TmuxDialog,
+            HostToolsTextInput::MuxDialog,
             HostToolsTextInput::PortSearch,
             HostToolsTextInput::ScheduleSearch,
             HostToolsTextInput::FilesystemSearch,
@@ -5036,18 +5059,12 @@ mod tests {
         ];
         let mut anchor_ids = std::collections::BTreeSet::new();
         for input in inputs {
-            let Some(target) = workspace_ime_target_for_plain_host_tools_input(input) else {
-                // Dialog drafts edited by the Entity's own editor own no
-                // text-input anchor here.
-                assert_eq!(input, HostToolsTextInput::TmuxDialog);
-                continue;
-            };
+            let target = super::modal::host_target(input);
             assert!(
                 anchor_ids.insert(target.anchor_id().0),
                 "{input:?} shares a text-input anchor id with another target"
             );
         }
-        assert_eq!(anchor_ids.len(), inputs.len() - 1);
     }
 
     #[test]

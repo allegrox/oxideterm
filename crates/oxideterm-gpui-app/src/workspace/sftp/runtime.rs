@@ -66,6 +66,10 @@ impl WorkspaceApp {
     }
 
     fn bind_sftp_surface_lease(&mut self, surface: SftpSurfaceId, node_id: &NodeId) {
+        if !self.node_allows_sftp(node_id) {
+            self.sftp_surface_leases.remove(&surface);
+            return;
+        }
         if self.sftp_surface_leases.get(&surface).is_some_and(|lease| {
             &lease.node_id == node_id
                 && self.node_router.connection_id_for_node(node_id).as_deref()
@@ -90,6 +94,9 @@ impl WorkspaceApp {
         node_id: &NodeId,
         cx: &App,
     ) {
+        if !self.node_allows_sftp(node_id) {
+            return;
+        }
         // Background pages continue owning the route while another tab is focused.
         let tabs: Vec<_> = self
             .sftp_tab_nodes
@@ -111,6 +118,30 @@ impl WorkspaceApp {
         }
     }
 
+    pub(in crate::workspace) fn park_sftp_for_node(
+        &mut self,
+        node_id: &NodeId,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_embedded_sftp_for_node(node_id, cx);
+        self.sftp_surface_leases
+            .retain(|_, lease| &lease.node_id != node_id);
+        let tabs: Vec<_> = self
+            .sftp_tab_nodes
+            .iter()
+            .filter_map(|(tab, bound)| (bound == node_id).then_some(*tab))
+            .collect();
+        // Keep tab identity and transfer leases; retire only browsing state and pending loads.
+        let remote = SftpRemoteId::Node(node_id.clone());
+        for tab in tabs {
+            let surface = SftpSurfaceId::Tab(tab);
+            let _scope = self.enter_sftp_surface(surface);
+            self.sftp_view().update(cx, |sftp, cx| {
+                sftp.deactivate_view(surface, &remote, cx);
+            });
+        }
+    }
+
     pub(in crate::workspace::sftp) fn sftp_remote_backend(
         &self,
         remote_id: &SftpRemoteId,
@@ -121,7 +152,15 @@ impl WorkspaceApp {
                 .get(id)
                 .cloned()
                 .map(|runtime| SftpRemoteBackend::Ftp { runtime }),
+            SftpRemoteId::Container(id) => self
+                .container_file_sessions
+                .get(id)
+                .cloned()
+                .map(|runtime| SftpRemoteBackend::Container { runtime }),
             SftpRemoteId::Node(node_id) => {
+                if !self.node_allows_sftp(node_id) {
+                    return None;
+                }
                 let route = self.lease_sftp_route(node_id);
                 Some(SftpRemoteBackend::Node {
                     router: self.node_router.clone(),
@@ -157,6 +196,11 @@ impl WorkspaceApp {
                 .get(id)
                 .cloned()
                 .map(|runtime| (SftpRemoteBackend::Ftp { runtime }, None)),
+            SftpRemoteId::Container(id) => self
+                .container_file_sessions
+                .get(id)
+                .cloned()
+                .map(|runtime| (SftpRemoteBackend::Container { runtime }, None)),
             SftpRemoteId::Node(_) => Some((self.sftp_remote_backend(remote_id)?, None)),
             SftpRemoteId::Standalone(profile_id) => {
                 let runtime = self.standalone_sftp_sessions.get(profile_id)?;
@@ -189,6 +233,12 @@ impl WorkspaceApp {
                 self.standalone_sftp_tabs.get(&tab_id).map(|binding| {
                     if self.ftp_sessions.contains_key(&binding.primary_endpoint_id) {
                         return SftpRemoteId::Ftp(binding.primary_endpoint_id.clone());
+                    }
+                    if self
+                        .container_file_sessions
+                        .contains_key(&binding.primary_endpoint_id)
+                    {
+                        return SftpRemoteId::Container(binding.primary_endpoint_id.clone());
                     }
                     SftpRemoteId::Standalone(
                         binding
@@ -292,13 +342,8 @@ impl WorkspaceApp {
         let SftpRemoteId::Node(node) = self.sftp_view().read(cx).current_remote_id.clone()? else {
             return None;
         };
-        let host = self.tab_host.read(cx);
-        let pane = host.panes().get(&pane_id)?.read(cx);
-        super::super::terminal_cwd::terminal_cwd_snapshot_from_pane(
-            CurrentDirectoryScope::ssh_node(node.0.clone()),
-            pane,
-        )
-        .map(|snapshot| snapshot.path().to_string())
+        self.terminal_cwd_snapshot_for_pane(CurrentDirectoryScope::ssh_node(node.0), pane_id, cx)
+            .map(|snapshot| snapshot.path().to_string())
     }
 
     /// Send the visible SFTP directory to the matching SSH terminal as a visible `cd`.
@@ -376,6 +421,52 @@ impl WorkspaceApp {
         cx.notify();
     }
 
+    pub(in crate::workspace) fn maybe_auto_follow_sftp_terminal_directory(
+        &mut self,
+        triggering_pane: Option<PaneId>,
+        cx: &mut Context<Self>,
+    ) {
+        let enabled = self
+            .settings_store
+            .settings()
+            .sftp
+            .follow_terminal_directory;
+        if !enabled
+            || !self.terminal_current_directory_awareness_enabled()
+            || !self.embedded_sftp_sidebar_is_visible(cx)
+        {
+            return;
+        }
+        let _scope = self.enter_sftp_surface(SftpSurfaceId::Sidebar);
+        let Some(node) = self.embedded_sftp_node_id.as_ref() else {
+            return;
+        };
+        if self.embedded_sftp_target(cx).as_ref() != Some(node) {
+            return;
+        }
+        let Some(target) = self.sftp_terminal_target_pane(cx) else {
+            return;
+        };
+        if triggering_pane.is_some_and(|pane| pane != target) {
+            return;
+        }
+        // A login default or a pending cd is not a directory reported by the shell.
+        let snapshot = self.terminal_cwd_snapshot_for_pane(
+            CurrentDirectoryScope::ssh_node(node.0.clone()),
+            target,
+            cx,
+        );
+        if let Some(snapshot) = snapshot
+            && snapshot.source() == oxideterm_environment::CurrentDirectorySource::ShellIntegration
+            && let Some(path) =
+                self.sftp_view()
+                    .read(cx)
+                    .auto_follow_path(enabled, node, snapshot.path())
+        {
+            self.set_sftp_path(SftpPane::Remote, path.to_owned(), cx);
+        }
+    }
+
     pub(in crate::workspace::sftp) fn reveal_sftp_terminal_directory(
         &mut self,
         cx: &mut Context<Self>,
@@ -400,7 +491,9 @@ impl WorkspaceApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let remote_path = self.active_ssh_terminal_cwd_path_for_node(&node_id, cx);
+        let remote_path = self
+            .active_ssh_terminal_cwd_path_for_node(&node_id, cx)
+            .or_else(|| self.ssh_node_default_project_directory(&node_id));
         self.open_sftp_with_preference(node_id, remote_path, window, cx);
     }
 
@@ -411,7 +504,7 @@ impl WorkspaceApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.node_allows_session_tools(&node_id) {
+        if !self.node_allows_sftp(&node_id) {
             return;
         }
         match self.sftp_presentation_for_node(
@@ -458,7 +551,7 @@ impl WorkspaceApp {
         initial_remote_path: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if !self.node_allows_session_tools(&node_id) {
+        if !self.node_allows_sftp(&node_id) {
             return;
         }
         let node_title = self
@@ -520,22 +613,30 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) {
         let ftp = self.ftp_sessions.get(&endpoint_id);
-        let label = ftp.map(|runtime| {
-            if runtime.options.security == oxideterm_ftp::Security::ExplicitTls {
-                "FTPS"
-            } else {
-                "FTP"
-            }
-        });
+        let container = self.container_file_sessions.get(&endpoint_id);
+        let label = ftp
+            .map(|runtime| {
+                if runtime.options.security == oxideterm_ftp::Security::ExplicitTls {
+                    "FTPS".to_string()
+                } else {
+                    "FTP".to_string()
+                }
+            })
+            .or_else(|| {
+                container.map(|_| {
+                    self.i18n
+                        .t("modals.new_connection.container_launch_mode_files")
+                })
+            });
         let title = format!(
             "{} · {}",
-            label
-                .map(str::to_owned)
-                .unwrap_or_else(|| self.i18n.t("sidebar.panels.sftp")),
+            label.unwrap_or_else(|| self.i18n.t("sidebar.panels.sftp")),
             endpoint_title
         );
         let remote_id = if ftp.is_some() {
             SftpRemoteId::Ftp(endpoint_id.clone())
+        } else if container.is_some() {
+            SftpRemoteId::Container(endpoint_id.clone())
         } else {
             SftpRemoteId::Standalone(endpoint_id.clone())
         };
@@ -696,7 +797,7 @@ impl WorkspaceApp {
         remote_path: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if !self.node_allows_session_tools(&node_id) {
+        if !self.node_allows_sftp(&node_id) {
             return;
         }
         let _scope = self.enter_sftp_surface(SftpSurfaceId::Sidebar);
@@ -774,7 +875,7 @@ impl WorkspaceApp {
             self.embedded_sftp_pinned,
             self.active_ssh_terminal_node_id(cx),
         )
-        .filter(|node| self.node_allows_session_tools(node))
+        .filter(|node| self.node_allows_sftp(node))
     }
 
     pub(in crate::workspace) fn embedded_sftp_sidebar_dialog_view<'a>(
@@ -782,10 +883,10 @@ impl WorkspaceApp {
         cx: &'a App,
     ) -> Option<&'a SftpWorkspaceEntity> {
         let sftp = self.sftp_view.read(cx);
-        (self.sftp_sidebar_can_mount_dialog(cx) && sftp.dialog_is_open()).then_some(sftp)
+        (self.embedded_sftp_sidebar_is_visible(cx) && sftp.dialog_is_open()).then_some(sftp)
     }
 
-    pub(in crate::workspace) fn sftp_sidebar_can_mount_dialog(&self, cx: &App) -> bool {
+    pub(in crate::workspace) fn embedded_sftp_sidebar_is_visible(&self, cx: &App) -> bool {
         let sftp = self.sftp_view.read(cx);
         !self.rails.left.collapsed()
             && !self.settings_store.settings().sidebar_ui.zen_mode
@@ -797,10 +898,28 @@ impl WorkspaceApp {
                 .is_none_or(|tab| tab.kind != TabKind::Sftp)
     }
 
+    pub(in crate::workspace) fn sync_sftp_sidebar_on_pane_selection(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.active_pane_id(cx);
+        let changed = self.terminal.read(cx).sftp_focus_pane != pane;
+        self.activate_embedded_sftp_sidebar_if_visible(cx);
+        if changed && let Some(pane) = pane {
+            self.maybe_auto_follow_sftp_terminal_directory(Some(pane), cx);
+        }
+    }
+
     pub(in crate::workspace) fn activate_embedded_sftp_sidebar_if_visible(
         &mut self,
         cx: &mut Context<Self>,
     ) {
+        // Opening or pinning the sidebar establishes a baseline without following a directory.
+        let pane = self.active_pane_id(cx);
+        if self.terminal.read(cx).sftp_focus_pane != pane {
+            self.terminal
+                .update(cx, |state, _| state.sftp_focus_pane = pane);
+        }
         let _scope = self.enter_sftp_surface(SftpSurfaceId::Sidebar);
         if self.rails.left.collapsed()
             || !self.sidebar_hosts_embedded_sftp()
@@ -859,6 +978,9 @@ impl WorkspaceApp {
         node_id: &NodeId,
         cx: &mut Context<Self>,
     ) {
+        if !self.node_allows_sftp(node_id) {
+            return;
+        }
         self.bind_sftp_surface_lease(SftpSurfaceId::Tab(tab_id), node_id);
         self.ensure_sftp_page(tab_id, cx);
         let _scope = self.enter_sftp_surface(SftpSurfaceId::Tab(tab_id));
@@ -937,7 +1059,10 @@ impl WorkspaceApp {
             });
             return;
         };
-        if !matches!(&backend, SftpRemoteBackend::Ftp { .. }) {
+        if !matches!(
+            &backend,
+            SftpRemoteBackend::Ftp { .. } | SftpRemoteBackend::Container { .. }
+        ) {
             let owner_backend = backend.clone();
             runtime.spawn(async move {
                 // The visible surface creates one shared SFTP channel through its explicit owner.
@@ -952,6 +1077,9 @@ impl WorkspaceApp {
                     } => router.audit_context(node_id),
                     SftpRemoteBackend::Standalone { handle } => handle.audit_context(),
                     SftpRemoteBackend::Ftp { runtime } => {
+                        Some(runtime.endpoint_audit_context(request.clone()))
+                    }
+                    SftpRemoteBackend::Container { runtime } => {
                         Some(runtime.endpoint_audit_context(request.clone()))
                     }
                 };

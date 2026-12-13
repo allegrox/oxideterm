@@ -5,7 +5,7 @@ use super::*;
 use oxideterm_discovery::{DiscoveryFailure, DiscoverySource, ProviderAvailability};
 use oxideterm_gpui_settings_view::connections_page::DiscoveryProviderChoice;
 
-fn discovery_secret_account(
+pub(super) fn discovery_secret_account(
     plugin: &str,
     binding: &oxideterm_settings::DiscoverySecretBinding,
 ) -> anyhow::Result<String> {
@@ -30,18 +30,59 @@ fn failure_message(i18n: &I18n, error: &DiscoveryFailure) -> String {
 }
 
 impl WorkspaceApp {
-    pub(in crate::workspace) fn node_allows_session_tools(&self, node_id: &NodeId) -> bool {
+    pub(in crate::workspace) fn node_ssh_tools(
+        &self,
+        node_id: &NodeId,
+    ) -> oxideterm_connections::ConnectionSshTools {
+        self.node_router.node_ssh_tools(node_id).unwrap_or_default()
+    }
+
+    pub(in crate::workspace) fn node_allows_sftp(&self, node_id: &NodeId) -> bool {
         self.node_router
-            .runtime_store()
-            .discovery_origin(node_id)
-            .is_none_or(|origin| origin.allows_asset_channels())
+            .available_node_ssh_tools(node_id)
+            .is_some_and(|tools| tools.sftp)
+    }
+
+    pub(in crate::workspace) fn node_allows_ide(&self, node_id: &NodeId) -> bool {
+        self.node_router
+            .available_node_ssh_tools(node_id)
+            .is_some_and(|tools| tools.ide)
+    }
+
+    pub(in crate::workspace) fn node_allows_port_forwarding(&self, node_id: &NodeId) -> bool {
+        self.node_router
+            .available_node_ssh_tools(node_id)
+            .is_some_and(|tools| tools.port_forwarding)
     }
 
     pub(in crate::workspace) fn node_allows_drill_down(&self, node_id: &NodeId) -> bool {
         self.node_router
-            .runtime_store()
-            .discovery_origin(node_id)
-            .is_none()
+            .available_node_ssh_tools(node_id)
+            .is_some_and(|tools| tools.drill_down)
+    }
+
+    pub(in crate::workspace) fn sync_saved_ssh_tools(&mut self, cx: &mut Context<Self>) {
+        for node in self.node_router.node_metadata_snapshots() {
+            let Some(tools) = node
+                .origin
+                .ssh_tools_profile_id()
+                .and_then(|id| self.connection_store.get(id))
+                .map(|profile| profile.options.ssh_tools)
+            else {
+                continue;
+            };
+            if !self.node_router.update_node_ssh_tools(&node.id, tools) {
+                continue;
+            }
+            if node.ssh_tools.sftp && !tools.sftp {
+                self.park_sftp_for_node(&node.id, cx);
+            }
+            // IDE checks each remote action against the live policy; open buffers stay mounted.
+            if node.ssh_tools.port_forwarding && !tools.port_forwarding {
+                self.forwarding_service
+                    .stop_node_forwards_for_policy(node.id);
+            }
+        }
     }
 
     pub(in crate::workspace) fn discovery_node_allows_target(&self, node_id: &NodeId) -> bool {
@@ -299,6 +340,16 @@ impl WorkspaceApp {
     ) -> bool {
         if source.id.is_empty() || source.name.trim().is_empty() || !source.config.is_object() {
             self.report_discovery_failure(DiscoveryFailure::InvalidResponse, cx);
+            return false;
+        }
+        if let Some(id) = &source.ssh_preferences.shared_credential_id
+            && !ConnectionStore::load_read_only(self.connection_store.path()).is_ok_and(|store| {
+                store
+                    .ssh_login_credential(id)
+                    .is_some_and(|credential| credential.validate().is_ok())
+            })
+        {
+            self.report_discovery_status(self.i18n.t("settings_view.ssh_login.unavailable"), cx);
             return false;
         }
         let previous_source = self.discovery.source(&source.id);

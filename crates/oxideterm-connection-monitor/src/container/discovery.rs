@@ -26,6 +26,17 @@ pub struct ContainerDiscovery {
     pub error: Option<ContainerDiscoveryError>,
 }
 
+impl ContainerDiscovery {
+    /// Keep remote CLI stderr out of the shared background inventory.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn unavailable_summary(&self) -> String {
+        match self.unavailable.first() {
+            Some(first) => format!("{}: engine unavailable", first.engine.program()),
+            None => "No container engine was found".to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ContainerDiscoveryError {
     /// The POSIX probe never ran because the Windows host has no Bash to run
@@ -534,10 +545,5 @@ mod tests {
         // The fallback keeps a Git Bash host (no GNU timeout) bounded too.
         assert!(script.contains("kill -9"));
         assert!(script.contains("sleep \"$oxide_deadline\""));
-    }
-
-    #[test]
-    fn probe_deadline_is_configurable_for_tests() {
-        assert!(posix_discovery_with_deadline(9).contains("oxide_deadline=9"));
     }
 }

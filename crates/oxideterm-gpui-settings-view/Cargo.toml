@@ -5,9 +5,9 @@ workspace = true
 name = "oxideterm-gpui-settings-view"
 edition.workspace = true
 license.workspace = true
-version.workspace = true
-
+version = "0.1.0"
 [dependencies]
+oxideterm-environment = { path = "../oxideterm-environment" }
 anyhow.workspace = true
 chrono.workspace = true
 gpui.workspace = true
@@ -32,6 +32,8 @@ sha2.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+oxideterm-atomic-file = { path = "../oxideterm-atomic-file" }
+tracing.workspace = true
 oxideterm-audit = { path = "../oxideterm-audit" }
 oxideterm-background-media = { path = "../oxideterm-background-media" }
 oxideterm-connections = { path = "../oxideterm-connections" }
@@ -39,6 +41,7 @@ oxideterm-gpui-background = { path = "../oxideterm-gpui-background" }
 oxideterm-gpui-terminal = { path = "../oxideterm-gpui-terminal" }
 oxideterm-plugin-manifest = { path = "../oxideterm-plugin-manifest" }
 oxideterm-portable-runtime = { path = "../oxideterm-portable-runtime" }
+oxideterm-secret-store = { path = "../oxideterm-secret-store" }
 oxideterm-public-mcp = { path = "../oxideterm-public-mcp" }
 oxideterm-skills = { path = "../oxideterm-skills" }
 oxideterm-ssh = { path = "../oxideterm-ssh" }

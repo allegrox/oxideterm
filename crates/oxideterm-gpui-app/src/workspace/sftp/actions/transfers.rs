@@ -51,7 +51,9 @@ impl WorkspaceApp {
         runtime.spawn(async move {
             let result = async {
                 let connection_id = match &backend {
-                    SftpRemoteBackend::Ftp { .. } => remote_id.storage_key(),
+                    SftpRemoteBackend::Ftp { .. } | SftpRemoteBackend::Container { .. } => {
+                        remote_id.storage_key()
+                    }
                     SftpRemoteBackend::Node {
                         router, node_id, ..
                     } => {
@@ -184,6 +186,17 @@ impl WorkspaceApp {
         let tx = self.sftp_view().read(cx).worker_sender();
         let runtime = self.forwarding_runtime.clone();
         runtime.spawn(async move {
+            if !router
+                .available_node_ssh_tools(&node_id)
+                .is_some_and(|tools| tools.sftp)
+            {
+                let _ = tx.send(SftpWorkerResult::ResumeIncompleteTransferLoaded {
+                    remote_id: SftpRemoteId::Node(node_id),
+                    transfer_id,
+                    result: Err("SFTP is disabled for this SSH node".into()),
+                });
+                return;
+            }
             // Tauri's reconnect resume phase first best-effort opens SFTP for
             // each affected node, then resumes transfers even if that init
             // fails. Preserve that ordering so node runtime SFTP state is
@@ -398,6 +411,35 @@ impl WorkspaceApp {
                     runtime,
                     &manager,
                     FtpTransferRequest {
+                        transfer_id: &transfer_id,
+                        direction,
+                        directory: is_directory,
+                        local: &local_path,
+                        remote: &remote_path,
+                        disposition: download_disposition,
+                        owner: &remote_storage_key,
+                        audit_context: request_audit.as_ref(),
+                    },
+                    |event| {
+                        let _ = tx.send(SftpWorkerResult::from_transfer_event(id, event));
+                    },
+                )
+                .await;
+                let _ = tx.send(SftpWorkerResult::TransferComplete {
+                    remote_id,
+                    transfer_id,
+                    id,
+                    result,
+                    refresh_remote: direction == SftpTransferDirection::Upload,
+                    refresh_local: direction == SftpTransferDirection::Download,
+                });
+                return;
+            }
+            if let SftpRemoteBackend::Container { runtime } = &backend {
+                let result = oxideterm_sftp::run_container_transfer(
+                    runtime,
+                    &manager,
+                    oxideterm_sftp::ContainerTransferRequest {
                         transfer_id: &transfer_id,
                         direction,
                         directory: is_directory,

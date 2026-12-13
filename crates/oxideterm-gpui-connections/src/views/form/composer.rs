@@ -151,6 +151,10 @@ impl ConnectionFormView {
                 LucideIcon::Wifi,
                 self.i18n.t("modals.new_connection.transport_mosh"),
             ),
+            NewConnectionTransport::Et => (
+                LucideIcon::Terminal,
+                self.i18n.t("modals.new_connection.transport_et"),
+            ),
             NewConnectionTransport::Telnet => (
                 LucideIcon::Network,
                 self.i18n.t("modals.new_connection.transport_telnet"),
@@ -179,6 +183,7 @@ impl ConnectionFormView {
                 LucideIcon::AppWindow,
                 self.i18n.t("modals.new_connection.transport_wsl_graphics"),
             ),
+            #[cfg(not(target_family = "wasm"))]
             NewConnectionTransport::Container => (
                 LucideIcon::Package,
                 self.i18n.t("modals.new_connection.transport_container"),
@@ -273,6 +278,7 @@ impl ConnectionFormView {
         let mut should_refresh_ports = false;
         #[cfg(not(target_family = "wasm"))]
         let mut should_refresh_ble_adapters = false;
+        #[cfg(not(target_family = "wasm"))]
         let mut should_refresh_container_engines = false;
         self.update_connection_form_state(cx, |state| {
             if let Some(form) = state.form.as_mut() {
@@ -288,6 +294,21 @@ impl ConnectionFormView {
                     form.upstream_proxy_protocol = SavedUpstreamProxyProtocol::Socks5;
                 }
                 if form.transport != transport {
+                    if previous_transport == NewConnectionTransport::Et {
+                        form.et_jumphost_password.zeroize();
+                        form.et_jumphost_key_passphrase.zeroize();
+                    }
+                    form.select_login_credential(None);
+                    for hop in &mut form.proxy_hops {
+                        hop.select_login_credential(None);
+                    }
+                    if let Some(hop) = &mut form.jump_server_form {
+                        hop.select_login_credential(None);
+                    }
+                    form.standalone_sftp_secondary.select_login_credential(None);
+                    for hop in &mut form.standalone_sftp_secondary.proxy_hops {
+                        hop.select_login_credential(None);
+                    }
                     form.standalone_connection_id = None;
                     form.active_drawer = None;
                 }
@@ -304,10 +325,13 @@ impl ConnectionFormView {
                     form.ble.inspect_error = None;
                     form.ble.selected_service_uuid = None;
                 }
+                #[cfg(not(target_family = "wasm"))]
                 if transport != NewConnectionTransport::Container {
                     form.container.generation += 1;
                     form.container.engines_generation += 1;
+                    form.container.kube_namespaces_generation += 1;
                     form.container.engines_loading = false;
+                    form.container.kube_namespaces_loading = false;
                     form.container.containers_loading = false;
                     // The cached engine list and rows are reused when the user
                     // returns to this transport, so keep the engine index they
@@ -315,6 +339,10 @@ impl ConnectionFormView {
                     form.container.selected_container_index = None;
                     form.container.launch_mode = ContainerFormLaunchMode::default();
                     form.container.custom_command.clear();
+                    form.container.debug_image.clear();
+                    form.container.exec_user.clear();
+                    form.container.exec_workdir.clear();
+                    form.container.starting_container = false;
                     form.container.details = None;
                     form.container.details_loading = false;
                     form.container.details_generation += 1;
@@ -335,10 +363,11 @@ impl ConnectionFormView {
                     should_refresh_ble_adapters = transport == NewConnectionTransport::Ble
                         && form.ble.adapters.is_empty()
                         && !form.ble.adapters_loading;
+                    should_refresh_container_engines = transport
+                        == NewConnectionTransport::Container
+                        && form.container.engines.is_empty()
+                        && !form.container.engines_loading;
                 }
-                should_refresh_container_engines = transport == NewConnectionTransport::Container
-                    && form.container.engines.is_empty()
-                    && !form.container.engines_loading;
             }
         });
         self.close_new_connection_select(cx);
@@ -349,6 +378,7 @@ impl ConnectionFormView {
         if should_refresh_ble_adapters {
             self.refresh_ble_adapters(cx);
         }
+        #[cfg(not(target_family = "wasm"))]
         if should_refresh_container_engines {
             // Initial entry resets the selection and chains into the first
             // engine's container list.
@@ -385,6 +415,7 @@ impl ConnectionFormView {
             vec![
                 ProtocolEntry::BuiltIn(NewConnectionTransport::Ssh, NewConnectionField::Name),
                 ProtocolEntry::BuiltIn(NewConnectionTransport::Mosh, NewConnectionField::Name),
+                ProtocolEntry::BuiltIn(NewConnectionTransport::Et, NewConnectionField::Name),
                 ProtocolEntry::BuiltIn(NewConnectionTransport::Telnet, NewConnectionField::Host),
                 ProtocolEntry::BuiltIn(
                     NewConnectionTransport::LocalTerminal,
@@ -410,6 +441,7 @@ impl ConnectionFormView {
                     NewConnectionTransport::Serial,
                     NewConnectionField::SerialPortPath,
                 ),
+                #[cfg(not(target_family = "wasm"))]
                 ProtocolEntry::BuiltIn(
                     NewConnectionTransport::Container,
                     NewConnectionField::ContainerShell,
@@ -554,7 +586,7 @@ impl ConnectionFormView {
 
                 let row = div()
                     .id(id)
-                    .debug_selector(move || debug_name.clone())
+                    .debug_selector(move || debug_name)
                     .relative()
                     .flex_none()
                     .w_full()

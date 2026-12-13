@@ -40,6 +40,7 @@ impl SessionManagerState {
                 .find(|p| p.id == *id)
                 .map(|p| &p.name),
             Row::Mosh(id) => store.get_mosh_profile(id).map(|p| &p.name),
+            Row::Et(id) => store.get_et_profile(id).map(|p| &p.name),
             Row::StandaloneSftp(id) => store.get_standalone_sftp_profile(id).map(|p| &p.name),
             Row::RemoteDesktop(id) => store.get_remote_desktop_profile(id).map(|p| &p.name),
             _ => None,
@@ -47,8 +48,71 @@ impl SessionManagerState {
         self.request_display_delete(target, name.cloned(), cx);
     }
 
-    pub fn finish_batch_delete(&mut self, cx: &mut Context<Self>) {
+    pub fn finish_single_delete(
+        &mut self,
+        target: Target,
+        result: anyhow::Result<bool>,
+        i18n: &I18n,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (success, failure) = match &target {
+            Target::Connection(_) => ("sessionManager.toast.connection_deleted", ""),
+            Target::Serial(_) => (
+                "sessionManager.serial_profiles.delete",
+                "sessionManager.serial_profiles.delete_failed",
+            ),
+            Target::Container(_) => (
+                "sessionManager.container_profiles.delete",
+                "sessionManager.container_profiles.delete_failed",
+            ),
+            Target::Ble(_) => (
+                "sessionManager.ble_profiles.delete",
+                "sessionManager.ble_profiles.delete_failed",
+            ),
+            Target::LocalTerminal(_) => (
+                "sessionManager.local_terminal_profiles.delete",
+                "sessionManager.local_terminal_profiles.delete_failed",
+            ),
+            Target::Telnet(_) => (
+                "sessionManager.telnet_profiles.delete",
+                "sessionManager.telnet_profiles.delete_failed",
+            ),
+            Target::Mosh(_) => (
+                "sessionManager.mosh_profiles.delete",
+                "sessionManager.mosh_profiles.delete_failed",
+            ),
+            Target::Et(_) => (
+                "sessionManager.et_profiles.delete",
+                "sessionManager.et_profiles.delete_failed",
+            ),
+            Target::StandaloneSftp(_) => (
+                "sessionManager.standalone_sftp_profiles.delete",
+                "sessionManager.standalone_sftp_profiles.delete_failed",
+            ),
+            Target::RemoteDesktop(_) => (
+                "sessionManager.remote_desktop_profiles.delete",
+                "sessionManager.remote_desktop_profiles.delete_failed",
+            ),
+            _ => return false,
+        };
+        let changed = matches!(result, Ok(true));
+        if changed {
+            self.selected_items.remove(&target);
+        }
+        let status = match result {
+            Ok(true) => i18n.t(success),
+            Ok(false) => i18n.t(failure),
+            Err(error) if failure.is_empty() => error.to_string(),
+            Err(error) => format!("{}: {error}", i18n.t(failure)),
+        };
+        self.status = Some(status);
+        cx.notify();
+        changed
+    }
+
+    pub fn finish_batch_delete(&mut self, deleted: usize, i18n: &I18n, cx: &mut Context<Self>) {
         self.selected_items.clear();
+        self.multi_select_mode = false;
         self.selection_anchor = None;
         self.show_batch_move = false;
         cx.notify();
@@ -72,6 +136,7 @@ fn delete_catalog_profile(store: &mut ConnectionStore, target: &Target) -> anyho
 pub enum SavedConsoleProfileKind {
     Telnet,
     Mosh,
+    Et,
     Serial,
 }
 
@@ -80,6 +145,7 @@ impl SavedConsoleProfileKind {
         match self {
             Self::Telnet => SavedConnectionKind::Telnet,
             Self::Mosh => SavedConnectionKind::Mosh,
+            Self::Et => SavedConnectionKind::Et,
             Self::Serial => SavedConnectionKind::Serial,
         }
     }
@@ -112,6 +178,10 @@ pub fn remove_catalog_target<'a>(
         Target::Mosh(id) => CatalogRemoval::DeleteConsole {
             id,
             kind: SavedConsoleProfileKind::Mosh,
+        },
+        Target::Et(id) => CatalogRemoval::DeleteConsole {
+            id,
+            kind: SavedConsoleProfileKind::Et,
         },
         Target::Tunnel(id) => CatalogRemoval::StopTunnel(id),
         Target::Connection(id) => {
@@ -158,6 +228,8 @@ pub fn delete_catalog_selection<C: DerefMut<Target = App>>(
             }
         }
     }
-    manager.update(&mut **cx, |state, cx| state.finish_batch_delete(cx));
+    manager.update(&mut **cx, |state, cx| {
+        state.finish_batch_delete(deleted, i18n, cx)
+    });
     deleted
 }

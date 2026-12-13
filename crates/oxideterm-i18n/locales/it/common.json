@@ -3,6 +3,10 @@
     "required": "Installa o abilita il plugin Mosh prima di connetterti.",
     "ready": "Il plugin Mosh è installato e abilitato."
   },
+  "et_plugin": {
+    "required": "Installa o abilita il plugin Eternal Terminal prima di connetterti.",
+    "ready": "Il plugin Eternal Terminal è installato e abilitato."
+  },
   "file_preview": {
     "entry_file_offset": "Offset del punto di ingresso",
     "subject": "Soggetto",
@@ -120,6 +124,7 @@
     "placeholder": "Cerca o digita user@host...",
     "no_results": "Nessun risultato",
     "section_commands": "Comandi",
+    "section_quick_commands": "Comandi rapidi",
     "section_connections": "Connessioni salvate",
     "section_sessions": "Sessioni attive",
     "quick_connect": "Connessione rapida",
@@ -142,9 +147,10 @@
     "placeholder_commands": "Cerca comandi...",
     "placeholder_sessions": "Cerca schede aperte...",
     "placeholder_connections": "Cerca connessioni salvate...",
+    "placeholder_quick_commands": "Cerca comandi rapidi...",
     "section_recent": "Usati di recente",
     "section_plugins": "Comandi plugin",
-    "mode_hint": "Digita > comandi, @ schede, # connessioni",
+    "mode_hint": "Digita > comandi, ! comandi rapidi, @ schede, # connessioni",
     "cmd_next_tab": "Scheda successiva",
     "cmd_prev_tab": "Scheda precedente",
     "cmd_close_other_tabs": "Chiudi altre schede",
@@ -163,6 +169,7 @@
     "cmd_sidebar_sessions": "Mostra: Sessioni",
     "cmd_sidebar_saved": "Mostra: Connessioni salvate",
     "cmd_sidebar_sftp": "Mostra: SFTP",
+    "cmd_open_sftp_console": "Apri console SFTP",
     "cmd_sidebar_forwards": "Mostra: Port forwarding",
     "cmd_sidebar_connections": "Mostra: Connessioni",
     "cmd_sidebar_ai": "Mostra: OxideSens AI",
@@ -198,7 +205,8 @@
     "cmd_open_serial_terminal": "Apri terminale seriale",
     "cmd_open_telnet_terminal": "Apri terminale Telnet",
     "cmd_open_rdp_preview": "Apri anteprima RDP",
-    "cmd_open_vnc_preview": "Apri anteprima VNC"
+    "cmd_open_vnc_preview": "Apri anteprima VNC",
+    "cmd_privacy_mode": "Attiva/disattiva modalità privacy"
   },
   "common": {
     "enabled": "Attivato",
@@ -253,10 +261,28 @@
       "navigate_session": "Vai alla Sessione Attiva",
       "new_terminal": "Nuovo Terminale",
       "open_sftp": "Apri SFTP",
-      "close_hint": "Clicca fuori per chiudere"
+      "close_hint": "Clicca fuori per chiudere",
+      "open_forwards": "Apri inoltri",
+      "open_ide": "Apri IDE",
+      "disconnect": "Disconnetti"
     },
     "controls": {
       "instructions": "Scorri per zoomare · Trascina per spostare · Doppio clic sul nodo per menu"
+    },
+    "canvas": {
+      "local_machine": "Locale",
+      "no_forwards_session": "Sessione attiva · Nessun inoltro",
+      "jump_hop_prefix": "Salto #",
+      "forwards_running": "{{active}} inoltri attivi · {{nodes}} nodi attivi",
+      "filter_all": "Tutti",
+      "filter_forwards": "Inoltri",
+      "filter_attention": "Attenzione",
+      "fit_view": "Adatta vista",
+      "reset_layout": "Reimposta layout",
+      "zoom_in": "Ingrandisci",
+      "zoom_out": "Riduci",
+      "new_connection": "Nuova connessione",
+      "attention_title": "Connessioni che richiedono attenzione"
     }
   },
   "shortcuts_modal": {
@@ -323,6 +349,7 @@
     "cloud_sync": {
       "causal": {
         "password_mismatch": "La password attuale non corrisponde a quella di questo spazio di sincronizzazione. Inserisci e salva la password originale prima di cambiarla. Se l’hai dimenticata, usa un nuovo spazio dei nomi e carica la configurazione di questo dispositivo.",
+        "ssh_login_material_pending": "Manca la nuova password SSH o la passphrase della chiave. La credenziale locale è stata conservata. Attiva la sincronizzazione delle credenziali sensibili su entrambi i dispositivi, sincronizza il dispositivo di origine e riprova qui.",
         "protocol_upgrade_required": "Aggiorna il server di sincronizzazione a una versione che supporti il nuovo protocollo di sincronizzazione cloud, quindi riprova.",
         "password_change_pending": "È in sospeso una modifica della password. Riprova con la stessa nuova password.",
         "change_password": "Cambia password di sincronizzazione",
@@ -351,7 +378,11 @@
         "configuration": "Configurazione",
         "protected": "Valore protetto",
         "current": "Questo dispositivo",
-        "conflict_hint": "Scegli una versione per i campi in conflitto. I campi non selezionati mantengono il valore attuale di questo dispositivo."
+        "conflict_hint": "Scegli una versione per i campi in conflitto. I campi non selezionati mantengono il valore attuale di questo dispositivo.",
+        "keep_all_current": "Mantieni locale per tutti",
+        "use_all_remote": "Usa remoto per tutti",
+        "field_presence": "Presenza",
+        "unresolved_remaining": "{{count}} conflitto/i rimanente/i"
       },
       "panel_title": "Sincronizzazione cloud di Oxide",
       "backend": {
@@ -371,7 +402,8 @@
         "checking": "Verifica in corso",
         "remote_update": "Aggiornamento remoto disponibile",
         "conflict": "Conflitto di sincronizzazione",
-        "error": "Errore di sincronizzazione"
+        "error": "Errore di sincronizzazione",
+        "unsaved_changes": "Modifiche non salvate"
       },
       "actions": {
         "open_tab": "Apri sincronizzazione cloud",
@@ -396,7 +428,8 @@
         "microsoft_oauth_login": "Accesso Microsoft",
         "google_oauth_login": "Accesso Google",
         "import_local": "Importa da file locale",
-        "export_local": "Esporta in un file locale"
+        "export_local": "Esporta in un file locale",
+        "open_configure": "Apri configurazione"
       },
       "fields": {
         "backend": "Backend",
@@ -439,7 +472,9 @@
         "local_backup": "Backup e ripristino locali",
         "local_backup_description": "Esegui il backup o il ripristino di un file .oxide crittografato senza configurare la sincronizzazione cloud.",
         "notes": "Note",
-        "version_info": "Informazioni versione"
+        "version_info": "Informazioni versione",
+        "encryption": "Crittografia end-to-end",
+        "diagnostics": "Diagnostica e copertura"
       },
       "guide": {
         "webdav_title": "Configurazione WebDAV consigliata",
@@ -517,6 +552,7 @@
         "sync_ble_profiles": "Sincronizza profili BLE",
         "sync_telnet_profiles": "Sincronizza profili Telnet",
         "sync_mosh_profiles": "Sincronizza profili Mosh",
+        "sync_et_profiles": "Sincronizza profili Eternal Terminal",
         "sync_remote_desktop_profiles": "Sincronizza connessioni desktop remoto",
         "sync_app_settings": "Sincronizza impostazioni applicazione",
         "include_local_terminal_env_vars": "Includi variabili d’ambiente del terminale locale",
@@ -562,6 +598,7 @@
         "ble_profiles_detail": "I profili dei dispositivi BLE sono inclusi.",
         "telnet_profiles_detail": "I profili di connessione Telnet sono inclusi.",
         "mosh_profiles_detail": "I profili Mosh sono inclusi senza le credenziali locali del dispositivo.",
+        "et_profiles_detail": "I profili di connessione Eternal Terminal sono inclusi senza credenziali locali del dispositivo.",
         "app_settings_sections_detail": "Sezioni selezionate: {{sections}}",
         "app_settings_disabled_detail": "Le impostazioni dell'applicazione sono escluse dall'ambito di sincronizzazione corrente.",
         "plugin_settings_all_detail": "Sono incluse tutte le impostazioni dei plugin sincronizzabili.",
@@ -738,6 +775,7 @@
         "ble_profiles_label": "Profili BLE",
         "telnet_profiles_label": "Profili Telnet",
         "mosh_profiles_label": "Profili Mosh",
+        "et_profiles_label": "Profili Eternal Terminal",
         "will_import": "Verrà importato",
         "will_merge": "Saranno uniti",
         "will_replace": "Saranno sostituiti",
@@ -759,6 +797,7 @@
         "toggle_ble_profiles": "Importa profili BLE ({{count}})",
         "toggle_telnet_profiles": "Importa profili Telnet ({{count}})",
         "toggle_mosh_profiles": "Importa profili Mosh ({{count}})",
+        "toggle_et_profiles": "Importa profili Eternal Terminal ({{count}})",
         "toggle_remote_desktop_profiles": "Importa connessioni desktop remoto ({{count}})",
         "section_field_count": "{{count}} campi",
         "section_general": "Generale",
@@ -933,6 +972,7 @@
         "protocols": "Protocolli",
         "parameters": "Parametri",
         "confirmation": "Regola di conferma",
+        "send_enter": "Invia Invio",
         "port_path": "Percorso porta seriale",
         "baud_rate": "Baud rate",
         "data_bits": "Bit dati",
@@ -963,11 +1003,21 @@
       },
       "overview": {
         "recent_history": "Attività recente",
-        "view_all_history": "Vedi tutta la cronologia"
+        "view_all_history": "Vedi tutta la cronologia",
+        "setup_title": "La sincronizzazione cloud non è ancora configurata",
+        "setup_description": "Scegli un backend di archiviazione e imposta una password di crittografia per sincronizzare connessioni e impostazioni."
       }
     },
     "refresh": "Aggiorna",
     "open_plugins_dir": "Apri cartella",
+    "local_import": "Importa pacchetto",
+    "local_import_inspecting": "Ispezione dell'archivio plugin...",
+    "local_import_confirm": "Installa",
+    "local_import_replace_confirm": "Sostituisci e installa",
+    "local_import_permissions": "Autorizzazioni:",
+    "local_import_error": "Impossibile importare il pacchetto plugin: {{error}}",
+    "offline_marketplace_title": "Marketplace non disponibile in modalità offline",
+    "offline_marketplace_desc": "Le richieste al catalogo online sono disattivate. Usa Importa pacchetto per installare archivi locali .zip o .tar.gz.",
     "wasm_runtime_unavailable": "Questa build di OxideTerm non include il supporto per i plugin Wasm.",
     "empty_title": "Plugin installati",
     "empty_description": "Posiziona le cartelle dei plugin in ~/.oxideterm/plugins/ per iniziare.",
@@ -1171,7 +1221,7 @@
     "internal_ownership_title": "Proprietà a livello di nodo",
     "internal_ownership_description": "La chiusura di un terminale non interrompe più implicitamente attività SFTP, inoltro, modifica o Host Tools indipendenti.",
     "internal_security_title": "SSH interamente in Rust e segreti più sicuri",
-    "internal_security_description": "russh con ring, chiavi host rigorose, archiviazione nel portachiavi del sistema e confini espliciti per i segreti sostituiscono i livelli di trasporto precedenti.",
+    "internal_security_description": "russh con aws-lc-rs, chiavi host rigorose, archiviazione nel portachiavi del sistema e confini espliciti per i segreti sostituiscono i livelli di trasporto precedenti.",
     "internal_plugins_title": "Architettura nativa dei plugin",
     "internal_plugins_description": "Manifest nativi e runtime Wasm e di processo sostituiscono il precedente percorso di esecuzione dei plugin basato su WebView.",
     "internal_sync_title": "Sincronizzazione cloud integrata",
@@ -1554,6 +1604,20 @@
     "setup_pending": "Creazione del keystore portatile...",
     "unlock_submit": "Sblocca e continua",
     "unlock_pending": "Sblocco dei dati portatili..."
+  },
+  "vault_bootstrap": {
+    "title": "Cassaforte locale delle credenziali",
+    "setup_description": "Il portachiavi di sistema non è disponibile. Crea una password principale di almeno 6 caratteri per proteggere le tue credenziali.",
+    "unlock_description": "Inserisci la password principale per sbloccare le credenziali salvate.",
+    "retry_description": "Il portachiavi di sistema protegge la cassaforte locale. Sblocca il portachiavi o ripristina l’accesso, quindi riprova.",
+    "password_label": "Password principale",
+    "confirm_password_label": "Conferma password principale",
+    "setup_pending": "Creazione della cassaforte...",
+    "unlock_pending": "Sblocco della cassaforte...",
+    "retry_submit": "Riprova con il portachiavi di sistema",
+    "retry_pending": "Nuovo tentativo di accesso al portachiavi...",
+    "retry_failed": "Il portachiavi di sistema non è ancora disponibile.",
+    "restart_required": "Riavvia OxideTerm per aprire l’area di lavoro."
   },
   "local_session": {
     "directory": "Directory iniziale",

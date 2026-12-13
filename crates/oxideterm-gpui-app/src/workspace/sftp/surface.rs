@@ -32,8 +32,18 @@ impl WorkspaceApp {
         let target = self.embedded_sftp_target(cx);
         let title = target
             .as_ref()
-            .and_then(|node| self.ssh_nodes.get(node))
-            .map(|node| node.title.clone())
+            .and_then(|node_id| self.ssh_nodes.get(node_id).map(|node| (node_id, node)))
+            .map(|(node_id, node)| {
+                if self.privacy_mode {
+                    let host = self
+                        .node_router
+                        .node_metadata(node_id)
+                        .map(|meta| meta.host);
+                    oxideterm_gpui_ui::mask_display_name(&node.title, host.as_deref())
+                } else {
+                    node.title.clone()
+                }
+            })
             .unwrap_or_else(|| self.i18n.t("sftp.sidebar.remote_host"));
         self.mount_sftp_browser(true, target, title, None, false, cx)
     }
@@ -78,35 +88,52 @@ impl WorkspaceApp {
                 cx,
             );
         }
-        let remote_title = match &remote_id {
-            SftpRemoteId::Ftp(id) => self
-                .connection_store
-                .get_ftp_profile(id)
-                .map(|p| p.name.clone())
-                .or_else(|| {
-                    self.ftp_sessions.get(id).map(|r| {
-                        format!(
-                            "{}@{}:{}",
-                            r.options.username, r.options.host, r.options.port
-                        )
+        let remote_title = {
+            let raw = match &remote_id {
+                SftpRemoteId::Ftp(id) => self
+                    .connection_store
+                    .get_ftp_profile(id)
+                    .map(|p| p.name.clone())
+                    .or_else(|| {
+                        self.ftp_sessions.get(id).map(|r| {
+                            format!(
+                                "{}@{}:{}",
+                                r.options.username, r.options.host, r.options.port
+                            )
+                        })
                     })
-                })
-                .unwrap_or_else(|| id.clone()),
-            SftpRemoteId::Node(node_id) => self
-                .ssh_nodes
-                .get(node_id)
-                .map(|node| node.title.clone())
-                .unwrap_or_else(|| node_id.0.clone()),
-            SftpRemoteId::Standalone(endpoint_id) => self
-                .standalone_sftp_sessions
-                .get(endpoint_id)
-                .map(|runtime| runtime.title.clone())
-                .unwrap_or_else(|| endpoint_id.clone()),
+                    .unwrap_or_else(|| id.clone()),
+                SftpRemoteId::Container(id) => self
+                    .container_file_sessions
+                    .get(id)
+                    .map(|r| r.config.label.clone())
+                    .unwrap_or_else(|| id.clone()),
+                SftpRemoteId::Node(node_id) => self
+                    .ssh_nodes
+                    .get(node_id)
+                    .map(|node| node.title.clone())
+                    .unwrap_or_else(|| node_id.0.clone()),
+                SftpRemoteId::Standalone(endpoint_id) => self
+                    .standalone_sftp_sessions
+                    .get(endpoint_id)
+                    .map(|runtime| runtime.title.clone())
+                    .unwrap_or_else(|| endpoint_id.clone()),
+            };
+            if self.privacy_mode {
+                oxideterm_gpui_ui::mask_display_name(&raw, None)
+            } else {
+                raw
+            }
         };
         let pair_primary_title =
             self.sftp_pair_primary_remote_id(cx)
                 .map(|remote_id| match remote_id {
                     SftpRemoteId::Ftp(id) => id,
+                    SftpRemoteId::Container(id) => self
+                        .container_file_sessions
+                        .get(&id)
+                        .map(|r| r.config.label.clone())
+                        .unwrap_or(id),
                     SftpRemoteId::Node(node_id) => node_id.0,
                     SftpRemoteId::Standalone(endpoint_id) => self
                         .connection_store
@@ -178,8 +205,14 @@ impl WorkspaceApp {
             remote_title,
             pair_primary_title,
             terminal_directory: self.sftp_terminal_directory(cx),
+            follow_terminal_directory: self
+                .settings_store
+                .settings()
+                .sftp
+                .follow_terminal_directory,
             reveal_terminal_key,
             can_sync_terminal: self.sftp_terminal_target_pane(cx).is_some(),
+            sftp_console_enabled: self.settings_store.settings().sftp.console_enabled,
             has_background,
             tree_enabled: self.settings_store.settings().sftp.sidebar_view_mode
                 == oxideterm_settings::SftpSidebarViewMode::Tree,
@@ -253,9 +286,21 @@ impl WorkspaceApp {
             SftpBrowserRequest::BrowseFolder => self.browse_sftp_local_folder(cx),
             SftpBrowserRequest::ResizeCaptureChanged => cx.notify(),
             SftpBrowserRequest::RevealTerminalDirectory => self.reveal_sftp_terminal_directory(cx),
+            SftpBrowserRequest::ToggleFollowTerminalDirectory => self.edit_settings(
+                |settings| {
+                    settings.sftp.follow_terminal_directory =
+                        !settings.sftp.follow_terminal_directory;
+                },
+                cx,
+            ),
             SftpBrowserRequest::SyncTerminalDirectory(path) => {
                 if let Some(window) = window {
                     self.sync_sftp_directory_to_terminal(path, window, cx);
+                }
+            }
+            SftpBrowserRequest::OpenSftpConsole(remote_path) => {
+                if let Some(window) = window {
+                    self.open_sftp_console_for_active_sftp_surface(remote_path, window, cx);
                 }
             }
             SftpBrowserRequest::ToggleTreeMode => self.edit_settings(
@@ -283,6 +328,12 @@ impl WorkspaceApp {
             }
             SftpBrowserRequest::Extract(file) => self.extract_remote_sftp_archive(file, cx),
             SftpBrowserRequest::SaveBookmark => self.save_current_sftp_bookmark(cx),
+            SftpBrowserRequest::ToggleBookmarkSyncBrowsing(id) => {
+                let result = self
+                    .sftp_bookmarks
+                    .update(cx, |bookmarks, cx| bookmarks.toggle_sync_browsing(&id, cx));
+                self.sftp_bookmark_write_result(result, cx);
+            }
             SftpBrowserRequest::RemoveBookmark(id) => {
                 let result = self
                     .sftp_bookmarks
@@ -330,9 +381,17 @@ impl WorkspaceApp {
             view.remote_path.trim().to_owned(),
         );
         let remote_key = self.sftp_bookmark_key_for_remote(remote);
+        let sync_browsing = view.sync_browsing;
         let template = self.i18n.t("sftp.bookmarks.default_name");
         match self.sftp_bookmarks.update(cx, |bookmarks, cx| {
-            bookmarks.save_paths(remote_key, local_path, remote_path, &template, cx)
+            bookmarks.save_paths(
+                remote_key,
+                local_path,
+                remote_path,
+                sync_browsing,
+                &template,
+                cx,
+            )
         }) {
             Ok(true) => self.push_sftp_toast(
                 self.i18n.t("sftp.bookmarks.saved"),

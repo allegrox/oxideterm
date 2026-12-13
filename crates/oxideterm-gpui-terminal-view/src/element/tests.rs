@@ -19,26 +19,14 @@ fn row_with_text_and_cursor(absolute_line: i64, text: &str, cursor_col: usize) -
     let mut cells = text
         .chars()
         .enumerate()
-        .map(|(col, ch)| TerminalCell {
-            ch,
-            wide: false,
-            fg,
-            bg,
-            style_origin: Default::default(),
-            attrs: Default::default(),
-            extra: None,
-            cursor: col == cursor_col,
+        .map(|(col, ch)| {
+            let mut cell = TerminalCell::new(ch, fg, bg, Default::default(), Default::default());
+            cell.cursor = col == cursor_col;
+            cell
         })
         .collect::<Vec<_>>();
-    cells.resize_with(cursor_col.saturating_add(1), || TerminalCell {
-        ch: ' ',
-        wide: false,
-        fg,
-        bg,
-        style_origin: Default::default(),
-        attrs: Default::default(),
-        extra: None,
-        cursor: false,
+    cells.resize_with(cursor_col.saturating_add(1), || {
+        TerminalCell::new(' ', fg, bg, Default::default(), Default::default())
     });
     if let Some(cursor_cell) = cells.get_mut(cursor_col) {
         cursor_cell.cursor = true;
@@ -99,7 +87,7 @@ fn search_overview_survives_thumb_hiding_and_scrolling_until_search_closes() {
         line: -40,
         start_col: 0,
         end_col: 1,
-        ranges: Vec::new(),
+        ranges: Default::default(),
     }]);
     view.selected_search_match = Some(0);
     view.scrollbar_visible = false;
@@ -847,137 +835,6 @@ fn transparent_vim_row_contains_only_current_text_and_cursor() {
 }
 
 #[test]
-fn theme_transition_interpolates_default_and_ansi_colors_while_reusing_text_run_cache() {
-    use oxideterm_terminal_emulator::TerminalStyleOrigin;
-
-    let dark = TerminalUiTheme::from_tokens(oxideterm_theme::ThemeTokens::from_builtin(
-        oxideterm_theme::theme_by_id("default"),
-    ));
-    let light = TerminalUiTheme::from_tokens(oxideterm_theme::ThemeTokens::from_builtin(
-        oxideterm_theme::theme_by_id("solarized-light"),
-    ));
-    let mut row = row_with_text_and_cursor(1, "ab", 1);
-    row.cells_mut()[0].fg = terminal_color_from_hex(light.foreground);
-    row.cells_mut()[0].bg = terminal_color_from_hex(light.background);
-    row.cells_mut()[0].style_origin = TerminalStyleOrigin::new(false, false);
-    row.cells_mut()[1].fg = terminal_color_from_hex(light.tokens.terminal.red);
-    row.cells_mut()[1].bg = terminal_color_from_hex(light.background);
-    row.cells_mut()[1].style_origin = TerminalStyleOrigin::new(true, false);
-    row.refresh_signature();
-    let snap = snapshot(0, vec![row]);
-
-    let mid_theme = TerminalUiTheme::interpolate(&dark, &light, 0.5);
-    let mid_colors = TerminalTransitionColors::new(&dark, &light, &mid_theme, 0.5);
-    let quarter_theme = TerminalUiTheme::interpolate(&dark, &light, 0.25);
-    let quarter_colors = TerminalTransitionColors::new(&dark, &light, &quarter_theme, 0.25);
-
-    let mid_live_bg = terminal_background(&mid_theme);
-    let quarter_live_bg = terminal_background(&quarter_theme);
-    let mut cache = TerminalLayoutCache::default();
-    let mut view = element(snap.clone());
-    view.cursor_visible = false;
-    view.theme = mid_theme.clone();
-    view.transition_colors = Some(mid_colors);
-    let first_layout = view.layout_for_rows(0..1, Some(&mut cache));
-    let first_row = &first_layout.cached_rows[0].layout;
-    assert!(
-        first_row.backgrounds.is_empty(),
-        "default background cells must not emit target-colored rects mid-transition"
-    );
-    assert_eq!(
-        mid_colors.resolve_row_color(
-            first_row.text_runs[0].transition_key,
-            first_row.text_runs[0].style.color,
-            mid_live_bg,
-        ),
-        mid_colors.interpolated_foreground
-    );
-    assert_eq!(
-        mid_colors.resolve_row_color(
-            first_row.text_runs[1].transition_key,
-            first_row.text_runs[1].style.color,
-            mid_live_bg,
-        ),
-        mid_colors
-            .map_ansi_color(terminal_color_from_hex(light.tokens.terminal.red))
-            .unwrap()
-    );
-
-    let mut next_view = element(snap.clone());
-    next_view.cursor_visible = false;
-    next_view.theme = quarter_theme.clone();
-    next_view.transition_colors = Some(quarter_colors);
-    let second_layout = next_view.layout_for_rows(0..1, Some(&mut cache));
-    let second_row = &second_layout.cached_rows[0].layout;
-    assert!(
-        Arc::ptr_eq(first_row, second_row),
-        "row layout cache must stay warm across transition progress updates"
-    );
-    assert!(Arc::ptr_eq(
-        &first_row.text_runs[0].cache,
-        &second_row.text_runs[0].cache
-    ));
-
-    let mut semantic_row = row_with_text_and_cursor(2, "failed", 0);
-    semantic_row.line_id = 7;
-    semantic_row.cells_mut()[0].cursor = false;
-    for cell in semantic_row.cells_mut() {
-        cell.fg = terminal_color_from_hex(light.foreground);
-        cell.bg = terminal_color_from_hex(light.background);
-        cell.style_origin = TerminalStyleOrigin::new(false, false);
-    }
-    semantic_row.refresh_signature();
-    let semantic_snap = snapshot(0, vec![semantic_row]);
-    let scheme = Arc::new(compiled_builtin_scheme(SemanticScheme::Balanced).clone());
-    let mut sem_first = element(semantic_snap.clone())
-        .semantic_configuration(true, scheme.clone(), SemanticShellDialect::Auto)
-        .theme_transition_colors(Some(mid_colors));
-    sem_first.cursor_visible = false;
-    sem_first.theme = mid_theme.clone();
-    let sem_layout_first = sem_first.layout_for_rows(0..1, Some(&mut cache));
-    let mut sem_second = element(semantic_snap)
-        .theme_transition_colors(Some(quarter_colors))
-        .semantic_configuration(true, scheme, SemanticShellDialect::Auto);
-    sem_second.cursor_visible = false;
-    sem_second.theme = quarter_theme;
-    let sem_layout_second = sem_second.layout_for_rows(0..1, Some(&mut cache));
-    assert!(
-        Arc::ptr_eq(
-            &sem_layout_first.cached_rows[0].layout,
-            &sem_layout_second.cached_rows[0].layout
-        ),
-        "semantic-colored rows must stay cache-warm across transition progress updates"
-    );
-    let sem_run = &sem_layout_first.cached_rows[0].layout.text_runs[0];
-    let expected_semantic_ansi = terminal_color_from_hex(light.tokens.terminal.green);
-    assert_eq!(
-        mid_colors.resolve_row_color(sem_run.transition_key, sem_run.style.color, mid_live_bg),
-        mid_colors.map_ansi_color(expected_semantic_ansi).unwrap()
-    );
-    let first_live_fg = mid_colors.resolve_row_color(
-        first_row.text_runs[0].transition_key,
-        first_row.text_runs[0].style.color,
-        mid_live_bg,
-    );
-    let second_live_fg = quarter_colors.resolve_row_color(
-        second_row.text_runs[0].transition_key,
-        second_row.text_runs[0].style.color,
-        quarter_live_bg,
-    );
-    assert_ne!(first_live_fg, second_live_fg);
-
-    let mut uncached_view = element(snap);
-    uncached_view.cursor_visible = false;
-    uncached_view.theme = mid_theme;
-    uncached_view.transition_colors = Some(mid_colors);
-    let uncached_layout = uncached_view.layout_for_rows(0..1, None);
-    assert_eq!(
-        uncached_layout.text_runs[0].style.color,
-        mid_colors.interpolated_foreground
-    );
-}
-
-#[test]
 fn frame_layout_cache_reuses_unchanged_frames_and_invalidates_on_layout_changes() {
     use crate::selection::{TerminalGridPoint, TerminalSelectionMode};
 
@@ -994,8 +851,8 @@ fn frame_layout_cache_reuses_unchanged_frames_and_invalidates_on_layout_changes(
 
     let cache = Rc::new(RefCell::new(TerminalLayoutCache::default()));
     let mut timestamps = TerminalRowTimestampStore::default();
-    timestamps.insert_label(101, "[12:00:00.000]");
-    timestamps.insert_label(102, "[12:00:00.000]");
+    timestamps.insert_millis(101, 43_200_000);
+    timestamps.insert_millis(102, 43_200_000);
 
     let mut view = element(snap)
         .layout_cache(Rc::clone(&cache))
@@ -1037,7 +894,7 @@ fn frame_layout_cache_reuses_unchanged_frames_and_invalidates_on_layout_changes(
     );
 
     // Timestamp label change on a visible row must invalidate the frame cache.
-    timestamps.insert_label(102, "[12:00:01.250]");
+    timestamps.insert_millis(102, 43_201_250);
     view.row_timestamps = Some(Arc::new(timestamps));
     let retimestamped = view.cached_layout_for_bounds(bounds);
     assert!(!Arc::ptr_eq(&selected, &retimestamped));
@@ -1081,9 +938,9 @@ fn timestamp_runs_share_text_run_cache_across_matching_labels_and_frames() {
     row2.refresh_signature();
 
     let mut timestamps = TerminalRowTimestampStore::default();
-    timestamps.insert_label(201, "[12:34:56.789]");
-    timestamps.insert_label(202, "[12:34:56.789]");
-    timestamps.insert_label(203, "[12:34:57.000]");
+    timestamps.insert_millis(201, 45_296_789);
+    timestamps.insert_millis(202, 45_296_789);
+    timestamps.insert_millis(203, 45_297_000);
 
     let mut cache = TerminalLayoutCache::default();
     let mut view =

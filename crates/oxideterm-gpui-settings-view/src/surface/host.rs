@@ -58,6 +58,9 @@ pub trait SettingsSurfaceHost: Sized + 'static {
     fn public_mcp(&self, owner: WeakEntity<Self>) -> (McpSettingsFrame<'_>, McpTargetLabel);
     fn knowledge<'a>(&'a self, owner: WeakEntity<Self>, cx: &'a App) -> KnowledgePageData<'a>;
     fn knowledge_available(&self, cx: &App) -> bool;
+    fn remote_agent_installed(&self, _cx: &App) -> bool {
+        false
+    }
     fn terminal_font(&self, cx: &App) -> crate::components::TerminalPreviewFont;
 
     fn prepare_portable(&mut self, cx: &mut Context<Self>);
@@ -231,6 +234,7 @@ impl<'a> SettingsPageFrame<'a> {
             GeneralStartup
             | GeneralWindowBehavior
             | GeneralLanguage
+            | GeneralOfflineMode
             | GeneralExternalConnectionUris
             | GeneralDataDirectory
             | GeneralCliCompanion
@@ -289,6 +293,8 @@ impl<'a> SettingsPageFrame<'a> {
                 SettingsPageData::Mcp(frame, label)
             }
             ConnectionsDefaults
+            | ConnectionsGroups
+            | ConnectionsDisplay
             | ConnectionsIdleTimeout
             | ConnectionsRetention
             | ConnectionsSshKeys
@@ -298,7 +304,7 @@ impl<'a> SettingsPageFrame<'a> {
                 SettingsPageData::Connections(host.connections(), host.footer_focus())
             }
             ConnectionsKnownHosts => SettingsPageData::KnownHosts,
-            PrivilegeCredentials | PrivilegeTotp => {
+            SshLoginCredentials | PrivilegeCredentials | PrivilegeTotp => {
                 SettingsPageData::Credentials(host.connections())
             }
             NetworkSharedProxy | NetworkRouting => SettingsPageData::Proxy,
@@ -309,7 +315,9 @@ impl<'a> SettingsPageFrame<'a> {
             }
             _ => match state.route_snapshot().active_tab {
                 SettingsTab::Sftp => SettingsPageData::Sftp,
-                SettingsTab::Ide => SettingsPageData::Ide,
+                SettingsTab::Ide => SettingsPageData::Ide {
+                    remote_agent_installed: host.remote_agent_installed(cx),
+                },
                 SettingsTab::Terminal => SettingsPageData::Terminal(match section {
                     TerminalDisplayFont => TerminalSettingsSection::Font {
                         custom_cjk: state.terminal_cjk_font_custom,

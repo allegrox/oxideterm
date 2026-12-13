@@ -377,7 +377,7 @@ impl DesktopChrome<'_> {
         };
         // Match sidebar session actions: keep the persistent footer calm at rest and
         // reveal the error tint for icon + label together only on hover.
-        let hover_background = danger_hover.then(|| rgba((theme.error << 8) | 0x1a).into());
+        let hover_background = danger_hover.then(|| rgba((theme.error << 8) | 0x1a));
         let mut icon_element = svg()
             .path(icon.path())
             .size(px(12.0))
@@ -400,8 +400,8 @@ impl DesktopChrome<'_> {
                 height: Some(24.0),
                 padding_x: Some(8.0),
                 font_size: Some(self.tokens.metrics.ui_text_xs),
-                text_color: Some(rgb(idle_color).into()),
-                hover_text_color: (!disabled).then(|| rgb(hover_color).into()),
+                text_color: Some(rgb(idle_color)),
+                hover_text_color: (!disabled).then(|| rgb(hover_color)),
                 hover_background,
                 ..ToolbarButtonOptions::default()
             },
@@ -670,16 +670,29 @@ impl DesktopChrome<'_> {
             NegotiatedCapabilityStatus::Unknown => self.i18n.t("remote_desktop.resize_unknown"),
         };
         let vnc_file_browser_available = session.vnc_file_browser_available();
-        let vnc_capability_presentation = match snapshot.protocol {
-            RemoteDesktopProtocol::Vnc => Some(self.remote_desktop_vnc_capability_presentation(
-                snapshot.negotiated_capabilities.as_ref(),
-            )),
-            RemoteDesktopProtocol::Spice => {
-                Some(self.remote_desktop_spice_capability_presentation(
-                    snapshot.negotiated_capabilities.as_ref(),
-                ))
+        let show_capability_presentation = snapshot.negotiated_capabilities.is_some()
+            || matches!(
+                status,
+                RemoteDesktopSessionStatus::Connecting
+                    | RemoteDesktopSessionStatus::Reconnecting
+                    | RemoteDesktopSessionStatus::Connected
+            );
+        let vnc_capability_presentation = if show_capability_presentation {
+            match snapshot.protocol {
+                RemoteDesktopProtocol::Vnc => {
+                    Some(self.remote_desktop_vnc_capability_presentation(
+                        snapshot.negotiated_capabilities.as_ref(),
+                    ))
+                }
+                RemoteDesktopProtocol::Spice => {
+                    Some(self.remote_desktop_spice_capability_presentation(
+                        snapshot.negotiated_capabilities.as_ref(),
+                    ))
+                }
+                _ => None,
             }
-            _ => None,
+        } else {
+            None
         };
         let label = format!(
             "{} · {}:{}",

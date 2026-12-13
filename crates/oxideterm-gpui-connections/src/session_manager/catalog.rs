@@ -3,7 +3,7 @@
 
 use super::{
     CatalogAction, SessionManagerOpenTarget, SessionManagerRowActionTarget,
-    SessionManagerSelectionTarget, SessionSortField, SortDirection,
+    SessionManagerSelectionTarget, SessionSortField, SortDirection, session_group_path_is_within,
     session_manager_row_menu_selection_target,
 };
 use crate::icons::SessionIcon;
@@ -54,6 +54,7 @@ impl CatalogRow {
             LocalTerminal(_) | Telnet(_) => LucideIcon::Terminal,
             Ftp(_) | StandaloneSftp(_) => LucideIcon::FolderSync,
             Mosh(_) => LucideIcon::Wifi,
+            Et(_) => LucideIcon::Terminal,
             RemoteDesktop(_) => LucideIcon::Monitor,
         }
         .into();
@@ -88,9 +89,43 @@ impl CatalogRow {
         match &self.target {
             Tunnel(id) | Plugin(id) | Connection(id) | SshConfig(id) | Serial(id)
             | Container(id) | Ble(id) | LocalTerminal(id) | Telnet(id) | Ftp(id) | Mosh(id)
-            | StandaloneSftp(id) | RemoteDesktop(id) => id,
+            | Et(id) | StandaloneSftp(id) | RemoteDesktop(id) => id,
             Discovery(_) => &self.discovery_row_id,
         }
+    }
+
+    /// Maps each connection family to a subtle semantic tone for its micro-badge.
+    pub fn protocol_badge_tone(&self) -> oxideterm_gpui_ui::StatusTone {
+        use SessionManagerOpenTarget as Open;
+        use oxideterm_gpui_ui::StatusTone;
+        match &self.target {
+            Open::RemoteDesktop(_) => StatusTone::Info,
+            Open::StandaloneSftp(_) | Open::Ftp(_) => StatusTone::Warning,
+            Open::Serial(_) | Open::Ble(_) | Open::Container(_) => StatusTone::Success,
+            _ => StatusTone::Neutral,
+        }
+    }
+
+    /// The row lives in `group` itself or a nested subgroup; `None` matches
+    /// every row, mirroring an unfiltered catalog view.
+    pub(super) fn in_group(&self, group: Option<&str>) -> bool {
+        group.is_none_or(|g| {
+            self.group
+                .as_ref()
+                .is_some_and(|p| session_group_path_is_within(p, g))
+        })
+    }
+
+    /// Tunnels stay out of a Connect Group batch: they are driven by their own
+    /// StartTunnels action.
+    fn is_connect_batch_openable(&self) -> bool {
+        !matches!(self.target, SessionManagerOpenTarget::Tunnel(_))
+    }
+
+    /// Connect Group membership: an openable row inside `group` or one of its
+    /// nested subgroups.
+    pub(super) fn is_group_connect_member(&self, group: &str) -> bool {
+        self.is_connect_batch_openable() && self.in_group(Some(group))
     }
     pub(super) fn row_action_target(&self) -> SessionManagerRowActionTarget {
         use SessionManagerOpenTarget as Open;
@@ -108,10 +143,34 @@ impl CatalogRow {
             Open::Telnet(id) => Row::Telnet(id.clone()),
             Open::Ftp(id) => Row::Ftp(id.clone()),
             Open::Mosh(id) => Row::Mosh(id.clone()),
+            Open::Et(id) => Row::Et(id.clone()),
             Open::StandaloneSftp(id) => Row::StandaloneSftp(id.clone()),
             Open::RemoteDesktop(id) => Row::RemoteDesktop(id.clone()),
         }
     }
+}
+
+/// Group paths with at least one openable (non-tunnel) member, including each
+/// path's ancestors. The row-backed counterpart of the store-derived set in
+/// `groups::openable_group_paths`; menus read it after the content render has
+/// taken the item list.
+pub(super) fn connectable_group_paths(rows: &[CatalogRow]) -> HashSet<String> {
+    let mut paths = HashSet::new();
+    for group in rows
+        .iter()
+        .filter(|row| row.is_connect_batch_openable())
+        .filter_map(|row| row.group.as_deref())
+    {
+        let mut path = group;
+        loop {
+            paths.insert(path.to_owned());
+            let Some((parent, _)) = path.rsplit_once('/') else {
+                break;
+            };
+            path = parent;
+        }
+    }
+    paths
 }
 
 pub(super) trait CatalogEntry {
@@ -366,19 +425,65 @@ pub enum SessionManagerItemPointerAction {
     SelectRange,
 }
 
+/// Returns whether an item's group path is inside `group` or one of its nested subgroups.
+pub(super) fn item_in_group_subtree(item_group: Option<&str>, group: &str) -> bool {
+    item_group.is_some_and(|candidate| {
+        candidate == group
+            || candidate
+                .strip_prefix(group)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// Collects deduplicated selectable targets belonging to `group` or any nested subgroup.
+pub(super) fn group_selection_targets(
+    items: &[CatalogRow],
+    group: &str,
+) -> Vec<SessionManagerSelectionTarget> {
+    let mut seen = HashSet::new();
+    items
+        .iter()
+        .filter(|item| item_in_group_subtree(item.group(), group))
+        .filter_map(|item| item.selection_target())
+        .filter(|target| seen.insert(target.clone()))
+        .collect()
+}
+
+/// Computes checkbox state for a group or select-all target slice.
+pub(super) fn selection_checkbox_state(
+    targets: &[SessionManagerSelectionTarget],
+    selected: &HashSet<SessionManagerSelectionTarget>,
+) -> oxideterm_gpui_ui::CheckboxState {
+    if targets.is_empty() {
+        return oxideterm_gpui_ui::CheckboxState::Unchecked;
+    }
+    let selected_count = targets
+        .iter()
+        .filter(|target| selected.contains(*target))
+        .count();
+    if selected_count == 0 {
+        oxideterm_gpui_ui::CheckboxState::Unchecked
+    } else if selected_count == targets.len() {
+        oxideterm_gpui_ui::CheckboxState::Checked
+    } else {
+        oxideterm_gpui_ui::CheckboxState::Indeterminate
+    }
+}
+
 /// Keeps card and list-row pointer behavior aligned across Session Manager layouts.
 /// Double-click always opens; a single click on a selectable row replaces the
-/// selection, Ctrl toggles it, and Shift extends from the anchor to this row.
+/// selection, Ctrl/Cmd (or active multi-select mode) toggles it, and Shift extends
+/// from the anchor to this row.
 pub fn session_manager_item_pointer_action(
     click_count: usize,
     selectable: bool,
-    control: bool,
+    toggle: bool,
     shift: bool,
 ) -> SessionManagerItemPointerAction {
     match click_count {
         2 => SessionManagerItemPointerAction::Open,
         1 if selectable && shift => SessionManagerItemPointerAction::SelectRange,
-        1 if selectable && control => SessionManagerItemPointerAction::SelectToggle,
+        1 if selectable && toggle => SessionManagerItemPointerAction::SelectToggle,
         1 if selectable => SessionManagerItemPointerAction::SelectReplace,
         _ => SessionManagerItemPointerAction::None,
     }
@@ -532,18 +637,23 @@ pub(super) fn session_manager_tree_rows<T: CatalogEntry>(
         items,
         roots,
         children,
+        false,
         expanded_groups,
+        &HashSet::new(),
         &[],
         &HashSet::new(),
         search_active,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn session_manager_tree_with_sources<T: CatalogEntry>(
     items: &[T],
     roots: &[String],
     children: &HashMap<String, Vec<String>>,
+    expand_groups_by_default: bool,
     expanded_groups: &HashSet<String>,
+    collapsed_groups: &HashSet<String>,
     sources: &[DiscoveryCatalogGroup],
     expanded_discovery: &HashSet<Vec<String>>,
     search_active: bool,
@@ -582,7 +692,9 @@ pub(super) fn session_manager_tree_with_sources<T: CatalogEntry>(
             0,
             &grouped_items,
             children,
+            expand_groups_by_default,
             expanded_groups,
+            collapsed_groups,
             matching_groups.as_ref(),
         );
     }
@@ -727,13 +839,16 @@ pub(super) fn session_manager_grid_visible_targets<T: CatalogEntry>(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_session_manager_tree_group_rows(
     rows: &mut Vec<SessionManagerTreeRow>,
     group: &str,
     depth: usize,
     grouped_items: &HashMap<Option<&str>, Vec<usize>>,
     children: &HashMap<String, Vec<String>>,
+    expand_groups_by_default: bool,
     expanded_groups: &HashSet<String>,
+    collapsed_groups: &HashSet<String>,
     matching_groups: Option<&HashSet<&str>>,
 ) {
     // A search must not leave an empty group header behind: it would suggest
@@ -751,7 +866,12 @@ fn push_session_manager_tree_group_rows(
     let child_groups = children.get(group).map(Vec::as_slice).unwrap_or_default();
     // Matches stay reachable even when the user collapsed their group; the
     // saved disclosure state only applies while no search is active.
-    let expanded = matching_groups.is_some() || expanded_groups.contains(group);
+    let expanded = matching_groups.is_some()
+        || if expand_groups_by_default {
+            !collapsed_groups.contains(group)
+        } else {
+            expanded_groups.contains(group)
+        };
     let has_visible_child = child_groups.iter().any(|child| {
         matching_groups
             .as_ref()
@@ -774,7 +894,9 @@ fn push_session_manager_tree_group_rows(
             depth + 1,
             grouped_items,
             children,
+            expand_groups_by_default,
             expanded_groups,
+            collapsed_groups,
             matching_groups,
         );
     }

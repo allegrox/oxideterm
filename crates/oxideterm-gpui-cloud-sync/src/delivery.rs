@@ -12,10 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
 use oxideterm_cloud_sync::{
-    CloudSyncSettings, MAX_ROLLBACK_BACKUP_BYTES, StructuredSectionRevisions,
+    CloudSyncSettings, StructuredSectionRevisions,
     backend::{CloudSyncBackend, GithubDeviceTokenPoll, MicrosoftDeviceTokenPoll},
     operation::{
         ApplyLegacyPreviewOutcome, ApplyStructuredPreviewOutcome, CloudSyncOperationService,
@@ -517,6 +516,7 @@ pub async fn deliver_cloud_sync_upload(
             scope.sync_ble_profiles,
             scope.sync_telnet_profiles,
             scope.sync_mosh_profiles,
+            scope.sync_et_profiles,
             scope.sync_remote_desktop_profiles,
             scope.sync_app_settings,
             scope.sync_plugin_settings,
@@ -990,6 +990,14 @@ fn filter_structured_preview_for_selection(
             .tombstones
             .retain(|tombstone| selection.selected_mosh_profile_ids.contains(&tombstone.id));
     }
+    if let Some(snapshot) = preview.et_profiles_snapshot.as_mut() {
+        snapshot
+            .records
+            .retain(|profile| selection.selected_et_profile_ids.contains(&profile.id));
+        snapshot
+            .tombstones
+            .retain(|tombstone| selection.selected_et_profile_ids.contains(&tombstone.id));
+    }
     if let Some(snapshot) = preview.remote_desktop_profiles_snapshot.as_mut() {
         snapshot.records.retain(|profile| {
             selection
@@ -1221,6 +1229,7 @@ mod tests {
                     "config":{}, "credential_refs":{}, "created_at":"2026-09-07T00:00:00Z", "updated_at":"2026-09-07T00:00:00Z", "last_used_at":null
                 })).unwrap()).collect(),
                 plugin_tombstones: ["delete-kept", "delete-excluded"].into_iter().map(|id| oxideterm_connections::DeletedConnectionTombstone { id:id.into(), deleted_at:chrono::Utc::now() }).collect(),
+                ssh_login_credentials: Vec::new(),
                 totp_credentials: Vec::new(),
                 local_terminal_profiles: Vec::new(),
                 local_terminal_tombstones: Vec::new(),
@@ -1235,6 +1244,7 @@ mod tests {
             ble_profiles_snapshot: None,
             telnet_profiles_snapshot: None,
             mosh_profiles_snapshot: None,
+            et_profiles_snapshot: None,
             standalone_sftp_profiles_snapshot: None,
             remote_desktop_profiles_snapshot: Some(
                 oxideterm_connections::RemoteDesktopProfilesSyncSnapshot {
@@ -1255,6 +1265,7 @@ mod tests {
             base_ble_profiles_snapshot: None,
             base_telnet_profiles_snapshot: None,
             base_mosh_profiles_snapshot: None,
+            base_et_profiles_snapshot: None,
             base_standalone_sftp_profiles_snapshot: None,
             base_remote_desktop_profiles_snapshot: None,
             sensitive_credentials_entry: None,
@@ -1404,7 +1415,7 @@ fn preview_cloud_sync_rollback_backup(
     password: &str,
     progress: Option<&mut dyn CloudSyncProgressSink>,
 ) -> anyhow::Result<LegacyPreview> {
-    let bytes = BASE64.decode(backup.bytes_base64.as_bytes())?;
+    let bytes = backup.load_bytes()?;
     let mut noop = |_| {};
     let progress = progress.unwrap_or(&mut noop);
     let preview = preview_oxide_import_with_progress(
@@ -1454,6 +1465,7 @@ fn create_cloud_sync_rollback_backup(
     let saved_forwards = forwarding_registry.list_all_saved_forwards();
     // Rollback coverage must include settings-only local state, not just connections.
     let has_local_data = !connection_store.connections().is_empty()
+        || !connection_store.et_profiles().is_empty()
         || !saved_forwards.is_empty()
         || !app_settings_json.trim().is_empty()
         || !plugin_settings.is_empty();
@@ -1518,6 +1530,7 @@ fn create_cloud_sync_rollback_backup(
             description: Some("Oxide Cloud Sync rollback backup".to_string()),
             embed_keys: false,
             ble_profiles_json: Some(ble_profiles_json),
+            et_profiles_snapshot: Some(connection_store.export_et_profiles_snapshot()?),
             app_settings_json: Some(app_settings_json),
             plugin_settings,
             forwards,
@@ -1526,13 +1539,6 @@ fn create_cloud_sync_rollback_backup(
         |_stage, _current, _total| {},
     )
     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    if bytes.len() > MAX_ROLLBACK_BACKUP_BYTES {
-        anyhow::bail!(
-            "rollback_backup_too_large: local rollback backup is too large ({} > {})",
-            bytes.len(),
-            MAX_ROLLBACK_BACKUP_BYTES
-        );
-    }
     let preview = preview_oxide_import_with_progress(
         connection_store,
         &bytes,
@@ -1542,12 +1548,19 @@ fn create_cloud_sync_rollback_backup(
     )
     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let metadata = preview.metadata.clone();
+    let id = uuid::Uuid::new_v4().to_string();
+    let file_path = oxideterm_cloud_sync::state::write_rollback_backup_file(
+        settings_store.path(),
+        &id,
+        &bytes,
+    )?;
     Ok(Some(CloudSyncRollbackBackup {
-        id: uuid::Uuid::new_v4().to_string(),
+        id,
         created_at: Utc::now().to_rfc3339(),
         source_revision,
         size_bytes: bytes.len(),
-        bytes_base64: BASE64.encode(bytes),
+        bytes_base64: String::new(),
+        file_path: Some(file_path.to_string_lossy().into_owned()),
         metadata: Some(CloudSyncRollbackBackupMetadata {
             num_connections: metadata.num_connections,
             connection_names: metadata.connection_names,
@@ -1562,6 +1575,7 @@ fn create_cloud_sync_rollback_backup(
             ble_profiles: metadata.ble_profiles_count.unwrap_or(0),
             telnet_profiles: metadata.telnet_profiles_count.unwrap_or(0),
             mosh_profiles: metadata.mosh_profiles_count.unwrap_or(0),
+            et_profiles: metadata.et_profiles_count.unwrap_or(0),
             remote_desktop_profiles: metadata.remote_desktop_profiles_count.unwrap_or(0),
             sensitive_credentials: metadata.portable_secret_count.unwrap_or(0),
         }),

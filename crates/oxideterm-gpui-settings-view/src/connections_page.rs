@@ -36,7 +36,7 @@ mod actions;
 mod discovery;
 mod importer;
 pub use discovery::DiscoveryProviderChoice;
-pub(crate) use discovery::DiscoverySettingsState;
+pub(crate) use discovery::{DiscoverySettingsState, SourceEditor};
 pub use importer::{
     connection_import_duplicate_strategy_label, connection_import_source_label,
     connection_import_source_options,
@@ -69,6 +69,7 @@ pub enum ConnectionRequest {
         action_id: String,
     },
     PickImport(bool),
+    PickAiImportDocs,
     PickKey,
     CloseKey,
     ClearFooterFocus,
@@ -81,6 +82,10 @@ pub enum ConnectionAction {
     ImportSsh(String),
     PreviewImport,
     ApplyImport,
+    CopyCsvAiPrompt,
+    CopyAiSmartImportPrompt,
+    PasteAiClipboard,
+    CancelAiImport,
     OpenKeyFile,
     OpenKeyPaste,
     OpenKeyRename(String, String),
@@ -120,6 +125,28 @@ impl ConnectionPage<'_> {
                 "settings_view.connections.title",
                 "settings_view.connections.description",
                 vec![self.connection_defaults_section(self.settings, cx)],
+            ),
+            ConnectionsGroups => self.settings_card(
+                "settings_view.connections.groups.title",
+                "",
+                vec![self.bool_row(
+                    "settings_view.connections.expand_groups_by_default",
+                    "",
+                    self.settings.sidebar_ui.expand_groups_by_default,
+                    |settings, enabled| settings.sidebar_ui.expand_groups_by_default = enabled,
+                    cx,
+                )],
+            ),
+            ConnectionsDisplay => self.settings_card(
+                "settings_view.connections.display.title",
+                "",
+                vec![self.bool_row(
+                    "settings_view.connections.show_connection_type_badges",
+                    "settings_view.connections.show_connection_type_badges_hint",
+                    self.settings.sidebar_ui.show_connection_type_badges,
+                    |settings, enabled| settings.sidebar_ui.show_connection_type_badges = enabled,
+                    cx,
+                )],
             ),
             ConnectionsIdleTimeout => self.settings_card(
                 "settings_view.connections.idle_timeout.title",
@@ -1262,7 +1289,14 @@ impl ConnectionPage<'_> {
             let used_by = usage
                 .items
                 .iter()
-                .map(|item| format!("{} ({})", item.connection_name, item.location))
+                .map(|item| {
+                    let location = if item.location == "ssh_login_credential" {
+                        self.i18n.t("settings_view.ssh_login.connection_label")
+                    } else {
+                        item.location.clone()
+                    };
+                    format!("{} ({location})", item.connection_name)
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             description.push_str("\n");

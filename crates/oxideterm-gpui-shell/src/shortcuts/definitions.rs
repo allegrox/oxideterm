@@ -15,10 +15,9 @@ pub fn workspace_definitions() -> Vec<ActionDefinition> {
             KeyCombo::cmd_shift("t"),
             KeyCombo::ctrl_shift("t"),
         ),
-        def_with_terminal_behavior(
+        def(
             "app.closeTab",
             ActionScope::Global,
-            TerminalBehavior::Never,
             KeyCombo::cmd("w"),
             KeyCombo::ctrl("w"),
         ),
@@ -57,6 +56,12 @@ pub fn workspace_definitions() -> Vec<ActionDefinition> {
             ActionScope::Global,
             KeyCombo::cmd_shift("z"),
             KeyCombo::ctrl_shift("z"),
+        ),
+        def(
+            "app.privacyMode",
+            ActionScope::Global,
+            KeyCombo::cmd_shift("h"),
+            KeyCombo::ctrl_shift("h"),
         ),
         def(
             "app.toggleFullscreen",

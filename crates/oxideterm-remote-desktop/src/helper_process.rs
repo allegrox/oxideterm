@@ -44,7 +44,7 @@ pub(crate) fn spawn_remote_desktop_helper(
         .args(&provider.entry.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     if let Some(working_dir) = provider.entry.working_dir.as_ref() {
         command.current_dir(working_dir);
     } else if let Some(working_dir) = resolved.working_dir.as_ref() {
@@ -270,6 +270,8 @@ fn helper_target_resource_dirs() -> &'static [&'static str] {
         ("windows", "aarch64") => &["aarch64-pc-windows-msvc", "windows_arm64"],
         ("linux", "x86_64") => &["x86_64-unknown-linux-gnu", "linux_x64"],
         ("linux", "aarch64") => &["aarch64-unknown-linux-gnu", "linux_arm64"],
+        ("linux", "loongarch64") => &["loongarch64-unknown-linux-gnu", "linux_loong64"],
+        ("linux", "riscv64") => &["riscv64gc-unknown-linux-gnu", "linux_riscv64"],
         _ => &[std::env::consts::ARCH],
     }
 }

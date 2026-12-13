@@ -30,6 +30,7 @@ type RankedItem = palette::model::RankedItem<PaletteAction>;
 #[derive(Clone)]
 pub(super) enum PaletteAction {
     SelectQuickBarCategory(Option<String>),
+    RunQuickCommand(String),
     SelectTabScope(tabs::TabScope),
     BackgroundTask(background_tasks::BackgroundTaskTarget),
     Keybinding(&'static str),
@@ -49,6 +50,7 @@ pub(super) enum PaletteAction {
     OpenRemoteDesktopConnection(RemoteDesktopConnectionProfile),
     Sidebar(SidebarSection),
     OpenSftp,
+    OpenSftpConsole,
     OpenSavedConnections,
     OpenSessionManager,
     OpenRuntime(ConnectionRuntimeSection),
@@ -81,6 +83,16 @@ pub(super) enum PaletteAction {
 }
 
 type PaletteExecution = palette::PaletteExecution<PaletteAction>;
+
+fn quick_command_category_lucide_icon(icon: quick_commands::QuickCommandIcon) -> LucideIcon {
+    match icon {
+        quick_commands::QuickCommandIcon::Terminal => LucideIcon::Terminal,
+        quick_commands::QuickCommandIcon::Server => LucideIcon::Server,
+        quick_commands::QuickCommandIcon::Folder => LucideIcon::Folder,
+        quick_commands::QuickCommandIcon::Docker => LucideIcon::Server,
+        quick_commands::QuickCommandIcon::Zap => LucideIcon::Zap,
+    }
+}
 
 #[derive(Clone)]
 struct CommandSpec {
@@ -484,6 +496,29 @@ impl WorkspaceApp {
                 );
                 self.needs_active_pane_focus = true;
             }
+            PaletteAction::RunQuickCommand(command_id) => {
+                let command = self
+                    .terminal
+                    .read(cx)
+                    .quick_commands
+                    .store
+                    .commands
+                    .iter()
+                    .find(|candidate| candidate.id == command_id)
+                    .cloned();
+                if let Some(command) = command {
+                    self.run_quick_command_model(&command, window, cx);
+                    if self
+                        .terminal
+                        .read(cx)
+                        .quick_commands
+                        .pending_execution
+                        .is_none()
+                    {
+                        self.focus_active_pane(window, cx);
+                    }
+                }
+            }
             PaletteAction::SelectTabScope(scope) => self.select_tab_scope(scope, window, cx),
             PaletteAction::BackgroundTask(target) => {
                 self.reveal_background_task(target, window, cx)
@@ -533,6 +568,20 @@ impl WorkspaceApp {
                     .or_else(|| self.active_ssh_node_id.clone())
                 {
                     self.open_sftp_tab(node_id, window, cx);
+                } else {
+                    self.set_sidebar_section(SidebarSection::Sessions, cx);
+                }
+            }
+            PaletteAction::OpenSftpConsole => {
+                if !self.settings_store.settings().sftp.console_enabled {
+                    return;
+                }
+                if let Some(node_id) = self
+                    .embedded_sftp_node_id
+                    .clone()
+                    .or_else(|| self.active_ssh_node_id.clone())
+                {
+                    self.open_sftp_console_for_node(node_id, None, window, cx);
                 } else {
                     self.set_sidebar_section(SidebarSection::Sessions, cx);
                 }
@@ -1092,6 +1141,7 @@ impl WorkspaceApp {
         };
         let (mode, query) = parse_command_palette_query(&raw_query);
         let command_items = self.command_palette_command_items();
+        let quick_command_items = self.command_palette_quick_command_items(mode, cx);
         let session_items = self.command_palette_session_items(cx);
         let mut connection_items = Self::command_palette_connection_items(
             &self.connection_store,
@@ -1110,6 +1160,7 @@ impl WorkspaceApp {
             self.quick_connect_item(&query),
             &self.settings_store.settings().command_palette_mru,
             command_items,
+            quick_command_items,
             session_items,
             connection_items,
             plugin_items,
@@ -1161,9 +1212,80 @@ impl WorkspaceApp {
     }
 
     fn command_palette_command_items(&self) -> Vec<PaletteItem> {
+        let sftp_console_enabled = self.settings_store.settings().sftp.console_enabled;
         command_palette_specs()
             .into_iter()
+            .filter(|spec| {
+                sftp_console_enabled || !matches!(spec.action, PaletteAction::OpenSftpConsole)
+            })
             .map(|spec| self.command_palette_spec_item(spec, PaletteSection::Commands))
+            .collect()
+    }
+
+    fn command_palette_quick_command_items(
+        &self,
+        mode: oxideterm_workspace::CommandPaletteMode,
+        cx: &App,
+    ) -> Vec<PaletteItem> {
+        let target = self
+            .active_pane_id(cx)
+            .and_then(|pane_id| self.quick_command_context_for_pane(pane_id, cx));
+        // Only surface disabled quick commands when the user explicitly enters `!` mode
+        // outside a terminal tab so global search on non-terminal views stays clean.
+        if target.is_none() && mode != oxideterm_workspace::CommandPaletteMode::QuickCommands {
+            return Vec::new();
+        }
+        let store = &self.terminal.read(cx).quick_commands.store;
+        let categories_by_id = store
+            .categories
+            .iter()
+            .map(|category| {
+                (
+                    category.id.as_str(),
+                    (category.name.as_str(), category.icon),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let text_only_badge = self.i18n.t("terminal.quick_commands.text_only_badge");
+        store
+            .commands
+            .iter()
+            .filter(|command| {
+                target.as_ref().is_none_or(|target| {
+                    oxideterm_quick_commands::quick_command_available_for_target(command, target)
+                })
+            })
+            .map(|command| {
+                let (category_name, icon) = categories_by_id
+                    .get(command.category.as_str())
+                    .copied()
+                    .map(|(name, icon)| (name, quick_command_category_lucide_icon(icon)))
+                    .unwrap_or(("", LucideIcon::Terminal));
+                let detail = command
+                    .command
+                    .replace("\r\n", " ")
+                    .replace(['\r', '\n'], " ");
+                let value = format!(
+                    "{} {} {} {}",
+                    command.name,
+                    category_name,
+                    command.description.as_deref().unwrap_or_default(),
+                    detail
+                );
+                PaletteItem {
+                    id: format!("quick_command:{}", command.id),
+                    label: command.name.clone(),
+                    section: PaletteSection::QuickCommands,
+                    icon,
+                    detail: Some(detail),
+                    shortcut: None,
+                    count: (!command.send_enter).then(|| text_only_badge.clone()),
+                    active: false,
+                    value,
+                    action: PaletteAction::RunQuickCommand(command.id.clone()),
+                    disabled: target.is_none(),
+                }
+            })
             .collect()
     }
 
@@ -1196,12 +1318,14 @@ impl WorkspaceApp {
             count: None,
             active: false,
             value: format!("{} {}", label, spec.id),
-            disabled: matches!(spec.action, PaletteAction::OpenSftp)
-                && self
-                    .embedded_sftp_node_id
-                    .as_ref()
-                    .or(self.active_ssh_node_id.as_ref())
-                    .is_some_and(|node| !self.node_allows_session_tools(node)),
+            disabled: matches!(
+                spec.action,
+                PaletteAction::OpenSftp | PaletteAction::OpenSftpConsole
+            ) && self
+                .embedded_sftp_node_id
+                .as_ref()
+                .or(self.active_ssh_node_id.as_ref())
+                .is_some_and(|node| !self.node_allows_sftp(node)),
             action: spec.action,
         }
     }
@@ -1216,6 +1340,7 @@ impl WorkspaceApp {
                     TabKind::LocalTerminal => self.i18n.t("layout.empty.new_local_terminal"),
                     TabKind::SshTerminal => self.i18n.t("command_palette.session_ssh_terminal"),
                     TabKind::MoshTerminal => self.i18n.t("terminal.typeMosh"),
+                    TabKind::EtTerminal => self.i18n.t("terminal.typeEt"),
                     TabKind::Settings => self.i18n.t("settings_view.title"),
                     TabKind::Onboarding => self.i18n.t("onboarding.welcome"),
                     TabKind::SessionManager => self.i18n.t("sidebar.panels.saved_connections"),
@@ -1277,6 +1402,7 @@ impl WorkspaceApp {
                     }
                     SessionManagerDisplayItem::Ftp(_) => ("ftp-profile", LucideIcon::FolderSync),
                     SessionManagerDisplayItem::Mosh(_) => ("mosh-profile", LucideIcon::Wifi),
+                    SessionManagerDisplayItem::Et(_) => ("et-profile", LucideIcon::Wifi),
                     SessionManagerDisplayItem::StandaloneSftp(_) => {
                         ("sftp-profile", LucideIcon::FolderSync)
                     }
@@ -1288,7 +1414,8 @@ impl WorkspaceApp {
                     }
                     SessionManagerDisplayItem::Discovery(_) => return None,
                 };
-                let (label, mut detail, action) = match &item {
+                let privacy_mode = oxideterm_gpui_ui::privacy_mode_enabled();
+                let (mut label, mut detail, action) = match &item {
                     SessionManagerDisplayItem::Connection(conn) => {
                         let label = command_palette_connection_label(
                             &conn.name,
@@ -1301,6 +1428,9 @@ impl WorkspaceApp {
                             &conn.host,
                             conn.port,
                         );
+                        if privacy_mode {
+                            detail = oxideterm_gpui_ui::mask_endpoint(&detail);
+                        }
                         for tag in &conn.tags {
                             if !tag.is_empty() {
                                 detail.push(' ');
@@ -1308,24 +1438,41 @@ impl WorkspaceApp {
                             }
                         }
                         (
-                            label,
+                            if privacy_mode {
+                                oxideterm_gpui_ui::mask_display_name(&label, Some(&conn.host))
+                            } else {
+                                label
+                            },
                             detail,
                             PaletteAction::OpenSavedConnection(conn.id.clone()),
                         )
                     }
                     SessionManagerDisplayItem::LocalTerminal(profile) => (
                         profile.name.clone(),
-                        format!(
-                            "{} {}",
-                            profile.shell_id.as_deref().unwrap_or_default(),
-                            profile.cwd.as_deref().unwrap_or_default()
-                        )
-                        .trim()
-                        .to_string(),
+                        {
+                            let raw = format!(
+                                "{} {}",
+                                profile.shell_id.as_deref().unwrap_or_default(),
+                                profile.cwd.as_deref().unwrap_or_default()
+                            )
+                            .trim()
+                            .to_string();
+                            if privacy_mode && profile.cwd.is_some() {
+                                oxideterm_gpui_ui::mask_endpoint(&raw)
+                            } else {
+                                raw
+                            }
+                        },
                         PaletteAction::OpenSavedLocalTerminal(profile.id.clone()),
                     ),
                     _ => {
-                        let mut detail = item.subtitle();
+                        let raw_subtitle = item.subtitle();
+                        let subtitle = if privacy_mode {
+                            oxideterm_gpui_ui::mask_endpoint(&raw_subtitle)
+                        } else {
+                            raw_subtitle
+                        };
+                        let mut detail = subtitle.clone();
                         if let SessionManagerDisplayItem::RemoteDesktop(profile) = &item {
                             detail = format!(
                                 "{} · {detail}",
@@ -1334,6 +1481,8 @@ impl WorkspaceApp {
                         }
                         let label = if item.name().trim().is_empty() {
                             detail.clone()
+                        } else if privacy_mode {
+                            oxideterm_gpui_ui::mask_display_name(item.name(), None)
                         } else {
                             item.name().to_string()
                         };
@@ -1344,6 +1493,9 @@ impl WorkspaceApp {
                         )
                     }
                 };
+                if privacy_mode {
+                    label = oxideterm_gpui_ui::mask_text_endpoints(&label);
+                }
                 if let Some(group) = item.group().filter(|group| !group.is_empty()) {
                     if !detail.is_empty() {
                         detail.push(' ');
@@ -1577,7 +1729,9 @@ impl WorkspaceApp {
                 }
                 matches!(
                     ranked.item.action,
-                    PaletteAction::OpenSavedConnection(_) | PaletteAction::OpenSavedProfile(_)
+                    PaletteAction::OpenSavedConnection(_)
+                        | PaletteAction::OpenSavedProfile(_)
+                        | PaletteAction::RunQuickCommand(_)
                 ) && (ranked.item.label.chars().count() > 40
                     || ranked
                         .item
@@ -1609,7 +1763,7 @@ impl WorkspaceApp {
             )
         });
         palette::PaletteFrame {
-            tokens: self.tokens.clone(),
+            tokens: self.tokens,
             i18n: self.i18n.clone(),
             mono_font: settings_mono_font_family(self.settings_store.settings()),
             selected: self.command_palette.read(cx).selected_index(),
@@ -1911,6 +2065,10 @@ impl WorkspaceApp {
                     registry_row("app.settings", "settings_view.help.shortcut_settings"),
                     registry_row("app.zenMode", "settings_view.help.shortcut_zen_mode"),
                     registry_row(
+                        "app.privacyMode",
+                        "settings_view.help.shortcut_privacy_mode",
+                    ),
+                    registry_row(
                         "app.showShortcuts",
                         "settings_view.help.shortcut_keyboard_shortcuts",
                     ),
@@ -2163,9 +2321,10 @@ fn command_palette_connection_detail(name: &str, username: &str, host: &str, por
 fn tab_kind_icon(kind: &TabKind) -> LucideIcon {
     match kind {
         TabKind::Workspace => LucideIcon::AppWindow,
-        TabKind::LocalTerminal | TabKind::SshTerminal | TabKind::MoshTerminal => {
-            LucideIcon::Terminal
-        }
+        TabKind::LocalTerminal
+        | TabKind::SshTerminal
+        | TabKind::MoshTerminal
+        | TabKind::EtTerminal => LucideIcon::Terminal,
         TabKind::FileManager => LucideIcon::FolderOpen,
         TabKind::Graphics => LucideIcon::AppWindow,
         TabKind::Runtime => LucideIcon::Gauge,
@@ -2251,6 +2410,12 @@ fn command_palette_specs() -> Vec<CommandSpec> {
             "command_palette.cmd_zen_mode",
             "app.zenMode",
             LucideIcon::AppWindow,
+        ),
+        keybinding_command(
+            "cmd:privacy_mode",
+            "command_palette.cmd_privacy_mode",
+            "app.privacyMode",
+            LucideIcon::EyeOff,
         ),
         keybinding_command(
             "cmd:toggle_ai_sidebar",
@@ -2423,6 +2588,13 @@ fn command_palette_specs() -> Vec<CommandSpec> {
             icon: LucideIcon::HardDrive,
             shortcut_action: None,
             action: PaletteAction::OpenSftp,
+        },
+        CommandSpec {
+            id: "cmd:open_sftp_console",
+            label_key: "command_palette.cmd_open_sftp_console".into(),
+            icon: LucideIcon::FileTerminal,
+            shortcut_action: None,
+            action: PaletteAction::OpenSftpConsole,
         },
         CommandSpec {
             id: "cmd:sidebar_forwards",
@@ -2640,7 +2812,7 @@ fn shortcut_reference_rows() -> Vec<(
 #[cfg(test)]
 mod panel_layout_tests {
     use super::*;
-    use gpui::{Render, ScrollHandle, TestAppContext, size};
+    use gpui::TestAppContext;
 
     #[test]
     fn all_saved_connection_types_are_searchable_with_distinct_open_targets() {
@@ -2998,79 +3170,6 @@ mod panel_layout_tests {
             assert!(
                 matches!(&rows[row_index], CommandPaletteVirtualRow::Item { ranked: row, item_index }
                 if *item_index == index && row.item.id == ranked[index].item.id)
-            );
-        }
-    }
-
-    struct PalettePreviewLayout {
-        scroll: ScrollHandle,
-    }
-
-    impl Render for PalettePreviewLayout {
-        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let tokens = oxideterm_theme::default_tokens();
-            let connection = PaletteItem {
-                id: "conn:long-name".into(),
-                label: format!("{}-user_prod", "x".repeat(512)),
-                section: PaletteSection::Connections,
-                icon: LucideIcon::Server,
-                detail: Some("operator@db.example:2222".into()),
-                shortcut: None,
-                count: None,
-                active: false,
-                value: String::new(),
-                action: PaletteAction::OpenSavedConnection("long-name".into()),
-                disabled: false,
-            };
-            div()
-                .size_full()
-                .flex()
-                .justify_center()
-                .items_start()
-                .child(
-                    dialog_content(&tokens)
-                        .w(px(command_palette_panel_width(f32::from(
-                            window.viewport_size().width,
-                        ))))
-                        .debug_selector(|| "palette-panel".into())
-                        .child(
-                            command_palette_connection_preview(&tokens, &connection)
-                                .track_scroll(&self.scroll)
-                                .debug_selector(|| "connection-preview".into()),
-                        ),
-                )
-        }
-    }
-
-    #[gpui::test]
-    fn palette_resizes_and_long_connection_details_wrap_without_growing_the_panel(
-        cx: &mut TestAppContext,
-    ) {
-        let scroll = ScrollHandle::new();
-        let (_, cx) = cx.add_window_view(|_, _| PalettePreviewLayout {
-            scroll: scroll.clone(),
-        });
-        for (viewport, expected_width) in [
-            (420.0, 388.0),
-            (800.0, 560.0),
-            (1200.0, 780.0),
-            (1800.0, 960.0),
-        ] {
-            cx.simulate_resize(size(px(viewport), px(800.0)));
-            cx.update(|window, cx| window.draw(cx).clear(cx));
-            let panel = cx.debug_bounds("palette-panel").unwrap();
-            let preview = cx.debug_bounds("connection-preview").unwrap();
-            assert_eq!(panel.size.width, px(expected_width), "viewport={viewport}");
-            assert!(panel.origin.x >= px(16.0) && panel.right() <= px(viewport - 16.0));
-            assert_eq!(preview.size.height, px(80.0));
-            assert!(
-                scroll.max_offset().y > px(0.0),
-                "long text must remain scrollable"
-            );
-            assert_eq!(
-                scroll.max_offset().x,
-                px(0.0),
-                "long text must wrap inside the preview"
             );
         }
     }

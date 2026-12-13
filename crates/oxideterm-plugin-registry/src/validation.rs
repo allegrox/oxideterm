@@ -70,6 +70,7 @@ pub(crate) fn validate_native_plugin_manifest(
             ("acp", "acp", 1)
                 | ("remote-desktop", "oxideterm-remote-desktop", 1)
                 | ("terminal-transport", "oxideterm-mosh", 1)
+                | ("terminal-transport", "oxideterm-et", 1)
                 | ("ssh-authentication", "oxideterm-security-key", 1)
         ) {
             return Err("Unsupported helper feature, protocol or version".into());
@@ -79,7 +80,7 @@ pub(crate) fn validate_native_plugin_manifest(
         if definition.feature == "remote-desktop" {
             ordinary.remote_desktop = None;
         }
-        if definition.feature == "terminal-transport" {
+        if definition.feature == "terminal-transport" && definition.protocol == "oxideterm-mosh" {
             ordinary.terminal_transport = None;
         }
         if ordinary != NativePluginContributes::default() {
@@ -174,6 +175,70 @@ pub(crate) fn validate_native_plugin_manifest(
             }
         }
     }
+    if let Some(remote_agents) = manifest
+        .contributes
+        .as_ref()
+        .and_then(|value| value.remote_agents.as_ref())
+    {
+        // Remote agent bundles carry Linux ELF payloads uploaded to SSH hosts
+        // and must never declare local execution runtimes or capabilities.
+        let mut ordinary = manifest.contributes.clone().unwrap_or_default();
+        ordinary.remote_agents = None;
+        let runtime_is_manifest_only = manifest
+            .runtime
+            .as_ref()
+            .is_none_or(|runtime| runtime.kind == NativePluginRuntimeKind::ManifestOnly);
+        if !runtime_is_manifest_only
+            || manifest.main.is_some()
+            || !manifest.permissions.capabilities.is_empty()
+            || ordinary != NativePluginContributes::default()
+            || remote_agents.compatibility_version == 0
+            || remote_agents.targets.is_empty()
+            || remote_agents.targets.len() > 16
+            || manifest
+                .engines
+                .as_ref()
+                .and_then(|engines| engines.oxideterm.as_deref())
+                .is_none()
+        {
+            return Err(
+                "Remote agent packs must be manifest-only and declare valid target binaries".into(),
+            );
+        }
+        semver::Version::parse(&manifest.version)
+            .map_err(|_| "Remote agent pack version must be semantic")?;
+        for (target, binary) in &remote_agents.targets {
+            if target.is_empty()
+                || target.len() > 64
+                || !target.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'_' | b'-')
+                })
+            {
+                return Err(format!("Invalid remote agent target name: {target}"));
+            }
+            validate_plugin_relative_path(&binary.path)?;
+            let path = Path::new(&binary.path);
+            if binary.path.contains(['\\', ':'])
+                || path
+                    .components()
+                    .any(|component| !matches!(component, std::path::Component::Normal(_)))
+            {
+                return Err("Remote agent binary path must stay inside the package".into());
+            }
+            if binary.sha256.len() != 64
+                || !binary
+                    .sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return Err(format!(
+                    "Remote agent binary for {target} requires a 64-character lowercase SHA-256"
+                ));
+            }
+        }
+    }
     let terminal = manifest
         .contributes
         .as_ref()
@@ -181,7 +246,11 @@ pub(crate) fn validate_native_plugin_manifest(
     let is_terminal = runtime_plan
         .helper_entry("terminal-transport", "oxideterm-mosh", 1)
         .is_some();
-    if is_terminal != terminal.is_some() {
+    let is_legacy_terminal = manifest
+        .runtime
+        .as_ref()
+        .is_some_and(|runtime| runtime.kind == NativePluginRuntimeKind::TerminalTransport);
+    if (is_legacy_terminal && terminal.is_none()) || (terminal.is_some() && !is_terminal) {
         return Err("Terminal transport runtime and provider must be declared together".into());
     }
     if let Some(terminal) = terminal {

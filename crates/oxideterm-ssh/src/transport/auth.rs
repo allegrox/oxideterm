@@ -39,7 +39,7 @@ async fn try_password_as_keyboard_interactive(
     let mut response = audit
         .interactive("start", async {
             tokio::time::timeout(
-                PASSWORD_AUTH_TIMEOUT,
+                AUTH_NETWORK_TIMEOUT,
                 handle.authenticate_keyboard_interactive_start(
                     config.username.clone(),
                     None::<String>,
@@ -118,7 +118,7 @@ async fn try_password_as_keyboard_interactive(
                 response = audit
                     .interactive("response", async {
                         tokio::time::timeout(
-                            PASSWORD_AUTH_TIMEOUT,
+                            AUTH_NETWORK_TIMEOUT,
                             handle.authenticate_keyboard_interactive_respond(replies),
                         )
                         .await
@@ -155,7 +155,7 @@ async fn authenticate_keyboard_interactive(
     let response = audit
         .interactive("start", async {
             tokio::time::timeout(
-                PASSWORD_AUTH_TIMEOUT,
+                AUTH_NETWORK_TIMEOUT,
                 handle.authenticate_keyboard_interactive_start(username, None::<String>),
             )
             .await
@@ -206,14 +206,15 @@ async fn try_keyboard_interactive_chain(
     tracing::debug!("SSH chained keyboard-interactive authentication starting");
     let response = audit
         .interactive("start", async {
-            handle
-                .authenticate_keyboard_interactive_start(username, None::<String>)
-                .await
-                .map_err(|error| {
-                    SshTransportError::AuthenticationFailed(format!(
-                        "keyboard-interactive chained authentication start failed: {error}"
-                    ))
-                })
+            auth_network_request(
+                handle.authenticate_keyboard_interactive_start(username, None::<String>),
+            )
+            .await?
+            .map_err(|error| {
+                SshTransportError::AuthenticationFailed(format!(
+                    "keyboard-interactive chained authentication start failed: {error}"
+                ))
+            })
         })
         .await?;
     continue_keyboard_interactive_flow(handle, prompt_handler, response, true, audit).await
@@ -262,7 +263,7 @@ async fn continue_keyboard_interactive_flow(
                 response = audit
                     .interactive("response", async {
                         tokio::time::timeout(
-                            PASSWORD_AUTH_TIMEOUT,
+                            AUTH_NETWORK_TIMEOUT,
                             handle.authenticate_keyboard_interactive_respond(replies),
                         )
                         .await
@@ -316,7 +317,6 @@ enum PrivateKeyAuthErrorKind {
     MissingPassphrase,
     InvalidPassphrase,
     InvalidSecurityKey,
-    UnsupportedDsaKey,
     UnsupportedFormat,
     Other,
 }
@@ -332,12 +332,6 @@ fn private_key_text_looks_hardware_key(private_key: &str) -> bool {
         || private_key.contains("sk-ssh-ed25519")
         || private_key.contains("id_ecdsa_sk")
         || private_key.contains("id_ed25519_sk")
-}
-
-fn private_key_text_looks_dsa(private_key: &str) -> bool {
-    private_key.contains("-----BEGIN DSA PRIVATE KEY-----")
-        || private_key.contains("ssh-dss")
-        || private_key.contains("id_dsa")
 }
 
 fn private_key_error_is_passphrase_related(error: &russh::keys::Error) -> bool {
@@ -359,9 +353,6 @@ fn classify_private_key_decode_error(
 ) -> PrivateKeyAuthErrorKind {
     if private_key_text_looks_hardware_key(private_key) {
         return PrivateKeyAuthErrorKind::InvalidSecurityKey;
-    }
-    if private_key_text_looks_dsa(private_key) {
-        return PrivateKeyAuthErrorKind::UnsupportedDsaKey;
     }
     if private_key_error_is_passphrase_related(error)
         || private_key_text_looks_encrypted(private_key)
@@ -388,9 +379,8 @@ fn private_key_auth_error_message(kind: PrivateKeyAuthErrorKind, fallback: Strin
     match kind {
         PrivateKeyAuthErrorKind::MissingPassphrase => "SSH key requires a passphrase".to_string(),
         PrivateKeyAuthErrorKind::InvalidPassphrase => "Invalid SSH key passphrase".to_string(),
-        PrivateKeyAuthErrorKind::InvalidSecurityKey => "Invalid FIDO/security-key SSH private key".to_string(),
-        PrivateKeyAuthErrorKind::UnsupportedDsaKey => {
-            "DSA SSH private keys are deprecated and are not supported for direct private-key authentication".to_string()
+        PrivateKeyAuthErrorKind::InvalidSecurityKey => {
+            "Invalid FIDO/security-key SSH private key".to_string()
         }
         PrivateKeyAuthErrorKind::UnsupportedFormat => {
             "Unsupported SSH private key format".to_string()
@@ -466,10 +456,19 @@ fn load_certificate_auth_material(
     Ok((key, cert))
 }
 
+async fn auth_network_request<T>(request: impl Future<Output = T>) -> Result<T, SshTransportError> {
+    timeout(AUTH_NETWORK_TIMEOUT, request)
+        .await
+        .map_err(|_| SshTransportError::Timeout)
+}
+
 async fn resolve_server_rsa_preference(
     handle: &client::Handle<NativeClientHandler>,
-) -> Option<Option<HashAlg>> {
-    handle.best_supported_rsa_hash().await.ok().flatten()
+) -> Result<Option<Option<HashAlg>>, SshTransportError> {
+    Ok(auth_network_request(handle.best_supported_rsa_hash())
+        .await?
+        .ok()
+        .flatten())
 }
 
 fn auth_algorithm_attempt_order(
@@ -523,25 +522,30 @@ async fn authenticate_publickey_best_algo(
         KeypairData::SkEd25519(_) | KeypairData::SkEcdsaSha2NistP256(_)
     ) {
         let public_key = key.public_key().clone();
-        let mut signer = SecurityKeySigner::new(key, prompt_handler).await?;
+        let signer = SecurityKeySigner::new(key, prompt_handler).await?;
         return audit
             .authenticate(
                 "security-key",
                 Some(public_key.algorithm().as_str()),
-                async {
-                    handle
-                        .authenticate_publickey_with(username, public_key, None, &mut signer)
-                        .await
-                        .map_err(|error| SshTransportError::AuthenticationFailed(error.to_string()))
-                },
+                authenticate_with_interactive_signer(
+                    handle,
+                    username,
+                    public_key.into(),
+                    None,
+                    signer,
+                ),
             )
-            .await;
+            .await
+            .map_err(Into::into);
     }
-    let algorithms = auth_algorithm_attempt_order(
-        matches!(key.algorithm(), Algorithm::Rsa { .. }),
-        resolve_server_rsa_preference(handle).await,
-        legacy_compatibility,
-    );
+    // Non-RSA keys, including SM2, sign with their own algorithm without an RSA probe.
+    let is_rsa = key.algorithm().is_rsa();
+    let server_preference = if is_rsa {
+        resolve_server_rsa_preference(handle).await?
+    } else {
+        None
+    };
+    let algorithms = auth_algorithm_attempt_order(is_rsa, server_preference, legacy_compatibility);
     let mut last_result = None;
 
     for hash_alg in algorithms {
@@ -552,13 +556,12 @@ async fn authenticate_publickey_best_algo(
         );
         let result = audit
             .authenticate("publickey", Some(key.algorithm().as_str()), async {
-                handle
-                    .authenticate_publickey(
-                        username,
-                        PrivateKeyWithHashAlg::new(Arc::clone(&key), hash_alg),
-                    )
-                    .await
-                    .map_err(|error| SshTransportError::AuthenticationFailed(error.to_string()))
+                auth_network_request(handle.authenticate_publickey(
+                    username,
+                    PrivateKeyWithHashAlg::new(Arc::clone(&key), hash_alg),
+                ))
+                .await?
+                .map_err(|error| SshTransportError::AuthenticationFailed(error.to_string()))
             })
             .await?;
         if result.success() || !server_allows_more_publickey_attempts(&result) {
@@ -586,25 +589,23 @@ async fn authenticate_certificate_best_algo(
         key.key_data(),
         KeypairData::SkEd25519(_) | KeypairData::SkEcdsaSha2NistP256(_)
     ) {
-        let mut signer = SecurityKeySigner::new(key, prompt_handler).await?;
+        let signer = SecurityKeySigner::new(key, prompt_handler).await?;
         return audit
             .authenticate(
                 "security-key-certificate",
                 Some(cert.algorithm().as_str()),
-                async {
-                    handle
-                        .authenticate_certificate_with(username, cert.clone(), None, &mut signer)
-                        .await
-                        .map_err(|error| SshTransportError::AuthenticationFailed(error.to_string()))
-                },
+                authenticate_with_interactive_signer(handle, username, cert.into(), None, signer),
             )
-            .await;
+            .await
+            .map_err(Into::into);
     }
-    let algorithms = auth_algorithm_attempt_order(
-        matches!(cert.algorithm(), Algorithm::Rsa { .. }),
-        resolve_server_rsa_preference(handle).await,
-        legacy_compatibility,
-    );
+    let is_rsa = cert.algorithm().is_rsa();
+    let server_preference = if is_rsa {
+        resolve_server_rsa_preference(handle).await?
+    } else {
+        None
+    };
+    let algorithms = auth_algorithm_attempt_order(is_rsa, server_preference, legacy_compatibility);
     let mut signer = LocalKeySigner::new(key);
     let mut last_result = None;
 
@@ -616,14 +617,18 @@ async fn authenticate_certificate_best_algo(
         );
         let result = audit
             .authenticate("certificate", Some(cert.algorithm().as_str()), async {
-                handle
-                    .authenticate_certificate_with(username, cert.clone(), hash_alg, &mut signer)
-                    .await
-                    .map_err(|error| {
-                        SshTransportError::AuthenticationFailed(format!(
-                            "certificate authentication failed: {error}"
-                        ))
-                    })
+                auth_network_request(handle.authenticate_certificate_with(
+                    username,
+                    cert.clone(),
+                    hash_alg,
+                    &mut signer,
+                ))
+                .await?
+                .map_err(|error| {
+                    SshTransportError::AuthenticationFailed(format!(
+                        "certificate authentication failed: {error}"
+                    ))
+                })
             })
             .await?;
         if result.success() || !server_allows_more_publickey_attempts(&result) {
@@ -672,43 +677,57 @@ async fn authenticate_agent(
     handle: &mut client::Handle<NativeClientHandler>,
     config: &SshConfig,
     audit: &mut AuthenticationAudit,
-) -> AgentAuthenticationAttempt {
+) -> Result<AgentAuthenticationAttempt, SshTransportError> {
     let mut offered_public_keys = HashSet::new();
-    let mut agent = match connect_agent_client(config.identity_agent.as_deref()).await {
-        Ok(agent) => agent,
+    let endpoint = match resolve_ssh_agent_endpoint(
+        config
+            .auth
+            .login_agent_endpoint(config.identity_agent.as_deref()),
+    ) {
+        Ok(endpoint) => endpoint,
         Err(_) => {
-            return AgentAuthenticationAttempt {
+            return Ok(AgentAuthenticationAttempt {
                 result: None,
                 offered_public_keys,
                 failure_reason: Some("SSH agent is unavailable".to_string()),
-            };
+            });
         }
     };
-    let identities = match agent.request_identities().await {
+    let identities = match request_agent_identities(&endpoint).await {
         Ok(identities) => identities,
-        Err(_) => {
-            return AgentAuthenticationAttempt {
+        Err(reason) => {
+            return Ok(AgentAuthenticationAttempt {
                 result: None,
                 offered_public_keys,
-                failure_reason: Some("SSH agent identities could not be read".to_string()),
-            };
+                failure_reason: Some(reason.to_string()),
+            });
         }
     };
     if identities.is_empty() {
-        return AgentAuthenticationAttempt {
+        return Ok(AgentAuthenticationAttempt {
             result: None,
             offered_public_keys,
             failure_reason: Some("SSH agent has no identities".to_string()),
-        };
+        });
     }
     tracing::debug!(
         identity_count = identities.len(),
         "SSH agent identities loaded"
     );
 
-    let server_rsa_preference = resolve_server_rsa_preference(handle).await;
-    let rsa_algorithms =
-        auth_algorithm_attempt_order(true, server_rsa_preference, config.legacy_ssh_compatibility);
+    let has_rsa_identity = identities
+        .iter()
+        .any(|identity| identity.public_key().algorithm().is_rsa());
+    let server_preference = if has_rsa_identity {
+        resolve_server_rsa_preference(handle).await?
+    } else {
+        None
+    };
+    let rsa_algorithms = auth_algorithm_attempt_order(
+        has_rsa_identity,
+        server_preference,
+        config.legacy_ssh_compatibility,
+    );
     let mut last_result = None;
     let mut failure_reason = None;
     let mut publickey_exhausted = false;
@@ -737,56 +756,88 @@ async fn authenticate_agent(
                 "SSH agent authentication attempt"
             );
             let result = audit
-                .authenticate("agent", Some(public_key.algorithm().as_str()), async {
-                    match identity {
-                        AgentIdentity::PublicKey { .. } => {
-                            handle
-                                .authenticate_publickey_with(
-                                    config.username.clone(),
-                                    public_key.clone(),
-                                    hash_alg,
-                                    &mut AgentSigner { agent: &mut agent },
-                                )
-                                .await
-                        }
-                        AgentIdentity::Certificate { certificate, .. } => {
-                            // Preserve certificate principals and the CA signature while
-                            // the agent retains ownership of the private signing key.
-                            handle
-                                .authenticate_certificate_with(
-                                    config.username.clone(),
-                                    certificate.clone(),
-                                    hash_alg,
-                                    &mut AgentSigner { agent: &mut agent },
-                                )
-                                .await
-                        }
-                    }
-                })
+                .authenticate(
+                    "agent",
+                    Some(public_key.algorithm().as_str()),
+                    authenticate_with_interactive_signer(
+                        handle,
+                        &config.username,
+                        identity.clone(),
+                        hash_alg,
+                        AgentSigner {
+                            endpoint: &endpoint,
+                        },
+                    ),
+                )
                 .await;
             match result {
                 Ok(result) if result.success() => {
-                    return AgentAuthenticationAttempt {
+                    tracing::debug!(
+                        identity_index,
+                        outcome = "authenticated",
+                        "SSH agent authentication attempt finished"
+                    );
+                    return Ok(AgentAuthenticationAttempt {
                         result: Some(client::AuthResult::Success),
                         offered_public_keys,
                         failure_reason: None,
-                    };
+                    });
                 }
                 Ok(result) => {
                     if !server_allows_more_publickey_attempts(&result) {
                         publickey_exhausted = true;
                     }
+                    tracing::debug!(
+                        identity_index,
+                        outcome = if publickey_exhausted {
+                            "publickey_exhausted"
+                        } else {
+                            "rejected"
+                        },
+                        "SSH agent authentication attempt finished"
+                    );
                     last_result = Some(result);
                     if publickey_exhausted {
                         break;
                     }
                 }
-                Err(AgentAuthError::Send(_)) => {
+                Err(SignedAuthError::Timeout) => {
+                    tracing::debug!(
+                        identity_index,
+                        outcome = "peer_timeout",
+                        "SSH agent authentication attempt finished"
+                    );
+                    return Err(SshTransportError::Timeout);
+                }
+                Err(SignedAuthError::Signer(AgentSignerError::Send(_))) => {
+                    tracing::debug!(
+                        identity_index,
+                        outcome = "session_send_failed",
+                        "SSH agent authentication attempt finished"
+                    );
                     failure_reason = Some("SSH agent communication failed".to_string());
                     publickey_exhausted = true;
                     break;
                 }
-                Err(AgentAuthError::Key(_)) => {
+                Err(SignedAuthError::Signer(AgentSignerError::EndpointUnavailable)) => {
+                    // The shared agent endpoint itself could not be opened; stop
+                    // immediately instead of repeating connect timeouts per key.
+                    tracing::debug!(
+                        identity_index,
+                        outcome = "agent_endpoint_unavailable",
+                        "SSH agent authentication attempt finished"
+                    );
+                    failure_reason = Some("SSH agent is unavailable".to_string());
+                    publickey_exhausted = true;
+                    break;
+                }
+                Err(SignedAuthError::Signer(AgentSignerError::SignFailed(error))) => {
+                    tracing::debug!(
+                        identity_index,
+                        outcome = "agent_sign_failed",
+                        error_kind = agent_sign_error_category(&error),
+                        "SSH agent authentication attempt finished"
+                    );
                     failure_reason = Some("SSH agent could not sign with an identity".to_string());
                 }
             }
@@ -797,39 +848,83 @@ async fn authenticate_agent(
         }
     }
 
-    AgentAuthenticationAttempt {
+    Ok(AgentAuthenticationAttempt {
         result: last_result,
         offered_public_keys,
         failure_reason: failure_reason
             .or_else(|| Some("No agent key was accepted by the server".to_string())),
+    })
+}
+
+fn agent_sign_error_category(error: &russh::keys::Error) -> &'static str {
+    match error {
+        russh::keys::Error::AgentFailure => "agent_refused",
+        russh::keys::Error::AgentProtocolError => "agent_protocol",
+        russh::keys::Error::IO(io_error)
+            if io_error.kind() == std::io::ErrorKind::UnexpectedEof =>
+        {
+            "agent_eof"
+        }
+        russh::keys::Error::IO(io_error) if io_error.kind() == std::io::ErrorKind::TimedOut => {
+            "agent_timeout"
+        }
+        russh::keys::Error::IO(_) => "agent_io",
+        _ => "other",
     }
 }
 
-async fn connect_agent_client(
-    configured_endpoint: Option<&str>,
-) -> Result<NativeAgentClient, String> {
-    let endpoint = resolve_ssh_agent_endpoint(configured_endpoint)?;
+async fn request_agent_identities(
+    endpoint: &SshAgentEndpoint,
+) -> Result<Vec<AgentIdentity>, &'static str> {
+    let mut agent = connect_agent_endpoint(endpoint)
+        .await
+        .map_err(|_| "SSH agent is unavailable")?;
+    agent
+        .request_identities()
+        .await
+        .map_err(|_| "SSH agent identities could not be read")
+}
+
+async fn connect_agent_endpoint(
+    endpoint: &SshAgentEndpoint,
+) -> Result<NativeAgentClient, russh::keys::Error> {
+    // Bound agent socket/pipe opening so a wedged or busy endpoint cannot stall
+    // indefinitely while InteractiveSigner pauses the SSH peer deadline.
     #[cfg(unix)]
     {
         let SshAgentEndpoint::UnixSocket(socket_path) = endpoint;
-        AgentClient::connect_uds(socket_path)
+        timeout(AUTH_NETWORK_TIMEOUT, AgentClient::connect_uds(socket_path))
             .await
-            .map(|agent| agent.dynamic())
-            .map_err(|_| "Failed to connect to the configured SSH Agent".to_string())
+            .map_err(|_| {
+                russh::keys::Error::IO(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out connecting to SSH agent socket",
+                ))
+            })?
+            .map(AgentClient::dynamic)
     }
 
     #[cfg(windows)]
     {
         let SshAgentEndpoint::WindowsNamedPipe(pipe_name) = endpoint;
-        AgentClient::connect_named_pipe(pipe_name)
-            .await
-            .map(|agent| agent.dynamic())
-            .map_err(|_| "Failed to connect to SSH Agent via named pipe".to_string())
+        timeout(
+            AUTH_NETWORK_TIMEOUT,
+            AgentClient::connect_named_pipe(pipe_name),
+        )
+        .await
+        .map_err(|_| {
+            russh::keys::Error::IO(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out connecting to SSH agent named pipe",
+            ))
+        })?
+        .map(AgentClient::dynamic)
     }
 
     #[cfg(not(any(unix, windows)))]
     {
-        Err("SSH Agent is not supported on this platform".to_string())
+        let _ = endpoint;
+        Err(russh::keys::Error::AgentFailure)
     }
 }
 

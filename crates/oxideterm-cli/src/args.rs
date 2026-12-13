@@ -65,11 +65,22 @@ pub struct Cli {
         long,
         global = true,
         value_name = "NAME",
+        value_parser = parse_profile_name,
         help = "Use a named profile under the config directory"
     )]
     pub profile: Option<String>,
     #[command(subcommand)]
     pub command: Command,
+}
+
+fn parse_profile_name(name: &str) -> Result<String, String> {
+    if !name.trim().is_empty()
+        && std::path::Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))
+    {
+        Ok(name.to_owned())
+    } else {
+        Err("profile must be a single directory name".into())
+    }
 }
 
 impl Cli {
@@ -237,9 +248,7 @@ pub enum Command {
     Ssh(SshLaunchArgs),
     #[command(about = "Open a new local terminal tab in the native GUI")]
     Terminal(crate::terminal::TerminalArgs),
-    #[command(
-        about = "Open an ssh://, telnet://, mosh://, rdp://, vnc://, or spice:// URI in the native GUI"
-    )]
+    #[command(about = "Open a connection URI in the native GUI")]
     Open(ConnectionUriArgs),
     #[command(about = "Inspect and manage saved SSH port forwards")]
     Forwards(ForwardsCommand),

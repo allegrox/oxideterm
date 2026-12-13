@@ -8,7 +8,7 @@ pub type PublicMcpTerminalSession = Arc<Mutex<TerminalSession>>;
 const TERMINAL_READ_OUTPUT_LIMIT_BYTES: usize = 256 * 1024;
 const PUBLIC_MCP_TERMINAL_CAPACITY: usize = 128;
 const PUBLIC_MCP_TERMINAL_CAPACITY_PER_CLIENT: usize = 32;
-const PENDING_MOSH_OPENS_PER_CLIENT: usize = 8;
+const PENDING_SAVED_TERMINAL_OPENS_PER_CLIENT: usize = 8;
 
 pub enum PublicMcpSavedTerminal {
     Serial(oxideterm_connections::SerialProfile),
@@ -16,6 +16,11 @@ pub enum PublicMcpSavedTerminal {
     Mosh {
         profile: oxideterm_connections::MoshProfile,
         config: Box<oxideterm_ssh::SshConfig>,
+    },
+    Et {
+        profile: oxideterm_connections::SavedEtProfile,
+        config: Box<oxideterm_ssh::SshConfig>,
+        jumphost_config: Option<Box<oxideterm_ssh::SshConfig>>,
     },
 }
 
@@ -25,11 +30,8 @@ impl PublicMcpHost {
         client: &ClientRef,
         id: &TerminalRef,
     ) -> Option<PublicMcpTerminalRecord> {
-        self.terminals
-            .lock()
-            .get(id)
-            .filter(|record| &record.client_ref == client)
-            .cloned()
+        self.observable_terminal(client, id)
+            .filter(|record| record.borrowed_backend.is_none())
     }
 
     pub fn register_terminal(&self, id: TerminalRef, record: PublicMcpTerminalRecord) {
@@ -40,11 +42,47 @@ impl PublicMcpHost {
         let mut history = self.history.lock();
         let record = self.terminals.lock().remove(id);
         history.revoke_terminal(id, false);
+        if let Some(record) = &record {
+            record.backend_lifetime.cancel();
+            self.state
+                .approvals
+                .revoke_terminal_input(&record.client_ref, id);
+        }
         record
     }
 
-    pub fn revoke_terminal_history(&self, id: &TerminalRef) {
-        self.history.lock().revoke_terminal(id, true);
+    pub fn replace_terminal_backend(&self, id: &TerminalRef) {
+        let mut history = self.history.lock();
+        let mut records = self.terminals.lock();
+        if let Some(record) = records.get_mut(id) {
+            record.backend_lifetime.cancel();
+            self.state
+                .approvals
+                .revoke_terminal_input(&record.client_ref, id);
+        }
+        history.revoke_terminal(id, true);
+    }
+
+    /// Owned references survive reconnect, but a new backend must never inherit an old approval or history page.
+    pub fn bind_replacement_backend(
+        &self,
+        id: &TerminalRef,
+        live: CancellationToken,
+    ) -> Option<PublicMcpTerminalRecord> {
+        let mut history = self.history.lock();
+        let mut records = self.terminals.lock();
+        let record = records.get_mut(id)?;
+        if record.borrowed_backend.is_some() {
+            return None;
+        }
+        if record.backend_lifetime.is_cancelled() {
+            history.revoke_terminal(id, true);
+            self.state
+                .approvals
+                .revoke_terminal_input(&record.client_ref, id);
+            record.backend_lifetime = live;
+        }
+        Some(record.clone())
     }
 
     pub fn client_terminals(&self, client: &ClientRef) -> Vec<TerminalRef> {
@@ -74,14 +112,19 @@ impl PublicMcpHost {
         }) {
             return Some("The MCP client authorization changed before the terminal opened");
         }
+        let (pending_discovery, client_discovery) = self.pending_discovery_counts(client);
         let terminals = self.terminals.lock();
         let total = terminals
-            .len()
-            .saturating_add(self.pending_terminal_opens.len());
+            .values()
+            .filter(|r| r.borrowed_backend.is_none())
+            .count()
+            .saturating_add(self.pending_terminal_opens.len())
+            .saturating_add(pending_discovery);
         let count = terminals
             .values()
-            .filter(|record| &record.client_ref == client)
+            .filter(|record| &record.client_ref == client && record.borrowed_backend.is_none())
             .count()
+            .saturating_add(client_discovery)
             .saturating_add(
                 self.pending_terminal_opens
                     .values()
@@ -99,6 +142,7 @@ pub fn finish_terminal_read(
     (cols, rows): (usize, usize),
     display_offset: usize,
     alternate_buffer: bool,
+    input_state: impl FnOnce() -> Option<oxideterm_public_mcp::TerminalInputState>,
     visible_text: impl FnOnce() -> String,
 ) {
     let PublicToolCall::ReadTerminal(args) = &request.call else {
@@ -115,9 +159,16 @@ pub fn finish_terminal_read(
             args.tail,
             TERMINAL_READ_OUTPUT_LIMIT_BYTES,
         );
-        json!({ "terminal_ref": terminal_ref, "cursor": generation, "unchanged": false,
+        let mut result = json!({ "terminal_ref": terminal_ref, "cursor": generation, "unchanged": false,
             "cols": cols, "rows": rows, "display_offset": display_offset,
-            "alternate_buffer": alternate_buffer, "lines": lines, "truncated": truncated })
+            "alternate_buffer": alternate_buffer, "lines": lines, "truncated": truncated });
+        if display_offset == 0
+            && lines.iter().any(|line| !line.is_empty())
+            && let Some(input_state) = input_state()
+        {
+            result["input_state"] = json!(input_state);
+        }
+        result
     };
     finish_serialized(request, result);
 }
@@ -127,6 +178,7 @@ impl PublicMcpBackground {
         &self,
         request: DomainRequest,
         session_id: TerminalSessionId,
+        backend_lifetime: CancellationToken,
         session: PublicMcpTerminalSession,
     ) {
         let backend = self.clone();
@@ -144,30 +196,55 @@ impl PublicMcpBackground {
                 request.finish(ToolEnvelope::failed("The terminal handle is unavailable"));
                 return;
             };
-            let matches = session.lock().search_matches(&args.query);
-            let suspended = backend.admission.lock();
-            if request.is_cancelled() {
-                return;
-            }
-            if *suspended {
-                request.finish(ToolEnvelope::failed("The OxideTerm workspace is locked"));
-                return;
-            }
-            if !backend
-                .terminals
-                .lock()
-                .get(&terminal_ref)
-                .is_some_and(|record| {
-                    record.client_ref == request.client_ref && record.session_id == session_id
-                })
-            {
+            let can_read = || {
+                let Some(client) = backend.state.clients.get(&request.client_ref) else {
+                    return false;
+                };
+                !backend_lifetime.is_cancelled()
+                    && client.enabled
+                    && client.tool_groups.contains(&ToolGroup::TerminalObserve)
+                    && backend
+                        .terminals
+                        .lock()
+                        .get(&terminal_ref)
+                        .is_some_and(|record| {
+                            record.client_ref == request.client_ref
+                                && record.session_id == session_id
+                                && record.borrowed_backend.as_ref().is_none_or(|previous| {
+                                    client.include_user_terminals
+                                        && previous.ptr_eq(&Arc::downgrade(&session))
+                                })
+                        })
+            };
+            if *backend.admission.lock() || !can_read() {
                 request.finish(ToolEnvelope::failed("The terminal handle is unavailable"));
                 return;
             }
-            let truncated = matches.len() > limit;
-            let matches = matches
+            let Some(source) = session.lock().search_source() else {
+                request.finish(ToolEnvelope::failed(
+                    "The terminal backend does not support scrollback search",
+                ));
+                return;
+            };
+            let Some(result) = source.find_literal(
+                &args.query,
+                matches!(
+                    args.buffer,
+                    Some(oxideterm_public_mcp::calls::TerminalFindBuffer::Primary)
+                ),
+                args.context_lines,
+                limit,
+                TERMINAL_READ_OUTPUT_LIMIT_BYTES,
+                &|| request.is_cancelled() || backend_lifetime.is_cancelled(),
+            ) else {
+                request.finish(ToolEnvelope::failed("The terminal backend is unavailable"));
+                return;
+            };
+            let mut truncated = result.truncated;
+            let mut remaining = 512 * 1024 - 256; // Reserve the fixed response fields and terminal reference.
+            let matches = result
+                .matches
                 .into_iter()
-                .take(limit)
                 .map(|entry| {
                     json!({
                         "line": entry.line,
@@ -180,16 +257,90 @@ impl PublicMcpBackground {
                         })).collect::<Vec<_>>(),
                     })
                 })
+                .take_while(|entry| fits_find_response(entry, &mut remaining, &mut truncated))
                 .collect::<Vec<_>>();
-            finish_serialized(
-                request,
-                json!({
-                    "terminal_ref": terminal_ref,
-                    "matches": matches,
-                    "truncated": truncated,
-                }),
-            );
+            let mut value = json!({
+                "terminal_ref": terminal_ref,
+                "matches": matches,
+                "truncated": result.truncated,
+            });
+            if args.context_lines.is_some() {
+                let mut rows = Vec::new();
+                for mut row in result.context.into_iter().rev() {
+                    let mut entry = json!({
+                        "line": row.line, "start_col": row.start_col,
+                        "soft_wrapped": row.soft_wrapped, "truncated": row.truncated,
+                    });
+                    entry["text"] = serde_json::Value::String(std::mem::take(&mut *row.text));
+                    if !fits_find_response(&entry, &mut remaining, &mut truncated) {
+                        if let serde_json::Value::String(text) = &mut entry["text"] {
+                            zeroize::Zeroize::zeroize(text);
+                        }
+                        break;
+                    }
+                    rows.push(entry);
+                }
+                rows.reverse();
+                value["context"] = serde_json::Value::Array(rows);
+                value["buffer"] = json!(if result.alternate {
+                    "alternate"
+                } else {
+                    "primary"
+                });
+            }
+            value["truncated"] = json!(truncated);
+            let suspended = backend.admission.lock();
+            let denial = if *suspended {
+                Some("The OxideTerm workspace is locked")
+            } else if request.is_cancelled() || !can_read() {
+                Some("The terminal handle is unavailable")
+            } else {
+                None
+            };
+            if let Some(reason) = denial {
+                // The JSON temporarily owns the terminal text after projection.
+                if let Some(rows) = value
+                    .get_mut("context")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    for row in rows {
+                        if let Some(serde_json::Value::String(text)) = row.get_mut("text") {
+                            zeroize::Zeroize::zeroize(text);
+                        }
+                    }
+                }
+                request.finish(ToolEnvelope::failed(reason));
+                return;
+            }
+            finish_serialized(request, value);
         });
+    }
+}
+
+fn fits_find_response(
+    entry: &serde_json::Value,
+    remaining: &mut usize,
+    truncated: &mut bool,
+) -> bool {
+    // Count JSON escaping and punctuation without copying sensitive text into a scratch buffer.
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut size = Count(1);
+    serde_json::to_writer(&mut size, entry).expect("JSON value is serializable");
+    if let Some(left) = remaining.checked_sub(size.0) {
+        *remaining = left;
+        true
+    } else {
+        *truncated = true;
+        false
     }
 }
 
@@ -208,6 +359,7 @@ pub fn terminal_projection(
     session_kind: TerminalSessionKind,
     serial: Option<PublicMcpTerminalSerialState>,
     session: PublicMcpTerminalSession,
+    groups: &BTreeSet<ToolGroup>,
 ) -> serde_json::Value {
     let serial = serial.map(|status| json!({
         "port_available": status.port_available, "can_reconnect": status.can_reconnect,
@@ -223,7 +375,12 @@ pub fn terminal_projection(
             session.buffer_line_count(),
         )
     };
-    json!({
+    let owned = record.borrowed_backend.is_none();
+    let observe = groups.contains(&ToolGroup::TerminalObserve);
+    let input = groups.contains(&ToolGroup::TerminalInput)
+        && (owned || (observe && session_kind.supports_observed_input()));
+    let manage = owned && groups.contains(&ToolGroup::TerminalSession);
+    let mut projection = json!({
         "terminal_ref": terminal_ref,
         "transport": record.transport,
         "title": record.title,
@@ -237,17 +394,23 @@ pub fn terminal_projection(
         "node_ref": record.node_ref,
         "serial": serial,
         "capabilities": {
-            "read": true,
-            "history_read": true,
-            "find": true,
-            "input": interactive,
-            "resize": true,
-            "serial_control": session_kind == TerminalSessionKind::Serial,
-            "telnet_control": session_kind == TerminalSessionKind::Telnet,
-            "process_signals": session_kind == TerminalSessionKind::LocalPty,
-            "node_backed": session_kind == TerminalSessionKind::SshPty,
+            "read": observe,
+            "history_read": observe,
+            "find": observe,
+            "input": input && interactive,
+            "interrupt": input && interactive,
+            "resize": manage,
+            "close": manage,
+            "serial_control": input && owned && session_kind == TerminalSessionKind::Serial,
+            "telnet_control": input && owned && session_kind == TerminalSessionKind::Telnet,
+            "process_signals": input && owned && session_kind == TerminalSessionKind::LocalPty,
+            "node_backed": owned && !record.discovered && session_kind == TerminalSessionKind::SshPty,
         }
-    })
+    });
+    if !owned || record.discovered {
+        projection.as_object_mut().unwrap().remove("node_ref");
+    }
+    projection
 }
 
 fn terminal_lifecycle_projection(lifecycle: &TerminalLifecycle) -> (&'static str, Option<i32>) {
@@ -329,39 +492,117 @@ impl PublicMcpHost {
                 .ok_or("The saved Telnet profile no longer exists");
         }
         if let Some(id) = key.strip_prefix(CONNECTION_KEY_MOSH_PREFIX) {
-            self.pending_terminal_opens
-                .retain(|_, pending| !pending.request.is_cancelled());
-            if self
-                .pending_terminal_opens
-                .values()
-                .filter(|pending| &pending.client_ref == client)
-                .count()
-                >= PENDING_MOSH_OPENS_PER_CLIENT
-            {
+            if !self.saved_terminal_open_capacity_available(client) {
                 return Err("Too many Mosh terminal opens are waiting for authentication");
             }
             let profile = store
                 .get_mosh_profile(id)
                 .cloned()
                 .ok_or("The saved Mosh profile no longer exists")?;
-            let auth = oxideterm_session_adapter::auth_method_from_saved_auth(store, &profile.auth)
-                .ok_or("The saved Mosh profile requires credentials that are not available")?;
+            store
+                .validate_ssh_login_route(&profile.auth, &profile.proxy_chain)
+                .map_err(|_| "The saved Mosh profile's SSH login credential is unavailable")?;
+            let secrets = store.load_mosh_profile_runtime_secrets(id).map_err(
+                |_| "The saved Mosh profile requires credentials that are not available",
+            )?;
+            let auth_override = if secrets.auth.is_none()
+                && matches!(
+                    profile.auth.conventional_fallback(),
+                    oxideterm_connections::SavedAuth::Password { .. }
+                ) {
+                oxideterm_session_adapter::auth_method_from_saved_auth(store, &profile.auth)
+            } else {
+                None
+            };
+            let config = Box::new(
+                oxideterm_session_adapter::runtime_mosh_config_from_saved(
+                    store,
+                    &profile,
+                    secrets,
+                    auth_override,
+                )
+                .ok_or("The saved Mosh profile requires credentials that are not available")?,
+            );
+            return Ok(PublicMcpSavedTerminal::Mosh { profile, config });
+        }
+        if let Some(id) = key.strip_prefix(CONNECTION_KEY_ET_PREFIX) {
+            if !self.saved_terminal_open_capacity_available(client) {
+                return Err("Too many ET terminal opens are waiting for authentication");
+            }
+            let profile = store
+                .get_et_profile(id)
+                .ok_or("The saved ET profile no longer exists")?;
+            let resolve_auth = |auth| {
+                oxideterm_session_adapter::auth_method_from_saved_auth(store, auth)
+                    .ok_or("The saved ET profile requires credentials that are not available")
+            };
+            let proxy_chain = profile
+                .proxy_chain
+                .iter()
+                .map(|hop| {
+                    Ok(oxideterm_ssh::ProxyHopConfig {
+                        totp: store.totp_binding(hop.totp_credential_id.as_deref()),
+                        host: hop.host.clone(),
+                        port: hop.port,
+                        username: hop.username.clone(),
+                        auth: resolve_auth(&hop.auth)?,
+                        agent_forwarding: hop.agent_forwarding,
+                        identity_agent: hop.identity_agent.clone(),
+                        agent_forwarding_socket: hop.agent_forwarding_socket.clone(),
+                        legacy_ssh_compatibility: hop.legacy_ssh_compatibility,
+                        ssh_algorithms: hop.ssh_algorithms.clone(),
+                        strict_host_key_checking: true,
+                        trust_host_key: None,
+                        expected_host_key_fingerprint: None,
+                    })
+                })
+                .collect::<Result<Vec<_>, &'static str>>()?;
             let config = Box::new(oxideterm_ssh::SshConfig {
                 host: profile.host.clone(),
                 port: profile.ssh_port,
                 username: profile.username.clone(),
-                auth,
+                auth: resolve_auth(&profile.auth)?,
+                proxy_chain: (!proxy_chain.is_empty()).then_some(proxy_chain),
                 identity_agent: profile.identity_agent.clone(),
                 legacy_ssh_compatibility: profile.legacy_ssh_compatibility,
+                ssh_algorithms: profile.ssh_algorithms.clone(),
                 strict_host_key_checking: true,
                 ..Default::default()
             });
-            return Ok(PublicMcpSavedTerminal::Mosh { profile, config });
+            let jumphost_config = profile
+                .jumphost
+                .as_ref()
+                .map(|jump| {
+                    Ok::<_, &'static str>(Box::new(oxideterm_ssh::SshConfig {
+                        host: jump.host.clone(),
+                        port: jump.ssh_port,
+                        username: jump.username.clone(),
+                        auth: resolve_auth(&jump.auth)?,
+                        strict_host_key_checking: true,
+                        ..Default::default()
+                    }))
+                })
+                .transpose()?;
+            return Ok(PublicMcpSavedTerminal::Et {
+                profile: profile.clone(),
+                config,
+                jumphost_config,
+            });
         }
         if key.starts_with(CONNECTION_KEY_DESKTOP_PREFIX) {
             return Err("Remote desktop profiles must be opened with desktops_open");
         }
         Err("The saved connection does not provide a terminal transport")
+    }
+
+    fn saved_terminal_open_capacity_available(&mut self, client: &ClientRef) -> bool {
+        self.pending_terminal_opens
+            .retain(|_, pending| !pending.request.is_cancelled());
+        self.pending_terminal_opens
+            .values()
+            .filter(|pending| &pending.client_ref == client)
+            .count()
+            < PENDING_SAVED_TERMINAL_OPENS_PER_CLIENT
     }
 
     pub fn revoke_pending_terminal_opens(&mut self, client: &ClientRef) {

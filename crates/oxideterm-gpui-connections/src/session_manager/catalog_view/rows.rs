@@ -27,6 +27,7 @@ const MANAGER_ROW_ACTION_MENU_PROFILE_HEIGHT: f32 = 44.0;
 const MANAGER_ROW_ACTION_MENU_EDITABLE_PROFILE_HEIGHT: f32 = 120.0;
 const MANAGER_ROW_ACTION_MENU_SSH_CONFIG_HEIGHT: f32 = 76.0;
 const MANAGER_ROW_ACTION_MENU_GROUP_HEIGHT: f32 = 156.0;
+const MANAGER_ROW_ACTION_MENU_SAVED_GROUP_HEIGHT: f32 = 192.0;
 
 enum TreeGroupKind {
     Saved,
@@ -34,10 +35,13 @@ enum TreeGroupKind {
 }
 
 impl CatalogView {
-    fn catalog_name(&self, label: Div, item: &CatalogRow) -> Div {
-        use oxideterm_gpui_ui::badge::{StatusPillOptions, StatusTone, status_pill};
+    fn catalog_name(&self, label: Div, item: &CatalogRow, show_inline_badge: bool) -> Div {
+        use oxideterm_gpui_ui::protocol_micro_badge;
+        let badge = (show_inline_badge && self.environment.show_protocol_badges)
+            .then(|| item.protocol_badge.clone())
+            .flatten();
         let label = label.child(item.name.clone());
-        if !item.active && item.protocol_badge.is_none() {
+        if !item.active && badge.is_none() {
             return label;
         }
         div()
@@ -54,12 +58,12 @@ impl CatalogView {
                         .bg(rgb(self.tokens.ui.success)),
                 )
             })
-            .child(label)
-            .when_some(item.protocol_badge.clone(), |row, badge| {
-                row.child(status_pill(
+            .child(label.min_w_0())
+            .when_some(badge, |row, badge| {
+                row.child(protocol_micro_badge(
                     &self.tokens,
                     badge,
-                    StatusPillOptions::new(StatusTone::Neutral).compact(),
+                    item.protocol_badge_tone(),
                 ))
             })
     }
@@ -226,6 +230,7 @@ impl CatalogView {
         let view_mode = self.session_manager.read(cx).view_mode;
         if items.is_empty() && view_mode != SessionManagerViewMode::Tree {
             self.set_session_manager_visible_selection_targets(Vec::new(), cx);
+            self.set_session_manager_all_selection_targets(Vec::new(), cx);
             return div()
                 .size_full()
                 .flex()
@@ -310,6 +315,13 @@ impl CatalogView {
         ));
         self.set_session_manager_visible_selection_targets(
             session_manager_grid_visible_targets(&rows, &items),
+            cx,
+        );
+        self.set_session_manager_all_selection_targets(
+            items
+                .iter()
+                .filter_map(|item| item.selection_target())
+                .collect(),
             cx,
         );
         self.sync_session_manager_grid_list_state(&rows, &items, cx);
@@ -426,10 +438,11 @@ impl CatalogView {
             });
             return;
         }
+        let multi_select = self.session_manager.read(cx).multi_select_mode;
         match session_manager_item_pointer_action(
             event.click_count,
             selection_target.is_some(),
-            event.modifiers.control,
+            multi_select || event.modifiers.control || event.modifiers.platform,
             event.modifiers.shift,
         ) {
             SessionManagerItemPointerAction::SelectReplace => {
@@ -529,7 +542,7 @@ impl CatalogView {
                             } else {
                                 theme.text
                             }))
-                            .map(|label| self.catalog_name(label, item)),
+                            .map(|label| self.catalog_name(label, item, true)),
                     )
                     .child(
                         div()
@@ -674,7 +687,7 @@ impl CatalogView {
                             } else {
                                 theme.text
                             }))
-                            .map(|label| self.catalog_name(label, item)),
+                            .map(|label| self.catalog_name(label, item, true)),
                     )
                     .child(
                         div()
@@ -694,15 +707,22 @@ impl CatalogView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.tokens.ui;
-        self.set_session_manager_visible_selection_targets(
-            items
-                .iter()
-                .filter_map(|item| item.selection_target())
-                .collect(),
-            cx,
-        );
+        let all_targets = items
+            .iter()
+            .filter_map(|item| item.selection_target())
+            .collect::<Vec<_>>();
+        self.set_session_manager_visible_selection_targets(all_targets.clone(), cx);
+        self.set_session_manager_all_selection_targets(all_targets, cx);
         self.sync_session_manager_main_list_state(&items, cx);
-        let state = self.session_manager.read(cx).main_list_state.clone();
+        let (state, multi_select_active, select_all_state, has_selectable) = {
+            let manager = self.session_manager.read(cx);
+            (
+                manager.main_list_state.clone(),
+                manager.is_multi_select_active(),
+                selection_checkbox_state(&manager.all_selection_targets, &manager.selected_items),
+                !manager.all_selection_targets.is_empty(),
+            )
+        };
         self.reveal_keyboard_cursor(&state, cx, |target| {
             items
                 .iter()
@@ -753,6 +773,29 @@ impl CatalogView {
                     .text_size(px(MANAGER_TABLE_HEADER_TEXT_SIZE))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(theme.text_muted))
+                    .when(multi_select_active, |header| {
+                        header.child(
+                            oxideterm_gpui_ui::checkbox_with_state(
+                                &self.tokens,
+                                "session-manager-list-select-all",
+                                String::new(),
+                                select_all_state,
+                                oxideterm_gpui_ui::CheckboxOptions {
+                                    disabled: !has_selectable,
+                                    ..Default::default()
+                                },
+                            )
+                            .when(has_selectable, |checkbox| {
+                                checkbox.on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _event, _window, cx| {
+                                        this.toggle_select_all_sessions(cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                            }),
+                        )
+                    })
                     .child(div().w(px(MANAGER_ROW_ICON_SIZE)).flex_none())
                     .child(
                         div()
@@ -805,7 +848,9 @@ impl CatalogView {
             &items,
             &roots,
             &children,
+            manager.expand_groups_by_default,
             &manager.expanded_groups,
+            &manager.collapsed_groups,
             &manager.discovery_groups,
             &manager.expanded_discovery,
             manager.search_active(),
@@ -813,6 +858,13 @@ impl CatalogView {
         let has_rows = !rows.is_empty();
         self.set_session_manager_visible_selection_targets(
             session_manager_tree_visible_targets(&rows, &items),
+            cx,
+        );
+        self.set_session_manager_all_selection_targets(
+            items
+                .iter()
+                .filter_map(|item| item.selection_target())
+                .collect(),
             cx,
         );
         self.sync_session_manager_tree_list_state(&rows, &items, cx);
@@ -956,8 +1008,11 @@ impl CatalogView {
                     has_background,
                     search_active,
                     cx.listener(|this, _event, _window, cx| {
+                        let (roots, children) = this.session_group_tree();
+                        let mut groups = HashSet::new();
+                        collect_session_group_paths(&roots, &children, &mut groups);
                         this.session_manager.update(cx, |manager, cx| {
-                            manager.collapse_all_session_groups(cx);
+                            manager.collapse_all_session_groups(groups, cx);
                         });
                         cx.stop_propagation();
                     }),
@@ -1086,6 +1141,7 @@ impl CatalogView {
                     *count,
                     has_background,
                     sidebar,
+                    None,
                     cx,
                 )
                 .on_mouse_down(
@@ -1129,6 +1185,7 @@ impl CatalogView {
                     *count,
                     has_background,
                     sidebar,
+                    None,
                     cx,
                 )
                 .when(!sidebar, |row| {
@@ -1193,6 +1250,7 @@ impl CatalogView {
             }) => self
                 .render_session_manager_tree_group_row(
                     path,
+                    items,
                     *depth,
                     *expanded,
                     *has_children,
@@ -1310,6 +1368,7 @@ impl CatalogView {
         count: usize,
         has_background: bool,
         sidebar: bool,
+        leading_checkbox: Option<AnyElement>,
         cx: &Context<Self>,
     ) -> Div {
         let theme = self.tokens.ui;
@@ -1380,6 +1439,7 @@ impl CatalogView {
             } else {
                 chevron.into_any_element()
             })
+            .when_some(leading_checkbox, |row, checkbox| row.child(checkbox))
             .child(if sidebar {
                 div()
                     .w(px(14.0))
@@ -1427,6 +1487,7 @@ impl CatalogView {
     pub(super) fn render_session_manager_tree_group_row(
         &self,
         group: &str,
+        items: &[CatalogRow],
         depth: usize,
         expanded: bool,
         has_children: bool,
@@ -1448,6 +1509,40 @@ impl CatalogView {
         let group_count = self.connection_count_for_group(group);
         let workspace = cx.entity();
         let radius = self.tokens.radii.sm;
+        let group_checkbox = {
+            let manager = self.session_manager.read(cx);
+            if manager.is_multi_select_active() {
+                let targets = group_selection_targets(items, group);
+                let state = selection_checkbox_state(&targets, &manager.selected_items);
+                let has_targets = !targets.is_empty();
+                let mut checkbox = oxideterm_gpui_ui::checkbox_with_state(
+                    &self.tokens,
+                    format!("session-group-selection-{group}"),
+                    String::new(),
+                    state,
+                    oxideterm_gpui_ui::CheckboxOptions {
+                        disabled: !has_targets,
+                        ..Default::default()
+                    },
+                );
+                if has_targets {
+                    checkbox = checkbox.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.toggle_group_session_selection(targets.clone(), cx);
+                            cx.stop_propagation();
+                        }),
+                    );
+                } else {
+                    checkbox = checkbox.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    });
+                }
+                Some(checkbox.into_any_element())
+            } else {
+                None
+            }
+        };
         self.tree_folder_row(
             format!("session-group-chevron-{group}"),
             group_name,
@@ -1457,6 +1552,7 @@ impl CatalogView {
             group_count,
             has_background,
             sidebar,
+            group_checkbox,
             cx,
         )
         .drag_over::<SessionManagerDrag>(move |row, _drag, _window, _cx| {
@@ -1564,15 +1660,19 @@ impl CatalogView {
             item.subtitle()
         };
         // List rows mirror the card view so selection feedback is consistent.
-        let manager = self.session_manager.read(cx);
-        let is_selected = match &open_target {
-            SessionManagerOpenTarget::Discovery(key) => {
-                manager.focused_discovery.as_ref() == Some(key)
-            }
-            _ => selection_target
-                .as_ref()
-                .is_some_and(|target| manager.selected_items.contains(target)),
+        let (is_selected, multi_select_active) = {
+            let manager = self.session_manager.read(cx);
+            let is_selected = match &open_target {
+                SessionManagerOpenTarget::Discovery(key) => {
+                    manager.focused_discovery.as_ref() == Some(key)
+                }
+                _ => selection_target
+                    .as_ref()
+                    .is_some_and(|target| manager.selected_items.contains(target)),
+            };
+            (is_selected, manager.is_multi_select_active())
         };
+        let row_checkbox_target = selection_target.clone();
         // The whole row is the drag source. The payload is computed from the
         // selection at render time: a selected row drags the full selection,
         // an unselected row drags only itself. Single-click selection is
@@ -1695,10 +1795,13 @@ impl CatalogView {
                         });
                         return;
                     }
+                    let multi_select = this.session_manager.read(cx).multi_select_mode;
                     match session_manager_item_pointer_action(
                         click.down.click_count,
                         selection_target.is_some(),
-                        click.down.modifiers.control,
+                        multi_select
+                            || click.down.modifiers.control
+                            || click.down.modifiers.platform,
                         click.down.modifiers.shift,
                     ) {
                         SessionManagerItemPointerAction::SelectReplace => {
@@ -1735,6 +1838,31 @@ impl CatalogView {
                     }
                 }),
             )
+            .when(multi_select_active, |row| {
+                if let Some(target) = row_checkbox_target {
+                    row.child(
+                        checkbox(
+                            &self.tokens,
+                            format!("session-row-selection-{target:?}"),
+                            String::new(),
+                            is_selected,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _event, _window, cx| {
+                                this.toggle_session_selection(target.clone(), cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
+                    )
+                } else {
+                    row.child(
+                        div()
+                            .w(px(self.tokens.metrics.ui_checkbox_size))
+                            .flex_none(),
+                    )
+                }
+            })
             .child(if sidebar {
                 self.render_session_manager_item_icon_sized(
                     item,
@@ -1764,19 +1892,49 @@ impl CatalogView {
                             } else {
                                 theme.text
                             }))
-                            .map(|label| self.catalog_name(label, item)),
+                            .map(|label| self.catalog_name(label, item, !sidebar)),
                     )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(if sidebar {
-                                self.tokens.metrics.ui_text_2xs
-                            } else {
-                                MANAGER_ROW_META_TEXT_SIZE
-                            }))
-                            .text_color(rgb(theme.text_muted))
-                            .child(subtitle),
-                    ),
+                    .child({
+                        let sidebar_badge = (sidebar && self.environment.show_protocol_badges)
+                            .then(|| item.protocol_badge.clone())
+                            .flatten();
+                        let meta_size = if sidebar {
+                            self.tokens.metrics.ui_text_2xs
+                        } else {
+                            MANAGER_ROW_META_TEXT_SIZE
+                        };
+                        if let Some(badge) = sidebar_badge {
+                            // Keep the narrow sidebar title line unobstructed by
+                            // leading the metadata line with the compact badge.
+                            div()
+                                .flex()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(oxideterm_gpui_ui::protocol_micro_badge(
+                                    &self.tokens,
+                                    badge,
+                                    item.protocol_badge_tone(),
+                                ))
+                                .when(!subtitle.is_empty(), |meta| {
+                                    meta.child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_size(px(meta_size))
+                                            .text_color(rgb(theme.text_muted))
+                                            .child(subtitle),
+                                    )
+                                })
+                        } else {
+                            div()
+                                .truncate()
+                                .text_size(px(meta_size))
+                                .text_color(rgb(theme.text_muted))
+                                .child(subtitle)
+                        }
+                    }),
             )
             .when(!sidebar, |row| {
                 row.child(
@@ -1849,7 +2007,7 @@ impl CatalogView {
             SessionManagerOpenTarget::Telnet(_)
             | SessionManagerOpenTarget::Ftp(_)
             | SessionManagerOpenTarget::StandaloneSftp(_) => ui.success,
-            SessionManagerOpenTarget::Mosh(_) => ui.accent,
+            SessionManagerOpenTarget::Mosh(_) | SessionManagerOpenTarget::Et(_) => ui.accent,
         };
         let (default_background, default_foreground) =
             ((semantic_color << 8) | 0x26, semantic_color);
@@ -1897,6 +2055,7 @@ impl CatalogView {
                 let edit = id.clone();
                 let menu = id.clone();
                 let running = self.ssh_tunnel_status(&id).can_stop();
+                let start_disabled = !running && self.is_tunnel_policy_disabled(&id);
                 div()
                     .w(px(MANAGER_ROW_ACTIONS_WIDTH))
                     .flex_none()
@@ -1904,29 +2063,37 @@ impl CatalogView {
                     .items_center()
                     .justify_end()
                     .gap(px(MANAGER_ROW_ACTION_GAP))
-                    .child(self.render_row_icon_button(
+                    .child(self.workspace_icon_action_button(
                         if running {
                             LucideIcon::Square
                         } else {
                             LucideIcon::Play
                         },
-                        MANAGER_ROW_ACTION_BUTTON,
                         MANAGER_ROW_ACTION_ICON_SIZE,
-                        rgb(self.tokens.ui.accent),
-                        has_background,
+                        rgb(if start_disabled {
+                            self.tokens.ui.text_muted
+                        } else {
+                            self.tokens.ui.accent
+                        }),
+                        IconButtonOptions {
+                            disabled: start_disabled,
+                            has_background,
+                            ..IconButtonOptions::opaque_toolbar(
+                                MANAGER_ROW_ACTION_BUTTON,
+                                ButtonRadius::Sm,
+                            )
+                        },
                         move |this, _, window, cx| {
+                            if start_disabled {
+                                cx.stop_propagation();
+                                return;
+                            }
                             if running {
-                                this.action(
-                                    CatalogAction::StopTunnel(id.to_owned().into()),
-                                    None,
-                                    cx,
-                                );
+                                this.action(CatalogAction::StopTunnel(id.to_owned()), None, cx);
                             } else {
                                 this.action(
                                     CatalogAction::Open {
-                                        target: SessionManagerOpenTarget::Tunnel(
-                                            id.to_owned().into(),
-                                        ),
+                                        target: SessionManagerOpenTarget::Tunnel(id.to_owned()),
                                         open_sftp: false,
                                     },
                                     Some(window),
@@ -2512,10 +2679,15 @@ impl CatalogView {
                         cx,
                     ))
             }
-            SessionManagerOpenTarget::Mosh(id) => {
-                let open_id = id.clone();
-                let edit_id = id.clone();
-                let menu_id = id.clone();
+            target @ (SessionManagerOpenTarget::Mosh(id) | SessionManagerOpenTarget::Et(id)) => {
+                let open = target.clone();
+                let edit = target.clone();
+                let menu = match target {
+                    SessionManagerOpenTarget::Et(_) => {
+                        SessionManagerRowActionTarget::Et(id.clone())
+                    }
+                    _ => SessionManagerRowActionTarget::Mosh(id.clone()),
+                };
                 div()
                     .w(px(MANAGER_ROW_ACTIONS_WIDTH))
                     .flex_none()
@@ -2532,7 +2704,7 @@ impl CatalogView {
                         move |this, _event, window, cx| {
                             this.action(
                                 CatalogAction::Open {
-                                    target: SessionManagerOpenTarget::Mosh(open_id.to_owned()),
+                                    target: open.clone(),
                                     open_sftp: false,
                                 },
                                 Some(window),
@@ -2549,13 +2721,7 @@ impl CatalogView {
                         rgb(self.tokens.ui.text),
                         has_background,
                         move |this, _event, window, cx| {
-                            this.action(
-                                CatalogAction::Edit(SessionManagerOpenTarget::Mosh(
-                                    edit_id.to_owned(),
-                                )),
-                                Some(window),
-                                cx,
-                            );
+                            this.action(CatalogAction::Edit(edit.clone()), Some(window), cx);
                             cx.stop_propagation();
                         },
                         cx,
@@ -2568,7 +2734,7 @@ impl CatalogView {
                         has_background,
                         move |this, event, _window, cx| {
                             this.open_session_manager_row_action_menu(
-                                SessionManagerRowActionTarget::Mosh(menu_id.clone()),
+                                menu.clone(),
                                 f32::from(event.position.x),
                                 f32::from(event.position.y),
                                 cx,
@@ -2740,9 +2906,20 @@ impl CatalogView {
             } else {
                 Vec::new()
             };
+        let supports_sftp_console = self.environment.sftp_console_enabled
+            && matches!(
+                &menu.target,
+                SessionManagerRowActionTarget::Connection(_)
+                    | SessionManagerRowActionTarget::SshConfig(_)
+                    | SessionManagerRowActionTarget::StandaloneSftp(_)
+            );
+        let sftp_console_height = if supports_sftp_console { 32.0 } else { 0.0 };
         let menu_height = match &menu.target {
             SessionManagerRowActionTarget::Connection(_) => {
-                MANAGER_ROW_ACTION_MENU_CONNECTION_HEIGHT
+                MANAGER_ROW_ACTION_MENU_CONNECTION_HEIGHT + sftp_console_height
+            }
+            SessionManagerRowActionTarget::StandaloneSftp(_) => {
+                MANAGER_ROW_ACTION_MENU_EDITABLE_PROFILE_HEIGHT + sftp_console_height
             }
             SessionManagerRowActionTarget::Serial(_)
             | SessionManagerRowActionTarget::Container(_)
@@ -2753,19 +2930,21 @@ impl CatalogView {
             | SessionManagerRowActionTarget::Telnet(_)
             | SessionManagerRowActionTarget::Ftp(_)
             | SessionManagerRowActionTarget::Mosh(_)
-            | SessionManagerRowActionTarget::StandaloneSftp(_)
+            | SessionManagerRowActionTarget::Et(_)
             | SessionManagerRowActionTarget::RemoteDesktop(_) => {
                 MANAGER_ROW_ACTION_MENU_EDITABLE_PROFILE_HEIGHT
             }
-            SessionManagerRowActionTarget::SshConfig(_)
-            | SessionManagerRowActionTarget::Discovery(_) => {
+            SessionManagerRowActionTarget::SshConfig(_) => {
+                MANAGER_ROW_ACTION_MENU_SSH_CONFIG_HEIGHT + sftp_console_height
+            }
+            SessionManagerRowActionTarget::Discovery(_) => {
                 MANAGER_ROW_ACTION_MENU_SSH_CONFIG_HEIGHT
             }
             SessionManagerRowActionTarget::DiscoverySource(_) => {
                 MANAGER_ROW_ACTION_MENU_GROUP_HEIGHT
             }
             SessionManagerRowActionTarget::GroupRoot => MANAGER_ROW_ACTION_MENU_PROFILE_HEIGHT,
-            SessionManagerRowActionTarget::Group(_) => MANAGER_ROW_ACTION_MENU_GROUP_HEIGHT,
+            SessionManagerRowActionTarget::Group(_) => MANAGER_ROW_ACTION_MENU_SAVED_GROUP_HEIGHT,
         };
         let menu_width = {
             let mut labels: Vec<String> = Vec::new();
@@ -2781,6 +2960,7 @@ impl CatalogView {
                     labels.push(self.i18n.t("sessionManager.folder_tree.new_group"));
                 }
                 SessionManagerRowActionTarget::Group(_) => {
+                    labels.push(self.i18n.t("sessionManager.folder_tree.connect_group"));
                     labels.push(self.i18n.t("sessionManager.toolbar.new_connection"));
                     labels.push(self.i18n.t("sessionManager.folder_tree.new_subgroup"));
                     labels.push(self.i18n.t("sessionManager.folder_tree.rename_group"));
@@ -2788,6 +2968,9 @@ impl CatalogView {
                 }
                 SessionManagerRowActionTarget::SshConfig(_) => {
                     labels.push(self.i18n.t("sessionManager.actions.connect"));
+                    if supports_sftp_console {
+                        labels.push(self.i18n.t("sessionManager.actions.open_sftp_console"));
+                    }
                     labels.push(self.i18n.t("settings_view.connections.ssh_config.import"));
                 }
                 SessionManagerRowActionTarget::Discovery(_) => {
@@ -2801,11 +2984,22 @@ impl CatalogView {
                 }
                 SessionManagerRowActionTarget::Connection(_) => {
                     labels.push(self.i18n.t("sessionManager.actions.connect"));
+                    if supports_sftp_console {
+                        labels.push(self.i18n.t("sessionManager.actions.open_sftp_console"));
+                    }
                     labels.push(self.i18n.t("sessionManager.actions.edit"));
                     if self.host_tools {
                         labels.push(self.i18n.t("sessionManager.actions.test_connection"));
                     }
                     labels.push(self.i18n.t("sessionManager.actions.duplicate"));
+                    labels.push(self.i18n.t("sessionManager.actions.delete"));
+                }
+                SessionManagerRowActionTarget::StandaloneSftp(_) => {
+                    labels.push(self.i18n.t("sessionManager.actions.connect"));
+                    if supports_sftp_console {
+                        labels.push(self.i18n.t("sessionManager.actions.open_sftp_console"));
+                    }
+                    labels.push(self.i18n.t("sessionManager.actions.edit"));
                     labels.push(self.i18n.t("sessionManager.actions.delete"));
                 }
                 _ => {
@@ -2869,6 +3063,9 @@ impl CatalogView {
             let tunnel_running = tunnel_id
                 .as_deref()
                 .is_some_and(|id| self.ssh_tunnel_status(id).can_stop());
+            let tunnel_start_disabled = tunnel_id
+                .as_deref()
+                .is_some_and(|id| !tunnel_running && self.is_tunnel_policy_disabled(id));
             let open_label = if tunnel_id.is_some() {
                 self.i18n.t(if tunnel_running {
                     "sessionManager.actions.stop_tunnel"
@@ -2883,15 +3080,16 @@ impl CatalogView {
             } else {
                 "lucide/play.svg"
             };
+            let console_target = open_target.clone();
             popup = popup.child(self.render_session_manager_menu_action(
                 oxideterm_gpui_ui::dropdown_menu::dropdown_menu_item_with_icon(
                     &self.tokens,
                     open_icon,
                     open_label,
                     false,
-                    false,
+                    tunnel_start_disabled,
                 ),
-                false,
+                tunnel_start_disabled,
                 false,
                 has_background,
                 move |this, _event, window, cx| {
@@ -2920,6 +3118,29 @@ impl CatalogView {
                 },
                 cx,
             ));
+            if supports_sftp_console {
+                popup = popup.child(self.render_session_manager_menu_action(
+                    oxideterm_gpui_ui::dropdown_menu::dropdown_menu_item_with_icon(
+                        &self.tokens,
+                        "lucide/file-terminal.svg",
+                        self.i18n.t("sessionManager.actions.open_sftp_console"),
+                        false,
+                        false,
+                    ),
+                    false,
+                    false,
+                    has_background,
+                    move |this, _event, window, cx| {
+                        this.action(
+                            CatalogAction::OpenSftpConsole(console_target.clone()),
+                            Some(window),
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    },
+                    cx,
+                ));
+            }
         }
 
         if matches!(&menu.target, SessionManagerRowActionTarget::GroupRoot) {
@@ -2943,10 +3164,37 @@ impl CatalogView {
         }
 
         if let SessionManagerRowActionTarget::Group(group) = &menu.target {
+            // Hide nothing, but keep the primary action inert when the folder
+            // has no openable row (for example a tunnels-only group): an empty
+            // batch must not look clickable. The environment carries this set
+            // because the content render above already took the item list.
+            let connect_disabled = !self.environment.connectable_groups.contains(group.as_str());
+            let connect_group = group.clone();
             let new_connection_group = group.clone();
             let subgroup_parent = group.clone();
             let rename_group = group.clone();
             popup = popup
+                .child(self.render_session_manager_menu_action(
+                    oxideterm_gpui_ui::dropdown_menu::dropdown_menu_item_with_icon(
+                        &self.tokens,
+                        "lucide/play.svg",
+                        self.i18n.t("sessionManager.folder_tree.connect_group"),
+                        false,
+                        connect_disabled,
+                    ),
+                    connect_disabled,
+                    false,
+                    has_background,
+                    move |this, _event, window, cx| {
+                        this.action(
+                            CatalogAction::ConnectGroup(connect_group.clone()),
+                            Some(window),
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    },
+                    cx,
+                ))
                 .child(self.render_session_manager_menu_action(
                     oxideterm_gpui_ui::dropdown_menu::dropdown_menu_item_with_icon(
                         &self.tokens,
@@ -3138,8 +3386,11 @@ impl CatalogView {
                 .child(dropdown_menu_separator(&self.tokens));
         }
 
-        if let SessionManagerRowActionTarget::Mosh(id) = &menu.target {
-            let edit_id = id.clone();
+        if matches!(
+            &menu.target,
+            SessionManagerRowActionTarget::Mosh(_) | SessionManagerRowActionTarget::Et(_)
+        ) && let Some(target) = menu.target.open_target()
+        {
             popup = popup
                 .child(self.render_session_manager_menu_action(
                     oxideterm_gpui_ui::dropdown_menu::dropdown_menu_item_with_icon(
@@ -3153,11 +3404,7 @@ impl CatalogView {
                     false,
                     has_background,
                     move |this, _event, window, cx| {
-                        this.action(
-                            CatalogAction::Edit(SessionManagerOpenTarget::Mosh(edit_id.to_owned())),
-                            Some(window),
-                            cx,
-                        );
+                        this.action(CatalogAction::Edit(target.clone()), Some(window), cx);
                         cx.stop_propagation();
                     },
                     cx,
@@ -3439,6 +3686,9 @@ impl CatalogView {
                 id.clone(),
                 self.i18n.t("sessionManager.mosh_profiles.delete"),
             )),
+            SessionManagerRowActionTarget::Et(id) => {
+                Some((id.clone(), self.i18n.t("sessionManager.et_profiles.delete")))
+            }
             SessionManagerRowActionTarget::StandaloneSftp(id) => Some((
                 id.clone(),
                 self.i18n
@@ -3571,6 +3821,13 @@ impl CatalogView {
                             None,
                             cx,
                         ),
+                        SessionManagerRowActionTarget::Et(_) => this.action(
+                            CatalogAction::Delete(SessionManagerRowActionTarget::Et(
+                                delete_id.clone(),
+                            )),
+                            None,
+                            cx,
+                        ),
                         SessionManagerRowActionTarget::StandaloneSftp(_) => this.action(
                             CatalogAction::Delete(SessionManagerRowActionTarget::StandaloneSftp(
                                 delete_id.clone(),
@@ -3687,7 +3944,9 @@ impl CatalogView {
             &items,
             &roots,
             &children,
+            manager.expand_groups_by_default,
             &manager.expanded_groups,
+            &manager.collapsed_groups,
             &manager.discovery_groups,
             &manager.expanded_discovery,
             has_search_query,
@@ -3695,6 +3954,13 @@ impl CatalogView {
         let has_rows = !rows.is_empty();
         self.set_session_manager_visible_selection_targets(
             session_manager_tree_visible_targets(&rows, &items),
+            cx,
+        );
+        self.set_session_manager_all_selection_targets(
+            items
+                .iter()
+                .filter_map(|item| item.selection_target())
+                .collect(),
             cx,
         );
         self.sync_session_manager_sidebar_tree_list_state(&rows, &items, cx);

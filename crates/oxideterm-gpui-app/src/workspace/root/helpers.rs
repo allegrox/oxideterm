@@ -17,6 +17,7 @@ pub(in crate::workspace) fn content_background_key(
                 | TabKind::LocalTerminal
                 | TabKind::SshTerminal
                 | TabKind::MoshTerminal
+                | TabKind::EtTerminal
         )
     {
         None
@@ -133,8 +134,8 @@ pub(in crate::workspace) fn effective_vibrancy_mode(
     }
 }
 
-pub(in crate::workspace) fn render_profile_from_env() -> Option<RenderProfile> {
-    let value = std::env::var("OXIDETERM_RENDER_PROFILE").ok()?;
+pub(crate) fn render_profile_from_env() -> Option<RenderProfile> {
+    let value = std::env::var(crate::RENDER_PROFILE_ENV).ok()?;
     let normalized = value.trim().to_ascii_lowercase().replace('_', "-");
     match normalized.as_str() {
         "auto" => Some(RenderProfile::Auto),
@@ -554,6 +555,34 @@ impl WorkspaceApp {
         source: &'static str,
     ) {
         let title = title.into();
+        let redacted_title = oxideterm_audit::redact(&title);
+        let redacted_detail = detail.as_deref().map(oxideterm_audit::redact);
+        let detail_str = redacted_detail.as_deref().map_or("", String::as_str);
+        let node_id_str = node_id.as_ref().map(|id| id.0.as_str()).unwrap_or("");
+        match severity {
+            WorkspaceEventSeverity::Error | WorkspaceEventSeverity::Warn => {
+                tracing::warn!(
+                    source,
+                    severity = ?severity,
+                    category = ?category,
+                    node_id = %node_id_str,
+                    title = %redacted_title.as_str(),
+                    detail = %detail_str,
+                    "workspace event"
+                );
+            }
+            WorkspaceEventSeverity::Info => {
+                tracing::debug!(
+                    source,
+                    severity = ?severity,
+                    category = ?category,
+                    node_id = %node_id_str,
+                    title = %redacted_title.as_str(),
+                    detail = %detail_str,
+                    "workspace event"
+                );
+            }
+        }
         self.notification_center.event_log.push(
             severity,
             category,
@@ -574,6 +603,32 @@ impl WorkspaceApp {
         scope: WorkspaceNotificationScope,
         dedupe_key: Option<String>,
     ) {
+        let title = title.into();
+        let redacted_title = oxideterm_audit::redact(&title);
+        let redacted_body = body.as_deref().map(oxideterm_audit::redact);
+        let body_str = redacted_body.as_deref().map_or("", String::as_str);
+        match severity {
+            WorkspaceNotificationSeverity::Error
+            | WorkspaceNotificationSeverity::Critical
+            | WorkspaceNotificationSeverity::Warning => {
+                tracing::warn!(
+                    kind = ?kind,
+                    severity = ?severity,
+                    title = %redacted_title.as_str(),
+                    body = %body_str,
+                    "workspace notification"
+                );
+            }
+            WorkspaceNotificationSeverity::Info => {
+                tracing::debug!(
+                    kind = ?kind,
+                    severity = ?severity,
+                    title = %redacted_title.as_str(),
+                    body = %body_str,
+                    "workspace notification"
+                );
+            }
+        }
         self.notification_center
             .notifications
             .push(kind, severity, title, body, scope, dedupe_key);
@@ -744,8 +799,28 @@ impl WorkspaceApp {
         &mut self,
         node_id: &NodeId,
         phase: ReconnectPhase,
-        _detail: Option<String>,
+        detail: Option<String>,
     ) {
+        let phase_label = reconnect_phase_label(&phase);
+        let detail_str = detail.as_deref().unwrap_or("");
+        match phase {
+            ReconnectPhase::Failed | ReconnectPhase::Cancelled => {
+                tracing::warn!(
+                    node_id = %node_id.0,
+                    phase = phase_label,
+                    detail = %detail_str,
+                    "SSH reconnect phase transition"
+                );
+            }
+            _ => {
+                tracing::info!(
+                    node_id = %node_id.0,
+                    phase = phase_label,
+                    detail = %detail_str,
+                    "SSH reconnect phase transition"
+                );
+            }
+        }
         let severity = match phase {
             ReconnectPhase::Failed => WorkspaceEventSeverity::Error,
             ReconnectPhase::Cancelled => WorkspaceEventSeverity::Warn,
@@ -757,7 +832,7 @@ impl WorkspaceApp {
             Some(node_id.clone()),
             self.node_router.connection_id_for_node(node_id),
             "event_log.events.reconnect_phase",
-            Some(reconnect_phase_label(&phase).to_string()),
+            Some(phase_label.to_string()),
             "reconnect_orchestrator",
         );
     }
@@ -813,10 +888,12 @@ impl WorkspaceApp {
                 runtime.disconnect_node_runtime_subtree(node_id, cx)
             });
             for disconnected_node_id in disconnected_nodes {
+                self.clear_waiting_reconnect_panes(&disconnected_node_id, cx);
                 if let Some(node) = self.ssh_nodes.get_mut(&disconnected_node_id) {
                     node.readiness = NodeReadiness::Disconnected;
                 }
             }
+            self.cancel_proxy_connect_for_nodes(&affected_nodes, cx);
             self.push_event_log_entry(
                 WorkspaceEventSeverity::Warn,
                 WorkspaceEventCategory::Reconnect,
@@ -1081,7 +1158,7 @@ impl WorkspaceApp {
             return;
         };
         let Ok(persisted) = serde_json::from_slice::<NodeTreePersistenceSnapshot>(&bytes) else {
-            eprintln!("failed to parse session tree snapshot: {}", path.display());
+            tracing::warn!(path = %path.display(), "failed to parse session tree snapshot");
             return;
         };
         let mut restored_nodes = Vec::new();
@@ -1153,7 +1230,10 @@ impl WorkspaceApp {
             ui_nodes.push((
                 node.id.clone(),
                 WorkspaceSshNode::new(
-                    node.origin.saved_connection_id().map(str::to_string),
+                    node.origin
+                        .saved_connection_id()
+                        .or_else(|| node.origin.ssh_tools_profile_id())
+                        .map(str::to_string),
                     &node.config,
                     title,
                     Vec::new(),
@@ -1164,7 +1244,10 @@ impl WorkspaceApp {
         // Move the only reconstructed secret-bearing tree into NodeRouter after
         // deriving the display-safe projection; do not clone the full snapshot.
         if let Err(error) = self.node_router.apply_tree_snapshot(snapshot) {
-            eprintln!("failed to restore session tree snapshot: {error}");
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "failed to restore session tree snapshot"
+            );
             return;
         }
         for (node_id, node) in ui_nodes {
@@ -1182,7 +1265,11 @@ impl WorkspaceApp {
         let persisted = self.node_router.export_persistence_snapshot();
         let path = default_session_tree_path();
         if let Err(error) = write_session_tree_snapshot(&path, &persisted) {
-            eprintln!("failed to persist session tree snapshot: {error}");
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "failed to persist session tree snapshot"
+            );
         }
     }
 }
@@ -1202,22 +1289,25 @@ pub(in crate::workspace) fn saved_tree_node_title(
     username: &str,
     host: &str,
 ) -> String {
-    let title = origin.saved_connection_id().and_then(|id| {
-        let connection = store.get(id)?;
-        if let NodeOrigin::ManualPreset { hop_index, .. } = origin {
-            // The saved id owns the whole route; it is not the identity of each hop.
-            if !connection.proxy_chain.is_empty() {
-                if (*hop_index as usize) < connection.proxy_chain.len() {
-                    return None;
+    let title = origin
+        .saved_connection_id()
+        .or_else(|| origin.ssh_tools_profile_id())
+        .and_then(|id| {
+            let connection = store.get(id)?;
+            if let NodeOrigin::ManualPreset { hop_index, .. } = origin {
+                // The saved id owns the whole route; it is not the identity of each hop.
+                if !connection.proxy_chain.is_empty() {
+                    if (*hop_index as usize) < connection.proxy_chain.len() {
+                        return None;
+                    }
+                } else if *hop_index == 0
+                    && let Some(jump_id) = connection.options.jump_host.as_deref()
+                {
+                    return store.get(jump_id).map(|jump| jump.name.as_str());
                 }
-            } else if *hop_index == 0
-                && let Some(jump_id) = connection.options.jump_host.as_deref()
-            {
-                return store.get(jump_id).map(|jump| jump.name.as_str());
             }
-        }
-        Some(connection.name.as_str())
-    });
+            Some(connection.name.as_str())
+        });
     title.map_or_else(
         || format!("{username}@{host}"),
         new_connection::ssh_connection_display_title,
@@ -1294,6 +1384,28 @@ pub(in crate::workspace) fn saved_origin_config(
                 store, settings, connection, *hop_index,
             )?;
             *is_target = target;
+            Some(config)
+        }
+        NodeOrigin::DrillDown {
+            saved_connection_id: Some(id),
+            saved_prefix_count,
+            ..
+        } => {
+            let connection = store.get(id)?;
+            let mut config = oxideterm_session_adapter::ssh_config_from_saved_connection(
+                store, settings, connection,
+            )?;
+            let prefix_count = saved_prefix_count.unwrap_or_default();
+            if prefix_count > 0 {
+                let chain = config
+                    .proxy_chain
+                    .as_mut()
+                    .filter(|chain| chain.len() >= prefix_count)?;
+                chain.drain(..prefix_count);
+                if chain.is_empty() {
+                    config.proxy_chain = None;
+                }
+            }
             Some(config)
         }
         NodeOrigin::AutoRoute { .. } | NodeOrigin::DrillDown { .. } | NodeOrigin::Direct => None,

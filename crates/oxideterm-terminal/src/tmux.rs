@@ -150,6 +150,7 @@ pub(crate) struct TmuxDisplay {
     state: RwLock<TmuxDisplayState>,
     // Pane emulators resolve colors from the owning session's palette for rendering and replies.
     palette: RwLock<TerminalPalette>,
+    unicode_width_policy: RwLock<alacritty_terminal::term::UnicodeWidthPolicy>,
     snapshot_cache: Mutex<HashMap<PaneId, TerminalSnapshot>>,
     external_replies: Mutex<VecDeque<ExternalReply>>,
     written_replies: Mutex<VecDeque<ReplyTag>>,
@@ -181,6 +182,33 @@ impl TmuxDisplay {
             .clear();
     }
 
+    pub(crate) fn unicode_width_policy(&self) -> alacritty_terminal::term::UnicodeWidthPolicy {
+        *self
+            .unicode_width_policy
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn set_unicode_width_policy(
+        &self,
+        policy: alacritty_terminal::term::UnicodeWidthPolicy,
+    ) {
+        *self
+            .unicode_width_policy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = policy;
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for pane in state.panes.values() {
+            pane.term.lock().set_unicode_width_policy(policy);
+        }
+        if let Some(term) = &state.term {
+            term.lock().set_unicode_width_policy(policy);
+        }
+    }
+
     pub(crate) fn is_active(&self) -> bool {
         self.state
             .read()
@@ -198,6 +226,39 @@ impl TmuxDisplay {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .term
             .clone()
+    }
+
+    /// Best-effort non-blocking sum of all active tmux pane grids, graphics stores,
+    /// and cached pane snapshots. Returns `None` if any lock is contended.
+    pub(crate) fn try_memory_bytes_into(
+        &self,
+        seen_image_buffers: &mut std::collections::HashSet<usize>,
+    ) -> Option<usize> {
+        let state = self.state.try_read().ok()?;
+        if !state.active {
+            return Some(0);
+        }
+        let mut total = 0usize;
+        for pane in state.panes.values() {
+            let term = pane.term.try_lock_unfair()?;
+            total = total.saturating_add(term.memory_bytes());
+            let graphics = pane.graphics.try_lock().ok()?;
+            total = total.saturating_add(graphics.memory_bytes_into(seen_image_buffers));
+        }
+        let cache = self.snapshot_cache.try_lock().ok()?;
+        let mut seen_rows = std::collections::HashSet::new();
+        for snapshot in cache.values() {
+            total = total.saturating_add(
+                snapshot.lines.capacity() * std::mem::size_of::<crate::TerminalRow>(),
+            );
+            for row in &snapshot.lines {
+                let ptr = Arc::as_ptr(&row.cells) as usize;
+                if seen_rows.insert(ptr) {
+                    total = total.saturating_add(row.cell_storage_bytes());
+                }
+            }
+        }
+        Some(total)
     }
 
     fn is_ready(&self) -> bool {
@@ -312,30 +373,38 @@ impl TmuxDisplay {
     }
 
     pub(crate) fn input_commands(&self, bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
-        let state = self
-            .state
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !state.ready {
-            return state.active.then(Vec::new);
-        }
-        let Some(pane) = state.pane else {
-            return Some(Vec::new());
-        };
-        let mut commands = encoded_input_commands(pane, bytes, state.route_keys_through_client);
-        let mut replies = commands
-            .iter()
-            .map(|_| ExternalReply::Ignore)
-            .collect::<VecDeque<_>>();
-        if state.pane_modes.get(&pane) == Some(&true) {
-            commands.push(format!("capture-pane -p -e -t {pane}\n").into_bytes());
-            replies.push_back(ExternalReply::Capture(pane));
-        }
+        let (commands, replies) = self.observed_commands(bytes, true)?;
         self.external_replies
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|p| p.into_inner())
             .extend(replies);
         Some(commands)
+    }
+
+    // Guarded input can be refused after encoding. Its reply tags travel with the bytes.
+    pub(crate) fn observed_commands(
+        &self,
+        bytes: &[u8],
+        text: bool,
+    ) -> Option<(Vec<Vec<u8>>, Vec<ExternalReply>)> {
+        let state = self.state.read().unwrap_or_else(|p| p.into_inner());
+        if !state.ready {
+            return state.active.then(|| (Vec::new(), Vec::new()));
+        }
+        let Some(pane) = state.pane else {
+            return Some((Vec::new(), Vec::new()));
+        };
+        let mut commands = if text {
+            encoded_input_commands(pane, bytes, state.route_keys_through_client)
+        } else {
+            pane_reply_commands(pane, bytes)
+        };
+        let mut replies: Vec<_> = commands.iter().map(|_| ExternalReply::Ignore).collect();
+        if text && state.pane_modes.get(&pane) == Some(&true) {
+            commands.push(format!("capture-pane -p -e -t {pane}\n").into_bytes());
+            replies.push(ExternalReply::Capture(pane));
+        }
+        Some((commands, replies))
     }
 
     pub(crate) fn paste_commands(&self, bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
@@ -902,6 +971,10 @@ pub(crate) struct TmuxController {
 }
 
 impl TmuxController {
+    pub(crate) fn active_display_term(&self) -> Option<SharedTmuxTerm> {
+        self.display.term()
+    }
+
     pub(crate) fn is_active(&self) -> bool {
         self.display.is_active()
     }
@@ -1589,6 +1662,7 @@ impl TmuxController {
     fn ensure_pane(&mut self, pane: PaneId, cols: usize, rows: usize) -> &mut TmuxPane {
         let encoding = self.encoding;
         let scrollback_lines = self.scrollback_lines;
+        let unicode_width_policy = self.display.unicode_width_policy();
         let cell_width = self.size.cell_width;
         let cell_height = self.size.cell_height;
         let graphics_options = self.graphics_options.clone();
@@ -1600,9 +1674,11 @@ impl TmuxController {
                 cell_width,
                 cell_height,
             };
+            let mut config = interactive_terminal_config(scrollback_lines);
+            config.unicode_width_policy = unicode_width_policy;
             TmuxPane {
                 term: Arc::new(FairMutex::new(Term::new(
-                    interactive_terminal_config(scrollback_lines),
+                    config,
                     &size,
                     pane_listener.clone(),
                 ))),
@@ -1776,17 +1852,23 @@ impl TmuxController {
         let Some(pane_state) = self.panes.get_mut(&pane) else {
             return;
         };
-        let size = {
+        let (size, was_grapheme_active) = {
             let term = pane_state.term.lock();
-            TerminalSize {
-                cols: term.columns(),
-                rows: term.screen_lines(),
-                cell_width: self.size.cell_width,
-                cell_height: self.size.cell_height,
-            }
+            (
+                TerminalSize {
+                    cols: term.columns(),
+                    rows: term.screen_lines(),
+                    cell_width: self.size.cell_width,
+                    cell_height: self.size.cell_height,
+                },
+                term.mode().contains(TermMode::GRAPHEME_CLUSTER),
+            )
         };
+        let policy = self.display.unicode_width_policy();
+        let mut config = interactive_terminal_config(self.scrollback_lines);
+        config.unicode_width_policy = policy;
         pane_state.term = Arc::new(FairMutex::new(Term::new(
-            interactive_terminal_config(self.scrollback_lines),
+            config,
             &size,
             pane_state.listener.clone(),
         )));
@@ -1795,6 +1877,10 @@ impl TmuxController {
         pane_state.shell_integration = TerminalShellIntegration::default();
 
         let mut term = pane_state.term.lock();
+        if policy == crate::UnicodeWidthPolicy::Auto && was_grapheme_active {
+            // Preserve the pane's negotiated Mode 2027 state across `capture-pane` rebuilds.
+            pane_state.parser.advance(&mut *term, b"\x1b[?2027h");
+        }
         for (index, line) in lines.iter().enumerate() {
             pane_state.parser.advance(&mut *term, line);
             if index + 1 < lines.len() {
@@ -2435,6 +2521,46 @@ mod tests {
             .unwrap();
         controller.pending_queries.clear();
         display.written_replies.lock().unwrap().clear();
+        // Refusing encoded input must leave the next pane's capture associated with its owner.
+        {
+            let mut state = display.state.write().unwrap();
+            state.ready = true;
+            state.pane = Some(PaneId(3));
+            state.pane_modes.insert(PaneId(3), true);
+        }
+        drop(display.observed_commands(b"x", true).unwrap());
+        controller.ensure_pane(PaneId(7), 80, 24);
+        {
+            let mut state = display.state.write().unwrap();
+            state.pane = Some(PaneId(7));
+            state.pane_modes.insert(PaneId(7), true);
+        }
+        let commands = display.input_commands(b"y").unwrap();
+        assert_eq!(commands.last().unwrap(), b"capture-pane -p -e -t %7\n");
+        for _ in &commands {
+            display.register_external_write();
+        }
+        for _ in 1..commands.len() {
+            controller
+                .advance(b"%begin 1 1 1\n%end 1 1 1\n", |_| {}, false, |_| {})
+                .unwrap();
+        }
+        controller
+            .advance(
+                b"%begin 1 2 1\nCURRENT\n%end 1 2 1\n",
+                |_| {},
+                false,
+                |_| {},
+            )
+            .unwrap();
+        let pane = controller.panes.get(&PaneId(7)).unwrap().term.lock();
+        let contents: String = pane.grid()[alacritty_terminal::index::Line(0)]
+            .iter()
+            .take(7)
+            .map(|cell| cell.c)
+            .collect();
+        assert_eq!(contents, "CURRENT");
+        drop(pane);
         display.expect_ignored_replies(1);
         display.register_external_write();
         let internal = controller

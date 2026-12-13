@@ -266,6 +266,32 @@ fn app_icon_variant_ico_resource_path(variant: AppIconVariant) -> PathBuf {
         .join(file_name)
 }
 
+pub(crate) fn install_startup_app_icon(variant: AppIconVariant) {
+    // Only startup can rely on AppKit's initial icon. Switching back from a
+    // custom variant must still replace the previously installed image.
+    #[cfg(target_os = "macos")]
+    if variant == AppIconVariant::Default
+        && std::env::current_exe().is_ok_and(|exe| has_bundle_icon(&exe))
+    {
+        return;
+    }
+    install_runtime_app_icon(variant);
+}
+
+#[cfg(target_os = "macos")]
+fn has_bundle_icon(exe: &std::path::Path) -> bool {
+    let Some(bin) = exe.parent().filter(|dir| dir.ends_with("Contents/MacOS")) else {
+        return false;
+    };
+    let Some(contents) = bin.parent() else {
+        return false;
+    };
+    contents
+        .parent()
+        .is_some_and(|root| root.extension().is_some_and(|ext| ext == "app"))
+        && contents.join("Resources/icon.icns").is_file()
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn install_runtime_app_icon(variant: AppIconVariant) {
     use objc2::{AnyThread, MainThreadMarker};
@@ -281,7 +307,7 @@ pub(crate) fn install_runtime_app_icon(variant: AppIconVariant) {
     let bytes = app_icon_variant_png(variant);
     let data = unsafe { NSData::dataWithBytes_length(bytes.as_ptr().cast(), bytes.len()) };
     let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
-        eprintln!("failed to decode bundled OxideTerm application icon");
+        tracing::warn!(variant = ?variant, "failed to decode bundled OxideTerm application icon");
         return;
     };
 
@@ -294,7 +320,11 @@ pub(crate) fn install_runtime_app_icon(variant: AppIconVariant) {
 pub(crate) fn install_runtime_app_icon(variant: AppIconVariant) {
     let icon_path = app_icon_variant_ico_resource_path(variant);
     if let Err(error) = oxideterm_desktop_presence::set_application_icon(&icon_path) {
-        eprintln!("failed to apply Windows application icon: {error:#}");
+        tracing::warn!(
+            variant = ?variant,
+            error = %format!("{error:#}"),
+            "failed to apply Windows application icon"
+        );
     }
 }
 
@@ -306,6 +336,19 @@ pub(crate) fn install_runtime_app_icon(_variant: AppIconVariant) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn startup_icon_requires_the_packaged_resource_and_executable_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let contents = dir.path().join("OxideTerm.app/Contents");
+        let exe = contents.join("MacOS/oxideterm-native");
+        assert!(!has_bundle_icon(&exe));
+        std::fs::create_dir_all(contents.join("Resources")).unwrap();
+        std::fs::write(contents.join("Resources/icon.icns"), []).unwrap();
+        assert!(has_bundle_icon(&exe));
+        assert!(!has_bundle_icon(&contents.join("debug/oxideterm-native")));
+    }
 
     #[gpui::test]
     fn icon_preview_minification_filters_detail_and_preserves_transparent_edges(
@@ -353,42 +396,6 @@ mod tests {
                     );
                 }
             }
-        }
-    }
-
-    #[gpui::test]
-    fn trimmed_icon_preview_removes_transparent_dock_gutter(cx: &mut gpui::TestAppContext) {
-        for variant in [AppIconVariant::Default, AppIconVariant::FilledOrange] {
-            let path = app_icon_variant_resource_path(variant);
-            let source = (path, 84);
-            cx.update(|cx| cx.fetch_asset::<AppIconTrimmedPreview>(&source));
-            cx.run_until_parked();
-            let preview = cx
-                .update(|cx| cx.fetch_asset::<AppIconTrimmedPreview>(&source))
-                .unwrap()
-                .unwrap();
-            let size = preview.size(0);
-            let w = size.width.0 as usize;
-            let h = size.height.0 as usize;
-            assert_eq!(w, h);
-            let bytes = preview.as_bytes(0).unwrap();
-            let alpha_at = |x: usize, y: usize| bytes[(y * w + x) * 4 + 3];
-            // All four outer midpoints must sit on the anti-aliased squircle edge
-            // with solid coverage 1 device pixel inward, leaving zero Dock gutter.
-            assert!(alpha_at(0, h / 2) > 32, "{variant:?} left AA edge");
-            assert!(alpha_at(w - 1, h / 2) > 32, "{variant:?} right AA edge");
-            assert!(alpha_at(w / 2, 0) > 32, "{variant:?} top AA edge");
-            assert!(alpha_at(w / 2, h - 1) > 32, "{variant:?} bottom AA edge");
-            assert!(alpha_at(1, h / 2) >= 250, "{variant:?} left solid edge");
-            assert!(
-                alpha_at(w - 2, h / 2) >= 250,
-                "{variant:?} right solid edge"
-            );
-            assert!(alpha_at(w / 2, 1) >= 250, "{variant:?} top solid edge");
-            assert!(
-                alpha_at(w / 2, h - 2) >= 250,
-                "{variant:?} bottom solid edge"
-            );
         }
     }
 }

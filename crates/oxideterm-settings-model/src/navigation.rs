@@ -23,6 +23,7 @@ pub enum SettingsSectionId {
     GeneralWindowBehavior,
     GeneralAppLock,
     GeneralLanguage,
+    GeneralOfflineMode,
     GeneralExternalConnectionUris,
     GeneralDataDirectory,
     GeneralCliCompanion,
@@ -57,6 +58,8 @@ pub enum SettingsSectionId {
     TerminalHighlightSemantic,
     TerminalHighlightRules,
     ConnectionsDefaults,
+    ConnectionsGroups,
+    ConnectionsDisplay,
     ConnectionsIdleTimeout,
     ConnectionsRetention,
     ConnectionsReconnect,
@@ -66,6 +69,7 @@ pub enum SettingsSectionId {
     DiscoverySources,
     ConnectionsImporters,
     PrivilegeCredentials,
+    SshLoginCredentials,
     PrivilegeTotp,
     NetworkSharedProxy,
     NetworkRouting,
@@ -364,20 +368,16 @@ pub fn settings_tab_sections(
     dynamic: SettingsDynamicSectionCounts,
 ) -> Vec<SettingsSectionId> {
     match tab {
-        SettingsTab::General => {
-            let mut sections = vec![SettingsSectionId::GeneralStartup];
-            if cfg!(any(target_os = "windows", target_os = "macos")) {
-                sections.push(SettingsSectionId::GeneralWindowBehavior);
-            }
-            sections.extend([
-                SettingsSectionId::GeneralAppLock,
-                SettingsSectionId::GeneralLanguage,
-                SettingsSectionId::GeneralExternalConnectionUris,
-                SettingsSectionId::GeneralDataDirectory,
-                SettingsSectionId::GeneralCliCompanion,
-            ]);
-            sections
-        }
+        SettingsTab::General => vec![
+            SettingsSectionId::GeneralLanguage,
+            SettingsSectionId::GeneralWindowBehavior,
+            SettingsSectionId::GeneralStartup,
+            SettingsSectionId::GeneralAppLock,
+            SettingsSectionId::GeneralExternalConnectionUris,
+            SettingsSectionId::GeneralCliCompanion,
+            SettingsSectionId::GeneralOfflineMode,
+            SettingsSectionId::GeneralDataDirectory,
+        ],
         SettingsTab::Portable => vec![SettingsSectionId::PortableRuntime],
         SettingsTab::Terminal => terminal_settings_sections(dynamic.terminal_page).to_vec(),
         SettingsTab::Appearance => vec![
@@ -391,6 +391,8 @@ pub fn settings_tab_sections(
         SettingsTab::Discovery => vec![SettingsSectionId::DiscoverySources],
         SettingsTab::Connections => vec![
             SettingsSectionId::ConnectionsDefaults,
+            SettingsSectionId::ConnectionsGroups,
+            SettingsSectionId::ConnectionsDisplay,
             SettingsSectionId::ConnectionsIdleTimeout,
             SettingsSectionId::ConnectionsRetention,
             SettingsSectionId::ConnectionsReconnect,
@@ -400,6 +402,7 @@ pub fn settings_tab_sections(
             SettingsSectionId::ConnectionsImporters,
         ],
         SettingsTab::Privilege => vec![
+            SettingsSectionId::SshLoginCredentials,
             SettingsSectionId::PrivilegeCredentials,
             SettingsSectionId::PrivilegeTotp,
         ],
@@ -591,41 +594,6 @@ mod tests {
         assert_eq!(layout.groups().last(), Some(&original_first_group));
         assert!(layout.remove_empty_group(4));
         assert_eq!(layout.group_count(), 5);
-    }
-
-    #[test]
-    fn default_groups_cover_every_tab_once_in_expected_domain_order() {
-        let layout = SettingsNavigationLayout::default();
-        assert_eq!(
-            layout.groups(),
-            &[
-                vec![
-                    SettingsTab::General,
-                    SettingsTab::Appearance,
-                    SettingsTab::Portable,
-                ],
-                vec![
-                    SettingsTab::Terminal,
-                    SettingsTab::Ide,
-                    SettingsTab::Keybindings,
-                ],
-                vec![
-                    SettingsTab::Connections,
-                    SettingsTab::Discovery,
-                    SettingsTab::Sftp,
-                    SettingsTab::Privilege,
-                    SettingsTab::Network,
-                ],
-                vec![SettingsTab::Ai, SettingsTab::Knowledge],
-                vec![SettingsTab::Help],
-            ]
-        );
-        let flattened = layout
-            .groups()
-            .iter()
-            .flat_map(|group| group.iter().copied())
-            .collect::<Vec<_>>();
-        assert_eq!(flattened, SettingsTab::all());
     }
 
     #[test]

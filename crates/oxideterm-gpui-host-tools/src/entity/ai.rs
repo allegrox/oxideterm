@@ -44,8 +44,8 @@ impl HostToolsEntity {
                 self.start_docker_action(
                     HostDockerActionRequest {
                         connection_id,
-                        container_id: entity_id.to_string(),
-                        container_name: entity_id.to_string(),
+                        container_id: entity_id.trim().to_string(),
+                        container_name: entity_id.trim().to_string(),
                         action,
                     },
                     runtime,
@@ -176,8 +176,12 @@ impl HostToolsEntity {
             }
             _ => return Err("The requested Host Tools resource is unsupported.".to_string()),
         };
+        let docker_rejected = resource == "docker" && !notices.is_empty();
         for notice in notices {
             cx.emit(HostToolsEvent::ShowNotice(notice));
+        }
+        if docker_rejected {
+            return Err("The Docker action was not started.".to_string());
         }
         Ok(())
     }
@@ -186,6 +190,12 @@ impl HostToolsEntity {
         let latest_metrics = self
             .profiler_current(connection_id)
             .and_then(|(metrics, _)| metrics);
+        #[cfg(not(target_family = "wasm"))]
+        let container_snapshot = self.profiler_registry.container_snapshot(connection_id);
+        #[cfg(target_family = "wasm")]
+        let container_snapshot: Option<
+            oxideterm_connection_monitor::container::ContainerSamplingSnapshot,
+        > = None;
         match resource {
             "overview" => latest_metrics
                 .map(|metrics| serde_json::to_value(metrics).unwrap_or_default())
@@ -195,6 +205,9 @@ impl HostToolsEntity {
                 .unwrap_or(serde_json::Value::Null),
             "docker" => latest_metrics
                 .map(|metrics| serde_json::to_value(metrics.docker).unwrap_or_default())
+                .unwrap_or(serde_json::Value::Null),
+            "containers" => container_snapshot
+                .map(|snapshot| snapshot.into_redacted_json())
                 .unwrap_or(serde_json::Value::Null),
             "services" => self
                 .host_services
@@ -288,6 +301,16 @@ impl HostToolsEntity {
             return false;
         };
         match resource {
+            "containers" => {
+                if !self.visibility.sidebar_is_visible() {
+                    // Resource snapshots are scoped to the mounted Host Tools sidebar.
+                    return false;
+                }
+                self.start_profiler(connection_id.clone(), self.sampling_config, runtime, cx);
+                // The inventory has its own cadence; wake its sampler even when
+                // the metrics profiler was already running.
+                return self.request_container_sampling_refresh(&connection_id);
+            }
             "overview" | "processes" | "docker" => {
                 if !self.visibility.sidebar_is_visible() {
                     // Resource snapshots are scoped to the mounted Host Tools sidebar.

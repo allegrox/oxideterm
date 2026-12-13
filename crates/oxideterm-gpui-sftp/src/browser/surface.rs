@@ -46,7 +46,7 @@ impl SftpBrowserView {
                     self.i18n.t("sftp.preview.close"),
                     cx.listener(|this, _event, _window, cx| {
                         if let Some(node) = this.sidebar_open.clone() {
-                            this.send(SftpBrowserRequest::CloseSidebar(node.clone()), None, cx);
+                            this.send(SftpBrowserRequest::CloseSidebar(node), None, cx);
                         }
                         cx.stop_propagation();
                     }),
@@ -170,7 +170,11 @@ impl SftpBrowserView {
                             .child(self.render_sftp_tree_mode_button(cx))
                             .child(self.render_sftp_refresh_button(SftpPane::Remote, cx))
                             .child(self.render_sftp_terminal_directory_button(cx))
+                            .child(self.render_sftp_follow_terminal_directory_button(cx))
                             .child(self.render_sftp_sync_terminal_directory_button(cx))
+                            .when(self.sftp_console_enabled, |row| {
+                                row.child(self.render_sftp_open_console_button(cx))
+                            })
                             .child(self.render_sftp_bookmarks_button(cx))
                             .child(self.render_sftp_icon_button(
                                 LucideIcon::Upload,
@@ -368,7 +372,7 @@ impl SftpBrowserView {
         let remote_drag_over = drag_over_pane == Some(SftpPane::Remote);
         let remote_title = self.remote_title.clone();
         let pair_primary_title = self.pair_primary_title.clone();
-        let surface = self.sftp_view().clone();
+        let surface = self.sftp_view();
         let mut root = div()
             .id("sftp-view")
             .size_full()
@@ -817,8 +821,21 @@ impl SftpBrowserView {
                 .child(self.render_sftp_sync_terminal_directory_button(cx));
         }
 
+        if pane == SftpPane::Remote
+            && self.sftp_console_enabled
+            && matches!(
+                self.sftp_view().read(cx).current_remote_id,
+                Some(SftpRemoteId::Node(_) | SftpRemoteId::Standalone(_))
+            )
+        {
+            header = header.child(self.render_sftp_open_console_button(cx));
+        }
+
         if pane == SftpPane::Remote {
             header = header.child(self.render_sftp_bookmarks_button(cx));
+            if self.sftp_pair_primary_remote_id(cx).is_none() {
+                header = header.child(self.render_sftp_sync_browsing_button(cx));
+            }
         }
 
         if selected_count > 0 {

@@ -3,9 +3,144 @@ mod tests {
 
     use rand10::{rand_core::UnwrapErr, rngs::SysRng};
     use russh::keys::ssh_key::{HashAlg, LineEnding};
-    use russh::keys::{Algorithm, PrivateKey};
+    use russh::keys::{Algorithm, PrivateKey, PublicKeyBase64};
 
     use super::*;
+
+    #[test]
+    fn sftp_on_connect_policy_preserves_legacy_json_and_resolves_global_default() {
+        use ConnectionSftpOnConnectPolicy::{Disabled, Enabled, Inherit};
+
+        for (json, policy, expected) in [
+            (r#"{}"#, Inherit, [false, true]),
+            (r#"{"open_sftp_on_connect":false}"#, Inherit, [false, true]),
+            (r#"{"open_sftp_on_connect":true}"#, Enabled, [true, true]),
+            (
+                r#"{"disable_sftp_on_connect":true}"#,
+                Disabled,
+                [false, false],
+            ),
+            (
+                r#"{"open_sftp_on_connect":true,"disable_sftp_on_connect":true}"#,
+                Enabled,
+                [true, true],
+            ),
+        ] {
+            let mut options: ConnectionOptions = serde_json::from_str(json).unwrap();
+            assert_eq!(options.sftp_on_connect_policy(), policy, "{json}");
+            assert_eq!(
+                [false, true].map(|global| options.resolves_open_sftp_on_connect(global)),
+                expected,
+                "{json}",
+            );
+
+            options.set_sftp_on_connect_policy(policy);
+            let saved = serde_json::to_value(options).unwrap();
+            assert_eq!(
+                saved.get("open_sftp_on_connect"),
+                (policy == Enabled).then_some(&serde_json::Value::Bool(true))
+            );
+            assert_eq!(
+                saved.get("disable_sftp_on_connect"),
+                (policy == Disabled).then_some(&serde_json::Value::Bool(true))
+            );
+            let restored: ConnectionOptions = serde_json::from_value(saved).unwrap();
+            assert_eq!(restored.sftp_on_connect_policy(), policy, "{json}");
+        }
+    }
+
+    #[test]
+    fn legacy_store_loads_without_et_and_reopens_saved_et_transport_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("connections.json");
+        fs::write(
+            &path,
+            br#"{"version":1,"connections":[],"groups":[],"recent":[]}"#,
+        )
+        .unwrap();
+        let mut store = ConnectionStore::load(&path).unwrap();
+        assert!(store.et_profiles().is_empty());
+
+        store
+            .upsert_et_profile(SaveEtProfileRequest {
+                id: Some("shell-et".into()),
+                name: "Persistent shell".into(),
+                group: Some("Servers".into()),
+                notes: None,
+                icon: None,
+                color: None,
+                icon_background_color: None,
+                host: "shell.example.test".into(),
+                ssh_port: 222,
+                username: "ops".into(),
+                auth: SavedAuth::Agent,
+                proxy_chain: Vec::new(),
+                et_port: 2100,
+                et_host_override: Some("edge.example.test".into()),
+                server_executable: "etterminal".into(),
+                server_fifo: None,
+                ip_family: EtIpFamily::Ipv6,
+                disconnect_timeout_secs: Some(120),
+                jumphost: None,
+                tunnels: Vec::new(),
+                reverse_tunnels: vec![SavedEtTunnel {
+                    id: "service".into(),
+                    source: SavedEtTunnelEndpoint::Tcp {
+                        host: None,
+                        port: 9000,
+                    },
+                    destination: SavedEtTunnelEndpoint::Unix {
+                        path: "/tmp/service.sock".into(),
+                    },
+                    environment_variable: None,
+                }],
+                identity_agent: None,
+                legacy_ssh_compatibility: false,
+                ssh_algorithms: Default::default(),
+                terminal: Default::default(),
+                pre_connect_command: None,
+                post_connect_command: Some("cd /srv".into()),
+                default_project_directory: Some("  /srv/project  ".into()),
+            })
+            .unwrap();
+        assert!(store.mark_et_profile_used("shell-et").unwrap());
+        drop(store);
+
+        let mut reloaded = ConnectionStore::load(&path).unwrap();
+        let profile = reloaded.get_et_profile("shell-et").unwrap();
+        assert_eq!(
+            (profile.ssh_port, profile.et_port, profile.ip_family),
+            (222, 2100, EtIpFamily::Ipv6)
+        );
+        assert_eq!(
+            profile.et_host_override.as_deref(),
+            Some("edge.example.test")
+        );
+        assert_eq!(profile.group.as_deref(), Some("Servers"));
+        assert_eq!(profile.post_connect_command.as_deref(), Some("cd /srv"));
+        assert_eq!(
+            profile.default_project_directory.as_deref(),
+            Some("/srv/project")
+        );
+        assert_eq!(
+            profile.reverse_tunnels[0].destination,
+            SavedEtTunnelEndpoint::Unix {
+                path: "/tmp/service.sock".into(),
+            }
+        );
+        assert!(profile.last_used_at.is_some());
+
+        let mut update = reloaded.export_et_profiles_snapshot().unwrap();
+        update.records[0].default_project_directory = None;
+        reloaded.apply_et_profiles_snapshot(update).unwrap();
+        let updated = reloaded.get_et_profile("shell-et").unwrap();
+        assert_eq!(updated.default_project_directory, None);
+        assert_eq!(updated.post_connect_command.as_deref(), Some("cd /srv"));
+
+        assert!(reloaded.delete_et_profile("shell-et").unwrap());
+        let snapshot = reloaded.export_et_profiles_snapshot().unwrap();
+        assert_eq!(snapshot.tombstones[0].id, "shell-et");
+    }
 
     fn temp_store_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -46,8 +181,152 @@ mod tests {
             open_sftp_on_connect: false,
             ssh_channel_strategy: SshChannelStrategy::default(),
             post_connect_command: None,
+            default_project_directory: None,
             terminal: ConnectionTerminalOptions::default(),
         }
+    }
+
+    #[test]
+    fn shared_login_promotion_rotation_and_deletion_preserve_other_endpoint_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ConnectionStore::load(dir.path().join("connections.json")).unwrap();
+        let password = |value: &str| SavedAuth::Password {
+            empty_password: false,
+            keychain_id: None,
+            plaintext_password: Some(SecretString::from(value.to_string())),
+        };
+        store
+            .upsert(request(
+                "origin",
+                SavedAuth::with_kerberos_preferred(
+                    password("first-test-value"),
+                    Some("host/origin".into()),
+                    false,
+                ),
+            ))
+            .unwrap();
+        let identity = store.saved_ssh_identity("origin").unwrap();
+        let c = store
+            .promote_ssh_login_credential(
+                LoginProfileKind::Ssh,
+                "origin",
+                ConnectionCredentialSlot::Primary,
+                identity,
+                "Fleet",
+            )
+            .unwrap();
+        let binding = SavedAuth::Shared {
+            credential_id: c.id.clone(),
+        };
+        let mut second = request("second", binding.clone());
+        second.proxy_chain.push(SavedProxyHop {
+            host: "jump.internal".into(),
+            port: 22,
+            username: "ops".into(),
+            auth: binding,
+            totp_credential_id: None,
+            agent_forwarding: false,
+            identity_agent: None,
+            agent_forwarding_socket: None,
+            legacy_ssh_compatibility: false,
+            ssh_algorithms: Default::default(),
+        });
+        store.upsert(second).unwrap();
+        let origin = store.get("origin").unwrap();
+        assert_eq!(
+            origin.auth.gssapi_options(),
+            Some((Some("host/origin"), false))
+        );
+        assert_eq!(origin.auth.shared_credential_id(), Some(c.id.as_str()));
+        assert_eq!(
+            store
+                .get_saved_auth_password(&c.auth)
+                .unwrap()
+                .expose_secret(),
+            "first-test-value"
+        );
+        let renamed = store
+            .save_ssh_login_credential(Some(&c), "Fleet renamed", c.auth.clone(), None)
+            .unwrap();
+        assert_eq!(renamed.revision, c.revision);
+        let current = store
+            .save_ssh_login_credential(
+                Some(&renamed),
+                "Fleet renamed",
+                password("rotated-test-value"),
+                None,
+            )
+            .unwrap();
+        assert!(
+            store
+                .save_ssh_login_credential(
+                    Some(&renamed),
+                    "Stale",
+                    password("obsolete-test-value"),
+                    None
+                )
+                .is_err()
+        );
+        store.delete("origin").unwrap();
+        let usage = store
+            .ssh_login_credential_usage(&c.id)
+            .into_iter()
+            .map(|e| (e.id, e.slot))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            usage,
+            [
+                ("second", ConnectionCredentialSlot::Primary),
+                ("second", ConnectionCredentialSlot::ProxyHop { index: 0 })
+            ]
+        );
+        assert!(
+            store
+                .delete_ssh_login_credential(&c.id, &current.revision)
+                .is_err()
+        );
+        let reloaded = ConnectionStore::load_read_only(store.path()).unwrap();
+        let restored = reloaded.ssh_login_credential(&c.id).unwrap();
+        assert_eq!(restored.revision, current.revision);
+        let auth = restored.auth.clone();
+        assert_eq!(
+            store
+                .get_saved_auth_password(&auth)
+                .unwrap()
+                .expose_secret(),
+            "rotated-test-value"
+        );
+        assert!(
+            store
+                .get_saved_auth_password_optional(&c.auth)
+                .unwrap()
+                .is_none()
+        );
+        store.delete("second").unwrap();
+        store.keychain.fail_next_delete_for_tests();
+        store
+            .delete_ssh_login_credential(&c.id, &current.revision)
+            .unwrap();
+        let committed = ConnectionStore::load_read_only(store.path()).unwrap();
+        assert!(committed.ssh_login_credential(&c.id).is_none());
+        assert_eq!(
+            committed.data.pending_keychain_cleanup,
+            collect_keychain_ids_for_auth(&auth)
+        );
+        assert_eq!(
+            store
+                .get_saved_auth_password(&auth)
+                .unwrap()
+                .expose_secret(),
+            "rotated-test-value"
+        );
+        store.retry_persisted_keychain_cleanup().unwrap();
+        assert!(
+            store
+                .get_saved_auth_password_optional(&auth)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -195,6 +474,7 @@ mod tests {
     fn mosh_request(id: &str, auth: SavedAuth) -> SaveMoshProfileRequest {
         SaveMoshProfileRequest {
             pre_connect_command: None,
+            default_project_directory: None,
             id: Some(id.to_string()),
             name: "Mobile shell".to_string(),
             group: None,
@@ -245,6 +525,122 @@ mod tests {
             transfer_mode: StandaloneSftpTransferMode::LocalRemote,
             secondary_endpoint: None,
         }
+    }
+
+    #[test]
+    fn shared_login_agent_rotation_exports_the_new_endpoint_for_targets_and_hops() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = ConnectionStore::load(directory.path().join("connections.json")).unwrap();
+        let mut source = request("source", SavedAuth::Agent);
+        source.identity_agent = Some("$SOURCE_AGENT".into());
+        source.agent_forwarding = true;
+        store.upsert(source).unwrap();
+        let login = store
+            .promote_ssh_login_credential(
+                LoginProfileKind::Ssh,
+                "source",
+                ConnectionCredentialSlot::Primary,
+                store.saved_ssh_identity("source").unwrap(),
+                "Operators",
+            )
+            .unwrap();
+        assert_eq!(login.identity_agent.as_deref(), Some("$SOURCE_AGENT"));
+
+        let mut consumer = request("consumer", SavedAuth::KeyboardInteractive);
+        consumer.proxy_chain.push(serde_json::from_value(serde_json::json!({
+            "host": "hop.test", "username": "ops", "auth": { "type": "shared", "credential_id": login.id },
+            "identity_agent": "$OLD_HOP_AGENT", "agent_forwarding": true,
+            "agent_forwarding_socket": "$HOP_FORWARD_AGENT"
+        })).unwrap());
+        store.upsert(consumer).unwrap();
+        let changed = store
+            .save_ssh_login_credential(
+                Some(&login),
+                "Operators",
+                SavedAuth::Agent,
+                Some("$NEW_AGENT".into()),
+            )
+            .unwrap();
+        assert_ne!(login.revision, changed.revision);
+        let saved = ConnectionStore::load_read_only(store.path()).unwrap();
+        let exported = crate::export_connections_to_ssh_config(
+            saved.connections(),
+            saved.ssh_login_credentials(),
+        );
+        let selectors: Vec<_> = exported
+            .content
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("IdentityAgent "))
+            .collect();
+        assert_eq!(selectors, ["$NEW_AGENT", "$NEW_AGENT"]);
+        let mut forwarded: Vec<_> = exported
+            .content
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("ForwardAgent "))
+            .collect();
+        forwarded.sort_unstable();
+        assert_eq!(forwarded, ["$HOP_FORWARD_AGENT", "$SOURCE_AGENT"]);
+    }
+
+    #[test]
+    fn shared_login_sftp_secondary_promotion_and_mosh_usage_protect_the_same_credential() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = ConnectionStore::load(directory.path().join("connections.json")).unwrap();
+        let mut sftp = standalone_sftp_request("files", SavedAuth::Agent);
+        sftp.transfer_mode = StandaloneSftpTransferMode::RemoteRemote;
+        sftp.secondary_endpoint = Some(StandaloneSftpEndpoint::new(
+            "mirror.example",
+            2222,
+            "mirror",
+            SavedAuth::KeyboardInteractive,
+        ));
+        store.upsert_standalone_sftp_profile(sftp).unwrap();
+        let kind = LoginProfileKind::SecondarySftp;
+        let credential = store
+            .promote_ssh_login_credential(
+                kind,
+                "files",
+                ConnectionCredentialSlot::Primary,
+                store.login_promotion_identity(kind, "files").unwrap(),
+                "Mirror login",
+            )
+            .unwrap();
+        assert_eq!(credential.auth, SavedAuth::KeyboardInteractive);
+        let profile = store.get_standalone_sftp_profile("files").unwrap();
+        assert_eq!(profile.auth, SavedAuth::Agent);
+        let shared = profile.secondary_endpoint.as_ref().unwrap().auth.clone();
+        assert_eq!(shared.shared_credential_id(), Some(credential.id.as_str()));
+        store
+            .upsert_mosh_profile(mosh_request("mobile", shared))
+            .unwrap();
+        let uses = store
+            .ssh_login_credential_usage(&credential.id)
+            .into_iter()
+            .map(|e| (e.kind, e.host))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            uses,
+            [
+                (LoginProfileKind::Mosh, "mosh.example.test"),
+                (kind, "mirror.example")
+            ]
+        );
+        store.delete_standalone_sftp_profile("files").unwrap();
+        assert!(
+            store
+                .delete_ssh_login_credential(&credential.id, &credential.revision)
+                .is_err()
+        );
+        store.delete_mosh_profile("mobile").unwrap();
+        store
+            .delete_ssh_login_credential(&credential.id, &credential.revision)
+            .unwrap();
+        assert!(
+            ConnectionStore::load_read_only(store.path())
+                .unwrap()
+                .ssh_login_credential(&credential.id)
+                .is_none()
+        );
     }
 
     fn load_empty_store(name: &str) -> ConnectionStore {
@@ -762,6 +1158,44 @@ mod tests {
         for keychain_id in keychain_ids {
             assert!(store.keychain.get(&keychain_id).is_err());
         }
+    }
+
+    #[test]
+    fn ssh_tools_omit_defaults_and_deserialize_partial_settings() {
+        use crate::ConnectionSshTools;
+
+        let legacy: ConnectionOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.ssh_tools.disabled_count(), 0);
+        assert!(
+            serde_json::to_value(&legacy)
+                .unwrap()
+                .get("ssh_tools")
+                .is_none()
+        );
+
+        let options: ConnectionOptions = serde_json::from_str(
+            r#"{"ssh_tools":{"sftp":false,"port_forwarding":false},"open_sftp_on_connect":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            options.ssh_tools,
+            ConnectionSshTools {
+                sftp: false,
+                ide: true,
+                port_forwarding: false,
+                drill_down: true,
+            }
+        );
+        assert_eq!(options.ssh_tools.disabled_count(), 2);
+        assert_eq!(
+            options.sftp_on_connect_policy(),
+            ConnectionSftpOnConnectPolicy::Enabled
+        );
+        assert!(!options.resolves_open_sftp_on_connect(true));
+        assert_eq!(
+            serde_json::to_value(options).unwrap()["ssh_tools"],
+            serde_json::json!({"sftp": false, "port_forwarding": false})
+        );
     }
 
     #[test]
@@ -2646,79 +3080,59 @@ mod tests {
     }
 
     #[test]
-    fn imported_privilege_metadata_does_not_inherit_secret_for_a_different_prompt_type() {
-        let mut store = load_empty_store("privilege-import-kind-mismatch");
-        store.upsert(request("conn-1", SavedAuth::Agent)).unwrap();
-        let original = store
-            .save_privilege_credential(SavePrivilegeCredentialRequest {
-                connection_id: "conn-1".to_string(),
-                credential_id: Some("cred-1".to_string()),
-                label: "sudo".to_string(),
-                prompt_type: PrivilegePromptType::Sudo,
-                response_mode: PrivilegeResponseMode::PasswordOnly,
-                username_hint: None,
-                prompt_patterns: Vec::new(),
-                host_patterns: Vec::new(),
-                second_factor_patterns: Vec::new(),
-                second_factor_user_hint: None,
-                totp_credential_id: None,
-                secret: Some(SecretString::from("sudo-secret")),
-                enabled: true,
-                require_click_to_send: true,
-            })
-            .unwrap();
-        let original_keychain_id = original.keychain_id.unwrap();
+    fn imported_privilege_metadata_does_not_inherit_secret_for_mismatched_type_or_scope() {
+        for (label, expected_type, expected_scope) in [
+            (
+                "privilege-import-kind-mismatch",
+                PrivilegePromptType::Su,
+                "conn-1",
+            ),
+            (
+                "privilege-import-scope-mismatch",
+                PrivilegePromptType::Sudo,
+                "other-scope",
+            ),
+        ] {
+            let mut store = load_empty_store(label);
+            store.upsert(request("conn-1", SavedAuth::Agent)).unwrap();
+            let original = store
+                .save_privilege_credential(SavePrivilegeCredentialRequest {
+                    connection_id: "conn-1".to_string(),
+                    credential_id: Some("cred-1".to_string()),
+                    label: "sudo".to_string(),
+                    prompt_type: PrivilegePromptType::Sudo,
+                    response_mode: PrivilegeResponseMode::PasswordOnly,
+                    username_hint: None,
+                    prompt_patterns: Vec::new(),
+                    host_patterns: Vec::new(),
+                    second_factor_patterns: Vec::new(),
+                    second_factor_user_hint: None,
+                    totp_credential_id: None,
+                    secret: Some(SecretString::from("sudo-secret")),
+                    enabled: true,
+                    require_click_to_send: true,
+                })
+                .unwrap();
+            let original_keychain_id = original.keychain_id.unwrap();
 
-        let mut imported = store.get("conn-1").unwrap().clone();
-        imported.privilege_credentials[0].prompt_type = PrivilegePromptType::Su;
-        imported.privilege_credentials[0].keychain_id = None;
-        imported.privilege_credentials[0].plaintext_secret = None;
-        store
-            .upsert_imported_connections_transaction(vec![imported])
-            .unwrap();
+            let mut imported = store.get("conn-1").unwrap().clone();
+            imported.privilege_credentials[0].prompt_type = expected_type;
+            imported.privilege_credentials[0].connection_id = expected_scope.to_string();
+            imported.privilege_credentials[0].keychain_id = None;
+            imported.privilege_credentials[0].plaintext_secret = None;
+            store
+                .upsert_imported_connections_transaction(vec![imported])
+                .unwrap();
 
-        let credential = &store.get("conn-1").unwrap().privilege_credentials[0];
-        assert_eq!(credential.prompt_type, PrivilegePromptType::Su);
-        assert_eq!(credential.keychain_id, None);
-        assert!(store.privilege_keychain.get(&original_keychain_id).is_err());
-    }
-
-    #[test]
-    fn imported_privilege_metadata_does_not_inherit_secret_for_a_different_scope() {
-        let mut store = load_empty_store("privilege-import-scope-mismatch");
-        store.upsert(request("conn-1", SavedAuth::Agent)).unwrap();
-        let original = store
-            .save_privilege_credential(SavePrivilegeCredentialRequest {
-                connection_id: "conn-1".to_string(),
-                credential_id: Some("cred-1".to_string()),
-                label: "sudo".to_string(),
-                prompt_type: PrivilegePromptType::Sudo,
-                response_mode: PrivilegeResponseMode::PasswordOnly,
-                username_hint: None,
-                prompt_patterns: Vec::new(),
-                host_patterns: Vec::new(),
-                second_factor_patterns: Vec::new(),
-                second_factor_user_hint: None,
-                totp_credential_id: None,
-                secret: Some(SecretString::from("sudo-secret")),
-                enabled: true,
-                require_click_to_send: true,
-            })
-            .unwrap();
-        let original_keychain_id = original.keychain_id.unwrap();
-
-        let mut imported = store.get("conn-1").unwrap().clone();
-        imported.privilege_credentials[0].connection_id = "other-scope".to_string();
-        imported.privilege_credentials[0].keychain_id = None;
-        imported.privilege_credentials[0].plaintext_secret = None;
-        store
-            .upsert_imported_connections_transaction(vec![imported])
-            .unwrap();
-
-        let credential = &store.get("conn-1").unwrap().privilege_credentials[0];
-        assert_eq!(credential.connection_id, "other-scope");
-        assert_eq!(credential.keychain_id, None);
-        assert!(store.privilege_keychain.get(&original_keychain_id).is_err());
+            let credential = &store.get("conn-1").unwrap().privilege_credentials[0];
+            assert_eq!(credential.prompt_type, expected_type, "{label}");
+            assert_eq!(credential.connection_id, expected_scope, "{label}");
+            assert_eq!(credential.keychain_id, None, "{label}");
+            assert!(
+                store.privilege_keychain.get(&original_keychain_id).is_err(),
+                "{label}"
+            );
+        }
     }
 
     #[test]
@@ -3434,6 +3848,11 @@ mod tests {
             },
         };
         source_connection.options = ConnectionOptions {
+            ssh_tools: crate::ConnectionSshTools {
+                ide: false,
+                drill_down: false,
+                ..Default::default()
+            },
             totp_credential_id: None,
             connect_timeout_seconds: Some(180),
             keep_alive_interval: 37,
@@ -3453,8 +3872,10 @@ mod tests {
             },
             dedicated_new_terminal_connection: true,
             open_sftp_on_connect: false,
+            disable_sftp_on_connect: true,
             ssh_channel_strategy: SshChannelStrategy::DedicatedPerConsumer,
             post_connect_command: Some("uname -a".to_string()),
+            default_project_directory: Some("/srv/application".into()),
             pre_connect_command: None,
             terminal: ConnectionTerminalOptions::default(),
         };
@@ -3478,6 +3899,14 @@ mod tests {
         assert_eq!(imported.color.as_deref(), Some("#123456"));
         assert_eq!(imported.icon.as_deref(), Some("server"));
         assert_eq!(imported.tags, vec!["prod", "critical"]);
+        assert_eq!(
+            imported.options.ssh_tools,
+            crate::ConnectionSshTools {
+                ide: false,
+                drill_down: false,
+                ..Default::default()
+            }
+        );
         assert_eq!(imported.options.connect_timeout_seconds, Some(180));
         assert_eq!(imported.options.keep_alive_interval, 37);
         assert!(imported.options.compression);
@@ -3495,8 +3924,16 @@ mod tests {
         );
         assert!(imported.options.dedicated_new_terminal_connection);
         assert_eq!(
+            imported.options.sftp_on_connect_policy(),
+            ConnectionSftpOnConnectPolicy::Disabled
+        );
+        assert_eq!(
             imported.options.post_connect_command.as_deref(),
             Some("uname -a")
+        );
+        assert_eq!(
+            imported.default_project_directory(),
+            Some("/srv/application")
         );
         let SavedUpstreamProxyPolicy::Custom { proxy } = &imported.upstream_proxy else {
             panic!("custom upstream proxy should survive sync");
@@ -3980,6 +4417,48 @@ mod tests {
     }
 
     #[test]
+    fn managed_key_import_repairs_xshell_ed25519_export() {
+        let mut store = load_empty_store("managed-key-xshell-ed25519");
+        let fixture = crate::ssh_keys::xshell_ed25519_key_fixture();
+
+        let info = store
+            .create_managed_ssh_key_from_text(
+                SecretString::from(fixture.malformed),
+                Some("Xshell Key".to_string()),
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(info.name, "Xshell Key");
+        assert!(info.public_key.starts_with("ssh-ed25519 "));
+        let stored = store
+            .managed_keychain
+            .get(&store.data.managed_ssh_keys[0].secret_id)
+            .unwrap();
+        let key = russh::keys::decode_secret_key(stored.expose_secret(), None)
+            .expect("stored managed key should be normalized");
+        assert_eq!(key.public_key().public_key_bytes(), fixture.public_key);
+    }
+
+    #[test]
+    fn managed_key_import_rejects_content_after_xshell_pem_footer() {
+        let mut store = load_empty_store("managed-key-xshell-trailing");
+        let fixture = crate::ssh_keys::xshell_ed25519_key_fixture();
+        let corrupted = format!("{}trailing text\n", fixture.malformed);
+
+        assert!(
+            store
+                .create_managed_ssh_key_from_text(
+                    SecretString::from(corrupted),
+                    Some("Xshell Key".to_string()),
+                    None,
+                )
+                .is_err()
+        );
+        assert!(store.data.managed_ssh_keys.is_empty());
+    }
+
+    #[test]
     fn synced_managed_key_journals_before_creation_and_keeps_old_slot_until_commit() {
         let mut source = load_empty_store("sync-key-source");
         let first = SecretString::from(generated_private_key_text(None));
@@ -4285,7 +4764,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_key_deletion_respects_connection_references_and_secret_ownership() {
+    fn managed_key_deletion_respects_connection_and_shared_login_ownership() {
         let mut store = load_empty_store("managed-key-delete-blocked");
         let private_key = generated_private_key_text(None);
         let info = store
@@ -4310,7 +4789,29 @@ mod tests {
         assert!(error.to_string().contains("used by 1 saved connection"));
         assert_eq!(store.managed_ssh_keys().len(), 1);
 
+        let credential = store
+            .promote_ssh_login_credential(
+                LoginProfileKind::Ssh,
+                "conn-1",
+                ConnectionCredentialSlot::Primary,
+                store.saved_ssh_identity("conn-1").unwrap(),
+                "Shared deploy key",
+            )
+            .unwrap();
         assert!(store.delete("conn-1").unwrap());
+        let usage = store.managed_ssh_key_usage(&info.id).unwrap();
+        assert_eq!(
+            usage
+                .items
+                .iter()
+                .map(|item| item.connection_name.as_str())
+                .collect::<Vec<_>>(),
+            ["Shared deploy key"]
+        );
+        assert!(store.delete_managed_ssh_key(&info.id, false).is_err());
+        store
+            .delete_ssh_login_credential(&credential.id, &credential.revision)
+            .unwrap();
         assert_eq!(
             store.managed_keychain.get(&secret_id).unwrap(),
             private_key.as_str()
@@ -4913,6 +5414,8 @@ mod tests {
                 container_name: "buildkit".to_string(),
                 namespace: None,
                 pod_container: None,
+                user: Some("root".to_string()),
+                working_dir: Some("/app".to_string()),
                 launch: oxideterm_docker::ContainerLaunchMode::Shell { shell: None },
                 terminal: ConnectionTerminalOptions::default(),
             })
@@ -4937,6 +5440,8 @@ mod tests {
                 container_name: "buildkit-renamed".to_string(),
                 namespace: None,
                 pod_container: None,
+                user: None,
+                working_dir: None,
                 launch: oxideterm_docker::ContainerLaunchMode::Attach,
                 terminal: ConnectionTerminalOptions::default(),
             })
@@ -5116,26 +5621,32 @@ mod tests {
             .unwrap();
 
         let _ = store
-            .prepare_resolved_configuration(ResolvedConnectionConfiguration {
-                connections: SavedConnectionsSyncSnapshot {
-                    plugin_profiles: Vec::new(),
-                    plugin_tombstones: Vec::new(),
-                    totp_credentials: Vec::new(),
-                    revision: "resolved".to_string(),
-                    exported_at: Utc::now().to_rfc3339(),
-                    records: Vec::new(),
-                    local_terminal_profiles: Vec::new(),
-                    local_terminal_tombstones: Vec::new(),
+            .prepare_resolved_configuration(
+                ResolvedConnectionConfiguration {
+                    connections: SavedConnectionsSyncSnapshot {
+                        plugin_profiles: Vec::new(),
+                        plugin_tombstones: Vec::new(),
+                        ssh_login_credentials: Vec::new(),
+                        totp_credentials: Vec::new(),
+                        revision: "resolved".to_string(),
+                        exported_at: Utc::now().to_rfc3339(),
+                        records: Vec::new(),
+                        local_terminal_profiles: Vec::new(),
+                        local_terminal_tombstones: Vec::new(),
+                    },
+                    serial: Vec::new(),
+                    container: vec![kept.clone()],
+                    ble: Vec::new(),
+                    telnet: Vec::new(),
+                    mosh: Vec::new(),
+                    et_profiles: Vec::new(),
+                    sftp: Vec::new(),
+                    ftp: Vec::new(),
+                    remote_desktop: Vec::new(),
                 },
-                serial: Vec::new(),
-                container: vec![kept.clone()],
-                ble: Vec::new(),
-                telnet: Vec::new(),
-                mosh: Vec::new(),
-                sftp: Vec::new(),
-                ftp: Vec::new(),
-                remote_desktop: Vec::new(),
-            })
+                &[],
+                |_| Ok(false),
+            )
             .unwrap();
         let export = store.export_container_profiles_snapshot().unwrap();
         assert_eq!(

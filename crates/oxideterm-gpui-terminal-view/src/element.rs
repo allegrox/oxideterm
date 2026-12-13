@@ -14,8 +14,8 @@ use foldhash::{
 };
 use gpui::{
     App, Bounds, ContentMask, CursorStyle, Element, ElementId, GlobalElementId, Hsla,
-    InspectorElementId, Instant, IntoElement, LayoutId, LineLayout, LinePaintCache, Pixels,
-    SharedString, Style, TextRun, Window, fill, point, px, relative, rgb, rgba, size,
+    InspectorElementId, Instant, LayoutId, LineLayout, LinePaintCache, Pixels, SharedString, Style,
+    TextRun, Window, fill, point, px, relative, rgb, rgba, size,
 };
 use oxideterm_terminal_emulator::{
     TerminalCell, TerminalCursorShape, TerminalSearchMatch, TerminalSnapshot,
@@ -79,6 +79,8 @@ pub use layout::*;
 use paint::*;
 pub use paint::{TerminalGhostTextSegment, ghost_text_grid_segments};
 
+type CursorTrailUpdate = Box<dyn FnMut(&Window, &App) -> Option<TerminalCursorTrail>>;
+
 pub struct TerminalElement<H> {
     snapshot: TerminalSnapshot,
     rendered_images: Vec<TerminalRenderedImage>,
@@ -88,6 +90,7 @@ pub struct TerminalElement<H> {
     transition_colors: Option<TerminalTransitionColors>,
     dilation_settle_row: Option<usize>,
     cursor_visible: bool,
+    cursor_trail: Option<(TerminalCursorTrail, CursorTrailUpdate)>,
     marked_text: Option<String>,
     marked_text_caret_utf16: Option<usize>,
     ghost_text: Option<String>,
@@ -227,6 +230,7 @@ struct TerminalTextRunCache {
     double_cell: bool,
     layout: OnceLock<Option<Arc<LineLayout>>>,
     paint: LinePaintCache,
+    braille: Option<Box<paint::BrailleRunCache>>,
 }
 
 #[derive(Clone)]
@@ -255,6 +259,36 @@ pub struct TerminalCursor {
     pub row: usize,
     pub col: usize,
     pub shape: TerminalCursorShape,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TerminalCursorTrail {
+    /// Four quad vertices in clockwise order, in grid-local logical pixels relative to grid origin.
+    pub vertices: [(f32, f32); 4],
+    /// 24-bit RGB color (`0xRRGGBB`).
+    pub color: u32,
+    /// Opacity in `0.0..=1.0`.
+    pub opacity: f32,
+}
+
+/// Resolves the displayed visual column and cell span (1 or 2 for wide cells)
+/// for a logical cursor column, matching `TerminalElement` BiDi row layout.
+pub fn terminal_visual_cursor_cell(
+    row: &oxideterm_terminal_emulator::TerminalRow,
+    logical_col: usize,
+    bidi_enabled: bool,
+) -> (usize, usize) {
+    let visual_col = bidi_enabled
+        .then(|| visual_line_for_row_if_bidi(row))
+        .flatten()
+        .map(|line| line.visual_col_for_logical_col(logical_col))
+        .unwrap_or(logical_col);
+    let cell_span = row
+        .cells
+        .get(logical_col)
+        .filter(|cell| cell.wide)
+        .map_or(1, |_| 2);
+    (visual_col, cell_span)
 }
 
 #[derive(Clone, Copy)]
@@ -335,6 +369,7 @@ impl PendingTerminalRowTextRun {
             .unwrap_or_else(|| {
                 Arc::new(TerminalTextRunCache {
                     double_cell,
+                    braille: paint::BrailleRunCache::for_text(&self.text, self.cells),
                     ..Default::default()
                 })
             });
@@ -445,9 +480,10 @@ where
 {
     fn new(capacity: usize) -> Self {
         let capacity = capacity.max(1);
+        // Grow on demand (matching `clear()`) so idle panes do not pre-reserve full cache tables.
         Self {
-            entries: FastHashMap::with_capacity(capacity),
-            insertion_order: VecDeque::with_capacity(capacity),
+            entries: FastHashMap::new(),
+            insertion_order: VecDeque::new(),
             capacity,
         }
     }
@@ -772,6 +808,7 @@ impl<H: 'static> TerminalElement<H> {
             transition_colors: None,
             dilation_settle_row: None,
             cursor_visible,
+            cursor_trail: None,
             marked_text,
             marked_text_caret_utf16: None,
             search_query,
@@ -962,6 +999,15 @@ impl<H: 'static> TerminalElement<H> {
         self
     }
 
+    pub fn cursor_trail(
+        mut self,
+        trail: TerminalCursorTrail,
+        update: impl FnMut(&Window, &App) -> Option<TerminalCursorTrail> + 'static,
+    ) -> Self {
+        self.cursor_trail = Some((trail, Box::new(update)));
+        self
+    }
+
     pub fn scrollbar_display_offset(mut self, display_offset_rows: f32) -> Self {
         self.scrollbar_display_offset = display_offset_rows;
         self
@@ -1021,14 +1067,6 @@ impl<H: 'static> TerminalElement<H> {
 
     pub fn layout_for_bounds(&self, bounds: Bounds<Pixels>) -> TerminalElementLayout {
         self.layout_for_rows(self.visible_rows_for_bounds(bounds), None)
-    }
-}
-
-impl<H: crate::TerminalCanvasHost> IntoElement for TerminalElement<H> {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -1122,7 +1160,7 @@ impl<H: crate::TerminalCanvasHost> Element for TerminalElement<H> {
             |window| {
                 if self.row_timestamps.is_some() {
                     if !layout.timestamp_runs.is_empty() {
-                        window.paint_layer(viewport_mask_bounds, |window| {
+                        window.paint_layer(|window| {
                             paint_text_runs_in_layer(
                                 &layout.timestamp_runs,
                                 timestamp_origin,
@@ -1231,6 +1269,9 @@ impl<H: crate::TerminalCanvasHost> Element for TerminalElement<H> {
                         );
                     }
                 }
+                if let Some((trail, update)) = self.cursor_trail.take() {
+                    paint_cursor_trail(trail, origin, window, update);
+                }
                 let glyph_edge_mode = if cfg!(target_os = "macos")
                     && !self.transparent_background
                     && layout.images.is_empty()
@@ -1258,7 +1299,7 @@ impl<H: crate::TerminalCanvasHost> Element for TerminalElement<H> {
                     // Establish one viewport-scoped layer for all visible terminal rows so GPUI
                     // can batch glyphs, underlines, and box-drawing quads across rows instead of
                     // splitting GPU draw batches at every row boundary.
-                    window.paint_layer(grid_mask_bounds, |window| {
+                    window.paint_layer(|window| {
                         paint_text_runs_in_layer(
                             &layout.text_runs,
                             origin,

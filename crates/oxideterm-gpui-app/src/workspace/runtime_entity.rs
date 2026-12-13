@@ -66,11 +66,12 @@ enum WorkspaceRuntimeLifecycle {
 
 #[derive(Debug)]
 pub(in crate::workspace) struct PendingSshTerminalOpen {
+    pub(in crate::workspace) origin: TerminalLaunchOrigin,
     pub(in crate::workspace) node_id: NodeId,
     pub(in crate::workspace) reconnect_session_id: Option<TerminalSessionId>,
     pub(in crate::workspace) post_connect_command: Option<String>,
     pub(in crate::workspace) mark_used_connection_id: Option<String>,
-    pub(in crate::workspace) save_after_open: Option<SaveConnectionRequest>,
+    pub(in crate::workspace) save_after_open: Option<SaveConnectionWithSftpPolicy>,
     pub(in crate::workspace) cleanup_node_id: Option<NodeId>,
     pub(in crate::workspace) title: String,
     pub(in crate::workspace) open_sftp_on_connect: bool,
@@ -295,6 +296,11 @@ struct QueuedCascadeNode {
     parent_handoff: Option<ConnectionConsumerLease>,
 }
 
+struct NetworkWatch {
+    pending: Arc<AtomicBool>,
+    _subscription: oxideterm_gpui_platform::network_monitor::NetworkChangeSubscription,
+}
+
 /// Owns runtime worker endpoints and reliable delivery independently from tabs.
 pub(in crate::workspace) struct WorkspaceRuntimeEntity {
     ssh_worker_tx: delivery::ActiveDeliverySender<SshConnectionWorkerResult>,
@@ -350,10 +356,8 @@ pub(in crate::workspace) struct WorkspaceRuntimeEntity {
     active_probe_task: Option<tokio::task::AbortHandle>,
     active_probe_timer_generation: u64,
     active_probe_timer_task: Option<Task<()>>,
-    network_change_pending: Arc<AtomicBool>,
+    network_watch: Option<NetworkWatch>,
     _system_wake_subscription: Option<gpui::Subscription>,
-    _network_change_subscription:
-        Option<oxideterm_gpui_platform::network_monitor::NetworkChangeSubscription>,
     latency_monitor: oxideterm_ssh::SshLatencyMonitor,
     latency_timer: Option<Task<()>>,
     reconnect_grace_probe_tasks: HashMap<NodeId, (String, tokio::task::AbortHandle)>,
@@ -416,20 +420,10 @@ impl WorkspaceRuntimeEntity {
         // Node state is a latest-value stream. Its bounded mailbox may retain
         // reliable lifecycle events beyond capacity, while the shared wake
         // lets this Entity drain every runtime source without a root waiter.
-        let emitter_wake = runtime_wake.clone();
+        let emitter_wake = runtime_wake;
         let (node_event_subscription, node_event_rx) = node_router
             .emitter()
             .subscribe_bounded_with_wake(256, Some(Arc::new(move || emitter_wake.mark())));
-        let network_change_pending = Arc::new(AtomicBool::new(false));
-        let network_change_subscription =
-            oxideterm_gpui_platform::network_monitor::subscribe_network_changes({
-                let pending = Arc::clone(&network_change_pending);
-                let wake = runtime_wake;
-                Arc::new(move || {
-                    pending.store(true, Ordering::Release);
-                    wake.mark();
-                })
-            });
         let weak_entity = cx.weak_entity();
         let system_wake_subscription = cx.on_system_wake(move |cx| {
             let _ = weak_entity.update(cx, |entity, cx| {
@@ -490,9 +484,8 @@ impl WorkspaceRuntimeEntity {
             active_probe_task: None,
             active_probe_timer_generation: 0,
             active_probe_timer_task: None,
-            network_change_pending,
+            network_watch: None,
             _system_wake_subscription: Some(system_wake_subscription),
-            _network_change_subscription: Some(network_change_subscription),
             latency_monitor: oxideterm_ssh::SshLatencyMonitor::default(),
             latency_timer: None,
             reconnect_grace_probe_tasks: HashMap::new(),
@@ -501,8 +494,7 @@ impl WorkspaceRuntimeEntity {
             remote_shell_maintenance_task: None,
         };
         entity.schedule_worker_delivery(cx);
-        entity.schedule_active_probe_after(ACTIVE_PROBE_START_DELAY, cx);
-        entity.schedule_latency_sampling(cx);
+        entity.sync_background_timers(cx);
         entity
     }
 
@@ -523,7 +515,9 @@ impl WorkspaceRuntimeEntity {
         self.reconnect_orchestrator
             .configure(reconnect_timing, reconnect_max_attempts);
         self.reconnect_timing = reconnect_timing;
-        self.schedule_active_probe_after(ACTIVE_PROBE_START_DELAY, cx);
+        if self.sync_network_watch() {
+            self.schedule_active_probe_after(ACTIVE_PROBE_START_DELAY, cx);
+        }
     }
 
     pub(in crate::workspace) fn register_ssh_terminal_session(
@@ -1053,7 +1047,13 @@ impl WorkspaceRuntimeEntity {
         if pre_connect_completed && discovery_restore.is_none() {
             self.node_router.clear_pre_connect_completed(node_id);
         }
-        let config = runtime_snapshot.config;
+        let mut config = runtime_snapshot.config;
+        config
+            .refresh_shared_login_revisions()
+            .map_err(|error| NodeTransportStartError::Route(error.to_string()))?;
+        self.node_router
+            .runtime_store()
+            .update_shared_login_revision(node_id, &config.auth);
         let consumer = ConnectionConsumer::NodeRouter(node_id.0.clone());
         // The registry and the in-flight authentication attempt are distinct
         // secret owners, so both receive zeroizing SshConfig instances.
@@ -1096,6 +1096,7 @@ impl WorkspaceRuntimeEntity {
         let worker_connection_id = connection_id.clone();
         let prompt_handler = Arc::new(
             NativeSshPromptHandler::new(self.ssh_worker_tx.clone())
+                .for_discovery_open(config.discovery_origin.as_ref())
                 .for_node(node_id.clone())
                 .for_connection(connection_id.clone()),
         );
@@ -1256,10 +1257,10 @@ impl WorkspaceRuntimeEntity {
     }
 
     fn cancel_node_transport_attempt(&mut self, node_id: &NodeId) {
-        let Some(attempt) = self.node_transport_attempts.remove(node_id) else {
-            return;
-        };
-        self.abort_node_transport_attempt(node_id, attempt);
+        if let Some(attempt) = self.node_transport_attempts.remove(node_id) {
+            self.abort_node_transport_attempt(node_id, attempt);
+        }
+        // A completed worker may still have a result queued for the window.
         self.runtime_effects
             .retain(|effect| !runtime_effect_targets_node_transport(effect, node_id));
     }
@@ -1327,8 +1328,7 @@ impl WorkspaceRuntimeEntity {
         self.active_probe_timer_generation = self.active_probe_timer_generation.wrapping_add(1);
         self.active_probe_timer_task = None;
         self._system_wake_subscription = None;
-        self._network_change_subscription = None;
-        self.network_change_pending.store(false, Ordering::Release);
+        self.network_watch = None;
         self.pending_immediate_active_probe = false;
         self.active_probe_immediate_scheduled = false;
         self.last_immediate_active_probe_at = None;
@@ -1964,7 +1964,6 @@ impl WorkspaceRuntimeEntity {
 
     fn stop_revoked_discovery_reconnect(&mut self, node: &NodeId, cx: &mut Context<Self>) {
         self.cancel_node_runtime_work(std::slice::from_ref(node), cx);
-        self.remove_pending_ssh_terminal_opens_for_node(node);
         self.runtime_effects.retain(|effect| {
             !matches!(effect, WorkspaceRuntimeEffect::Reconnect(effect) if effect.reconnect_node() == Some(node))
         });
@@ -1986,7 +1985,16 @@ impl WorkspaceRuntimeEntity {
             .filter(|id| node_ids.contains(id))
             .cloned();
         self.cancel_queued_reconnects(node_ids);
+        // A ready open can already be queued for window delivery when the user disconnects.
+        self.runtime_effects.retain_mut(|effect| {
+            if let WorkspaceRuntimeEffect::OpenReadySshTerminals { requests, .. } = effect {
+                requests.retain(|request| !node_ids.contains(&request.node_id));
+                return !requests.is_empty();
+            }
+            true
+        });
         for node_id in node_ids {
+            self.remove_pending_ssh_terminal_opens_for_node(node_id);
             if let Some((request, token)) = self.discovery_preparations.remove(node_id)
                 && request.strong_count() > 0
             {
@@ -2922,9 +2930,81 @@ impl WorkspaceRuntimeEntity {
         &mut self,
         enabled: bool,
         interval_secs: u16,
+        cx: &mut Context<Self>,
     ) {
         self.latency_monitor.set_interval_secs(interval_secs);
         self.latency_monitor.set_enabled(enabled);
+        self.sync_latency_sampling(cx);
+    }
+
+    pub(in crate::workspace) fn set_window_visible(
+        &mut self,
+        visible: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.latency_monitor.set_paused(!visible);
+        self.sync_latency_sampling(cx);
+    }
+
+    pub(in crate::workspace) fn sync_background_timers(&mut self, cx: &mut Context<Self>) {
+        self.sync_latency_sampling(cx);
+        self.sync_active_probe_timer(cx);
+    }
+
+    pub(in crate::workspace) fn sync_latency_sampling(&mut self, cx: &mut Context<Self>) {
+        if self.lifecycle != WorkspaceRuntimeLifecycle::Running
+            || !self.latency_monitor.has_pending_work(&self.ssh_registry)
+        {
+            self.latency_timer = None;
+            return;
+        }
+        if self.latency_timer.is_none() {
+            self.schedule_latency_sampling(cx);
+        }
+    }
+
+    fn sync_network_watch(&mut self) -> bool {
+        // The transport pool, not terminal visibility, owns probe demand. Idle
+        // connections and non-terminal consumers still need network changes.
+        let needed = self.lifecycle == WorkspaceRuntimeLifecycle::Running && {
+            let stats = self.ssh_registry.stats();
+            stats.active != 0 || stats.idle != 0
+        };
+        if !needed {
+            self.network_watch = None;
+            self.active_probe_timer_task = None;
+            self.active_probe_immediate_scheduled = false;
+            self.pending_immediate_active_probe = false;
+            self.last_immediate_active_probe_at = None;
+            return false;
+        }
+        if self.network_watch.is_none() {
+            // A callback already dispatched by a retired watcher must not set
+            // the pending flag of a later pool generation.
+            let pending = Arc::new(AtomicBool::new(false));
+            let signal = pending.clone();
+            let wake = self.active_probe_tx.wake();
+            let subscription = oxideterm_gpui_platform::network_monitor::subscribe_network_changes(
+                Arc::new(move || {
+                    signal.store(true, Ordering::Release);
+                    wake.mark();
+                }),
+            );
+            self.network_watch = Some(NetworkWatch {
+                pending,
+                _subscription: subscription,
+            });
+        }
+        true
+    }
+
+    fn sync_active_probe_timer(&mut self, cx: &mut Context<Self>) {
+        if self.sync_network_watch()
+            && !self.ssh_active_probe_in_flight
+            && self.active_probe_timer_task.is_none()
+        {
+            self.schedule_active_probe_after(ACTIVE_PROBE_START_DELAY, cx);
+        }
     }
 
     pub(in crate::workspace) fn ssh_latency(
@@ -2948,7 +3028,7 @@ impl WorkspaceRuntimeEntity {
         self.latency_timer = Some(cx.spawn(async move |entity, cx| {
             loop {
                 Timer::after(Duration::from_secs(5)).await;
-                if entity
+                let keep_running = entity
                     .update(cx, |entity, cx| {
                         let changed = entity
                             .latency_monitor
@@ -2956,9 +3036,17 @@ impl WorkspaceRuntimeEntity {
                         if changed {
                             cx.emit(WorkspaceRuntimeEvent::LatencyUpdated);
                         }
+                        let still_needed = entity.lifecycle == WorkspaceRuntimeLifecycle::Running
+                            && entity
+                                .latency_monitor
+                                .has_pending_work(&entity.ssh_registry);
+                        if !still_needed {
+                            entity.latency_timer = None;
+                        }
+                        still_needed
                     })
-                    .is_err()
-                {
+                    .unwrap_or(false);
+                if !keep_running {
                     break;
                 }
             }
@@ -2980,11 +3068,7 @@ impl WorkspaceRuntimeEntity {
         &mut self,
         cx: &mut Context<Self>,
     ) {
-        if self.lifecycle != WorkspaceRuntimeLifecycle::Running {
-            return;
-        }
-        let registry_stats = self.ssh_registry.stats();
-        if registry_stats.active == 0 && registry_stats.idle == 0 {
+        if !self.sync_network_watch() {
             return;
         }
         if self.ssh_active_probe_in_flight {
@@ -3017,6 +3101,9 @@ impl WorkspaceRuntimeEntity {
     }
 
     fn start_active_ssh_probe(&mut self, cx: &mut Context<Self>) {
+        if !self.sync_network_watch() {
+            return;
+        }
         let was_immediate = std::mem::take(&mut self.active_probe_immediate_scheduled);
         if self.ssh_active_probe_in_flight {
             if was_immediate {
@@ -3027,12 +3114,6 @@ impl WorkspaceRuntimeEntity {
             self.schedule_active_probe_after(ACTIVE_PROBE_START_DELAY, cx);
             return;
         }
-        let registry_stats = self.ssh_registry.stats();
-        if registry_stats.active == 0 && registry_stats.idle == 0 {
-            self.schedule_active_probe_after(self.reconnect_timing.ssh_keepalive_interval, cx);
-            return;
-        }
-
         if was_immediate {
             self.last_immediate_active_probe_at = Some(std::time::Instant::now());
         }
@@ -3070,12 +3151,14 @@ impl WorkspaceRuntimeEntity {
                 if let Some(node_id) = connected_node_id {
                     self.publish_ssh_terminal_opens_for_connected_node(&node_id, cx);
                 }
+                self.sync_background_timers(cx);
             }
         }
         for event in node_event_items {
             if let Some(effect) = self.reduce_node_event(event) {
                 self.push_runtime_effect(WorkspaceRuntimeEffect::Node(effect), cx);
             }
+            self.sync_background_timers(cx);
         }
         let active_probe_completed = !active_probe_batch.items.is_empty();
         let active_connections_changed = active_probe_batch
@@ -3086,9 +3169,8 @@ impl WorkspaceRuntimeEntity {
             self.ssh_active_probe_in_flight = false;
             self.active_probe_task = None;
             let follow_up_needed = std::mem::take(&mut self.pending_immediate_active_probe);
-            if follow_up_needed {
-                let registry_stats = self.ssh_registry.stats();
-                if registry_stats.active > 0 || registry_stats.idle > 0 {
+            if self.sync_network_watch() {
+                if follow_up_needed {
                     let delay = self.immediate_active_probe_delay(std::time::Instant::now());
                     self.schedule_active_probe_after(delay, cx);
                     self.active_probe_immediate_scheduled = true;
@@ -3098,11 +3180,13 @@ impl WorkspaceRuntimeEntity {
                         cx,
                     );
                 }
-            } else {
-                self.schedule_active_probe_after(self.reconnect_timing.ssh_keepalive_interval, cx);
             }
         }
-        if self.network_change_pending.swap(false, Ordering::AcqRel) {
+        if self
+            .network_watch
+            .as_ref()
+            .is_some_and(|watch| watch.pending.swap(false, Ordering::AcqRel))
+        {
             self.request_immediate_active_ssh_probe(cx);
         }
         if active_connections_changed {
@@ -3223,6 +3307,7 @@ impl WorkspaceRuntimeEntity {
                     {
                         self.queue_ssh_terminal_open(
                             PendingSshTerminalOpen {
+                                origin: TerminalLaunchOrigin::Other,
                                 node_id: node_id.clone(),
                                 title: title.clone(),
                                 reconnect_session_id: None,
@@ -4210,14 +4295,16 @@ mod tests {
     }
 
     #[gpui::test]
-    fn empty_registry_and_timing_changes_reschedule_without_probe(cx: &mut TestAppContext) {
+    fn active_probe_watch_tracks_pooled_transports_without_a_terminal(cx: &mut TestAppContext) {
         let entity = test_runtime_entity(cx);
         let initial_generation = cx.read(|cx| entity.read(cx).active_probe_timer_generation);
 
         entity.update(cx, |entity, cx| {
+            assert!(entity.network_watch.is_none());
             entity.start_active_ssh_probe(cx);
             assert!(!entity.ssh_active_probe_in_flight);
-            assert!(entity.active_probe_timer_generation > initial_generation);
+            assert!(entity.active_probe_timer_task.is_none());
+            assert_eq!(entity.active_probe_timer_generation, initial_generation);
 
             let mut reconnect_timing = ReconnectTiming::default();
             reconnect_timing.ssh_keepalive_interval = Duration::from_secs(37);
@@ -4226,6 +4313,34 @@ mod tests {
                 entity.reconnect_timing.ssh_keepalive_interval,
                 Duration::from_secs(37)
             );
+            assert!(entity.network_watch.is_none());
+            assert!(entity.active_probe_timer_task.is_none());
+
+            let consumer = ConnectionConsumer::Sftp("file-browser".into());
+            let connection = entity
+                .ssh_registry
+                .acquire(SshConfig::default(), consumer.clone());
+            let id = connection.connection_id();
+            connection.set_physical(Arc::new(()));
+            entity.ssh_registry.mark_state(id, ConnectionState::Active);
+            entity.sync_background_timers(cx);
+            let pending = entity.network_watch.as_ref().unwrap().pending.clone();
+
+            entity.ssh_registry.release(id, &consumer);
+            entity.sync_background_timers(cx);
+            assert_eq!(entity.ssh_registry.stats().idle, 1);
+            assert!(Arc::ptr_eq(
+                &pending,
+                &entity.network_watch.as_ref().unwrap().pending
+            ));
+
+            // A completion may arrive after the last pooled connection has expired.
+            entity.ssh_active_probe_in_flight = true;
+            entity.ssh_registry.retire_connection(id);
+            entity.active_probe_tx.send(0).unwrap();
+            entity.drain_worker_results(cx);
+            assert!(entity.network_watch.is_none());
+            assert!(entity.active_probe_timer_task.is_none());
         });
     }
 
@@ -4276,7 +4391,12 @@ mod tests {
             // feeds into the same coalesced immediate-probe path.
             entity.active_probe_immediate_scheduled = false;
             entity.ssh_active_probe_in_flight = true;
-            entity.network_change_pending.store(true, Ordering::Release);
+            entity
+                .network_watch
+                .as_ref()
+                .unwrap()
+                .pending
+                .store(true, Ordering::Release);
             entity.reconnect_worker_tx.wake().mark();
             let _ = cx;
         });
@@ -4284,12 +4404,19 @@ mod tests {
         cx.run_until_parked();
 
         entity.update(cx, |entity, cx| {
-            assert!(!entity.network_change_pending.load(Ordering::Acquire));
+            assert!(
+                !entity
+                    .network_watch
+                    .as_ref()
+                    .unwrap()
+                    .pending
+                    .load(Ordering::Acquire)
+            );
             assert!(entity.pending_immediate_active_probe);
 
             entity.shutdown_workspace_runtime();
             assert!(entity._system_wake_subscription.is_none());
-            assert!(entity._network_change_subscription.is_none());
+            assert!(entity.network_watch.is_none());
             assert!(!entity.pending_immediate_active_probe);
             assert!(!entity.active_probe_immediate_scheduled);
             entity.request_immediate_active_ssh_probe(cx);
@@ -4634,6 +4761,7 @@ mod tests {
         entity.update(cx, |entity, cx| {
             let first = entity.queue_ssh_terminal_open(
                 PendingSshTerminalOpen {
+                    origin: TerminalLaunchOrigin::Other,
                     node_id: node_id.clone(),
                     reconnect_session_id: None,
                     post_connect_command: None,
@@ -4647,6 +4775,7 @@ mod tests {
             );
             let second = entity.queue_ssh_terminal_open(
                 PendingSshTerminalOpen {
+                    origin: TerminalLaunchOrigin::Other,
                     node_id: node_id.clone(),
                     reconnect_session_id: None,
                     post_connect_command: Some("pwd".to_string()),
@@ -4677,6 +4806,7 @@ mod tests {
                 entity.register_ssh_terminal_session(session_id, node_id.clone());
                 entity.queue_ssh_terminal_open(
                     PendingSshTerminalOpen {
+                        origin: TerminalLaunchOrigin::Other,
                         node_id: node_id.clone(),
                         reconnect_session_id: Some(session_id),
                         post_connect_command: None,
@@ -4733,6 +4863,7 @@ mod tests {
             // node-only lookup would stamp the cleanup marker onto the reconnect.
             entity.queue_ssh_terminal_open(
                 PendingSshTerminalOpen {
+                    origin: TerminalLaunchOrigin::Other,
                     node_id: node_id.clone(),
                     reconnect_session_id: Some(session_id),
                     post_connect_command: None,
@@ -4746,6 +4877,7 @@ mod tests {
             );
             entity.queue_ssh_terminal_open(
                 PendingSshTerminalOpen {
+                    origin: TerminalLaunchOrigin::Other,
                     node_id: node_id.clone(),
                     reconnect_session_id: None,
                     post_connect_command: None,
@@ -4804,7 +4936,7 @@ mod tests {
             )
         });
 
-        entity.update(cx, |entity, _cx| {
+        entity.update(cx, |entity, cx| {
             assert!(entity.register_ssh_terminal_session(TerminalSessionId(9), node_id.clone()));
             let attempt_id =
                 register_test_node_transport_attempt(entity, &pending_id, &connection_id);
@@ -4828,6 +4960,9 @@ mod tests {
                 node_id.clone(),
                 ("grace-job".to_string(), grace_probe_task.abort_handle()),
             );
+            // Arm background timers so shutdown verifies canceling active timers.
+            entity.schedule_active_probe_after(ACTIVE_PROBE_START_DELAY, cx);
+            entity.schedule_latency_sampling(cx);
             assert!(entity.active_probe_timer_task.is_some());
             assert!(entity.latency_timer.is_some());
             entity.shutdown_workspace_runtime();

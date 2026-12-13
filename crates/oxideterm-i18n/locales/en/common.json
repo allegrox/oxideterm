@@ -3,6 +3,10 @@
     "required": "Install or enable the Mosh plugin before connecting.",
     "ready": "Mosh plugin is installed and enabled."
   },
+  "et_plugin": {
+    "required": "Install or enable the Eternal Terminal plugin before connecting.",
+    "ready": "Eternal Terminal plugin is installed and enabled."
+  },
   "file_preview": {
     "entry_file_offset": "Entry file offset",
     "subject": "Subject",
@@ -120,6 +124,7 @@
     "placeholder": "Search or type user@host...",
     "no_results": "No results found",
     "section_commands": "Commands",
+    "section_quick_commands": "Quick Commands",
     "section_connections": "Saved Connections",
     "section_sessions": "Active Sessions",
     "quick_connect": "Quick Connect",
@@ -142,9 +147,10 @@
     "placeholder_commands": "Search commands...",
     "placeholder_sessions": "Search open tabs...",
     "placeholder_connections": "Search saved connections...",
+    "placeholder_quick_commands": "Search quick commands...",
     "section_recent": "Recently Used",
     "section_plugins": "Plugin Commands",
-    "mode_hint": "Type > commands, @ tabs, # connections",
+    "mode_hint": "Type > commands, ! quick commands, @ tabs, # connections",
     "cmd_next_tab": "Next Tab",
     "cmd_prev_tab": "Previous Tab",
     "cmd_close_other_tabs": "Close Other Tabs",
@@ -163,6 +169,7 @@
     "cmd_sidebar_sessions": "Show: Sessions",
     "cmd_sidebar_saved": "Show: Saved Connections",
     "cmd_sidebar_sftp": "Show: SFTP",
+    "cmd_open_sftp_console": "Open SFTP Console",
     "cmd_sidebar_forwards": "Show: Port Forwards",
     "cmd_sidebar_connections": "Show: Connections",
     "cmd_sidebar_ai": "Show: OxideSens AI",
@@ -198,7 +205,8 @@
     "cmd_open_serial_terminal": "Open Serial Terminal",
     "cmd_open_telnet_terminal": "Open Telnet Terminal",
     "cmd_open_rdp_preview": "Open RDP Preview",
-    "cmd_open_vnc_preview": "Open VNC Preview"
+    "cmd_open_vnc_preview": "Open VNC Preview",
+    "cmd_privacy_mode": "Toggle Privacy Mode"
   },
   "shortcuts_modal": {
     "title": "Keyboard Shortcuts",
@@ -260,10 +268,28 @@
       "navigate_session": "Navigate to Active Session",
       "new_terminal": "New Terminal",
       "open_sftp": "Open SFTP",
-      "close_hint": "Click outside to close"
+      "close_hint": "Click outside to close",
+      "open_forwards": "Open Forwards",
+      "open_ide": "Open IDE",
+      "disconnect": "Disconnect"
     },
     "controls": {
       "instructions": "Scroll to zoom · Drag to pan · Double-click node for menu"
+    },
+    "canvas": {
+      "local_machine": "Local",
+      "no_forwards_session": "Active session · No forwards",
+      "jump_hop_prefix": "Hop #",
+      "forwards_running": "{{active}} forwards active · {{nodes}} live nodes",
+      "filter_all": "All",
+      "filter_forwards": "Forwards",
+      "filter_attention": "Attention",
+      "fit_view": "Fit view",
+      "reset_layout": "Reset layout",
+      "zoom_in": "Zoom in",
+      "zoom_out": "Zoom out",
+      "new_connection": "New Connection",
+      "attention_title": "Connections Needing Attention"
     }
   },
   "plugin": {
@@ -315,6 +341,7 @@
     "cloud_sync": {
       "causal": {
         "password_mismatch": "The current password does not match the one used for this sync space. Enter and save the original password before changing it. If you have forgotten it, use a new namespace and upload this device's configuration.",
+        "ssh_login_material_pending": "The updated SSH login secret is missing. Your saved credential was kept. Enable sensitive credential sync on both devices, sync the source device, then retry here.",
         "protocol_upgrade_required": "Update your sync server to a version that supports the new cloud sync protocol, then synchronize again.",
         "password_change_pending": "A password change is pending. Retry with the same new password.",
         "change_password": "Change sync password",
@@ -343,7 +370,11 @@
         "configuration": "Configuration",
         "protected": "Protected value",
         "current": "Current device",
-        "conflict_hint": "Choose a version for conflicting fields. Unselected conflicts keep this device’s current value."
+        "conflict_hint": "Choose a version for conflicting fields. Unselected conflicts keep this device’s current value.",
+        "keep_all_current": "Keep Current for All",
+        "use_all_remote": "Use Remote for All",
+        "field_presence": "Presence",
+        "unresolved_remaining": "{{count}} conflict(s) remaining"
       },
       "panel_title": "Oxide Cloud Sync",
       "backend": {
@@ -363,7 +394,8 @@
         "checking": "Sync Checking",
         "remote_update": "Remote Update Available",
         "conflict": "Sync Conflict",
-        "error": "Sync Error"
+        "error": "Sync Error",
+        "unsaved_changes": "Unsaved changes"
       },
       "actions": {
         "open_tab": "Open Cloud Sync",
@@ -388,7 +420,8 @@
         "microsoft_oauth_login": "Microsoft Login",
         "google_oauth_login": "Google Login",
         "import_local": "Import from Local File",
-        "export_local": "Export to Local File"
+        "export_local": "Export to Local File",
+        "open_configure": "Open Configuration"
       },
       "fields": {
         "backend": "Backend",
@@ -431,7 +464,9 @@
         "local_backup": "Local Backup and Restore",
         "local_backup_description": "Back up or restore an encrypted .oxide file without configuring cloud sync.",
         "version_info": "Version Info",
-        "notes": "Notes"
+        "notes": "Notes",
+        "encryption": "End-to-End Encryption",
+        "diagnostics": "Diagnostics & Coverage"
       },
       "guide": {
         "webdav_title": "Recommended WebDAV setup",
@@ -509,6 +544,7 @@
         "sync_ble_profiles": "Sync BLE profiles",
         "sync_telnet_profiles": "Sync Telnet profiles",
         "sync_mosh_profiles": "Sync Mosh profiles",
+        "sync_et_profiles": "Sync Eternal Terminal profiles",
         "sync_remote_desktop_profiles": "Sync remote desktop connections",
         "sync_app_settings": "Sync application settings",
         "include_local_terminal_env_vars": "Include local terminal environment variables",
@@ -554,6 +590,7 @@
         "ble_profiles_detail": "BLE device profiles are included.",
         "telnet_profiles_detail": "Telnet connection profiles are included.",
         "mosh_profiles_detail": "Mosh connection profiles are included without device-local credentials.",
+        "et_profiles_detail": "Eternal Terminal connection profiles are included without device-local credentials.",
         "app_settings_sections_detail": "Selected sections: {{sections}}",
         "app_settings_disabled_detail": "Application settings are excluded by the current sync scope.",
         "plugin_settings_all_detail": "All syncable plugin settings are included.",
@@ -730,6 +767,7 @@
         "ble_profiles_label": "BLE Profiles",
         "telnet_profiles_label": "Telnet Profiles",
         "mosh_profiles_label": "Mosh Profiles",
+        "et_profiles_label": "Eternal Terminal Profiles",
         "will_import": "Will import",
         "will_merge": "Will merge",
         "will_replace": "Will replace",
@@ -751,6 +789,7 @@
         "toggle_ble_profiles": "Import BLE profiles ({{count}})",
         "toggle_telnet_profiles": "Import Telnet profiles ({{count}})",
         "toggle_mosh_profiles": "Import Mosh profiles ({{count}})",
+        "toggle_et_profiles": "Import Eternal Terminal profiles ({{count}})",
         "toggle_remote_desktop_profiles": "Import remote desktop connections ({{count}})",
         "section_field_count": "{{count}} fields",
         "section_general": "General",
@@ -925,6 +964,7 @@
         "protocols": "Protocols",
         "parameters": "Parameters",
         "confirmation": "Confirmation policy",
+        "send_enter": "Send Enter",
         "port_path": "Port path",
         "baud_rate": "Baud rate",
         "data_bits": "Data bits",
@@ -955,7 +995,9 @@
       },
       "overview": {
         "recent_history": "Recent Activity",
-        "view_all_history": "View all history"
+        "view_all_history": "View all history",
+        "setup_title": "Cloud Sync is not configured yet",
+        "setup_description": "Choose a storage backend and set an encryption password to sync connections and settings across devices."
       }
     },
     "native_description": "Native plugin hosting is not enabled yet.",
@@ -968,6 +1010,14 @@
     "native_sidebar_empty_description": "Open the plugin tab for current native status.",
     "refresh": "Refresh",
     "open_plugins_dir": "Open Directory",
+    "local_import": "Import Package",
+    "local_import_inspecting": "Inspecting plugin archive...",
+    "local_import_confirm": "Install",
+    "local_import_replace_confirm": "Replace & Install",
+    "local_import_permissions": "Permissions:",
+    "local_import_error": "Failed to import plugin package: {{error}}",
+    "offline_marketplace_title": "Marketplace Unavailable in Offline Mode",
+    "offline_marketplace_desc": "Online plugin catalog requests are disabled. Use Import Package to install local .zip or .tar.gz plugin archives.",
     "wasm_runtime_unavailable": "This OxideTerm build does not include Wasm plugin support.",
     "empty_title": "Installed Plugins",
     "empty_description": "Place plugin folders in ~/.oxideterm/plugins/ to get started.",
@@ -1171,7 +1221,7 @@
     "internal_ownership_title": "Node-level ownership",
     "internal_ownership_description": "Closing one terminal no longer implicitly destroys unrelated SFTP, forwarding, editing, or Host Tools work.",
     "internal_security_title": "Pure-Rust SSH and safer secrets",
-    "internal_security_description": "russh with ring, strict host keys, OS keychain storage, and explicit secret boundaries replace older transport layers.",
+    "internal_security_description": "russh with aws-lc-rs, strict host keys, OS keychain storage, and explicit secret boundaries replace older transport layers.",
     "internal_plugins_title": "Native plugin architecture",
     "internal_plugins_description": "Native manifests, Wasm, and process runtimes replace the legacy WebView plugin path.",
     "internal_sync_title": "Built-in cloud sync",
@@ -1554,6 +1604,20 @@
     "setup_pending": "Creating portable keystore...",
     "unlock_submit": "Unlock & continue",
     "unlock_pending": "Unlocking portable data..."
+  },
+  "vault_bootstrap": {
+    "title": "Local credential vault",
+    "setup_description": "The system keychain is unavailable. Create a master password of at least 6 characters to protect your saved credentials.",
+    "unlock_description": "Enter your master password to unlock your saved credentials.",
+    "retry_description": "Your local vault is protected by the system keychain. Unlock the keychain or restore access to it, then retry.",
+    "password_label": "Master password",
+    "confirm_password_label": "Confirm master password",
+    "setup_pending": "Creating vault...",
+    "unlock_pending": "Unlocking vault...",
+    "retry_submit": "Retry OS Keychain",
+    "retry_pending": "Retrying keychain...",
+    "retry_failed": "The system keychain is still unavailable.",
+    "restart_required": "Restart OxideTerm to open the workspace."
   },
   "local_session": {
     "directory": "Startup directory",

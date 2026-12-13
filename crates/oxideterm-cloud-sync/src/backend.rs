@@ -28,6 +28,7 @@ use crate::{
     BackendType, CloudSyncSettings, OXIDE_CONTENT_TYPE, StructuredManifestSections,
     StructuredSectionRevisions,
     secrets::{CloudSyncSecrets, backend_uses_basic, backend_uses_token},
+    sync_v3::PublicationId,
 };
 
 const CLOUD_REQUEST_MAX_RETRY_ATTEMPTS: usize = 3;
@@ -836,6 +837,9 @@ fn normalize_structured_section_revisions(
     revisions.mosh_profiles = revisions
         .mosh_profiles
         .or_else(|| sections.mosh_profiles.map(|entry| entry.revision));
+    revisions.et_profiles = revisions
+        .et_profiles
+        .or_else(|| sections.et_profiles.map(|entry| entry.revision));
     revisions.remote_desktop_profiles = revisions
         .remote_desktop_profiles
         .or_else(|| sections.remote_desktop_profiles.map(|entry| entry.revision));
@@ -1106,7 +1110,7 @@ mod tests {
         let bytes = b"encrypted-publication-fixture".to_vec();
         let pending = crate::sync_v3::PendingPublication {
             path: format!(
-                "sync-v3/{}/2-{}.oxide",
+                "sync-v3/{}/2-{}.oxide-v4",
                 uuid::Uuid::from_u128(1),
                 sha256_hex(&bytes).trim_start_matches("sha256:")
             ),

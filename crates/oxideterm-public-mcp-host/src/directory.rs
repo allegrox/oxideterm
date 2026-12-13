@@ -44,6 +44,9 @@ impl PublicMcpHost {
         for profile in store.mosh_profiles() {
             valid_internal_keys.insert(format!("{CONNECTION_KEY_MOSH_PREFIX}{}", profile.id));
         }
+        for profile in store.et_profiles() {
+            valid_internal_keys.insert(format!("{CONNECTION_KEY_ET_PREFIX}{}", profile.id));
+        }
         for profile in store.remote_desktop_profiles() {
             valid_internal_keys.insert(format!("{CONNECTION_KEY_DESKTOP_PREFIX}{}", profile.id));
         }
@@ -132,6 +135,12 @@ impl PublicMcpHost {
             return command.name;
         }
         let connection_target = target.split_whitespace().next().unwrap_or(target);
+        if let Ok(target_ref) =
+            connection_target.parse::<oxideterm_public_mcp::DiscoveryTargetRef>()
+            && let Some(entry) = self.resolve_discovery_target(client_ref, &target_ref)
+        {
+            return format!("{} · {}", entry.source_name, entry.label);
+        }
         if let Ok(connection_ref) = connection_target.parse::<ConnectionRef>()
             && let Some((owner, connection_key)) = self.connection_ids.get(&connection_ref)
             && owner == client_ref
@@ -174,6 +183,14 @@ impl PublicMcpHost {
                     profile.name, profile.username, profile.host, profile.ssh_port
                 );
             }
+            if let Some(profile_id) = connection_key.strip_prefix(CONNECTION_KEY_ET_PREFIX)
+                && let Some(profile) = store.get_et_profile(profile_id)
+            {
+                return format!(
+                    "{} ({}@{}:{})",
+                    profile.name, profile.username, profile.host, profile.ssh_port
+                );
+            }
             if let Some(profile_id) = connection_key.strip_prefix(CONNECTION_KEY_DESKTOP_PREFIX)
                 && let Some(profile) = store
                     .remote_desktop_profiles()
@@ -190,7 +207,7 @@ impl PublicMcpHost {
             }
         }
         if let Ok(terminal_ref) = connection_target.parse::<TerminalRef>()
-            && let Some(record) = self.terminal(client_ref, &terminal_ref)
+            && let Some(record) = self.observable_terminal(client_ref, &terminal_ref)
             && &record.client_ref == client_ref
         {
             let action = target
@@ -308,19 +325,28 @@ impl PublicMcpHost {
         &mut self,
         background: &PublicMcpBackground,
         store: &ConnectionStore,
+        discovery: &Arc<oxideterm_discovery::DiscoveryService>,
         request: DomainRequest,
     ) {
         let snapshot_or_key = match &request.call {
-            PublicToolCall::BrowseConnections(_) => {
-                self.sync_connection_refs(&request.client_ref, store);
-                Ok(ConnectionDirectorySnapshot {
-                    refs: self
-                        .connection_refs
-                        .iter()
-                        .filter(|((client, _), _)| client == &request.client_ref)
-                        .map(|((_, key), reference)| (key.clone(), reference.clone()))
-                        .collect(),
-                })
+            PublicToolCall::BrowseConnections(args) => {
+                if args.origin
+                    == Some(oxideterm_public_mcp::calls::ConnectionDirectoryOrigin::Discovered)
+                {
+                    Ok(ConnectionDirectorySnapshot {
+                        refs: HashMap::new(),
+                    })
+                } else {
+                    self.sync_connection_refs(&request.client_ref, store);
+                    Ok(ConnectionDirectorySnapshot {
+                        refs: self
+                            .connection_refs
+                            .iter()
+                            .filter(|((client, _), _)| client == &request.client_ref)
+                            .map(|((_, key), reference)| (key.clone(), reference.clone()))
+                            .collect(),
+                    })
+                }
             }
             PublicToolCall::DescribeConnection(args) => {
                 let Some(key) =
@@ -334,6 +360,17 @@ impl PublicMcpHost {
             _ => unreachable!(),
         };
         let store = store.clone();
+        let discovery = discovery.clone();
+        let directory = match &request.call {
+            PublicToolCall::BrowseConnections(args) if args.origin.is_some() => Some(
+                self.discovery_directories
+                    .lock()
+                    .entry(request.client_ref.clone())
+                    .or_default()
+                    .clone(),
+            ),
+            _ => None,
+        };
         let admission = background.admission.clone();
         background.forwarding_runtime.spawn_blocking(move || {
             if request.is_cancelled() {
@@ -341,10 +378,26 @@ impl PublicMcpHost {
             }
             let result = match (&request.call, snapshot_or_key) {
                 (PublicToolCall::BrowseConnections(args), Ok(snapshot)) => {
-                    Ok(snapshot.browse(&store, args))
+                    use oxideterm_public_mcp::calls::ConnectionDirectoryOrigin;
+                    let saved = if args.origin == Some(ConnectionDirectoryOrigin::Discovered) {
+                        Vec::new()
+                    } else {
+                        snapshot.browse(&store, args)
+                    };
+                    if let (Some(handles), Some(origin)) = (&directory, args.origin) {
+                        let sources = if origin == ConnectionDirectoryOrigin::Saved {
+                            Vec::new()
+                        } else {
+                            discovery.ensure_visible();
+                            discovery.directory_snapshot()
+                        };
+                        crate::discovered_directory::page(handles, args, saved, sources)
+                    } else {
+                        Ok(json!({ "connections": saved }))
+                    }
                 }
                 (PublicToolCall::DescribeConnection(args), Err(key)) => {
-                    describe_connection(&store, &args.connection_ref, &key)
+                    describe_connection(&store, &args.connection_ref, &key).map_err(str::to_owned)
                 }
                 _ => unreachable!(),
             };
@@ -401,7 +454,7 @@ impl ConnectionDirectorySnapshot {
         &self,
         store: &ConnectionStore,
         args: &oxideterm_public_mcp::calls::BrowseConnectionsArgs,
-    ) -> serde_json::Value {
+    ) -> Vec<PublicConnectionDirectoryEntry> {
         let query = args
             .query
             .as_deref()
@@ -484,6 +537,29 @@ impl ConnectionDirectorySnapshot {
                 }
             }
         }
+        if includes(CONNECTION_TYPE_ET) {
+            for profile in store.et_profiles() {
+                if public_profile_matches_query(
+                    &profile.name,
+                    profile.group.as_deref(),
+                    &[
+                        &profile.host,
+                        &profile.username,
+                        &profile.ssh_port.to_string(),
+                        &profile.et_port.to_string(),
+                    ],
+                    &query,
+                ) {
+                    connections.push(self.profile_directory_entry(
+                        format!("{CONNECTION_KEY_ET_PREFIX}{}", profile.id),
+                        profile.name.clone(),
+                        profile.group.clone(),
+                        CONNECTION_TYPE_ET,
+                        profile.last_used_at.map(|time| time.to_rfc3339()),
+                    ));
+                }
+            }
+        }
         for profile in store.remote_desktop_profiles().to_vec() {
             let connection_type = profile.protocol.provider_id();
             if includes(connection_type)
@@ -503,7 +579,7 @@ impl ConnectionDirectorySnapshot {
                 ));
             }
         }
-        json!({ "connections": connections })
+        connections
     }
 }
 
@@ -595,11 +671,59 @@ fn describe_connection(
                 "username": profile.username,
                 "auth": connections::auth_projection(&profile.auth),
                 "server_executable": profile.server_executable,
+                "default_project_directory": profile.default_project_directory,
                 "udp_host_override": profile.udp_host_override,
                 "udp_port": profile.udp_port,
                 "ip_family": profile.ip_family,
                 "prediction": profile.prediction,
                 "locale": profile.locale,
+                "identity_agent": profile.identity_agent,
+                "legacy_ssh_compatibility": profile.legacy_ssh_compatibility,
+                "color": profile.color,
+                "icon_background_color": profile.icon_background_color,
+                "icon": profile.icon,
+                "last_used_at": profile.last_used_at.map(|time| time.to_rfc3339()),
+            }
+        }));
+    }
+    if let Some(profile_id) = connection_key.strip_prefix(CONNECTION_KEY_ET_PREFIX)
+        && let Some(profile) = store.get_et_profile(profile_id)
+    {
+        let jumphost = profile.jumphost.as_ref().map(|jump| {
+            json!({
+                "host": jump.host,
+                "ssh_port": jump.ssh_port,
+                "et_port": jump.et_port,
+                "username": jump.username,
+                "auth": connections::auth_projection(&jump.auth),
+                "server_executable": jump.server_executable,
+                "server_fifo": jump.server_fifo,
+            })
+        });
+        return Ok(json!({
+            "connection": {
+                "connection_ref": connection_ref,
+                "revision": connections::connection_revision(store, connection_key),
+                "type": CONNECTION_TYPE_ET,
+                "name": profile.name,
+                "group": profile.group,
+                "notes": profile.notes,
+                "host": profile.host,
+                "ssh_port": profile.ssh_port,
+                "username": profile.username,
+                "auth": connections::auth_projection(&profile.auth),
+                "proxy_chain": connections::proxy_chain_projection(&profile.proxy_chain),
+                "et_port": profile.et_port,
+                "et_host_override": profile.et_host_override,
+                "server_executable": profile.server_executable,
+                "default_project_directory": profile.default_project_directory,
+                "server_fifo": profile.server_fifo,
+                "ip_family": profile.ip_family,
+                "disconnect_timeout_secs": profile.disconnect_timeout_secs,
+                "jumphost": jumphost,
+                "tunnels": profile.tunnels,
+                "reverse_tunnels": profile.reverse_tunnels,
+                "terminal": connections::terminal_options_projection(&profile.terminal),
                 "identity_agent": profile.identity_agent,
                 "legacy_ssh_compatibility": profile.legacy_ssh_compatibility,
                 "color": profile.color,

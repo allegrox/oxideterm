@@ -23,8 +23,14 @@ impl ConnectionStore {
         let generation = gate.lock();
         let loaded = match fs::read(&path) {
             Ok(bytes) => {
-                let loaded = decode_connection_store_data(&bytes)
-                    .with_context(|| format!("failed to parse {}", path.display()))?;
+                let loaded = decode_connection_store_data(&bytes).map_err(|error| {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %format!("{error:#}"),
+                        "failed to parse connection store"
+                    );
+                    error.context(format!("failed to parse {}", path.display()))
+                })?;
                 generation.observe_file(Some(&bytes));
                 loaded
             }
@@ -36,6 +42,11 @@ impl ConnectionStore {
                 }
             }
             Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %format!("{error:#}"),
+                    "failed to read connection store"
+                );
                 return Err(error).with_context(|| format!("failed to read {}", path.display()));
             }
         };
@@ -59,6 +70,12 @@ impl ConnectionStore {
             privilege_keychain,
         };
         store.normalize();
+        tracing::debug!(
+            path = %store.path.display(),
+            connections = store.data.connections.len(),
+            remote_desktop_profiles = store.data.remote_desktop_profiles.len(),
+            "loaded connection store"
+        );
         Ok(store)
     }
 
@@ -112,6 +129,21 @@ impl ConnectionStore {
             .find(|profile| profile.id == id)
     }
 
+    pub fn et_profiles(&self) -> &[SavedEtProfile] {
+        &self.data.et_profiles
+    }
+
+    pub fn get_et_profile(&self, id: &str) -> Option<&SavedEtProfile> {
+        self.data
+            .et_profiles
+            .iter()
+            .find(|profile| profile.id == id)
+    }
+
+    pub fn list_et_profiles(&self) -> &[SavedEtProfile] {
+        self.et_profiles()
+    }
+
     pub fn standalone_sftp_profiles(&self) -> &[StandaloneSftpProfile] {
         &self.data.standalone_sftp_profiles
     }
@@ -145,6 +177,10 @@ impl ConnectionStore {
     pub fn save(&self) -> Result<()> {
         let generation = self.revision.gate.lock();
         if generation.get() != self.revision.observed() {
+            tracing::warn!(
+                path = %self.path.display(),
+                "connection store save rejected due to concurrent modification in another window"
+            );
             bail!("The connection store changed in another window; reload before saving");
         }
         if let Some(parent) = self.path.parent() {
@@ -152,10 +188,22 @@ impl ConnectionStore {
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
         let data = encode_connection_store_data(&self.data, self.storage_format)?;
-        atomic_write_file(&self.path, &data)
-            .with_context(|| format!("failed to replace {}", self.path.display()))?;
+        if let Err(error) = atomic_write_file(&self.path, &data) {
+            tracing::warn!(
+                path = %self.path.display(),
+                error = %format!("{error:#}"),
+                "failed to replace connection store file"
+            );
+            return Err(error)
+                .with_context(|| format!("failed to replace {}", self.path.display()));
+        }
         generation.observe_file(Some(&data));
         self.revision.observe(generation.get());
+        tracing::debug!(
+            path = %self.path.display(),
+            connections = self.data.connections.len(),
+            "saved connection store"
+        );
         Ok(())
     }
 
@@ -222,39 +270,48 @@ impl ConnectionStore {
     }
 
     fn retry_persisted_keychain_cleanup(&mut self) -> Result<()> {
-        let original_connection_ids = self.data.pending_keychain_cleanup.clone();
-        let original_privilege_ids = self.data.pending_privilege_keychain_cleanup.clone();
-        if original_connection_ids.is_empty() && original_privilege_ids.is_empty() {
-            return Ok(());
+        if self.cleanup_queued_keychain_entries() {
+            self.save()?;
         }
-
-        // Imports can reuse a slot whose earlier deletion was deferred. A live
-        // reference retires that cleanup request rather than its current secret.
-        let active_privilege_ids = collect_active_privilege_keychain_ids(&self.data);
-        self.data.pending_keychain_cleanup = original_connection_ids
-            .into_iter()
-            .filter(|id| self.keychain.delete(id).is_err())
-            .collect();
-        self.data.pending_privilege_keychain_cleanup = original_privilege_ids
-            .into_iter()
-            .filter(|id| !active_privilege_ids.contains(id))
-            .filter(|id| self.privilege_keychain.delete(id).is_err())
-            .collect();
-        self.save()
+        Ok(())
     }
 
-    pub fn upsert(&mut self, request: SaveConnectionRequest) -> Result<ConnectionInfo> {
+    fn cleanup_queued_keychain_entries(&mut self) -> bool {
+        let connection_count = self.data.pending_keychain_cleanup.len();
+        let privilege_count = self.data.pending_privilege_keychain_cleanup.len();
+        if connection_count == 0 && privilege_count == 0 {
+            return false;
+        }
+        // Imports can reuse a slot whose earlier deletion was deferred. A live
+        // reference retires that cleanup request rather than its current secret.
+        let active_ids = self.credential_reference_ids();
+        let active_privilege_ids = collect_active_privilege_keychain_ids(&self.data);
+        self.data
+            .pending_keychain_cleanup
+            .retain(|id| !active_ids.contains(id) && self.keychain.delete(id).is_err());
+        self.data.pending_privilege_keychain_cleanup.retain(|id| {
+            !active_privilege_ids.contains(id) && self.privilege_keychain.delete(id).is_err()
+        });
+        connection_count != self.data.pending_keychain_cleanup.len()
+            || privilege_count != self.data.pending_privilege_keychain_cleanup.len()
+    }
+
+    pub fn upsert(
+        &mut self,
+        request: SaveConnectionRequest<impl SftpOnConnectUpdate>,
+    ) -> Result<ConnectionInfo> {
         self.upsert_with_runtime_secrets(request)
             .map(|(connection, _secrets)| connection)
     }
 
     pub fn upsert_with_runtime_secrets(
         &mut self,
-        request: SaveConnectionRequest,
+        request: SaveConnectionRequest<impl SftpOnConnectUpdate>,
     ) -> Result<(ConnectionInfo, SavedConnectionRuntimeSecrets)> {
         let gate = self.revision.gate.clone();
         let generation = gate.lock();
         self.refresh_for_write(generation.get())?;
+        self.validate_ssh_login_route(&request.auth, &request.proxy_chain)?;
         let audit = oxideterm_audit::AuditOperation::begin(
             oxideterm_audit::AuditCategory::Configuration,
             "configuration_save",
@@ -316,7 +373,13 @@ impl ConnectionStore {
             options.ssh_algorithms = request.ssh_algorithms;
             options.totp_credential_id = request.totp_credential_id;
             options.dedicated_new_terminal_connection = request.dedicated_new_terminal_connection;
-            options.open_sftp_on_connect = request.open_sftp_on_connect;
+            if let Some(ssh_tools) = request.open_sftp_on_connect.ssh_tools() {
+                options.ssh_tools = ssh_tools;
+            }
+            let policy = request
+                .open_sftp_on_connect
+                .policy_on_save(options.sftp_on_connect_policy());
+            options.set_sftp_on_connect_policy(policy);
             options.ssh_channel_strategy = request.ssh_channel_strategy;
             options.x11_forwarding = request.x11_forwarding;
             if options.ssh_channel_strategy.requires_dedicated_consumers() {
@@ -363,6 +426,8 @@ impl ConnectionStore {
             // readable for old native plaintext stores but is no longer emitted.
             options.post_connect_command = post_connect_command;
             options.pre_connect_command = normalize_optional_text(request.pre_connect_command);
+            options.default_project_directory =
+                normalize_optional_text(request.default_project_directory);
             let connection = SavedConnection {
                 id: id.clone(),
                 version: existing
@@ -822,6 +887,16 @@ impl ConnectionStore {
                     profile.updated_at = now;
                 }
             }
+            for profile in &mut self.data.et_profiles {
+                if profile
+                    .group
+                    .as_deref()
+                    .is_some_and(|group| group_path_is_within(group, &name))
+                {
+                    profile.group = None;
+                    profile.updated_at = now;
+                }
+            }
             for profile in &mut self.data.standalone_sftp_profiles {
                 if profile
                     .group
@@ -955,6 +1030,17 @@ impl ConnectionStore {
                     updated += 1;
                 }
             }
+            for profile in &mut self.data.et_profiles {
+                if let Some(renamed) = profile
+                    .group
+                    .as_deref()
+                    .and_then(|group| rename_group_path(group, &old_name, &new_name))
+                {
+                    profile.group = Some(renamed);
+                    profile.updated_at = now;
+                    updated += 1;
+                }
+            }
             for profile in &mut self.data.standalone_sftp_profiles {
                 if let Some(renamed) = profile
                     .group
@@ -1064,6 +1150,38 @@ impl ConnectionStore {
         plugin_profile_ids: &[String],
         group: Option<&str>,
     ) -> Result<usize> {
+        self.move_session_assets_to_group_with_et(
+            connection_ids,
+            serial_profile_ids,
+            ble_profile_ids,
+            local_terminal_profile_ids,
+            telnet_profile_ids,
+            mosh_profile_ids,
+            &[],
+            standalone_sftp_profile_ids,
+            remote_desktop_ids,
+            ftp_profile_ids,
+            plugin_profile_ids,
+            group,
+        )
+    }
+
+    /// Moves all saved Session Manager asset types in one metadata save.
+    pub fn move_session_assets_to_group_with_et(
+        &mut self,
+        connection_ids: &[String],
+        serial_profile_ids: &[String],
+        ble_profile_ids: &[String],
+        local_terminal_profile_ids: &[String],
+        telnet_profile_ids: &[String],
+        mosh_profile_ids: &[String],
+        et_profile_ids: &[String],
+        standalone_sftp_profile_ids: &[String],
+        remote_desktop_ids: &[String],
+        ftp_profile_ids: &[String],
+        plugin_profile_ids: &[String],
+        group: Option<&str>,
+    ) -> Result<usize> {
         let gate = self.revision.gate.clone();
         let generation = gate.lock();
         self.refresh_for_write(generation.get())?;
@@ -1083,6 +1201,7 @@ impl ConnectionStore {
             let ble_profile_id_set = ble_profile_ids.iter().collect::<HashSet<_>>();
             let telnet_profile_id_set = telnet_profile_ids.iter().collect::<HashSet<_>>();
             let mosh_profile_id_set = mosh_profile_ids.iter().collect::<HashSet<_>>();
+            let et_profile_id_set = et_profile_ids.iter().collect::<HashSet<_>>();
             let standalone_sftp_profile_id_set =
                 standalone_sftp_profile_ids.iter().collect::<HashSet<_>>();
             let remote_desktop_id_set = remote_desktop_ids.iter().collect::<HashSet<_>>();
@@ -1133,6 +1252,13 @@ impl ConnectionStore {
             }
             for profile in &mut self.data.mosh_profiles {
                 if mosh_profile_id_set.contains(&profile.id) && profile.group != group {
+                    profile.group = group.clone();
+                    profile.updated_at = now;
+                    updated += 1;
+                }
+            }
+            for profile in &mut self.data.et_profiles {
+                if et_profile_id_set.contains(&profile.id) && profile.group != group {
                     profile.group = group.clone();
                     profile.updated_at = now;
                     updated += 1;
@@ -1526,6 +1652,8 @@ impl ConnectionStore {
             profile.container_name = request.container_name.trim().to_string();
             profile.namespace = request.namespace;
             profile.pod_container = request.pod_container;
+            profile.user = normalize_optional_text(request.user);
+            profile.working_dir = normalize_optional_text(request.working_dir);
             profile.launch = request.launch;
             profile.terminal = request.terminal;
             if !self
@@ -2002,6 +2130,9 @@ impl ConnectionStore {
         &mut self,
         request: SaveMoshProfileRequest,
     ) -> Result<(MoshProfile, SavedMoshProfileRuntimeSecrets)> {
+        let gate = self.revision.gate.clone();
+        let generation = gate.lock();
+        self.refresh_for_write(generation.get())?;
         let audit = oxideterm_audit::AuditOperation::begin(
             oxideterm_audit::AuditCategory::Configuration,
             "configuration_save",
@@ -2009,6 +2140,7 @@ impl ConnectionStore {
             Some(&request.name),
         );
         let audit_result = (|| {
+            self.validate_ssh_login_route(&request.auth, &request.proxy_chain)?;
             let group = normalize_optional_group_name(request.group.as_deref())?;
             let now = Utc::now();
             let id = request.id.unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -2061,6 +2193,8 @@ impl ConnectionStore {
             profile.legacy_ssh_compatibility = request.legacy_ssh_compatibility;
             profile.terminal = request.terminal;
             profile.pre_connect_command = normalize_optional_text(request.pre_connect_command);
+            profile.default_project_directory =
+                normalize_optional_text(request.default_project_directory);
             profile.updated_at = now;
             profile.validate()?;
 
@@ -2313,6 +2447,312 @@ impl ConnectionStore {
         Ok(true)
     }
 
+    pub fn upsert_et_profile(&mut self, request: SaveEtProfileRequest) -> Result<SavedEtProfile> {
+        self.upsert_et_profile_with_runtime_secrets(request)
+            .map(|(profile, _secrets)| profile)
+    }
+
+    pub fn upsert_et_profile_with_runtime_secrets(
+        &mut self,
+        request: SaveEtProfileRequest,
+    ) -> Result<(SavedEtProfile, SavedEtProfileRuntimeSecrets)> {
+        let audit = oxideterm_audit::AuditOperation::begin(
+            oxideterm_audit::AuditCategory::Configuration,
+            "configuration_save",
+            request.id.as_deref(),
+            Some(&request.name),
+        );
+        let audit_result = (|| {
+            let group = normalize_optional_group_name(request.group.as_deref())?;
+            let now = Utc::now();
+            let id = request.id.unwrap_or_else(|| Uuid::new_v4().to_string());
+            let previous_credentials =
+                self.stored_credential_targets(&CredentialOwner::Et(id.clone()));
+            let existing = self.get_et_profile(&id).cloned();
+            let old_keychain_ids = existing
+                .as_ref()
+                .map(collect_et_keychain_ids)
+                .unwrap_or_default();
+            let mut jumphost = request.jumphost;
+            if let Some(jump) = &mut jumphost {
+                jump.host = jump.host.trim().to_owned();
+                jump.username = jump.username.trim().to_owned();
+                jump.server_executable = jump.server_executable.trim().to_owned();
+                jump.server_fifo = normalize_optional_text(jump.server_fifo.take());
+            }
+            let mut profile = existing.clone().unwrap_or_else(|| {
+                let mut profile = SavedEtProfile::new(
+                    request.name.trim(),
+                    request.host.trim(),
+                    request.ssh_port,
+                    request.username.trim(),
+                    SavedAuth::Agent,
+                );
+                profile.id = id.clone();
+                profile
+            });
+            profile.name = request.name.trim().to_string();
+            profile.group = group.clone();
+            profile.notes = normalize_optional_text(request.notes);
+            profile.icon = normalize_optional_text(request.icon);
+            profile.color = normalize_optional_text(request.color);
+            profile.icon_background_color = normalize_optional_text(request.icon_background_color);
+            profile.host = request.host.trim().to_string();
+            profile.ssh_port = request.ssh_port;
+            profile.username = request.username.trim().to_string();
+            profile.auth = request.auth;
+            profile.proxy_chain = request.proxy_chain;
+            profile.server_executable = request.server_executable.trim().to_string();
+            profile.et_host_override = normalize_optional_text(request.et_host_override);
+            profile.et_port = request.et_port;
+            profile.server_fifo = normalize_optional_text(request.server_fifo);
+            profile.ip_family = request.ip_family;
+            profile.disconnect_timeout_secs = request.disconnect_timeout_secs;
+            profile.jumphost = jumphost;
+            profile.tunnels = request.tunnels;
+            profile.reverse_tunnels = request.reverse_tunnels;
+            profile.identity_agent = normalize_optional_text(request.identity_agent);
+            profile.legacy_ssh_compatibility = request.legacy_ssh_compatibility;
+            profile.ssh_algorithms = request.ssh_algorithms;
+            profile.terminal = request.terminal;
+            profile.pre_connect_command = normalize_optional_text(request.pre_connect_command);
+            profile.post_connect_command = normalize_optional_text(request.post_connect_command);
+            profile.default_project_directory =
+                normalize_optional_text(request.default_project_directory);
+            profile.updated_at = now;
+            profile.validate()?;
+            let prior_auth = existing
+                .as_ref()
+                .filter(|old| {
+                    old.host == profile.host
+                        && old.ssh_port == profile.ssh_port
+                        && old.username == profile.username
+                })
+                .map(|old| &old.auth);
+            let (auth, auth_secret) =
+                self.materialize_auth_with_runtime_secret(profile.auth, prior_auth)?;
+            profile.auth = auth;
+            let (proxy_chain, proxy_chain_secrets) =
+                self.materialize_proxy_chain_with_runtime_secrets(profile.proxy_chain)?;
+            profile.proxy_chain = proxy_chain;
+            let jumphost_auth = if let Some(jump) = &mut profile.jumphost {
+                let old_auth = existing
+                    .as_ref()
+                    .and_then(|profile| profile.jumphost.as_ref())
+                    .filter(|old| et_jumphost_identity_matches(old, jump))
+                    .map(|old| &old.auth);
+                let (auth, secret) = self.materialize_auth_with_runtime_secret(
+                    std::mem::replace(&mut jump.auth, SavedAuth::Agent),
+                    old_auth,
+                )?;
+                jump.auth = auth;
+                secret
+            } else {
+                None
+            };
+
+            if let Some(existing) = self
+                .data
+                .et_profiles
+                .iter_mut()
+                .find(|existing| existing.id == id)
+            {
+                *existing = profile.clone();
+            } else {
+                profile.created_at = now;
+                self.data.et_profiles.push(profile.clone());
+            }
+            self.data.et_tombstones.retain(|t| t.id != profile.id);
+            if let Some(group) = group {
+                self.ensure_group(group)?;
+            }
+            self.record_cleared_credentials(previous_credentials);
+            self.normalize();
+            self.save()?;
+            let retained = self.credential_reference_ids();
+            for reference in old_keychain_ids {
+                if !retained.contains(&reference) {
+                    self.delete_or_queue_connection_keychain_entry(reference)?;
+                }
+            }
+            Ok((
+                profile,
+                SavedEtProfileRuntimeSecrets {
+                    auth: auth_secret,
+                    proxy_chain: proxy_chain_secrets,
+                    jumphost_auth,
+                },
+            ))
+        })();
+        audit.result(&audit_result);
+        audit_result
+    }
+
+    pub fn delete_et_profile(&mut self, id: &str) -> Result<bool> {
+        let audit = oxideterm_audit::AuditOperation::begin(
+            oxideterm_audit::AuditCategory::Configuration,
+            "configuration_delete",
+            Some(id),
+            None,
+        );
+        let audit_result = (|| {
+            let keychain_ids = self
+                .get_et_profile(id)
+                .map(collect_et_keychain_ids)
+                .unwrap_or_default();
+            let before = self.data.et_profiles.len();
+            self.data.et_profiles.retain(|profile| profile.id != id);
+            let deleted = self.data.et_profiles.len() != before;
+            if deleted {
+                self.data.et_tombstones = active_connection_tombstones(&self.data.et_tombstones);
+                self.data.et_tombstones.retain(|t| t.id != id);
+                self.data.et_tombstones.push(DeletedConnectionTombstone {
+                    id: id.to_owned(),
+                    deleted_at: Utc::now(),
+                });
+                self.save()?;
+                let retained = self.credential_reference_ids();
+                for reference in keychain_ids {
+                    if !retained.contains(&reference) {
+                        self.delete_or_queue_connection_keychain_entry(reference)?;
+                    }
+                }
+            }
+            Ok(deleted)
+        })();
+        audit.changed(&audit_result);
+        audit_result
+    }
+
+    pub fn load_et_profile_runtime_secrets(
+        &self,
+        id: &str,
+    ) -> Result<SavedEtProfileRuntimeSecrets> {
+        let profile = self
+            .get_et_profile(id)
+            .ok_or_else(|| anyhow::anyhow!("ET profile not found"))?;
+        let auth = self.load_saved_auth_runtime_secret(&profile.auth)?;
+        let proxy_chain = profile
+            .proxy_chain
+            .iter()
+            .map(|hop| self.load_saved_auth_runtime_secret(&hop.auth))
+            .collect::<Result<Vec<_>>>()?;
+        let jumphost_auth = profile
+            .jumphost
+            .as_ref()
+            .map(|jump| self.load_saved_auth_runtime_secret(&jump.auth))
+            .transpose()?
+            .flatten();
+        Ok(SavedEtProfileRuntimeSecrets {
+            auth,
+            proxy_chain,
+            jumphost_auth,
+        })
+    }
+
+    pub fn store_et_profile_credential(&mut self, id: &str, secret: &SecretString) -> Result<bool> {
+        self.update_et_credential(id, CredentialSlot::Primary, Some(secret))
+    }
+
+    pub fn store_et_proxy_hop_credential(
+        &mut self,
+        id: &str,
+        hop_index: usize,
+        secret: &SecretString,
+    ) -> Result<bool> {
+        self.update_et_credential(id, CredentialSlot::Hop(hop_index), Some(secret))
+    }
+
+    pub fn store_et_jumphost_credential(
+        &mut self,
+        id: &str,
+        secret: &SecretString,
+    ) -> Result<bool> {
+        self.update_et_credential(id, CredentialSlot::Jumphost, Some(secret))
+    }
+
+    pub fn forget_et_profile_credential(&mut self, id: &str) -> Result<bool> {
+        self.update_et_credential(id, CredentialSlot::Primary, None)
+    }
+
+    pub fn forget_et_proxy_hop_credential(&mut self, id: &str, hop_index: usize) -> Result<bool> {
+        self.update_et_credential(id, CredentialSlot::Hop(hop_index), None)
+    }
+
+    pub fn forget_et_jumphost_credential(&mut self, id: &str) -> Result<bool> {
+        self.update_et_credential(id, CredentialSlot::Jumphost, None)
+    }
+
+    fn update_et_credential(
+        &mut self,
+        id: &str,
+        slot: CredentialSlot,
+        secret: Option<&SecretString>,
+    ) -> Result<bool> {
+        let audit = oxideterm_audit::AuditOperation::begin(
+            oxideterm_audit::AuditCategory::Configuration,
+            if secret.is_some() {
+                "credential_set"
+            } else {
+                "credential_remove"
+            },
+            Some(id),
+            Some("et_profile"),
+        );
+        let result = (|| {
+            let previous = self.stored_credential_targets(&CredentialOwner::Et(id.to_owned()));
+            let Some(profile) = self
+                .data
+                .et_profiles
+                .iter_mut()
+                .find(|profile| profile.id == id)
+            else {
+                return Ok(false);
+            };
+            let auth = profile.et_credential_auth_mut(&slot)?;
+            let remove = if let Some(secret) = secret {
+                let (next, reference) = auth_with_protected_credential(auth.clone())?;
+                self.keychain.store(&reference, secret)?;
+                *auth = next;
+                None
+            } else {
+                let (next, reference) = auth_without_protected_credential(auth);
+                let Some(reference) = reference else {
+                    return Ok(false);
+                };
+                *auth = next;
+                Some(reference)
+            };
+            profile.updated_at = Utc::now();
+            self.record_cleared_credentials(previous);
+            self.save()?;
+            if let Some(reference) = remove
+                && !self.credential_reference_ids().contains(&reference)
+            {
+                self.delete_or_queue_connection_keychain_entry(reference)?;
+            }
+            Ok(true)
+        })();
+        audit.changed(&result);
+        result
+    }
+
+    pub fn mark_et_profile_used(&mut self, id: &str) -> Result<bool> {
+        let Some(profile) = self
+            .data
+            .et_profiles
+            .iter_mut()
+            .find(|profile| profile.id == id)
+        else {
+            return Ok(false);
+        };
+        let now = Utc::now();
+        profile.last_used_at = Some(now);
+        profile.updated_at = now;
+        self.save()?;
+        Ok(true)
+    }
+
     pub fn upsert_standalone_sftp_profile(
         &mut self,
         request: SaveStandaloneSftpProfileRequest,
@@ -2328,6 +2768,9 @@ impl ConnectionStore {
         StandaloneSftpProfile,
         SavedStandaloneSftpProfileRuntimeSecrets,
     )> {
+        let gate = self.revision.gate.clone();
+        let generation = gate.lock();
+        self.refresh_for_write(generation.get())?;
         let audit = oxideterm_audit::AuditOperation::begin(
             oxideterm_audit::AuditCategory::Configuration,
             "configuration_save",
@@ -2335,6 +2778,10 @@ impl ConnectionStore {
             Some(&request.name),
         );
         let audit_result = (|| {
+            self.validate_ssh_login_route(&request.auth, &request.proxy_chain)?;
+            if let Some(endpoint) = &request.secondary_endpoint {
+                self.validate_ssh_login_route(&endpoint.auth, &endpoint.proxy_chain)?;
+            }
             let group = normalize_optional_group_name(request.group.as_deref())?;
             let now = Utc::now();
             let id = request.id.unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -3091,13 +3538,20 @@ impl ConnectionStore {
         &mut self,
         connections: Vec<SavedConnection>,
     ) -> Result<Vec<ConnectionInfo>> {
-        self.upsert_imported_connections_and_managed_keys_transaction(connections, Vec::new())
+        self.upsert_imported_connections_and_managed_keys_transaction(
+            connections,
+            Vec::new(),
+            Vec::new(),
+            |_| Ok(()),
+        )
     }
 
     pub(crate) fn upsert_imported_connections_and_managed_keys_transaction(
         &mut self,
         connections: Vec<SavedConnection>,
         managed_keys: Vec<ImportedManagedSshKey>,
+        login_credentials: Vec<SshLoginCredential>,
+        stage_profiles: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<Vec<ConnectionInfo>> {
         let audit = oxideterm_audit::AuditOperation::begin(
             oxideterm_audit::AuditCategory::Configuration,
@@ -3149,6 +3603,17 @@ impl ConnectionStore {
                         .retain(|candidate| candidate.id != managed_key.key.id);
                     self.data.managed_ssh_keys.push(managed_key.key);
                 }
+                for mut item in login_credentials {
+                    item.validate()?;
+                    anyhow::ensure!(
+                        self.ssh_login_credential(&item.id).is_none(),
+                        "SSH login credential already exists"
+                    );
+                    item.auth = self.materialize_auth(item.auth, None)?;
+                    touched_keychain_ids.extend(collect_keychain_ids_for_auth(&item.auth));
+                    self.data.ssh_login_credentials.push(item);
+                }
+                stage_profiles(self)?;
                 for connection in connections {
                     let staged = self.stage_imported_connection(connection)?;
                     touched_keychain_ids.extend(staged.touched_keychain_ids);
@@ -3609,6 +4074,7 @@ impl ConnectionStore {
             | SavedAuth::ManagedKey { .. }
             | SavedAuth::KeyboardInteractive
             | SavedAuth::Agent
+            | SavedAuth::Shared { .. }
             | SavedAuth::KerberosPreferred { .. } => Ok(None),
         }
     }
@@ -3695,6 +4161,7 @@ impl ConnectionStore {
                 plaintext_passphrase: self.get_saved_auth_passphrase(auth)?,
             }),
             SavedAuth::KeyboardInteractive => Ok(SavedAuth::KeyboardInteractive),
+            SavedAuth::Shared { .. } => Ok(auth.clone()),
             SavedAuth::Agent => Ok(SavedAuth::Agent),
             SavedAuth::KerberosPreferred {
                 server_identity,
@@ -4040,6 +4507,21 @@ impl ConnectionStore {
         auth: SavedAuth,
         existing_auth: Option<&SavedAuth>,
     ) -> Result<(SavedAuth, Option<SecretString>)> {
+        if let SavedAuth::KerberosPreferred {
+            server_identity,
+            delegate_credentials,
+            fallback,
+        } = auth
+        {
+            let (fallback, secret) = self.materialize_auth_with_runtime_secret(
+                *fallback,
+                existing_auth.map(SavedAuth::conventional_fallback),
+            )?;
+            return Ok((
+                SavedAuth::with_kerberos_preferred(fallback, server_identity, delegate_credentials),
+                secret,
+            ));
+        }
         if matches!(
             &auth,
             SavedAuth::Password {
@@ -4604,6 +5086,7 @@ impl ConnectionStore {
                     .iter()
                     .flat_map(|profile| collect_keychain_ids_for_auth(&profile.auth)),
             )
+            .chain(data.et_profiles.iter().flat_map(collect_et_keychain_ids))
             .chain(
                 data.standalone_sftp_profiles
                     .iter()
@@ -4803,6 +5286,15 @@ impl ConnectionStore {
         for profile in &mut self.data.mosh_profiles {
             migrated |= migrate_legacy_auth_credentials(&mut profile.auth, &self.keychain)?;
         }
+        for profile in &mut self.data.et_profiles {
+            migrated |= migrate_legacy_auth_credentials(&mut profile.auth, &self.keychain)?;
+            for hop in &mut profile.proxy_chain {
+                migrated |= migrate_legacy_auth_credentials(&mut hop.auth, &self.keychain)?;
+            }
+            if let Some(jump) = &mut profile.jumphost {
+                migrated |= migrate_legacy_auth_credentials(&mut jump.auth, &self.keychain)?;
+            }
+        }
         for profile in &mut self.data.standalone_sftp_profiles {
             migrated |= migrate_legacy_auth_credentials(&mut profile.auth, &self.keychain)?;
             for hop in &mut profile.proxy_chain {
@@ -4881,6 +5373,12 @@ impl ConnectionStore {
             )
             .chain(
                 self.data
+                    .et_profiles
+                    .iter()
+                    .filter_map(|profile| profile.group.clone()),
+            )
+            .chain(
+                self.data
                     .standalone_sftp_profiles
                     .iter()
                     .filter_map(|profile| profile.group.clone()),
@@ -4933,6 +5431,9 @@ impl ConnectionStore {
             .sort_by_key(|profile| profile.name.to_lowercase());
         self.data
             .mosh_profiles
+            .sort_by_key(|profile| profile.name.to_lowercase());
+        self.data
+            .et_profiles
             .sort_by_key(|profile| profile.name.to_lowercase());
         self.data
             .standalone_sftp_profiles

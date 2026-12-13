@@ -277,6 +277,7 @@ pub fn is_portable_keystore_unlocked() -> bool {
 
 pub fn lock_portable_keystore() {
     *PORTABLE_KEYSTORE_SESSION.write() = None;
+    tracing::info!("portable keystore locked");
 }
 
 fn portable_auto_unlock_account(path: &Path) -> String {
@@ -287,6 +288,7 @@ fn portable_auto_unlock_account(path: &Path) -> String {
 fn credential_store_error<T>(_error: T) -> PortableKeystoreError {
     // Credential backends may include account metadata in their error chain.
     // Keep that detail outside UI, logs, and diagnostics.
+    tracing::warn!("portable auto-unlock OS credential manager operation failed");
     PortableKeystoreError::CredentialStore
 }
 
@@ -312,7 +314,7 @@ fn decode_auto_unlock_key(token: &str) -> Result<Zeroizing<[u8; 32]>, PortableKe
 fn store_auto_unlock_key(path: &Path, key: &[u8; 32]) -> Result<(), PortableKeystoreError> {
     let account = portable_auto_unlock_account(path);
     let token = encode_auto_unlock_key(key);
-    NativeSecretStore::new(PORTABLE_AUTO_UNLOCK_SERVICE)
+    NativeSecretStore::os_only(PORTABLE_AUTO_UNLOCK_SERVICE)
         .store(&account, token.as_str())
         .map_err(credential_store_error)
 }
@@ -322,7 +324,7 @@ pub fn portable_auto_unlock_enabled() -> Result<bool, PortableKeystoreError> {
     if !path.exists() {
         return Ok(false);
     }
-    NativeSecretStore::new(PORTABLE_AUTO_UNLOCK_SERVICE)
+    NativeSecretStore::os_only(PORTABLE_AUTO_UNLOCK_SERVICE)
         .exists(&portable_auto_unlock_account(&path))
         .map_err(credential_store_error)
 }
@@ -334,14 +336,14 @@ pub fn enable_portable_auto_unlock() -> Result<(), PortableKeystoreError> {
         let session = guard.as_ref().ok_or(PortableKeystoreError::Locked)?;
         encode_auto_unlock_key(&session.key)
     };
-    NativeSecretStore::new(PORTABLE_AUTO_UNLOCK_SERVICE)
+    NativeSecretStore::os_only(PORTABLE_AUTO_UNLOCK_SERVICE)
         .store(&portable_auto_unlock_account(&path), token.as_str())
         .map_err(credential_store_error)
 }
 
 pub fn disable_portable_auto_unlock() -> Result<(), PortableKeystoreError> {
     let path = portable_keystore_path()?;
-    NativeSecretStore::new(PORTABLE_AUTO_UNLOCK_SERVICE)
+    NativeSecretStore::os_only(PORTABLE_AUTO_UNLOCK_SERVICE)
         .delete(&portable_auto_unlock_account(&path))
         .map_err(credential_store_error)
 }
@@ -351,7 +353,7 @@ pub fn try_portable_auto_unlock() -> Result<PortableAutoUnlockOutcome, PortableK
     if !path.exists() {
         return Ok(PortableAutoUnlockOutcome::NotConfigured);
     }
-    let store = NativeSecretStore::new(PORTABLE_AUTO_UNLOCK_SERVICE);
+    let store = NativeSecretStore::os_only(PORTABLE_AUTO_UNLOCK_SERVICE);
     let account = portable_auto_unlock_account(&path);
     let Some(token) = store.get(&account).map_err(credential_store_error)? else {
         return Ok(PortableAutoUnlockOutcome::NotConfigured);
@@ -403,11 +405,15 @@ pub fn create_portable_keystore(password: &str) -> Result<(), PortableKeystoreEr
 pub fn unlock_portable_keystore(password: &str) -> Result<(), PortableKeystoreError> {
     let path = portable_keystore_path()?;
     if !path.exists() {
+        tracing::warn!("portable keystore unlock failed: keystore file is missing");
         return Err(PortableKeystoreError::Missing);
     }
-    let session = load_session_from_path(&path, password)?;
+    let session = load_session_from_path(&path, password).inspect_err(|error| {
+        tracing::warn!(error = %error, "portable keystore unlock failed");
+    })?;
     *PORTABLE_KEYSTORE_SESSION.write() = Some(session);
     let _ = crate::set_portable_bootstrap_status(crate::PortableBootstrapStatus::Unlocked);
+    tracing::info!("portable keystore unlocked");
     Ok(())
 }
 
@@ -435,6 +441,7 @@ pub fn change_portable_keystore_password(
         store_auto_unlock_key(&path, &next_session.key)?;
     }
     if let Err(error) = persist_session_to_path(&path, &next_session) {
+        tracing::warn!(error = %error, "failed to persist portable keystore after password change");
         if auto_unlock_enabled {
             // The old vault is still authoritative. Best-effort restoration
             // avoids turning an atomic file-write failure into a stale binding.
@@ -444,6 +451,7 @@ pub fn change_portable_keystore_password(
     }
     *PORTABLE_KEYSTORE_SESSION.write() = Some(next_session);
     let _ = crate::set_portable_bootstrap_status(crate::PortableBootstrapStatus::Unlocked);
+    tracing::info!("portable keystore password updated");
     Ok(())
 }
 
@@ -454,8 +462,9 @@ pub fn delete_portable_keystore() -> Result<(), PortableKeystoreError> {
     durable_remove(&path)?;
     // Once the vault is gone, an orphaned derived key cannot reveal data. Do
     // not make a completed reset fail solely because the OS store is offline.
-    let _ = NativeSecretStore::new(PORTABLE_AUTO_UNLOCK_SERVICE).delete(&auto_unlock_account);
+    let _ = NativeSecretStore::os_only(PORTABLE_AUTO_UNLOCK_SERVICE).delete(&auto_unlock_account);
     let _ = crate::set_portable_bootstrap_status(crate::PortableBootstrapStatus::NeedsSetup);
+    tracing::info!("portable keystore deleted");
     Ok(())
 }
 

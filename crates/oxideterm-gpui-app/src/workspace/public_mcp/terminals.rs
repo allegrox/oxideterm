@@ -1,5 +1,6 @@
 use gpui::{App, Context, Entity, Window};
 use oxideterm_connections::ConnectionTerminalOptions;
+use oxideterm_gpui_connections::{EtJumphostConnectionOptions, profiles::et_options_from_profile};
 use oxideterm_gpui_terminal::{TerminalPane, TerminalSerialAction, TerminalTelnetAction};
 use oxideterm_public_mcp::{
     DomainRequest, PublicToolCall, TerminalControlAction, TerminalOpenSource, TerminalRef,
@@ -18,9 +19,8 @@ use super::{
 use crate::workspace::{
     TerminalSessionId,
     new_connection::{
-        MoshConnectionOptions, SshConnectionIntent, mosh_options_from_profile,
-        terminal_serial_flow_from_profile, terminal_serial_parity_from_profile,
-        terminal_serial_runtime_options_from_profile,
+        SshConnectionIntent, mosh_options_from_profile, terminal_serial_flow_from_profile,
+        terminal_serial_parity_from_profile, terminal_serial_runtime_options_from_profile,
     },
 };
 
@@ -83,12 +83,31 @@ impl WorkspaceApp {
             return;
         };
         let terminal_ref = args.terminal_ref.clone();
-        let Ok((_, pane)) = self.public_mcp_terminal_pane(&request.client_ref, &terminal_ref, cx)
+        let client = request.client_ref.clone();
+        let Ok((record, pane)) = self.public_mcp_observed_terminal_pane(&client, &terminal_ref, cx)
         else {
             request.finish(ToolEnvelope::failed("The terminal handle is unavailable"));
             return;
         };
         let pane = pane.read(cx);
+        if record.borrowed_backend.is_some() {
+            let (snapshot, alternate, stamp) = pane.public_mcp_live_screen();
+            finish_terminal_read(
+                request,
+                snapshot.generation,
+                (snapshot.cols, snapshot.rows),
+                snapshot.display_offset,
+                alternate,
+                || {
+                    stamp.and_then(|s| {
+                        self.public_mcp
+                            .terminal_input_observation(&client, &terminal_ref, s)
+                    })
+                },
+                || TerminalPane::public_mcp_screen_text(&snapshot),
+            );
+            return;
+        }
         let snapshot = pane.ai_screen_snapshot();
         finish_terminal_read(
             request,
@@ -96,6 +115,7 @@ impl WorkspaceApp {
             (snapshot.cols, snapshot.rows),
             snapshot.display_offset,
             pane.ai_screen_is_alternate_buffer(),
+            || None,
             || pane.visible_text_snapshot(),
         );
     }
@@ -110,7 +130,7 @@ impl WorkspaceApp {
         };
         let terminal_ref = args.terminal_ref.clone();
         let Ok((record, pane)) =
-            self.public_mcp_terminal_pane(&request.client_ref, &terminal_ref, cx)
+            self.public_mcp_observed_terminal_pane(&request.client_ref, &terminal_ref, cx)
         else {
             request.finish(ToolEnvelope::failed("The terminal handle is unavailable"));
             return;
@@ -118,6 +138,7 @@ impl WorkspaceApp {
         self.public_mcp.background().find_terminal(
             request,
             record.session_id,
+            record.backend_lifetime,
             pane.read(cx).shared_session(),
         );
     }
@@ -127,19 +148,59 @@ impl WorkspaceApp {
         mut request: DomainRequest,
         cx: &mut Context<Self>,
     ) {
+        let approved = request.was_approved_in_app();
+        let cancellation = request.cancellation_token();
         let (terminal_ref, accepted) = {
             let PublicToolCall::SubmitTerminal(args) = &mut request.call else {
                 return;
             };
             let terminal_ref = args.terminal_ref.clone();
-            let Ok((_, pane)) =
-                self.public_mcp_terminal_pane(&request.client_ref, &terminal_ref, cx)
+            let protected = match self.public_mcp_terminal_input_check(
+                &request.client_ref,
+                &terminal_ref,
+                args.input_state.as_ref(),
+                None,
+                cx,
+            ) {
+                Ok(true) if !approved => {
+                    request.finish(ToolEnvelope::failed(
+                        "This terminal requires approval in OxideTerm",
+                    ));
+                    return;
+                }
+                Ok(value) => value,
+                Err(reason) => {
+                    request.finish(ToolEnvelope::failed(reason));
+                    return;
+                }
+            };
+            let Ok((record, pane)) =
+                self.public_mcp_observed_terminal_pane(&request.client_ref, &terminal_ref, cx)
             else {
                 request.finish(ToolEnvelope::failed("The terminal handle is unavailable"));
                 return;
             };
             if args.append_enter {
                 args.input.push(b'\r');
+            }
+            if protected {
+                let accepted = pane.update(cx, |pane, cx| {
+                    pane.send_approved_mcp_input(
+                        &args.input,
+                        args.is_text,
+                        record.input_state.map(|(_, stamp)| stamp),
+                        cancellation,
+                        cx,
+                    )
+                });
+                Self::finish_protected_terminal_input(
+                    request,
+                    terminal_ref,
+                    "accepted",
+                    accepted,
+                    cx,
+                );
+                return;
             }
             let accepted = if args.is_text {
                 std::str::from_utf8(&args.input).is_ok_and(|text| {
@@ -199,7 +260,27 @@ impl WorkspaceApp {
         };
         let terminal_ref = args.terminal_ref.clone();
         let action = args.action;
-        let Ok((_, pane)) = self.public_mcp_terminal_pane(&request.client_ref, &terminal_ref, cx)
+        let protected = match self.public_mcp_terminal_input_check(
+            &request.client_ref,
+            &terminal_ref,
+            args.input_state.as_ref(),
+            Some(action),
+            cx,
+        ) {
+            Ok(true) if !request.was_approved_in_app() => {
+                request.finish(ToolEnvelope::failed(
+                    "This terminal requires approval in OxideTerm",
+                ));
+                return;
+            }
+            Ok(value) => value,
+            Err(reason) => {
+                request.finish(ToolEnvelope::failed(reason));
+                return;
+            }
+        };
+        let Ok((record, pane)) =
+            self.public_mcp_observed_terminal_pane(&request.client_ref, &terminal_ref, cx)
         else {
             request.finish(ToolEnvelope::failed("The terminal handle is unavailable"));
             return;
@@ -220,6 +301,19 @@ impl WorkspaceApp {
             request.finish(ToolEnvelope::failed(
                 "Serial reconnect must create a new terminal tab from Active Sessions",
             ));
+            return;
+        }
+        if protected && matches!(action, TerminalControlAction::Interrupt) {
+            let accepted = pane.update(cx, |pane, cx| {
+                pane.send_approved_mcp_input(
+                    &[0x03],
+                    false,
+                    record.input_state.map(|(_, stamp)| stamp),
+                    request.cancellation_token(),
+                    cx,
+                )
+            });
+            Self::finish_protected_terminal_input(request, terminal_ref, "applied", accepted, cx);
             return;
         }
         let result = pane.update(cx, |pane, cx| match action {
@@ -259,6 +353,24 @@ impl WorkspaceApp {
             ),
             Err(error) => request.finish(ToolEnvelope::failed(error)),
         }
+    }
+
+    fn finish_protected_terminal_input(
+        request: DomainRequest,
+        terminal_ref: TerminalRef,
+        result_field: &'static str,
+        accepted: gpui::Task<oxideterm_terminal::ObservedInputOutcome>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |_, _| {
+            use oxideterm_terminal::ObservedInputOutcome::*;
+            match accepted.await {
+                Accepted => finish_serialized(request, json!({"terminal_ref":terminal_ref, (result_field):true})),
+                PartiallyDelivered => request.finish(ToolEnvelope::failed("Only part of the approved input was delivered; read the terminal before retrying")),
+                Rejected => request.finish(ToolEnvelope::failed("The terminal rejected the approved input")),
+            }
+        })
+        .detach();
     }
 
     pub(super) fn handle_public_mcp_terminal_close(
@@ -314,6 +426,9 @@ impl WorkspaceApp {
         let rows = args.rows;
         let requested_title = args.title.clone();
         match source {
+            TerminalOpenSource::Discovery { .. } => {
+                self.open_public_discovery_terminal(request, window, cx);
+            }
             TerminalOpenSource::Node { node_ref } => {
                 let Some(lease) = self.public_mcp.node_lease(&request.client_ref, &node_ref) else {
                     request.finish(ToolEnvelope::failed("The node handle is unavailable"));
@@ -517,6 +632,44 @@ impl WorkspaceApp {
                 self.start_ssh_preflight(*config, title, SshConnectionIntent::Mosh(options), cx);
                 return;
             }
+            PublicMcpSavedTerminal::Et {
+                profile,
+                mut config,
+                jumphost_config,
+            } => {
+                let mut options = match et_options_from_profile(&profile) {
+                    Ok(options) => options,
+                    Err(error) => {
+                        request.finish(ToolEnvelope::failed(error.to_string()));
+                        return;
+                    }
+                };
+                options.jumphost = profile.jumphost.zip(jumphost_config).map(|(jump, ssh)| {
+                    EtJumphostConnectionOptions::new(
+                        jump.et_port,
+                        *ssh,
+                        jump.server_executable,
+                        jump.server_fifo,
+                    )
+                });
+                config.pre_connect_command = profile.pre_connect_command;
+                let title = requested_title.unwrap_or(profile.name);
+                let terminal_ref = TerminalRef::new();
+                let token = terminal_ref.to_string();
+                options.public_mcp_open_token = Some(token.clone());
+                self.public_mcp.pending_terminal_opens.insert(
+                    token,
+                    PublicMcpPendingTerminalOpen {
+                        client_ref: request.client_ref.clone(),
+                        terminal_ref,
+                        request,
+                        cols,
+                        rows,
+                        title: title.clone(),
+                    },
+                );
+                self.start_ssh_preflight(*config, title, SshConnectionIntent::Et(options), cx);
+            }
         }
     }
 
@@ -559,6 +712,7 @@ impl WorkspaceApp {
         rows: u16,
         cx: &mut Context<Self>,
     ) {
+        self.mark_public_mcp_terminal_created(session_id, &request.client_ref, cx);
         let Some(pane) = self.terminal_pane_for_session(session_id, cx) else {
             // A created session must not survive failure to register its public handle.
             let _ = self.enqueue_public_mcp_terminal_window_effect(
@@ -576,11 +730,15 @@ impl WorkspaceApp {
         self.public_mcp.register_terminal(
             terminal_ref.clone(),
             PublicMcpTerminalRecord {
+                backend_lifetime: pane.read(cx).shared_session().lock().backend_lifetime(),
                 client_ref: request.client_ref.clone(),
                 session_id,
                 transport,
                 title,
                 node_ref,
+                borrowed_backend: None,
+                discovered: false,
+                input_state: None,
             },
         );
         match self.public_mcp_terminal_projection(&request.client_ref, &terminal_ref, cx) {
@@ -589,9 +747,10 @@ impl WorkspaceApp {
         }
     }
 
-    pub(in crate::workspace) fn complete_public_mcp_mosh_terminal_open(
+    pub(in crate::workspace) fn complete_public_mcp_standalone_terminal_open(
         &mut self,
         token: String,
+        transport: &'static str,
         result: Result<TerminalSessionId, String>,
         cx: &mut Context<Self>,
     ) {
@@ -603,7 +762,7 @@ impl WorkspaceApp {
                 pending.request,
                 pending.terminal_ref,
                 session_id,
-                "mosh",
+                transport,
                 pending.title,
                 None,
                 pending.cols,
@@ -614,7 +773,7 @@ impl WorkspaceApp {
         }
     }
 
-    pub(in crate::workspace) fn cancel_public_mcp_mosh_open_if_request_ended(
+    pub(in crate::workspace) fn cancel_public_mcp_terminal_open_if_request_ended(
         &mut self,
         token: &str,
     ) -> bool {
@@ -629,27 +788,28 @@ impl WorkspaceApp {
         cancelled
     }
 
-    pub(in crate::workspace) fn fail_public_mcp_mosh_open_for_intent(
+    pub(in crate::workspace) fn fail_standalone_terminal_open(
         &mut self,
         intent: &SshConnectionIntent,
         error: impl Into<String>,
     ) {
-        if let SshConnectionIntent::Mosh(MoshConnectionOptions {
-            runtime_connection_attempt_id: Some(connection_attempt_id),
-            ..
-        }) = intent
-        {
-            self.standalone_connections
-                .mark_attempt_error(connection_attempt_id);
-        }
-        let SshConnectionIntent::Mosh(MoshConnectionOptions {
-            public_mcp_open_token: Some(token),
-            ..
-        }) = intent
-        else {
-            return;
+        let (attempt, token) = match intent {
+            SshConnectionIntent::Mosh(options) => (
+                options.runtime_connection_attempt_id.as_deref(),
+                options.public_mcp_open_token.as_deref(),
+            ),
+            SshConnectionIntent::Et(options) => (
+                options.runtime_connection_attempt_id.as_deref(),
+                options.public_mcp_open_token.as_deref(),
+            ),
+            _ => return,
         };
-        if let Some(pending) = self.public_mcp.pending_terminal_opens.remove(token) {
+        if let Some(attempt) = attempt {
+            self.standalone_connections.mark_attempt_error(attempt);
+        }
+        if let Some(token) = token
+            && let Some(pending) = self.public_mcp.pending_terminal_opens.remove(token)
+        {
             pending.request.finish(ToolEnvelope::failed(error));
         }
     }
@@ -657,19 +817,29 @@ impl WorkspaceApp {
     pub(super) fn revoke_public_mcp_client_terminals(
         &mut self,
         client_ref: &oxideterm_public_mcp::ClientRef,
+        node_terminals: Option<Vec<TerminalRef>>,
         cx: &mut Context<Self>,
     ) {
-        self.public_mcp.history.lock().revoke_client(client_ref);
-        let terminal_refs = self.public_mcp.client_terminals(client_ref);
+        let node_only = node_terminals.is_some();
+        let terminal_refs = node_terminals.unwrap_or_else(|| {
+            self.public_mcp
+                .client_terminals(client_ref)
+                .into_iter()
+                .filter(|id| self.public_mcp.terminal(client_ref, id).is_some())
+                .collect()
+        });
         for terminal_ref in &terminal_refs {
-            self.stop_public_mcp_recordings(client_ref, Some(terminal_ref), false, cx);
+            self.stop_public_mcp_recordings(client_ref, Some(terminal_ref), node_only, cx);
         }
         let session_ids = terminal_refs
             .into_iter()
             .filter_map(|terminal_ref| self.public_mcp.remove_terminal(&terminal_ref))
             .map(|record| record.session_id)
             .collect::<Vec<_>>();
-        self.public_mcp.revoke_pending_terminal_opens(client_ref);
+        // The queued saved Mosh/ET opens do not use a public node lease.
+        if !node_only {
+            self.public_mcp.revoke_pending_terminal_opens(client_ref);
+        }
         if !session_ids.is_empty() {
             let _ = self.enqueue_public_mcp_terminal_window_effect(
                 PublicMcpTerminalWindowEffect::Revoke(session_ids),
@@ -683,6 +853,10 @@ impl WorkspaceApp {
         session_id: TerminalSessionId,
         cx: &mut Context<Self>,
     ) {
+        if !self.detached_local_terminals.contains_key(&session_id) {
+            self.public_mcp.terminal_creators.remove(&session_id);
+        }
+        self.revoke_borrowed_session_handles(session_id);
         let terminal_refs = self.public_mcp.terminals_for_session(session_id);
         for (terminal_ref, client_ref) in terminal_refs {
             // A UI-owned pane close revokes only its public handle; an SSH node
@@ -697,9 +871,10 @@ impl WorkspaceApp {
         session_id: TerminalSessionId,
         cx: &mut Context<Self>,
     ) {
+        self.revoke_borrowed_session_handles(session_id);
         let terminal_refs = self.public_mcp.terminals_for_session(session_id);
         for (terminal_ref, client_ref) in terminal_refs {
-            self.public_mcp.revoke_terminal_history(&terminal_ref);
+            self.public_mcp.replace_terminal_backend(&terminal_ref);
             // The public handle stays stable; recordings end at the old shell boundary.
             self.stop_public_mcp_recordings(&client_ref, Some(&terminal_ref), false, cx);
         }
@@ -711,7 +886,23 @@ impl WorkspaceApp {
         terminal_ref: &TerminalRef,
         cx: &App,
     ) -> Result<serde_json::Value, String> {
-        let (record, pane) = self.public_mcp_terminal_pane(client_ref, terminal_ref, cx)?;
+        let (mut record, pane) =
+            self.public_mcp_observed_terminal_pane(client_ref, terminal_ref, cx)?;
+        if record.borrowed_backend.is_some()
+            && let Some((_, label)) = self.public_mcp.terminal_creators.get(&record.session_id)
+        {
+            record.title = if label.is_empty() {
+                record.transport.to_owned()
+            } else {
+                label.clone()
+            };
+        }
+        let client = self
+            .public_mcp
+            .state
+            .clients
+            .get(client_ref)
+            .ok_or("The client is unavailable")?;
         let pane = pane.read(cx);
         // Collect pane projections before holding the shared terminal lock because
         // these accessors acquire that same lock internally.
@@ -734,6 +925,7 @@ impl WorkspaceApp {
             session_kind,
             serial,
             pane.shared_session(),
+            &client.tool_groups,
         ))
     }
 
@@ -753,7 +945,7 @@ impl WorkspaceApp {
         Ok((record, pane))
     }
 
-    fn terminal_pane_for_session(
+    pub(in crate::workspace) fn terminal_pane_for_session(
         &self,
         session_id: TerminalSessionId,
         cx: &App,

@@ -86,8 +86,11 @@ pub(super) fn render_section(
     let state = owner.read(cx);
     let c = state.controls(tokens, dispatch);
     match section {
-        GeneralLanguage | GeneralWindowBehavior | GeneralExternalConnectionUris => {
-            c.general_preference_section(section, cx)
+        GeneralLanguage
+        | GeneralWindowBehavior
+        | GeneralOfflineMode
+        | GeneralExternalConnectionUris => {
+            c.general_preference_section(section, state.host != SettingsHost::Browser, cx)
         }
         AiGeneralSettings | AiGeneralPrivacy | AiToolsWebSearch => {
             crate::ai::basic::basic_section(&c, section, true, cx)
@@ -638,7 +641,7 @@ pub(super) fn render_section(
         }
         SftpOpening | SftpPerformance | SftpConflict => c.settings_sftp_section(section, cx),
         IdeEditing | IdeTypography | IdeAgent | IdeAgentPrivacy => {
-            c.settings_ide_section(section, state.ide_custom, cx)
+            c.settings_ide_section(section, state.ide_custom, false, cx)
         }
         AppearanceTheme | AppearanceBackground | AppearanceLayout | AppearanceEffects
         | AppearanceAppIcon => {
@@ -790,6 +793,13 @@ pub(super) fn render_section(
                     "settings_view.terminal.autosuggest_local_history_hint",
                     s.autosuggest.local_shell_history,
                     crate::options::set_autosuggest_local_history,
+                    cx,
+                ),
+                c.bool_row(
+                    "settings_view.terminal.autosuggest_ssh_fallback",
+                    "settings_view.terminal.autosuggest_ssh_fallback_hint",
+                    s.autosuggest.ssh_client_side_history_fallback,
+                    crate::options::set_autosuggest_ssh_fallback,
                     cx,
                 ),
                 c.bool_row(

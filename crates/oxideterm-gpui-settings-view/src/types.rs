@@ -57,6 +57,7 @@ impl SettingsSelectAnchorExt for SettingsSelect {
             Self::PluginMarketplaceSort => SelectAnchorId::PluginMarketplaceSort,
             Self::Language => SelectAnchorId::SettingsLanguage,
             Self::UpdateChannel => SelectAnchorId::SettingsUpdateChannel,
+            Self::UpdateSource => SelectAnchorId::SettingsUpdateSource,
             Self::UpdateProxyMode => SelectAnchorId::SettingsUpdateProxyMode,
             Self::UpdateProxyProtocol => SelectAnchorId::SettingsUpdateProxyProtocol,
             Self::AppearanceTheme => SelectAnchorId::SettingsAppearanceTheme,
@@ -72,6 +73,8 @@ impl SettingsSelectAnchorExt for SettingsSelect {
             Self::AppearanceDensity => SelectAnchorId::SettingsAppearanceDensity,
             Self::AppearanceAnimation => SelectAnchorId::SettingsAppearanceAnimation,
             Self::AppearanceRenderProfile => SelectAnchorId::SettingsAppearanceRenderProfile,
+            Self::AppearanceGpuBackend => SelectAnchorId::SettingsAppearanceGpuBackend,
+            Self::AppearanceDisplayProtocol => SelectAnchorId::SettingsAppearanceDisplayProtocol,
             Self::AppearanceFrostedGlass => SelectAnchorId::SettingsAppearanceFrostedGlass,
             Self::AppearanceBackgroundFit => SelectAnchorId::SettingsAppearanceBackgroundFit,
             Self::CustomThemeDuplicate => SelectAnchorId::SettingsCustomThemeDuplicate,
@@ -80,6 +83,7 @@ impl SettingsSelectAnchorExt for SettingsSelect {
             Self::TerminalFontFamily => SelectAnchorId::SettingsTerminalFontFamily,
             Self::TerminalCjkFontFamily => SelectAnchorId::SettingsTerminalCjkFontFamily,
             Self::TerminalEncoding => SelectAnchorId::SettingsTerminalEncoding,
+            Self::TerminalUnicodeWidth => SelectAnchorId::SettingsTerminalUnicodeWidth,
             Self::SshLatencyInterval => SelectAnchorId::SettingsSshLatencyInterval,
             Self::TerminalBackspaceSequence => SelectAnchorId::SettingsTerminalBackspaceSequence,
             Self::TerminalDeleteSequence => SelectAnchorId::SettingsTerminalDeleteSequence,
@@ -88,6 +92,7 @@ impl SettingsSelectAnchorExt for SettingsSelect {
             Self::TerminalCursorStyle => SelectAnchorId::SettingsTerminalCursorStyle,
             Self::TerminalBellStyle => SelectAnchorId::SettingsTerminalBellStyle,
             Self::RemoteShellIntegrationMode => SelectAnchorId::SettingsRemoteShellIntegrationMode,
+            Self::TerminalDropFallback => SelectAnchorId::SettingsTerminalDropFallback,
             Self::XmodemBlockSize => SelectAnchorId::SettingsXmodemBlockSize,
             Self::TerminalTriggerMatchMode => SelectAnchorId::SettingsTerminalTriggerMatchMode,
             Self::TerminalTriggerAction => SelectAnchorId::SettingsTerminalTriggerAction,
@@ -108,6 +113,8 @@ impl SettingsSelectAnchorExt for SettingsSelect {
             Self::LocalPrivilegeTotpCredential => {
                 SelectAnchorId::SettingsLocalPrivilegeTotpCredential
             }
+            Self::LoginKeySource => SelectAnchorId::SettingsLoginKeySource,
+            Self::LoginManagedKey => SelectAnchorId::SettingsLoginManagedKey,
             Self::ConnectionIdleTimeout => SelectAnchorId::SettingsConnectionIdleTimeout,
             Self::ClosedSessionRetention => SelectAnchorId::SettingsClosedSessionRetention,
             Self::ReconnectMaxAttempts => SelectAnchorId::SettingsReconnectMaxAttempts,

@@ -211,6 +211,7 @@ impl PublicMcpHost {
                         QuickCommandConfirmationPolicy::Always
                     }
                 }),
+                send_enter: None,
             },
             new_revision,
         );
@@ -387,6 +388,7 @@ impl PublicMcpHost {
             };
             request.finish(ToolEnvelope {
                 outcome: oxideterm_public_mcp::ToolOutcome::Completed,
+                terminal_backend: None,
                 prepared_quick_command: Some((frozen, confirmation_required)),
                 data: None,
                 error: None,
@@ -507,6 +509,7 @@ fn core_quick_command_protocol(
         PublicQuickCommandTargetProtocol::Local => QuickCommandTargetProtocol::Local,
         PublicQuickCommandTargetProtocol::Ssh => QuickCommandTargetProtocol::Ssh,
         PublicQuickCommandTargetProtocol::Mosh => QuickCommandTargetProtocol::Mosh,
+        PublicQuickCommandTargetProtocol::Et => QuickCommandTargetProtocol::Et,
         PublicQuickCommandTargetProtocol::Telnet => QuickCommandTargetProtocol::Telnet,
         PublicQuickCommandTargetProtocol::Serial => QuickCommandTargetProtocol::Serial,
         PublicQuickCommandTargetProtocol::Tmux => QuickCommandTargetProtocol::Tmux,

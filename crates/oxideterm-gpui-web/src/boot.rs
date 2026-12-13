@@ -4,6 +4,8 @@ use oxideterm_gpui_shell::{PortableAssets, WorkspaceShell, shortcuts::bindings::
 use std::borrow::Cow;
 
 pub fn run() {
+    oxideterm_environment::init_app_version(env!("CARGO_PKG_VERSION"));
+
     let browser = web_sys::window().expect("browser window");
     let navigator = browser.navigator();
     let platform = navigator.platform().unwrap_or_default();
@@ -51,7 +53,7 @@ fn open_workspace(
                 .expect("bundled workspace fonts");
             // Hosts serving CJK fonts can fetch their own licensed subset asynchronously,
             // register the bytes here via add_fonts, then refresh the window. Demo stays offline.
-            cx.open_window(
+            let opening = cx.open_window(
                 WindowOptions {
                     kind: WindowKind::Normal,
                     ..Default::default()
@@ -67,7 +69,10 @@ fn open_workspace(
                         })
                     })
                 },
-            )
-            .expect("browser workspace");
+            );
+            cx.spawn(async move |_| {
+                opening.await.expect("browser workspace");
+            })
+            .detach();
         });
 }

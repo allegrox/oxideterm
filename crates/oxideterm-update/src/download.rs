@@ -11,7 +11,7 @@ use std::{
 };
 
 use futures_util::StreamExt as _;
-use oxideterm_settings::{UpdateChannel, UpdateProxySettings};
+use oxideterm_settings::{UpdateChannel, UpdateProxySettings, UpdateSource};
 use reqwest::{
     StatusCode,
     header::{
@@ -19,15 +19,16 @@ use reqwest::{
         IF_UNMODIFIED_SINCE, LAST_MODIFIED, RANGE,
     },
 };
-use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 use crate::{
-    InstallFlavor, NativeUpdateManifest, NativeUpdatePackage, NativeUpdateStage,
-    PersistedUpdateState, PlatformTarget, ResumableUpdateStatus, TauriUpdaterEvent,
-    current_platform_target, endpoint_for_channel, integrity::verify_minisign_signature,
-    state::now_millis,
+    ATOMGIT_BETA_UPDATE_ENDPOINT, ATOMGIT_LATEST_RELEASE_API_URL, InstallFlavor,
+    NativeUpdateManifest, NativeUpdatePackage, NativeUpdateStage, PersistedUpdateState,
+    PlatformTarget, ResumableUpdateStatus, TauriUpdaterEvent,
+    channel::atomgit_manifest_url_from_latest_release, current_platform_target,
+    endpoint_for_channel, integrity::verify_minisign_signature_and_sha256_file,
+    rewrite_download_url_for_source, state::now_millis,
 };
 
 const STATE_FILE_NAME: &str = "state.json";
@@ -68,6 +69,18 @@ pub enum NativeUpdateError {
     #[error("Failed to parse update manifest: {0}")]
     ManifestJson(#[source] serde_json::Error),
 
+    #[error("Failed to fetch release history: {0}")]
+    ReleaseHistoryFetch(#[source] reqwest::Error),
+
+    #[error("Release history returned HTTP {status}: {url}")]
+    ReleaseHistoryStatus {
+        status: reqwest::StatusCode,
+        url: String,
+    },
+
+    #[error("Failed to parse release history: {0}")]
+    ReleaseHistoryJson(#[source] serde_json::Error),
+
     #[error("No update package found for platform {os}/{arch}")]
     UnsupportedPlatform {
         os: &'static str,
@@ -78,6 +91,7 @@ pub enum NativeUpdateError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeUpdateRequest {
     pub channel: UpdateChannel,
+    pub source: UpdateSource,
     pub current_version: String,
     pub target: PlatformTarget,
     pub install_flavor: InstallFlavor,
@@ -91,10 +105,16 @@ impl NativeUpdateRequest {
     ) -> Self {
         Self {
             channel,
+            source: UpdateSource::default(),
             current_version: current_version.into(),
             target: current_platform_target(),
             install_flavor,
         }
+    }
+
+    pub fn with_source(mut self, source: UpdateSource) -> Self {
+        self.source = source;
+        self
     }
 }
 
@@ -122,7 +142,7 @@ pub struct DownloadProgress {
 
 #[derive(Clone)]
 pub struct NativeUpdateClient {
-    http: reqwest::Client,
+    pub(super) http: reqwest::Client,
 }
 
 impl NativeUpdateClient {
@@ -135,6 +155,39 @@ impl NativeUpdateClient {
         Ok(Self { http })
     }
 
+    async fn resolve_manifest_url(
+        &self,
+        channel: UpdateChannel,
+        source: UpdateSource,
+    ) -> Result<String, NativeUpdateError> {
+        match (source, channel) {
+            (UpdateSource::Github, _) => Ok(endpoint_for_channel(channel).url.to_string()),
+            (UpdateSource::Atomgit, UpdateChannel::Beta) => {
+                Ok(ATOMGIT_BETA_UPDATE_ENDPOINT.to_string())
+            }
+            (UpdateSource::Atomgit, UpdateChannel::Stable) => {
+                let response = self
+                    .http
+                    .get(ATOMGIT_LATEST_RELEASE_API_URL)
+                    .header(ACCEPT, "application/json")
+                    .send()
+                    .await
+                    .map_err(NativeUpdateError::ManifestFetch)?;
+                if !response.status().is_success() {
+                    return Err(NativeUpdateError::ManifestStatus {
+                        status: response.status(),
+                        url: ATOMGIT_LATEST_RELEASE_API_URL.to_string(),
+                    });
+                }
+                let bytes = response
+                    .bytes()
+                    .await
+                    .map_err(NativeUpdateError::ManifestFetch)?;
+                atomgit_manifest_url_from_latest_release(&bytes).map_err(NativeUpdateError::General)
+            }
+        }
+    }
+
     pub async fn check(
         &self,
         request: NativeUpdateRequest,
@@ -143,17 +196,39 @@ impl NativeUpdateClient {
             return Ok(NativeUpdateStatus::ManagedByNix);
         }
 
-        let endpoint = endpoint_for_channel(request.channel);
-        let response = self
-            .http
-            .get(endpoint.url)
-            .send()
-            .await
-            .map_err(NativeUpdateError::ManifestFetch)?;
+        let manifest_url = self
+            .resolve_manifest_url(request.channel, request.source)
+            .await?;
+        tracing::debug!(
+            channel = ?request.channel,
+            source = ?request.source,
+            current_version = %request.current_version,
+            install_flavor = ?request.install_flavor,
+            manifest_url = %manifest_url,
+            "Checking for native update manifest"
+        );
+        let response = self.http.get(&manifest_url).send().await.map_err(|error| {
+            tracing::warn!(
+                channel = ?request.channel,
+                source = ?request.source,
+                manifest_url = %manifest_url,
+                error = %error,
+                "Update manifest fetch failed"
+            );
+            NativeUpdateError::ManifestFetch(error)
+        })?;
         if !response.status().is_success() {
+            let status = response.status();
+            tracing::warn!(
+                channel = ?request.channel,
+                source = ?request.source,
+                status = status.as_u16(),
+                manifest_url = %manifest_url,
+                "Update manifest endpoint returned non-success status"
+            );
             return Err(NativeUpdateError::ManifestStatus {
-                status: response.status(),
-                url: endpoint.url.to_string(),
+                status,
+                url: manifest_url,
             });
         }
 
@@ -161,23 +236,54 @@ impl NativeUpdateClient {
             .bytes()
             .await
             .map_err(NativeUpdateError::ManifestFetch)?;
-        let manifest: NativeUpdateManifest =
-            serde_json::from_slice(&bytes).map_err(NativeUpdateError::ManifestJson)?;
+        let manifest: NativeUpdateManifest = serde_json::from_slice(&bytes).map_err(|error| {
+            tracing::warn!(
+                channel = ?request.channel,
+                source = ?request.source,
+                error = %error,
+                "Failed to parse update manifest JSON"
+            );
+            NativeUpdateError::ManifestJson(error)
+        })?;
 
         match manifest.select_package(
             &request.current_version,
             &request.target,
             request.install_flavor,
         ) {
-            Some(package) => Ok(NativeUpdateStatus::Available(package)),
+            Some(mut package) => {
+                package.url = rewrite_download_url_for_source(&package.url, request.source);
+                tracing::info!(
+                    channel = ?request.channel,
+                    source = ?request.source,
+                    version = %package.version,
+                    platform_key = %package.platform_key,
+                    "Update package available"
+                );
+                Ok(NativeUpdateStatus::Available(package))
+            }
             None if manifest.platforms.is_empty() => Ok(NativeUpdateStatus::UpToDate),
             None if crate::is_update_newer(&manifest.version, &request.current_version) => {
+                tracing::warn!(
+                    version = %manifest.version,
+                    os = request.target.os(),
+                    arch = request.target.arch(),
+                    install_flavor = ?request.install_flavor,
+                    "Newer update manifest has no package matching current platform"
+                );
                 Err(NativeUpdateError::UnsupportedPlatform {
                     os: request.target.os(),
                     arch: request.target.arch(),
                 })
             }
-            None => Ok(NativeUpdateStatus::UpToDate),
+            None => {
+                tracing::debug!(
+                    current_version = %request.current_version,
+                    manifest_version = %manifest.version,
+                    "Application is up to date"
+                );
+                Ok(NativeUpdateStatus::UpToDate)
+            }
         }
     }
 
@@ -234,6 +340,13 @@ impl NativeUpdateClient {
         }
 
         let is_resumed = persisted.status.downloaded_bytes > 0;
+        tracing::info!(
+            version = %package.version,
+            platform_key = %package.platform_key,
+            resumed = is_resumed,
+            resumed_bytes = persisted.status.downloaded_bytes,
+            "Starting update package download"
+        );
         set_stage(&mut persisted.status, NativeUpdateStage::Downloading);
         save_state_file(&version_dir, &persisted).await?;
         emit_progress(
@@ -246,8 +359,7 @@ impl NativeUpdateClient {
             &persisted.status,
         );
 
-        let package_bytes = self
-            .download_with_retries(&version_dir, &mut persisted, &cancel, &mut progress)
+        self.download_with_retries(&version_dir, &mut persisted, &cancel, &mut progress)
             .await?;
 
         ensure_not_cancelled(&cancel)?;
@@ -259,29 +371,38 @@ impl NativeUpdateClient {
             &persisted.status,
         );
 
-        if let Some(total_bytes) = persisted.status.total_bytes {
-            if package_bytes.len() as u64 != total_bytes {
-                return Err(NativeUpdateError::Integrity(format!(
-                    "size mismatch: got {}, expected {total_bytes}",
-                    package_bytes.len()
-                )));
-            }
-        }
+        let part_path = version_dir.join(PART_FILE_NAME);
         let signature = package
             .signature
             .as_deref()
             .ok_or_else(|| NativeUpdateError::Integrity("release signature missing".to_string()))?;
-        verify_minisign_signature(&package_bytes, signature)?;
+        let (bytes, sha256) = verify_minisign_signature_and_sha256_file(
+            &part_path,
+            persisted.status.total_bytes,
+            signature,
+            &cancel,
+        )
+        .await
+        .inspect_err(|error| {
+            tracing::error!(
+                version = %package.version,
+                error = %error,
+                "Update package verification failed"
+            );
+        })?;
+        tracing::info!(
+            version = %package.version,
+            bytes,
+            "Update package verified and ready to install"
+        );
 
         let final_path = version_dir.join(package_file_name(&package));
-        tokio::fs::rename(version_dir.join(PART_FILE_NAME), &final_path)
+        tokio::fs::rename(&part_path, &final_path)
             .await
             .map_err(|error| {
                 NativeUpdateError::State(format!("finalize update package failed: {error}"))
             })?;
 
-        let mut hasher = Sha256::new();
-        hasher.update(&package_bytes);
         set_stage(&mut persisted.status, NativeUpdateStage::Ready);
         save_state_file(&version_dir, &persisted).await?;
         emit_progress(&mut progress, TauriUpdaterEvent::Ready, &persisted.status);
@@ -290,8 +411,8 @@ impl NativeUpdateClient {
         Ok(NativeUpdateDownload {
             package,
             path: final_path,
-            bytes: package_bytes.len() as u64,
-            sha256: format!("{:x}", hasher.finalize()),
+            bytes,
+            sha256,
             status: persisted.status,
         })
     }
@@ -302,7 +423,7 @@ impl NativeUpdateClient {
         persisted: &mut PersistedUpdateState,
         cancel: &Arc<AtomicBool>,
         progress: &mut F,
-    ) -> Result<Vec<u8>, NativeUpdateError>
+    ) -> Result<(), NativeUpdateError>
     where
         F: FnMut(DownloadProgress) + Send,
     {
@@ -328,17 +449,28 @@ impl NativeUpdateClient {
                 .download_once(version_dir, persisted, &part_path, cancel, progress)
                 .await
             {
-                Ok(()) => {
-                    return tokio::fs::read(&part_path).await.map_err(|error| {
-                        NativeUpdateError::State(format!("read downloaded package failed: {error}"))
-                    });
-                }
+                Ok(()) => return Ok(()),
                 Err(error) => {
                     ensure_not_cancelled(cancel)?;
                     if next_attempt >= MAX_DOWNLOAD_ATTEMPTS {
+                        tracing::error!(
+                            attempt = next_attempt,
+                            max_attempts = MAX_DOWNLOAD_ATTEMPTS,
+                            downloaded_bytes = persisted.status.downloaded_bytes,
+                            error = %error,
+                            "Update download failed after exhausting retries"
+                        );
                         return Err(error);
                     }
                     let delay_ms = compute_retry_delay(next_attempt);
+                    tracing::warn!(
+                        attempt = next_attempt,
+                        max_attempts = MAX_DOWNLOAD_ATTEMPTS,
+                        retry_delay_ms = delay_ms,
+                        downloaded_bytes = persisted.status.downloaded_bytes,
+                        error = %error,
+                        "Update download attempt failed; backing off before retry"
+                    );
                     persisted.status.retry_delay_ms = Some(delay_ms);
                     persisted.status.timestamp = now_millis();
                     save_state_file(version_dir, persisted).await?;
@@ -556,7 +688,10 @@ fn build_update_http_client(
 ) -> Result<reqwest::Client, NativeUpdateError> {
     let builder = reqwest::Client::builder()
         .timeout(Duration::from_millis(DOWNLOAD_TIMEOUT_MS))
-        .user_agent(format!("OxideTerm/{}", env!("CARGO_PKG_VERSION")));
+        .user_agent(format!(
+            "OxideTerm/{}",
+            oxideterm_environment::app_version()
+        ));
     let builder = oxideterm_network_proxy::configure_update_http_client_builder(builder, proxy)
         .map_err(|error| NativeUpdateError::General(error.to_string()))?;
     builder.build().map_err(NativeUpdateError::Client)
@@ -805,6 +940,7 @@ mod tests {
         let result = client
             .check(NativeUpdateRequest {
                 channel: oxideterm_settings::UpdateChannel::Stable,
+                source: oxideterm_settings::UpdateSource::Github,
                 current_version: "1.0.0".into(),
                 target: PlatformTarget::new("linux", "x86_64"),
                 install_flavor: InstallFlavor::LinuxNix,
@@ -828,6 +964,7 @@ mod tests {
             client_clone
                 .check(NativeUpdateRequest {
                     channel: oxideterm_settings::UpdateChannel::Stable,
+                    source: oxideterm_settings::UpdateSource::Github,
                     current_version: "1.0.0".into(),
                     target: PlatformTarget::new("linux", "x86_64"),
                     install_flavor: InstallFlavor::LinuxDeb,

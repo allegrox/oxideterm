@@ -17,6 +17,16 @@ impl WorkspaceApp {
             .update(cx, |manager, cx| manager.show_oxide_import_dialog(true, cx));
     }
 
+    pub(in crate::workspace) fn open_oxide_import_dialog_for_path(
+        &mut self,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.connections.session_manager.update(cx, |manager, cx| {
+            manager.show_oxide_import_dialog_for_path(path, cx)
+        });
+    }
+
     pub(in crate::workspace) fn active_session_manager_input(
         &self,
         cx: &App,
@@ -129,6 +139,7 @@ impl WorkspaceApp {
                 let i18n = self.i18n.clone();
                 effects.apply(&manager, &path, &i18n, cx, |core, options, cx| {
                     self.connection_store = core.store;
+                    self.sync_saved_ssh_tools(cx);
                     let (result, plugin_failed) = self.import_oxide_sidecars(
                         core.envelope,
                         OxideSidecarOptions::for_dialog(&options),

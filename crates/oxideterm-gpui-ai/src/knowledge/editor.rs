@@ -677,7 +677,7 @@ impl KnowledgeDocumentEditor {
                         }
                     }
                     Err(error) => {
-                        surface.save_state = KnowledgeDocumentSaveState::Failed(error.to_string());
+                        surface.save_state = KnowledgeDocumentSaveState::Failed(error);
                     }
                 }
                 cx.notify();
@@ -1346,5 +1346,15 @@ impl KnowledgePreviewFrame {
                 on_mermaid_zoom: Some(zoom),
             }),
         }
+    }
+
+    pub fn with_run_handler(
+        mut self,
+        handler: oxideterm_gpui_markdown::render::MarkdownCodeRunHandler,
+    ) -> Self {
+        let mut actions = self.actions.unwrap_or_default();
+        actions.on_run = Some(handler);
+        self.actions = Some(actions);
+        self
     }
 }

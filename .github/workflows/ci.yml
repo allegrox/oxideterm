@@ -47,7 +47,7 @@ jobs:
         if: steps.scope.outputs.rust == 'true'
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
-          toolchain: 1.97.0
+          toolchain: 1.100.1
           components: rustfmt
 
       - name: cargo fmt
@@ -93,6 +93,9 @@ jobs:
 
       - name: Audit native locale catalogs
         run: python scripts/quality/audit_i18n.py
+
+      - name: Audit workspace crate version decoupling
+        run: python scripts/quality/audit_crate_versions.py
 
       - name: Test native packaging helpers
         run: python -m unittest scripts.tests.test_package_native scripts.tests.test_verify_native_package scripts.tests.test_compose_release_notes

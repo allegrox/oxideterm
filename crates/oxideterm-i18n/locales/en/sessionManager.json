@@ -6,7 +6,8 @@
     "title": "Session Manager",
     "toolbar": {
       "search_placeholder": "Search connections...",
-      "new_connection": "New Connection"
+      "new_connection": "New Connection",
+      "privacy_mode": "Privacy Mode"
     },
     "folder_tree": {
       "all_connections": "All Connections",
@@ -28,6 +29,7 @@
       "no_groups": "No groups have been created yet.",
       "delete_group": "Delete Group",
       "new_subgroup": "New Subgroup",
+      "connect_group": "Connect Group",
       "confirm_delete_group": "Delete group \"{{name}}\"? Saved sessions in this group and its nested groups will be moved to Ungrouped."
     },
     "table": {
@@ -55,6 +57,7 @@
     },
     "actions": {
       "connect": "Connect",
+      "open_sftp_console": "Open SFTP Console",
       "start_tunnel": "Start Tunnel",
       "stop_tunnel": "Stop Tunnel",
       "edit": "Edit",
@@ -70,7 +73,10 @@
       "title": "Batch Actions",
       "delete": "Delete Selected",
       "move_to_group": "Move to Group",
-      "add_tags": "Add Tags"
+      "add_tags": "Add Tags",
+      "select": "Select",
+      "done": "Done",
+      "selected_of_total": "{{selected}} / {{total}} selected"
     },
     "tags": {
       "add_tag": "Add tag...",
@@ -81,6 +87,8 @@
       "connections_deleted": "{{count}} connections deleted",
       "connection_duplicated": "Connection duplicated",
       "connection_not_found": "Saved connection was not found",
+      "connect_group_skipped": "{{count}} profiles need credentials or attention before connecting",
+      "connect_group_skipped_more": "+ {{count}} more",
       "group_created": "Group created",
       "create_group_failed": "Failed to create group",
       "group_renamed": "Group renamed",

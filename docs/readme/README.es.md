@@ -1,30 +1,26 @@
 <div align="center">
 
-<img src="../../docs/media/oxideterm-native-hero.png" alt="OxideTerm: tus servidores, un solo espacio de trabajo" width="920">
+<img src="../../docs/media/readme-header/es.png" alt="OxideTerm — Un cliente SSH nativo y gratuito para trabajar con servidores remotos." width="920">
 
-# ⚡ OxideTerm
-
-**Un cliente SSH nativo y gratuito para trabajar con servidores remotos.**
-
-SSH · Mosh · Telnet · serie · RDP/VNC · SFTP · reenvío de puertos · editor de código
-
-Sin cuenta. Sin suscripción. Sin telemetría. Sin Electron.
+---
 
 [![Última versión](https://img.shields.io/github/v/release/AnalyseDeCircuit/oxideterm?label=release)](https://github.com/AnalyseDeCircuit/oxideterm/releases/latest)
 [![Descargas](https://img.shields.io/github/downloads/AnalyseDeCircuit/oxideterm/total)](https://github.com/AnalyseDeCircuit/oxideterm/releases)
 [![Plataformas](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-blue)](#install)
 [![Licencia](https://img.shields.io/badge/license-GPL--3.0-blue)](../../LICENSE)
 [![Comunidad LINUX DO](https://img.shields.io/badge/LINUX-DO-FFB003.svg)](https://linux.do/)
+[![WeChat](https://img.shields.io/badge/WeChat-Join-07C160?logo=wechat&logoColor=white)](https://github.com/AnalyseDeCircuit/oxideterm/issues/752)
+[![OxideTerm Mobile](https://img.shields.io/badge/OxideTerm%20Mobile-iOS%20%26%20Android-E26722?logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbD0iI2ZmZmZmZiIgZD0iTTguNSAyaDdsMS44IDEuOC00LjEgNC4xSDkuOEw2LjIgNC4zIDguNSAyem0xMC4yIDMuMkwyMC41IDd2OC41bC00LjItMi40VjguNWwyLjQtMy4zek0zLjUgOC41bDQuMiAyLjR2NC42bC0yLjQgMy4zTDMuNSAxN1Y4LjV6bTE0LjMgMTEuMkwxNS41IDIyaC03bC0xLjgtMS44IDQuMS00LjFoMy40bDMuNiAzLjZ6Ii8%2BPC9zdmc%2B)](https://github.com/AnalyseDeCircuit/OxideTerm-mobile)
 [![Estrellas](https://img.shields.io/github/stars/AnalyseDeCircuit/oxideterm?style=social)](https://github.com/AnalyseDeCircuit/oxideterm/stargazers)
 
 [**Descargar**](https://github.com/AnalyseDeCircuit/oxideterm/releases/latest) ·
 [**Documentación**](https://oxideterm.app) ·
 [**Historial de cambios**](../../.github/release-notes/stable-changelog.md) ·
-[**Informar de un problema**](https://github.com/AnalyseDeCircuit/oxideterm/issues) ·
-[**Grupo de WeChat**](https://github.com/AnalyseDeCircuit/oxideterm/issues/752) ·
-[**OxideTerm Mobile**](https://github.com/AnalyseDeCircuit/OxideTerm-mobile)
+[**Informar de un problema**](https://github.com/AnalyseDeCircuit/oxideterm/issues)
 
 [English](../../README.md) | [简体中文](README.zh-Hans.md) | [繁體中文](README.zh-Hant.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Français](README.fr.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Italiano](README.it.md) | [Português](README.pt-BR.md) | [Tiếng Việt](README.vi.md)
+
+<img src="../../docs/screenshots/dashboard.png" alt="Panel de topología de conexiones en vivo con estadísticas del grupo local y nodos SSH, Mosh y RDP activos" width="920">
 
 </div>
 
@@ -32,15 +28,17 @@ Sin cuenta. Sin suscripción. Sin telemetría. Sin Electron.
 
 ## Qué es OxideTerm
 
-OxideTerm es un cliente SSH para macOS, Windows y Linux. Cada servidor tiene su espacio de trabajo en una misma ventana: terminales, archivos, reenvíos, editor de código, supervisión y un asistente de IA opcional. Es gratuito y de código abierto bajo GPL-3.0.
+OxideTerm es un cliente SSH nativo, gratuito y de código abierto para macOS, Windows y Linux. Trabajar en un servidor suele implicar varias aplicaciones a la vez: PuTTY o Xshell para el terminal, WinSCP para los archivos, VS Code para editar configuraciones y algo más para vigilar la carga. Mucho cambio de ventana y mucha memoria. OxideTerm lo reúne todo en una sola ventana. Al conectarte a un servidor tienes a mano sus terminales, archivos, redirecciones de puertos, editor de código y monitorización del host, con un asistente de IA cuando lo necesites. Se dibuja de forma nativa en la GPU, usa menos de 100 MB en reposo y es rápido al abrir, cambiar de vista y desplazarse.
 
 ## Por qué elegir OxideTerm
 
-- **Una conexión para todas las herramientas.** Los terminales, SFTP, reenvíos y editor de un servidor comparten una conexión SSH de forma predeterminada, sin volver a iniciar sesión al abrir otra herramienta.
-- **Resiste cortes breves.** Si una conexión deja de responder, OxideTerm la comprueba durante 30 segundos antes de sustituirla, para que vim, htop y otros programas a pantalla completa puedan continuar donde estaban.
-- **Poca memoria.** La interfaz se dibuja en la GPU con [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), el framework de Zed. En reposo consume unos 81 MB en macOS y 24 MB en Windows.
-- **Tu propia IA.** OxideSens usa el proveedor y la clave API que elijas, sin créditos de OxideTerm que comprar.
-- **SSH íntegramente en Rust.** Basado en russh y ring, sin OpenSSL ni libssh2.
+- **Trae tus hosts contigo.** Importa desde `~/.ssh/config` o desde SecureCRT, Xshell, Termius, MobaXterm, WindTerm, Electerm, FinalShell y XTerminal, con vista previa antes de guardar.
+- **Mantenido activamente, con un año de uso diario.** Casi un año de desarrollo continuo, más de 3.000 commits y más de 170 versiones.
+- **Poca memoria.** Dibujado en la GPU con [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), el framework detrás de Zed. Sin Electron, sin WebView, sin GC. Unos 81 MB en reposo en macOS y 24 MB en Windows, con historial del terminal comprimido.
+- **A tu gusto.** Temas independientes para la interfaz y el terminal, editor de temas integrado, efecto cristal esmerilado, fondos de imagen y vídeo, y hasta 16 paneles divididos por pestaña.
+- **Funciona en todas partes y se conecta a todo.** macOS, Windows y Linux en x64, ARM64, RISC-V y LoongArch64. SSH, Mosh, Eternal Terminal, SFTP, Docker, serie, Telnet, BLE y RDP/VNC/SPICE, desde servidores OpenSSH antiguos hasta KEX poscuántico y SM2/SM3/SM4 (GMSSL).
+- **Funciona sin conexión, IA opcional.** Un interruptor, o la opción `--offline`, desactiva las comprobaciones de actualizaciones, el historial de versiones y las solicitudes a la tienda de plugins, mientras las conexiones locales y de intranet siguen funcionando, ideal para redes aisladas. La IA permanece desactivada hasta que la actives. Sin cuenta ni telemetría, en ningún caso.
+- **Pensado para agentes de programación.** Claude Code y Codex se conectan por ACP, otras CLI de agentes se abren con un clic y, mediante MCP, los agentes pueden leer los terminales abiertos y conectarse a hosts con permisos revocables. Incluye skills `SKILL.md` y un IDE remoto integrado.
 
 <details>
 <summary><b>Memoria comparada con OxideTerm 1.x</b></summary>
@@ -183,6 +181,7 @@ Las funciones marcadas como *(plugin)* se instalan desde el mercado de plugins d
 - Reenvío X11 de confianza o no confiable
 - Conexiones temporales sin guardar; enlaces `ssh://`, `telnet://`, `mosh://`, `rdp://` y `vnc://` que abren la aplicación
 - Mosh con predicción adaptativa del eco local *(plugin)*
+- Eternal Terminal (ET) con arranque por SSH, sesiones persistentes ante cambios de red, servidores salto y reenvío de puertos local e inverso *(plugin)*
 - Telnet con negociación, rutas por proxy y finales de línea configurables
 - Puertos serie: velocidad, bits de datos, paridad, bits de parada, control de flujo, entrada/salida hexadecimal, Break, DTR y RTS
 - Terminales Bluetooth LE mediante Nordic UART Service o características GATT personalizadas
@@ -329,12 +328,6 @@ La página de versiones incluye archivos portátiles, firmas y `sha256sums.txt` 
 brew install --cask AnalyseDeCircuit/tap/oxideterm
 ```
 
-Si instalas el DMG manualmente y Gatekeeper bloquea la aplicación, elimina el indicador de cuarentena:
-
-```bash
-xattr -cr /Applications/OxideTerm.app
-```
-
 ### Windows
 
 ```powershell
@@ -466,7 +459,7 @@ Gracias a todas las personas que ayudan a mejorar OxideTerm.
 
 OxideTerm utiliza estos proyectos de código abierto:
 
-- [russh](https://github.com/warp-tech/russh) y [ring](https://github.com/briansmith/ring): SSH y criptografía
+- [russh](https://github.com/warp-tech/russh) y [aws-lc-rs](https://github.com/aws/aws-lc-rs): SSH y criptografía
 - [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui): interfaz acelerada por GPU de Zed
 - [alacritty_terminal](https://github.com/alacritty/alacritty): emulación de terminal (VT100–VT500)
 - [portable-pty](https://github.com/wez/wezterm/tree/main/pty): intérpretes locales con ConPTY en Windows

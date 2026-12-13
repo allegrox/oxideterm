@@ -32,6 +32,7 @@ pub enum ConnectionAuthDraftKind {
 #[derive(Clone)]
 pub struct ConnectionAuthDraft {
     pub kind: ConnectionAuthDraftKind,
+    pub shared_credential_id: Option<String>,
     pub password: SecretString,
     pub empty_password: bool,
     pub password_keychain_id: Option<String>,
@@ -76,6 +77,7 @@ impl Default for ConnectionAuthDraft {
     fn default() -> Self {
         Self {
             kind: ConnectionAuthDraftKind::Password,
+            shared_credential_id: None,
             password: SecretString::default(),
             empty_password: false,
             password_keychain_id: None,
@@ -131,9 +133,12 @@ pub struct ConnectionDraft {
     pub ssh_algorithms: SshAlgorithmPreferences,
     pub dedicated_new_terminal_connection: bool,
     pub open_sftp_on_connect: bool,
+    pub disable_sftp_on_connect: bool,
+    pub ssh_tools: crate::ConnectionSshTools,
     pub ssh_channel_strategy: crate::SshChannelStrategy,
     pub x11_forwarding: crate::ConnectionX11ForwardingOptions,
     pub post_connect_command: String,
+    pub default_project_directory: Option<String>,
     pub pre_connect_command: String,
     pub terminal: ConnectionTerminalOptions,
 }
@@ -173,7 +178,7 @@ pub fn saved_connection_from_ssh_host(host: SshConfigHost) -> Result<SavedConnec
             identity_agent: hop.identity_agent,
             agent_forwarding_socket: hop.agent_forwarding_socket,
             legacy_ssh_compatibility: false,
-            ssh_algorithms: SshAlgorithmPreferences::default(),
+            ssh_algorithms: hop.ssh_algorithms,
         })
         .collect();
     let mut tags = vec![SSH_CONFIG_TAG.to_string()];
@@ -208,10 +213,10 @@ pub fn saved_connection_from_ssh_host(host: SshConfigHost) -> Result<SavedConnec
                         "zlib".to_string(),
                         "none".to_string(),
                     ],
-                    ..SshAlgorithmPreferences::default()
+                    ..host.ssh_algorithms
                 }
             } else {
-                SshAlgorithmPreferences::default()
+                host.ssh_algorithms
             },
             agent_forwarding: host.agent_forwarding,
             identity_agent: host.identity_agent,
@@ -278,7 +283,7 @@ pub fn save_request_from_draft(
     draft: ConnectionDraft,
     id: Option<String>,
     existing_auth: Option<&SavedAuth>,
-) -> Result<SaveConnectionRequest> {
+) -> Result<crate::SaveConnectionWithSftpPolicy> {
     let port = draft.port.trim().parse::<u16>().unwrap_or(22);
     Ok(SaveConnectionRequest {
         pre_connect_command: (!draft.pre_connect_command.trim().is_empty())
@@ -313,11 +318,20 @@ pub fn save_request_from_draft(
         legacy_ssh_compatibility: draft.legacy_ssh_compatibility,
         ssh_algorithms: draft.ssh_algorithms,
         dedicated_new_terminal_connection: draft.dedicated_new_terminal_connection,
-        open_sftp_on_connect: draft.open_sftp_on_connect,
+        open_sftp_on_connect: crate::SshToolPreferences {
+            sftp_on_connect: crate::ConnectionSftpOnConnectPolicy::from_flags(
+                draft.open_sftp_on_connect,
+                draft.disable_sftp_on_connect,
+            ),
+            ssh_tools: draft.ssh_tools,
+        },
         ssh_channel_strategy: draft.ssh_channel_strategy,
         x11_forwarding: draft.x11_forwarding,
         post_connect_command: (!draft.post_connect_command.trim().is_empty())
             .then(|| draft.post_connect_command.trim().to_string()),
+        default_project_directory: crate::store::normalize_optional_text(
+            draft.default_project_directory,
+        ),
         terminal: draft.terminal,
     })
 }
@@ -327,6 +341,14 @@ pub fn saved_auth_from_draft(draft: ConnectionAuthDraft) -> SavedAuth {
     let kerberos_server_identity = (!draft.gssapi_server_identity.trim().is_empty())
         .then(|| draft.gssapi_server_identity.trim().to_string());
     let kerberos_delegate_credentials = draft.gssapi_delegate_credentials;
+    if let Some(credential_id) = draft.shared_credential_id {
+        return apply_kerberos_preference(
+            SavedAuth::Shared { credential_id },
+            kerberos_enabled,
+            kerberos_server_identity,
+            kerberos_delegate_credentials,
+        );
+    }
     let fallback = match draft.kind {
         ConnectionAuthDraftKind::Password => SavedAuth::Password {
             empty_password: draft.empty_password,
@@ -385,7 +407,7 @@ fn apply_kerberos_preference(
 }
 
 fn saved_auth_from_draft_for_save(mut draft: ConnectionAuthDraft) -> Result<SavedAuth> {
-    if draft.kind == ConnectionAuthDraftKind::DefaultKey {
+    if draft.shared_credential_id.is_none() && draft.kind == ConnectionAuthDraftKind::DefaultKey {
         draft.kind = ConnectionAuthDraftKind::SshKey;
         draft.key_path = first_available_default_key_path()?;
     }
@@ -397,7 +419,9 @@ fn saved_auth_from_draft_for_update(
     draft: ConnectionAuthDraft,
     existing_auth: Option<&SavedAuth>,
 ) -> Result<SavedAuth> {
-    if draft.kind == ConnectionAuthDraftKind::Password && draft.empty_password {
+    if draft.shared_credential_id.is_some()
+        || (draft.kind == ConnectionAuthDraftKind::Password && draft.empty_password)
+    {
         return Ok(saved_auth_from_draft(draft));
     }
     if draft.kind == ConnectionAuthDraftKind::Password {
@@ -466,7 +490,7 @@ fn saved_proxy_chain_from_drafts(hops: Vec<ProxyHopDraft>) -> Result<Vec<SavedPr
 }
 
 fn saved_proxy_hop_auth_from_draft(mut auth: ConnectionAuthDraft) -> Result<SavedAuth> {
-    if auth.kind == ConnectionAuthDraftKind::DefaultKey {
+    if auth.shared_credential_id.is_none() && auth.kind == ConnectionAuthDraftKind::DefaultKey {
         auth.kind = ConnectionAuthDraftKind::SshKey;
         auth.key_path = first_loadable_default_key_path(auth.passphrase.expose_secret())
             .map_err(|error| anyhow::anyhow!("No SSH key found for proxy hop: {error}"))?;
@@ -567,6 +591,7 @@ mod tests {
                 identity_agent: Some("/tmp/jump-agent.sock".to_string()),
                 agent_forwarding: true,
                 agent_forwarding_socket: Some("/tmp/jump-forward.sock".to_string()),
+                ssh_algorithms: SshAlgorithmPreferences::default(),
             }],
             identity_agent: Some("/tmp/target-agent.sock".to_string()),
             agent_forwarding: true,
@@ -761,8 +786,11 @@ mod tests {
             x11_forwarding: crate::ConnectionX11ForwardingOptions::default(),
             dedicated_new_terminal_connection: false,
             open_sftp_on_connect: false,
+            disable_sftp_on_connect: false,
+            ssh_tools: Default::default(),
             ssh_channel_strategy: crate::SshChannelStrategy::default(),
             post_connect_command: String::new(),
+            default_project_directory: None,
             pre_connect_command: String::new(),
             terminal: ConnectionTerminalOptions::default(),
         };

@@ -122,7 +122,11 @@ impl ConnectionFlowEntity {
         if self.preflight_owns_form(config.discovery_origin.as_ref()) {
             self.clear_connected_form(cx);
         }
-        self.clear_host_key_challenge(cx);
+        if config.discovery_origin.as_ref().is_none_or(|origin| {
+            self.host_key_discovery_instance() == Some(origin.instance_id.as_str())
+        }) {
+            self.clear_host_key_challenge(cx);
+        }
         if config
             .proxy_chain
             .as_ref()
@@ -258,7 +262,19 @@ impl ConnectionFlowEntity {
             intent,
             SshConnectionIntent::Test | SshConnectionIntent::TestStandaloneSftp
         );
-        if testing && form.auth_tab == crate::SshAuthTab::TwoFactor {
+        if testing
+            && form.shared_credential_id.as_deref().map_or(
+                form.auth_tab == crate::SshAuthTab::TwoFactor,
+                |id| {
+                    store.ssh_login_credential(id).is_some_and(|credential| {
+                        matches!(
+                            credential.auth.conventional_fallback(),
+                            oxideterm_connections::SavedAuth::KeyboardInteractive
+                        )
+                    })
+                },
+            )
+        {
             self.set_form_feedback(None, Some(i18n.t("ssh.form.test_not_supported_kbi")), cx);
             return None;
         }
@@ -280,7 +296,7 @@ impl ConnectionFlowEntity {
         &mut self,
         mut config: SshConfig,
         title: String,
-        intent: SshConnectionIntent,
+        mut intent: SshConnectionIntent,
         form_feedback: bool,
         i18n: &I18n,
         cx: &mut Context<Self>,
@@ -289,7 +305,15 @@ impl ConnectionFlowEntity {
         let route = if intent == SshConnectionIntent::Test {
             RoutePreflight::Test
         } else {
-            if let Err(message) = prepare_tree_connect_config(&mut config) {
+            let prepared = prepare_tree_connect_config(&mut config).and_then(|()| {
+                if let SshConnectionIntent::Et(options) = &mut intent
+                    && let Some(jump) = &mut options.jumphost
+                {
+                    prepare_tree_connect_config(&mut jump.ssh)?;
+                }
+                Ok(())
+            });
+            if let Err(message) = prepared {
                 let reported = self.preflight_owns_form(config.discovery_origin.as_ref())
                     && self.set_form_feedback(None, Some(message.clone()), cx);
                 return Err((!reported).then_some(message));

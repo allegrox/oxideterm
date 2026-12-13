@@ -279,10 +279,12 @@ impl WorkspaceApp {
             host: host.clone(),
             port,
         };
-        match self.create_telnet_terminal_tab(
+        let title = format!("Telnet {}", config.endpoint_label());
+        match self.create_telnet_terminal_tab_with_title(
             config,
             oxideterm_connections::SavedUpstreamProxyPolicy::Direct,
             Default::default(),
+            title,
             window,
             cx,
         ) {
@@ -387,6 +389,7 @@ impl WorkspaceApp {
                 // Apply through the Workspace owner so saved connections,
                 // tombstones, and cloud-sync dirty state advance together.
                 self.connection_store = store;
+                self.sync_saved_ssh_tools(cx);
                 self.queue_cloud_sync_dirty_refresh(cx);
                 plugin_runtime::PluginResponse::ok(request_id, json!(outcome.result))
             }
@@ -418,6 +421,7 @@ impl WorkspaceApp {
         };
 
         self.connection_store = core.store;
+        self.sync_saved_ssh_tools(cx);
         let (sidecars, _) = self.import_oxide_sidecars(
             core.envelope,
             crate::workspace::session_manager::OxideSidecarOptions {
@@ -1352,10 +1356,16 @@ impl WorkspaceApp {
         }
     }
 
+    pub(super) fn sync_et_plugin_availability(&self, cx: &App) {
+        self.et_plugin_sessions
+            .set_available(self.plugin_entity.read(cx).et_executable().is_some());
+    }
+
     pub(super) fn bootstrap_native_plugin_runtime(&mut self, cx: &mut Context<Self>) {
         self.sync_acp_plugins(cx);
         self.mosh_plugin_sessions
             .set_available(self.plugin_entity.read(cx).mosh_executable().is_some());
+        self.sync_et_plugin_availability(cx);
         let providers = self.plugin_entity.read(cx).remote_desktop_providers();
         self.remote_desktop
             .update(cx, |desktops, cx| desktops.sync_plugins(&providers, cx));
@@ -1427,6 +1437,7 @@ impl WorkspaceApp {
                     // contributed toolbar chips' availability in sync with
                     // runtime state.
                     self.sync_plugin_toolbar_state(cx);
+                    self.sync_et_plugin_availability(cx);
                 }
             }
         }

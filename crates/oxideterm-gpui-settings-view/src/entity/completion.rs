@@ -10,9 +10,9 @@ use serde_json::{Map, Value};
 use super::{
     BackgroundGalleryOperationResult, CliCompanionOperation, DataDirectoryOperationResult,
     KeybindingFileOperationResult, SettingsWorkspaceEntity, SettingsWorkspaceEvent,
-    SettingsWorkspaceToast, ThemeEditorOperationResult, ThemeImportResult,
+    SettingsWorkspaceToast, ThemeEditorOperationResult, ThemeExportResult, ThemeImportResult,
 };
-use crate::{components::SettingsEdit, native_update::NativeUpdateRenderState};
+use crate::components::SettingsEdit;
 
 type ThemeSave = Box<dyn FnOnce(&mut PersistedSettings) -> Option<String>>;
 
@@ -144,6 +144,22 @@ impl SettingsWorkspaceEntity {
                     )],
                 })
                 .collect(),
+            SettingsWorkspaceEvent::ThemeExportReady => self
+                .take_theme_export_results()
+                .into_iter()
+                .map(|result| match result {
+                    ThemeExportResult::Exported { filename } => Notice(
+                        i18n.t("settings_view.appearance.theme_export_success")
+                            .replace("{{file}}", &filename),
+                        Success,
+                    ),
+                    ThemeExportResult::Failed(error) => Notice(
+                        i18n.t("settings_view.appearance.theme_export_error")
+                            .replace("{{error}}", &error),
+                        Error,
+                    ),
+                })
+                .collect(),
             SettingsWorkspaceEvent::ThemeEditorOperationReady => self
                 .take_theme_editor_results()
                 .into_iter()
@@ -188,25 +204,11 @@ impl SettingsWorkspaceEntity {
                     )],
                 })
                 .collect(),
-            SettingsWorkspaceEvent::ShowNativeUpdateToast(variant) => {
-                let scheduled = self.native_update_is_portable()
-                    && matches!(
-                        self.native_update_render_state(),
-                        NativeUpdateRenderState::InstallFinished {
-                            status: oxideterm_update::NativeInstallStatus::ReplacementScheduled,
-                            ..
-                        },
-                    );
-                let message = if scheduled {
-                    Some(i18n.t("settings_view.help.replacement_scheduled"))
-                } else {
-                    self.native_update_message().map(str::to_owned)
-                };
-                message
-                    .into_iter()
-                    .map(|message| Notice(message, variant))
-                    .collect()
-            }
+            SettingsWorkspaceEvent::ShowNativeUpdateToast(variant) => self
+                .localized_native_update_message(i18n)
+                .into_iter()
+                .map(|message| Notice(message, variant))
+                .collect(),
             SettingsWorkspaceEvent::PortablePasswordChangeFinished { success: true } => vec![
                 Notice(
                     i18n.t("settings_view.general.portable_password_changed"),

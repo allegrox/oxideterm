@@ -453,7 +453,7 @@ impl Workspace {
     fn target(&self) -> Option<QuickCommandTargetContext> {
         self.target_context(self.active_session()?)
     }
-    fn target_context(
+    pub(crate) fn target_context(
         &self,
         id: oxideterm_workspace::TerminalSessionId,
     ) -> Option<QuickCommandTargetContext> {
@@ -498,7 +498,9 @@ impl Workspace {
         let mut skipped = prepared.unavailable_targets;
         let mut sent = false;
         for mut target in prepared.targets {
-            target.command.push('\r');
+            if prepared.send_enter {
+                target.command.push('\r');
+            }
             if target.target_id.parse().ok().is_some_and(|id| {
                 self.try_input(
                     oxideterm_workspace::TerminalSessionId(id),
@@ -531,7 +533,7 @@ impl Workspace {
         }
         self.tools.quick.finish_execution();
     }
-    fn quick_request(
+    pub(crate) fn quick_request(
         &mut self,
         r: QuickCommandsRequest,
         w: Option<&mut Window>,
@@ -572,7 +574,8 @@ impl Workspace {
                     .settings(cx)
                     .terminal
                     .command_bar
-                    .quick_commands_confirm_before_run;
+                    .quick_commands_confirm_before_run
+                    && command.send_enter;
                 if !confirm
                     && command.parameters.is_empty()
                     && !command.command.contains("{{")

@@ -2,6 +2,8 @@
 
 pub const SSH_DEFAULT_PORT_TEXT: &str = "22";
 pub const MOSH_DEFAULT_PORT_TEXT: &str = "22";
+pub const ET_DEFAULT_SSH_PORT_TEXT: &str = "22";
+pub const ET_DEFAULT_PORT_TEXT: &str = "2022";
 pub const TELNET_DEFAULT_PORT_TEXT: &str = "23";
 pub const RDP_DEFAULT_PORT_TEXT: &str = "3389";
 pub const VNC_DEFAULT_PORT_TEXT: &str = "5900";
@@ -14,6 +16,7 @@ pub enum ConnectionTransport {
     StandaloneSftp,
     Ftp,
     Mosh,
+    Et,
     Telnet,
     Serial,
     Ble,
@@ -36,6 +39,7 @@ pub fn transport_default_port(transport: ConnectionTransport) -> Option<&'static
         ConnectionTransport::StandaloneSftp => Some(SSH_DEFAULT_PORT_TEXT),
         ConnectionTransport::Ftp => Some("21"),
         ConnectionTransport::Mosh => Some(MOSH_DEFAULT_PORT_TEXT),
+        ConnectionTransport::Et => Some(ET_DEFAULT_SSH_PORT_TEXT),
         ConnectionTransport::Telnet => Some(TELNET_DEFAULT_PORT_TEXT),
         ConnectionTransport::Rdp => Some(RDP_DEFAULT_PORT_TEXT),
         ConnectionTransport::Vnc => Some(VNC_DEFAULT_PORT_TEXT),
@@ -90,6 +94,7 @@ pub fn transport_username_transition(
         ConnectionTransport::Ssh
         | ConnectionTransport::StandaloneSftp
         | ConnectionTransport::Mosh
+        | ConnectionTransport::Et
             if previous_transport == ConnectionTransport::Rdp
                 && (username == "Administrator" || username.is_empty()) =>
         {
@@ -98,6 +103,7 @@ pub fn transport_username_transition(
         ConnectionTransport::Ssh
         | ConnectionTransport::StandaloneSftp
         | ConnectionTransport::Mosh
+        | ConnectionTransport::Et
             if matches!(
                 previous_transport,
                 ConnectionTransport::Vnc | ConnectionTransport::Spice
@@ -131,6 +137,7 @@ fn is_known_transport_default_port(port: &str) -> bool {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AuthType {
+    Shared,
     Password,
     Key,
     ManagedKey,
@@ -164,6 +171,75 @@ pub enum ConnectionTerminalDeleteSequence {
     ControlH,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ConnectionSshTools {
+    #[serde(skip_serializing_if = "is_true")]
+    pub sftp: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    pub ide: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    pub port_forwarding: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    pub drill_down: bool,
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+impl Default for ConnectionSshTools {
+    fn default() -> Self {
+        Self {
+            sftp: true,
+            ide: true,
+            port_forwarding: true,
+            drill_down: true,
+        }
+    }
+}
+
+impl ConnectionSshTools {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn disabled_count(&self) -> usize {
+        [self.sftp, self.ide, self.port_forwarding, self.drill_down]
+            .into_iter()
+            .filter(|enabled| !enabled)
+            .count()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ConnectionSftpOnConnectPolicy {
+    #[default]
+    Inherit,
+    Enabled,
+    Disabled,
+}
+
+impl ConnectionSftpOnConnectPolicy {
+    pub fn from_flags(open: bool, disable: bool) -> Self {
+        if open {
+            Self::Enabled
+        } else if disable {
+            Self::Disabled
+        } else {
+            Self::Inherit
+        }
+    }
+
+    pub fn resolve(self, global_default: bool) -> bool {
+        match self {
+            Self::Inherit => global_default,
+            Self::Enabled => true,
+            Self::Disabled => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ConnectionTerminalSessionLogPolicy {
     #[default]
@@ -180,6 +256,10 @@ pub enum ConnectionTerminalBellPolicy {
     Inherit,
     Silent,
     TabHighlight,
+    SoftFlash,
+    EdgeGlow,
+    CursorPulse,
+    HeaderStrip,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -277,6 +357,14 @@ pub enum MoshIpFamily {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EtIpFamily {
+    #[default]
+    Auto,
+    Ipv4,
+    Ipv6,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum MoshPredictionMode {
     #[default]
     Adaptive,
@@ -337,6 +425,7 @@ pub struct ConnectionInfo {
     pub username: String,
     pub auth_type: AuthType,
     pub empty_password: bool,
+    pub shared_credential_id: Option<String>,
     pub totp_credential_id: Option<String>,
     pub key_path: Option<String>,
     pub cert_path: Option<String>,

@@ -5,6 +5,12 @@ pub use desktop::HelpPage;
 
 mod documents;
 pub use documents::SettingsMarkdownDialog;
+#[cfg(not(target_family = "wasm"))]
+mod release_history_dialog;
+#[cfg(not(target_family = "wasm"))]
+pub use release_history_dialog::{
+    ReleaseHistoryDialog, ReleaseHistoryDialogFrame, ReleaseHistoryDispatch,
+};
 
 use std::{ops::Deref, rc::Rc};
 
@@ -18,9 +24,9 @@ use oxideterm_settings_model::SettingsSectionId;
 use crate::{
     SettingsSelect,
     components::{SettingsControls, settings_mono_font_family},
-    set_diagnostics_debug_logging, set_show_terminal_performance_overlay,
+    set_auto_check_updates, set_diagnostics_debug_logging, set_show_terminal_performance_overlay,
     surface::nav::render_icon,
-    update_channel_label,
+    update_channel_label, update_source_label,
 };
 
 const HELP_WEBSITE_URL: &str = "https://oxideterm.app";
@@ -48,7 +54,9 @@ pub enum HelpRequest {
     Download,
     Install,
     Cancel,
+    SkipVersion,
     ReleaseNotes,
+    ReleaseHistory,
     Legal,
     ThirdParty,
     Logs,
@@ -111,7 +119,7 @@ impl HelpPresentation<'_> {
                     ),
                     self.help_key_value_row(
                         "settings_view.help.version",
-                        env!("CARGO_PKG_VERSION").into(),
+                        oxideterm_environment::app_version().into(),
                         true,
                         cx,
                     ),
@@ -170,6 +178,7 @@ impl HelpPresentation<'_> {
         cx: &App,
     ) -> AnyElement {
         let channel_label = update_channel_label(self.settings.general.update_channel, &self.i18n);
+        let source_label = update_source_label(self.settings.general.update_source, &self.i18n);
         let version_rows = div()
             .flex()
             .flex_col()
@@ -182,13 +191,24 @@ impl HelpPresentation<'_> {
             ))
             .child(self.help_key_value_row(
                 "settings_view.help.version",
-                env!("CARGO_PKG_VERSION").to_string(),
+                oxideterm_environment::app_version().to_string(),
                 true,
                 cx,
             ))
-            .child(self.help_portable_or_channel_row(is_portable, channel_label, cx));
+            .child(self.help_portable_or_channel_row(is_portable, channel_label, cx))
+            .child(self.help_update_source_row(source_label, cx));
 
-        let mut rows = vec![version_rows.into_any_element()];
+        let mut rows = vec![
+            version_rows.into_any_element(),
+            self.card_separator(),
+            self.bool_row(
+                "settings_view.help.auto_check_updates",
+                "settings_view.help.auto_check_updates_hint",
+                self.settings.general.auto_check_updates,
+                set_auto_check_updates,
+                cx,
+            ),
+        ];
         rows.extend(update_footer);
         self.settings_card("settings_view.help.version_info", "", rows)
     }
@@ -399,6 +419,21 @@ impl HelpPresentation<'_> {
             self.settings_select_control(
                 SettingsSelect::UpdateChannel,
                 channel_label,
+                false,
+                Some(self.tokens.metrics.settings_select_width),
+                cx,
+            ),
+            cx,
+        )
+    }
+
+    fn help_update_source_row(&self, source_label: String, cx: &App) -> AnyElement {
+        self.setting_row(
+            "settings_view.help.update_source",
+            "settings_view.help.update_source_hint",
+            self.settings_select_control(
+                SettingsSelect::UpdateSource,
+                source_label,
                 false,
                 Some(self.tokens.metrics.settings_select_width),
                 cx,

@@ -2,6 +2,7 @@ pub struct LocalPtySession {
     pub(crate) audit: Option<oxideterm_audit::AuditContext>,
     term: Arc<FairMutex<Term<LocalEventListener>>>,
     notifier: LocalGraphicsNotifier,
+    prompt_changes: Arc<std::sync::atomic::AtomicU64>,
     shell_release: Option<tokio::sync::watch::Receiver<bool>>,
     event_rx: LocalEventReceiver,
     graphics_rx: Receiver<TerminalGraphicsEvent>,
@@ -141,12 +142,19 @@ impl LocalPtySession {
                 .as_ref()
                 .is_some_and(|path| !path.as_os_str().is_empty() && !path.is_dir())
         {
+            tracing::warn!(
+                shell_id = %shell.id,
+                cwd = ?local_config.cwd,
+                "local terminal startup directory is unavailable"
+            );
             anyhow::bail!("local terminal startup directory is unavailable");
         }
-        if !direct_command
-            && shell.path.is_absolute()
-            && !crate::is_shell_executable(&shell.path)
-        {
+        if !direct_command && shell.path.is_absolute() && !crate::is_shell_executable(&shell.path) {
+            tracing::warn!(
+                shell_id = %shell.id,
+                shell_path = %shell.path.display(),
+                "local terminal shell executable is unavailable"
+            );
             anyhow::bail!("local terminal shell executable is unavailable");
         }
 
@@ -182,12 +190,14 @@ impl LocalPtySession {
         // their per-pane routing through the control-mode owner.
         listener.protocol_tx = Some(protocol_tx);
         let tmux_display = Arc::new(crate::tmux::TmuxDisplay::default());
+        tmux_display.set_unicode_width_policy(local_config.unicode_width_policy);
         let (graphics_tx, graphics_rx) = unbounded();
         let (magic_tx, magic_rx) = unbounded();
         let (terminal_event_tx, terminal_event_rx) = unbounded();
         let (stats_tx, stats_rx) = unbounded();
 
-        let terminal_config = interactive_terminal_config(scrollback_lines);
+        let mut terminal_config = interactive_terminal_config(scrollback_lines);
+        terminal_config.unicode_width_policy = local_config.unicode_width_policy;
 
         let term = Arc::new(FairMutex::new(Term::new(
             terminal_config,
@@ -201,23 +211,23 @@ impl LocalPtySession {
             .or_else(|| env::var_os("USERPROFILE").map(PathBuf::from))
             .or_else(|| env::current_dir().ok());
         #[cfg(target_os = "windows")]
-        let working_directory =
-            if !direct_command
-                && (shell.id.starts_with("wsl") || matches!(shell.id.as_str(), "powershell" | "pwsh"))
-            {
-                None
-            } else {
-                cwd.clone()
-            };
+        let working_directory = if !direct_command
+            && (shell.id.starts_with("wsl") || matches!(shell.id.as_str(), "powershell" | "pwsh"))
+        {
+            None
+        } else {
+            cwd.clone()
+        };
         #[cfg(not(target_os = "windows"))]
         let working_directory = cwd.clone();
+        let shell_program_for_log = shell_program.clone();
         let pty = tty::new(
             &tty::Options {
                 shell: Some(Shell::new(shell_program, shell_args)),
                 working_directory,
                 drain_on_exit: true,
                 env: launch.env,
-                env_remove: local_config.remove_env.clone(),
+                env_remove: local_config.remove_env,
                 #[cfg(target_os = "windows")]
                 escape_args: direct_command || shell.id.starts_with("wsl"),
             },
@@ -225,6 +235,14 @@ impl LocalPtySession {
             0,
         )
         .map_err(|error| {
+            tracing::warn!(
+                shell_id = %shell.id,
+                program = %shell_program_for_log,
+                direct_command,
+                io_kind = ?error.kind(),
+                error = %error,
+                "failed to spawn local PTY"
+            );
             if direct_command {
                 anyhow::anyhow!("failed to spawn local terminal program: {}", error.kind())
             } else {
@@ -235,6 +253,15 @@ impl LocalPtySession {
         let shell_pid = windows_shell_pid(&pty);
         #[cfg(not(target_os = "windows"))]
         let shell_pid = Some(pty.child().id());
+        tracing::info!(
+            shell_id = %shell.id,
+            program = %shell_program_for_log,
+            pid = ?shell_pid,
+            cols = size.cols,
+            rows = size.rows,
+            direct_command,
+            "spawned local PTY"
+        );
         let process_tree = Arc::new(LocalPtyProcessTree::new(shell_pid));
         #[cfg(not(target_os = "windows"))]
         let pty_master = pty.file().try_clone().ok();
@@ -274,6 +301,7 @@ impl LocalPtySession {
             ),
         )
         .context("failed to create terminal event loop")?;
+        let prompt_changes = event_loop.prompt_changes.clone();
         let pty_tx = event_loop.channel();
         let notifier = LocalGraphicsNotifier(pty_tx);
         if let Some(previous) = previous {
@@ -288,6 +316,7 @@ impl LocalPtySession {
             audit,
             term,
             notifier,
+            prompt_changes,
             shell_release: None,
             event_rx,
             graphics_rx,
@@ -550,6 +579,11 @@ impl LocalPtySession {
         for command in self.tmux_display.palette_report_commands() {
             let _ = self.write_control_bytes(command, None);
         }
+    }
+
+    pub fn set_unicode_width_policy(&mut self, policy: crate::UnicodeWidthPolicy) {
+        self.term.lock().set_unicode_width_policy(policy);
+        self.tmux_display.set_unicode_width_policy(policy);
     }
 
     pub fn set_trigger_rules(
@@ -1043,6 +1077,22 @@ impl LocalPtySession {
         TerminalSearchSource::new(self.display_term(), self.size.cols)
     }
 
+    /// Best-effort non-blocking estimate of outer grid, graphics, and tmux pane memory.
+    pub fn try_memory_bytes_into(
+        &self,
+        seen_image_buffers: &mut std::collections::HashSet<usize>,
+    ) -> Option<usize> {
+        let grid_bytes = self.term.try_lock_unfair()?.memory_bytes();
+        let tmux_bytes = self
+            .tmux_display
+            .try_memory_bytes_into(seen_image_buffers)?;
+        Some(
+            grid_bytes
+                .saturating_add(self.graphics.memory_bytes_into(seen_image_buffers))
+                .saturating_add(tmux_bytes),
+        )
+    }
+
     pub fn clear_buffer(&mut self) {
         let term = self.display_term();
         let mut term = term.lock();
@@ -1350,57 +1400,6 @@ mod incremental_snapshot_tests {
             b"\x1b[3;1H\x1b[2Kgone\r\nnext\r\nlast\r\nend",
         );
         assert_eq!(source.resolve_search_result(rewritten_result), vec![]);
-    }
-
-    #[test]
-    #[ignore = "manual search performance baseline"]
-    fn search_large_buffer_benchmark() {
-        let size = TerminalSize {
-            cols: 80,
-            rows: 24,
-            cell_width: 0,
-            cell_height: 0,
-        };
-        let (listener, _events) = local_event_channel();
-        let term = Arc::new(FairMutex::new(Term::new(
-            Config::default(),
-            &size,
-            listener,
-        )));
-        let output = (0..10_000)
-            .map(|line| {
-                format!(
-                    "{}{}",
-                    if line == 500 || line == 9500 {
-                        "ERROR"
-                    } else {
-                        "TRACE"
-                    },
-                    "x".repeat(74)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\r\n");
-        Processor::<StdSyncHandler>::new().advance(&mut *term.lock(), output.as_bytes());
-        let source = TerminalSearchSource::new(term, size.cols);
-        let started = std::time::Instant::now();
-        for _ in 0..5 {
-            let hits = source.search_matches_with_options(
-                "ERROR",
-                crate::TerminalSearchOptions {
-                    regex: true,
-                    ..Default::default()
-                },
-                &|| false,
-            );
-            assert_eq!(
-                hits.iter()
-                    .map(|hit| (hit.line, hit.start_col, hit.end_col))
-                    .collect::<Vec<_>>(),
-                vec![(-9476, 0, 5), (-476, 0, 5)]
-            );
-        }
-        eprintln!("five searches: {:?}", started.elapsed());
     }
 
     #[test]

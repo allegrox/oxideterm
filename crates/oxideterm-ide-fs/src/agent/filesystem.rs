@@ -8,14 +8,14 @@ impl NodeAgentIdeFileSystem {
             scope: None,
             sftp: NodeSftpIdeFileSystem::new(router.clone()),
             router,
-            registry: Arc::new(AgentRegistry::default()),
-            ide_sessions: Arc::new(DashMap::new()),
+            registry: Arc::default(),
+            ide_sessions: Arc::default(),
             owner_id: NEXT_IDE_OWNER_ID.fetch_add(1, Ordering::Relaxed),
             mode,
-            agent_statuses: Arc::new(DashMap::new()),
-            latest_agent_status: Arc::new(DashMap::new()),
-            watch_subscriptions: Arc::new(DashMap::new()),
-            watch_lifecycle_locks: Arc::new(DashMap::new()),
+            agent_statuses: Arc::default(),
+            latest_agent_status: Arc::default(),
+            watch_subscriptions: Arc::default(),
+            watch_lifecycle_locks: Arc::default(),
             deploy_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -829,7 +829,10 @@ impl NodeAgentIdeFileSystem {
         &self,
         node_id: &NodeId,
     ) -> Result<ResolvedConnection, RouteError> {
-        if let Some(scope) = &self.scope { return scope.acquire(node_id).await; }
+        crate::node_sftp::check_node_ide_policy(&self.router, node_id)?;
+        if let Some(scope) = &self.scope {
+            return scope.acquire(node_id).await;
+        }
         let session = self.ide_session_for_node(node_id);
         session.acquire_connection().await
     }

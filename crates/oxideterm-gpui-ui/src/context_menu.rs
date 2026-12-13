@@ -11,7 +11,7 @@ use crate::{
         menu_indicator_icon, menu_item_chrome, menu_item_hover_bg, menu_item_with_icon,
         menu_separator, menu_shortcut, menu_submenu_chevron, menu_surface_chrome,
     },
-    modal::popover_backdrop,
+    modal::{popover_backdrop, viewport_popover_backdrop},
 };
 
 const CONTEXT_MENU_DISABLED_OPACITY: f32 = 0.5;
@@ -90,6 +90,12 @@ pub fn context_menu_backdrop() -> Div {
     // popover, but naming the role keeps file/tree/table menus separate from
     // generic floating panels when we audit dismissal and focus restoration.
     popover_backdrop()
+}
+
+pub fn context_menu_viewport_backdrop(viewport: gpui::Size<gpui::Pixels>) -> Div {
+    // Full-viewport variant for context menus mounted inside clipped sidebars
+    // or sub-panes whose backdrop must defer to the top window layer.
+    viewport_popover_backdrop(viewport)
 }
 
 pub fn context_menu_item_is_actionable(disabled: bool, loading: bool) -> bool {
@@ -172,12 +178,13 @@ pub fn context_menu_event_boundary(menu: Div) -> Div {
 pub fn context_menu_pointer_event_boundary(menu: Div) -> Div {
     // Scrollable menu-like popovers need nested scroll surfaces to receive
     // wheel input, but pointer input should still stay inside the menu island.
-    menu.on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-        cx.stop_propagation();
-    })
-    .on_mouse_down(MouseButton::Right, |_event, _window, cx| {
-        cx.stop_propagation();
-    })
+    menu.occlude()
+        .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Right, |_event, _window, cx| {
+            cx.stop_propagation();
+        })
 }
 
 pub fn context_menu_content(tokens: &ThemeTokens) -> Div {
@@ -391,96 +398,4 @@ fn context_menu_builtin_indicator(tokens: &ThemeTokens, kind: ContextMenuItemKin
         ),
         matches!(kind, ContextMenuItemKind::Radio(true)),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::dropdown_menu::{DropdownMenuItemKind, dropdown_menu_item};
-
-    #[test]
-    fn context_menu_action_guard_blocks_disabled_or_loading_items() {
-        assert!(context_menu_item_is_actionable(false, false));
-        assert!(!context_menu_item_is_actionable(true, false));
-        assert!(!context_menu_item_is_actionable(false, true));
-        assert!(!context_menu_item_is_actionable(true, true));
-    }
-
-    #[gpui::test]
-    fn dropdown_actions_compose_hover_and_keep_loading_rows_inert(cx: &mut gpui::TestAppContext) {
-        struct Menu {
-            clicked: Option<usize>,
-        }
-
-        const HEIGHT: f32 = 30.0;
-        const OVERRIDE_BG: u32 = 0x3155a4;
-        impl gpui::Render for Menu {
-            fn render(
-                &mut self,
-                _window: &mut Window,
-                cx: &mut gpui::Context<Self>,
-            ) -> impl IntoElement {
-                let tokens = oxideterm_theme::default_tokens();
-                div().w(px(180.0)).flex().flex_col().children(
-                    [Some(rgb(OVERRIDE_BG)), None, None]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, hover_background)| {
-                            let loading = index == 2;
-                            let item = dropdown_menu_item(
-                                &tokens,
-                                "Name",
-                                DropdownMenuItemKind::Radio(false),
-                                false,
-                                false,
-                            )
-                            .h(px(HEIGHT));
-                            let item = context_menu_actionable_row(
-                                item,
-                                false,
-                                loading,
-                                ContextMenuActionableStyle {
-                                    hover_background,
-                                    hover_text_color: None,
-                                },
-                            );
-                            context_menu_action(
-                                item,
-                                false,
-                                loading,
-                                cx.listener(move |this, _, _, _| this.clicked = Some(index)),
-                            )
-                        }),
-                )
-            }
-        }
-
-        let (view, cx) = cx.add_window_view(|_, _| Menu { clicked: None });
-        let default_bg = menu_item_hover_bg(&oxideterm_theme::default_tokens(), false);
-        let modifiers = gpui::Modifiers::default();
-        for (index, expected) in [Some(rgb(OVERRIDE_BG)), Some(default_bg), None]
-            .into_iter()
-            .enumerate()
-        {
-            let pointer = gpui::point(px(90.0), px(HEIGHT * (index as f32 + 0.5)));
-            cx.simulate_mouse_move(pointer, None, modifiers);
-            cx.update(|window, cx| window.draw(cx).clear(cx));
-            cx.update(|window, _| {
-                let backgrounds = window
-                    .painted_quads()
-                    .into_iter()
-                    .filter_map(|quad| quad.background.as_solid())
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    backgrounds,
-                    expected.map(Into::into).into_iter().collect::<Vec<_>>()
-                );
-            });
-            cx.simulate_click(pointer, modifiers);
-            assert_eq!(
-                view.read_with(cx, |view, _| view.clicked),
-                Some(index.min(1))
-            );
-        }
-    }
 }

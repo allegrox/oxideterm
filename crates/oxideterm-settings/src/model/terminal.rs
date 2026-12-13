@@ -2,16 +2,31 @@
 pub struct GeneralSettings {
     pub language: Language,
     pub update_channel: UpdateChannel,
+    #[serde(rename = "updateSource", default)]
+    pub update_source: UpdateSource,
     #[serde(
         rename = "minimizeToTrayOnClose",
         default = "default_minimize_to_tray_on_close"
     )]
     pub minimize_to_tray_on_close: bool,
+    // Next/Previous Tab keeps the released wrap-around unless the user stops at the strip edges.
+    #[serde(rename = "wrapTabSwitching", default = "default_wrap_tab_switching")]
+    pub wrap_tab_switching: bool,
     #[serde(
         rename = "externalConnectionUrisEnabled",
         default = "default_external_connection_uris_enabled"
     )]
     pub external_connection_uris_enabled: bool,
+    #[serde(rename = "autoCheckUpdates", default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    #[serde(rename = "offlineMode", default)]
+    pub offline_mode: bool,
+    #[serde(
+        rename = "skippedUpdateVersion",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub skipped_update_version: Option<String>,
     #[serde(default)]
     pub update_proxy: UpdateProxySettings,
     #[serde(flatten)]
@@ -23,15 +38,53 @@ impl Default for GeneralSettings {
         Self {
             language: Language::ZhCn,
             update_channel: UpdateChannel::default(),
+            update_source: UpdateSource::default(),
             minimize_to_tray_on_close: default_minimize_to_tray_on_close(),
+            wrap_tab_switching: default_wrap_tab_switching(),
             external_connection_uris_enabled: default_external_connection_uris_enabled(),
+            auto_check_updates: default_auto_check_updates(),
+            offline_mode: false,
+            skipped_update_version: None,
             update_proxy: UpdateProxySettings::default(),
             extra: ExtraFields::new(),
         }
     }
 }
 
+pub const OFFLINE_MODE_ENV: &str = "OXIDETERM_OFFLINE";
+
+pub fn parse_offline_mode_env_token(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn offline_mode_env_override() -> Option<bool> {
+    std::env::var(OFFLINE_MODE_ENV)
+        .ok()
+        .as_deref()
+        .and_then(parse_offline_mode_env_token)
+}
+
+impl GeneralSettings {
+    /// Returns whether official public network requests (update checks, release
+    /// history, and plugin marketplace fetches) are disabled for this session.
+    pub fn effective_offline_mode(&self) -> bool {
+        offline_mode_env_override().unwrap_or(self.offline_mode)
+    }
+}
+
 fn default_minimize_to_tray_on_close() -> bool {
+    true
+}
+
+fn default_wrap_tab_switching() -> bool {
+    true
+}
+
+fn default_auto_check_updates() -> bool {
     true
 }
 
@@ -47,6 +100,8 @@ pub struct TerminalAutosuggestSettings {
     pub enabled: bool,
     pub local_shell_history: bool,
     #[serde(default)]
+    pub ssh_client_side_history_fallback: bool,
+    #[serde(default)]
     pub save_history: bool,
     #[serde(default = "default_history_retention_days")]
     pub history_retention_days: u32,
@@ -59,6 +114,7 @@ impl Default for TerminalAutosuggestSettings {
         Self {
             enabled: default_terminal_autosuggest_enabled(),
             local_shell_history: true,
+            ssh_client_side_history_fallback: false,
             save_history: false,
             history_retention_days: default_history_retention_days(),
             extra: ExtraFields::new(),
@@ -242,6 +298,15 @@ pub enum XmodemBlockSize {
     Bytes1024,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TerminalDropFallback {
+    #[default]
+    Off,
+    Zmodem,
+    Trzsz,
+}
+
 impl Default for InBandTransferSettings {
     fn default() -> Self {
         Self {
@@ -290,6 +355,8 @@ impl Default for TerminalGraphicsSettings {
 pub struct TerminalUnicodeSettings {
     pub bidi_enabled: bool,
     pub rtl_debug_overlay: bool,
+    #[serde(default)]
+    pub width_mode: TerminalUnicodeWidthMode,
     #[serde(flatten)]
     pub extra: ExtraFields,
 }
@@ -299,6 +366,7 @@ impl Default for TerminalUnicodeSettings {
         Self {
             bidi_enabled: true,
             rtl_debug_overlay: false,
+            width_mode: TerminalUnicodeWidthMode::default(),
             extra: ExtraFields::new(),
         }
     }
@@ -358,6 +426,7 @@ pub enum TerminalSemanticScheme {
 pub enum TerminalBroadcastTargetKind {
     Ssh,
     Mosh,
+    Et,
     Telnet,
     Serial,
     Ble,
@@ -397,6 +466,8 @@ pub struct TerminalSessionLogSettings {
     pub automatic: bool,
     // None keeps logs under the active OxideTerm data directory.
     pub directory: Option<String>,
+    pub ask_directory: bool,
+    pub directory_cleanup_safe: bool,
     // This relative template is resolved safely below the configured log directory.
     pub directory_template: String,
     pub include_control_sequences: bool,
@@ -412,6 +483,8 @@ impl Default for TerminalSessionLogSettings {
         Self {
             automatic: false,
             directory: None,
+            ask_directory: true,
+            directory_cleanup_safe: true,
             directory_template: String::new(),
             include_control_sequences: false,
             retention_days: 30,
@@ -429,6 +502,84 @@ pub enum TerminalRightClickAction {
     Menu,
     PasteWithoutMouseTracking,
     PasteAlways,
+}
+
+pub const DEFAULT_CURSOR_TRAIL_OPACITY: f64 = 0.6;
+pub const MIN_CURSOR_TRAIL_OPACITY: f64 = 0.1;
+pub const MAX_CURSOR_TRAIL_OPACITY: f64 = 1.0;
+pub const DEFAULT_CURSOR_TRAIL_FAST_DECAY_MS: i64 = 100;
+pub const DEFAULT_CURSOR_TRAIL_SLOW_DECAY_MS: i64 = 400;
+pub const MIN_CURSOR_TRAIL_DECAY_MS: i64 = 20;
+pub const MAX_CURSOR_TRAIL_DECAY_MS: i64 = 1200;
+pub const DEFAULT_CURSOR_TRAIL_START_THRESHOLD: i64 = 2;
+pub const MAX_CURSOR_TRAIL_START_THRESHOLD: i64 = 20;
+
+const fn default_cursor_trail_opacity() -> f64 {
+    DEFAULT_CURSOR_TRAIL_OPACITY
+}
+
+const fn default_cursor_trail_fast_decay_ms() -> i64 {
+    DEFAULT_CURSOR_TRAIL_FAST_DECAY_MS
+}
+
+const fn default_cursor_trail_slow_decay_ms() -> i64 {
+    DEFAULT_CURSOR_TRAIL_SLOW_DECAY_MS
+}
+
+const fn default_cursor_trail_start_threshold() -> i64 {
+    DEFAULT_CURSOR_TRAIL_START_THRESHOLD
+}
+
+/// Parses an optional `#RRGGBB` / `RRGGBB` hex color into a 24-bit RGB value.
+pub fn parse_cursor_trail_color(value: &str) -> Option<u32> {
+    let trimmed = value.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    (hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| u32::from_str_radix(hex, 16).ok())
+        .flatten()
+}
+
+/// Normalizes an optional cursor trail hex color. Empty input means "follow theme cursor color".
+pub fn normalize_cursor_trail_color(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Some(String::new());
+    }
+    parse_cursor_trail_color(trimmed).map(|rgb| format!("#{rgb:06x}"))
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CursorTrailSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Optional `#RRGGBB` override; empty string follows the active terminal cursor color.
+    #[serde(default)]
+    pub color: String,
+    #[serde(default = "default_cursor_trail_opacity")]
+    pub opacity: f64,
+    /// Leading-corner exponential decay duration in milliseconds.
+    #[serde(default = "default_cursor_trail_fast_decay_ms")]
+    pub fast_decay_ms: i64,
+    /// Trailing-corner exponential decay duration in milliseconds.
+    #[serde(default = "default_cursor_trail_slow_decay_ms")]
+    pub slow_decay_ms: i64,
+    /// Minimum jump distance in cells (`max(|dx|, |dy|)`) required to start a new trail.
+    #[serde(default = "default_cursor_trail_start_threshold")]
+    pub start_threshold: i64,
+}
+
+impl Default for CursorTrailSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            color: String::new(),
+            opacity: DEFAULT_CURSOR_TRAIL_OPACITY,
+            fast_decay_ms: DEFAULT_CURSOR_TRAIL_FAST_DECAY_MS,
+            slow_decay_ms: DEFAULT_CURSOR_TRAIL_SLOW_DECAY_MS,
+            start_threshold: DEFAULT_CURSOR_TRAIL_START_THRESHOLD,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -457,6 +608,8 @@ pub struct TerminalSettings {
     pub padding_vertical: i64,
     pub cursor_style: CursorStyle,
     pub cursor_blink: bool,
+    #[serde(default)]
+    pub cursor_trail: CursorTrailSettings,
     pub scrollback: i64,
     #[serde(default = "default_terminal_smooth_scroll")]
     pub smooth_scroll: bool,
@@ -572,6 +725,8 @@ pub struct TerminalSettings {
     #[serde(default)]
     pub default_highlight_rule_set: Option<String>,
     pub in_band_transfer: InBandTransferSettings,
+    #[serde(default)]
+    pub terminal_drop_fallback: TerminalDropFallback,
     #[serde(default)]
     pub xmodem_block_size: XmodemBlockSize,
     pub graphics: TerminalGraphicsSettings,
@@ -698,6 +853,7 @@ impl Default for TerminalSettings {
             padding_vertical: DEFAULT_TERMINAL_PADDING_VERTICAL,
             cursor_style: CursorStyle::Block,
             cursor_blink: true,
+            cursor_trail: CursorTrailSettings::default(),
             scrollback: DEFAULT_TERMINAL_SCROLLBACK,
             smooth_scroll: true,
             optical_bloom: false,
@@ -760,6 +916,7 @@ impl Default for TerminalSettings {
             highlight_rule_sets: Vec::new(),
             default_highlight_rule_set: None,
             in_band_transfer: InBandTransferSettings::default(),
+            terminal_drop_fallback: TerminalDropFallback::default(),
             xmodem_block_size: XmodemBlockSize::default(),
             graphics: TerminalGraphicsSettings::default(),
             unicode: TerminalUnicodeSettings::default(),
@@ -771,6 +928,28 @@ impl Default for TerminalSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn general_offline_mode_defaults_off_and_preserves_explicit_opt_in() {
+        let mut general = serde_json::to_value(GeneralSettings::default()).unwrap();
+        assert_eq!(
+            general.as_object_mut().unwrap().remove("offlineMode"),
+            Some(false.into())
+        );
+        assert!(
+            !serde_json::from_value::<GeneralSettings>(general)
+                .unwrap()
+                .offline_mode
+        );
+
+        let settings = crate::sanitize_settings_value(serde_json::json!({
+            "general": { "offlineMode": true }
+        }))
+        .unwrap()
+        .settings;
+        assert!(settings.general.offline_mode);
+        assert_eq!(settings.to_value()["general"]["offlineMode"], true);
+    }
 
     #[test]
     fn missing_terminal_fields_preserve_legacy_and_safe_defaults() {
@@ -815,6 +994,7 @@ mod tests {
             "backspaceSequence",
             "deleteSequence",
             "remoteShellIntegrationMode",
+            "terminalDropFallback",
             "xmodemBlockSize",
             "semanticScheme",
         ] {
@@ -838,12 +1018,20 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("enabled");
+        value["unicode"]
+            .as_object_mut()
+            .unwrap()
+            .remove("widthMode");
         let settings: TerminalSettings = serde_json::from_value(value).expect("terminal settings");
 
         for (field, expected, read) in defaults {
             assert_eq!(read(&settings), expected, "legacy {field} default");
         }
         assert_eq!(settings.semantic_scheme, TerminalSemanticScheme::Balanced);
+        assert_eq!(
+            settings.unicode.width_mode,
+            TerminalUnicodeWidthMode::Codepoint
+        );
         assert!(settings.command_bar.current_directory_awareness);
         assert!(settings.command_bar.project_tasks);
         assert!(settings.command_bar.ssh_latency);
@@ -872,6 +1060,7 @@ mod tests {
             RemoteShellIntegrationMode::Ask
         );
         assert!(!settings.triggers.explicit_shell_enabled);
+        assert_eq!(settings.terminal_drop_fallback, TerminalDropFallback::Off);
         assert_eq!(settings.xmodem_block_size, XmodemBlockSize::Bytes128);
         assert!(settings.broadcast_groups.is_empty());
         assert!(!settings.session_log.automatic);

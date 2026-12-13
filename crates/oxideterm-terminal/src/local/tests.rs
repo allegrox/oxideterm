@@ -104,8 +104,14 @@ mod tests {
         session.write_input(b"probe\n").unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            if std::fs::read(&received).is_ok_and(|bytes| bytes == b"probe") { break; }
-            assert!(std::time::Instant::now() < deadline, "unexpected PTY input: {:?}", std::fs::read(&received));
+            if std::fs::read(&received).is_ok_and(|bytes| bytes == b"probe") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "unexpected PTY input: {:?}",
+                std::fs::read(&received)
+            );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(session.tmux_state().is_none());
@@ -160,6 +166,110 @@ mod tests {
         session.shutdown();
         assert_eq!(unlocked, Ok(true), "preprocessing ran with the grid locked");
         assert!(rendered, "the grid did not receive the transformed output");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn public_mcp_observed_local_pty_input_is_checked_after_pending_output_is_parsed() {
+        use std::time::Duration;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let timeout = Duration::from_secs(5);
+        for (transition, may_send) in [
+            (r"\033[?1049hEditor", false),
+            (r"\r\n[sudo] password for fixture: ", false),
+            (r"\r\nordinary log line\r\n", true),
+        ] {
+            let config = LocalPtyConfig {
+                shell: Some(ShellInfo::new("fixture", "Fixture", "/bin/sh").with_args(vec![
+                    "-c".into(),
+                    r#"stty -echo; printf 'READY\r\n'; IFS= read -r go; printf '%b' "$1"; IFS= read -r received; printf '\r\nRECEIVED=%s\r\n' "$received"; IFS= read -r stay"#.into(),
+                    "fixture".into(), transition.into(),
+                ])),
+                load_profile: false,
+                ..Default::default()
+            };
+            let mut session = TerminalSession::local_with_config_graphics_and_encoding(
+                80,
+                8,
+                config,
+                Default::default(),
+                Default::default(),
+                100,
+            )
+            .unwrap();
+            let wait_for = |session: &TerminalSession, text: &str| {
+                let deadline = std::time::Instant::now() + timeout;
+                while !session.snapshot().lines.iter().any(|row| {
+                    row.cells
+                        .iter()
+                        .map(|cell| cell.ch)
+                        .collect::<String>()
+                        .contains(text)
+                }) {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "PTY did not show {text}"
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            };
+            wait_for(&session, "READY");
+            let (parsing, started) = crossbeam_channel::bounded(1);
+            let (resume, paused) = crossbeam_channel::bounded(1);
+            let first = std::sync::atomic::AtomicBool::new(true);
+            session.set_output_processor(Some(Arc::new(move |output| {
+                if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    parsing.send(()).unwrap();
+                    let _ = paused.recv_timeout(timeout);
+                }
+                output.to_vec()
+            })));
+            session.write_input(b"go\n").unwrap();
+            started.recv_timeout(timeout).unwrap();
+            let observed = session.interaction_version().unwrap();
+            let receipt = session
+                .write_observed_input(b"probe\n", true, observed, Default::default())
+                .unwrap();
+            resume.send(()).unwrap();
+            let delivered =
+                |receipt: tokio::sync::oneshot::Receiver<crate::ObservedInputOutcome>| {
+                    runtime.block_on(async {
+                        tokio::time::timeout(timeout, receipt)
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            == crate::ObservedInputOutcome::Accepted
+                    })
+                };
+            assert_eq!(delivered(receipt), may_send, "{transition}");
+            if may_send {
+                wait_for(&session, "RECEIVED=probe");
+            } else {
+                let current = session.interaction_version().unwrap();
+                assert!(delivered(
+                    session
+                        .write_observed_input(b"fresh\n", true, current, Default::default(),)
+                        .unwrap()
+                ));
+                wait_for(&session, "RECEIVED=fresh");
+            }
+            session.write_input(b"done\n").unwrap();
+            let deadline = std::time::Instant::now() + timeout;
+            while session.is_interactive() {
+                session.read_pending();
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(session.interaction_version(), None);
+            wait_for(
+                &session,
+                if may_send {
+                    "RECEIVED=probe"
+                } else {
+                    "RECEIVED=fresh"
+                },
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -669,197 +779,6 @@ wait"#;
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "manual release-profile local PTY throughput benchmark"]
-    fn local_pty_output_benchmark() {
-        use oxideterm_audit::{
-            AuditContext, AuditPolicy, AuditService, AuditSource, AuditStore,
-            StoredRecordingFrameKind,
-        };
-        use std::time::{Duration, Instant};
-        let record_output = std::env::var("OXIDETERM_BENCH_RECORD_OUTPUT").as_deref() == Ok("1");
-        let audit_directory = tempfile::tempdir().unwrap();
-        let audit_service =
-            AuditService::with_key_provider(audit_directory.path().join("audit.db"), AuditTestKeys)
-                .unwrap();
-        let audit_client = audit_service.client();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime
-            .block_on(audit_client.set_policy(AuditPolicy {
-                enabled: true,
-                record_output,
-                ..Default::default()
-            }))
-            .unwrap();
-        let corpus_file = tempfile::NamedTempFile::new().unwrap();
-        let input_ack = tempfile::NamedTempFile::new().unwrap();
-        for (name, pattern) in [
-            (
-                "plain",
-                "terminal benchmark output abcdefghijklmnopqrstuvwxyz 0123456789\r\n",
-            ),
-            (
-                "ansi",
-                "\x1b[38;5;42mcolored output\x1b[0m terminal benchmark\r\n",
-            ),
-            (
-                "unicode",
-                "中文输出终端性能测试 e\u{301} 🦀 日本語かなカナ\r\n",
-            ),
-        ] {
-            let corpus = pattern.repeat((16 * 1024 * 1024) / pattern.len());
-            std::fs::write(corpus_file.path(), &corpus).unwrap();
-            for round in 0..4 {
-                std::fs::write(input_ack.path(), []).unwrap();
-                let config = crate::LocalPtyConfig {
-                    shell: Some(crate::ShellInfo::new("test-sh", "Test", "/bin/sh").with_args(vec![
-                        "-c".into(),
-                        r#"stty raw -echo; printf '\033]2;ready\007'; read line; cat "$1" & output=$!; dd bs=1 count=1 of="$2" 2>/dev/null; wait "$output"; printf '\r\nBENCH-END\r\n\033]2;done\007'; read line"#.into(),
-                        "pty-benchmark".into(),
-                        corpus_file.path().to_string_lossy().into_owned(),
-                        input_ack.path().to_string_lossy().into_owned(),
-                    ])),
-                    load_profile: false,
-                    ..Default::default()
-                };
-                let context = AuditContext::new(audit_client.clone(), AuditSource::User)
-                    .session("local", "benchmark");
-                let mut session = LocalPtySession::spawn_with_config_graphics_encoding_and_audit(
-                    120,
-                    40,
-                    config,
-                    Default::default(),
-                    Default::default(),
-                    20_000,
-                    Some(context),
-                )
-                .unwrap();
-                let startup = Instant::now();
-                while session.title.as_deref() != Some("ready") {
-                    assert!(
-                        startup.elapsed() < Duration::from_secs(10),
-                        "startup timeout"
-                    );
-                    session.drain_output();
-                    session.take_events();
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                let started = Instant::now();
-                session.write_input(b"\n").unwrap();
-                let mut report = TerminalDrainReport::default();
-                let mut input_started = None;
-                let mut input_latency = None;
-                while session.title.as_deref() != Some("done") {
-                    assert!(
-                        started.elapsed() < Duration::from_secs(30),
-                        "output timeout: {name}"
-                    );
-                    report.combine(session.drain_output_with_budget(
-                        TerminalDrainBudget::unlimited().with_performance_metrics(true),
-                    ));
-                    if report.drained_bytes >= 256 * 1024 && input_started.is_none() {
-                        input_started = Some(Instant::now());
-                        session.write_input(b"x").unwrap();
-                    }
-                    if let Some(started) = input_started {
-                        if input_latency.is_none()
-                            && std::fs::read(input_ack.path()).unwrap() == b"x"
-                        {
-                            input_latency = Some(started.elapsed());
-                        }
-                    }
-                    session.take_events();
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                let elapsed = started.elapsed();
-                let rss_kib = std::process::Command::new("ps")
-                    .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-                    .output()
-                    .ok()
-                    .and_then(|output| String::from_utf8(output.stdout).ok())
-                    .and_then(|value| value.trim().parse::<u64>().ok());
-                let snapshot = session.snapshot();
-                assert!(snapshot.lines.iter().any(|line| {
-                    line.cells
-                        .iter()
-                        .map(|cell| cell.ch)
-                        .collect::<String>()
-                        .starts_with("BENCH-END")
-                }));
-                session.write_input(b"\n").unwrap();
-                let shutdown = Instant::now();
-                while session.lifecycle().is_running() {
-                    assert!(
-                        shutdown.elapsed() < Duration::from_secs(5),
-                        "shutdown timeout"
-                    );
-                    session.drain_output();
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                eprintln!(
-                    "PTY_BENCH {name} round={round} record_output={record_output} bytes={} elapsed_ms={:.3} parse_ms={:.3} lock_ms={:.3} max_chunk={} input_ack_ms={:.3} unrecorded={} rss_kib={rss_kib:?}",
-                    corpus.len(),
-                    elapsed.as_secs_f64() * 1000.0,
-                    report.output_processing_duration.as_secs_f64() * 1000.0,
-                    report.terminal_lock_wait_duration.as_secs_f64() * 1000.0,
-                    report.max_data_chunk_bytes,
-                    input_latency
-                        .expect("input was not acknowledged during output")
-                        .as_secs_f64()
-                        * 1000.0,
-                    audit_client.health().unrecorded,
-                );
-            }
-        }
-        drop(audit_service);
-        if record_output {
-            let store =
-                AuditStore::open(&audit_directory.path().join("audit.db"), &AuditTestKeys).unwrap();
-            let mut stored_bytes = 0u64;
-            let mut lost_bytes = 0u64;
-            let mut unknown_gaps = 0u64;
-            let mut recording_cursor = None;
-            loop {
-                let list = store.list_recordings(recording_cursor, 100).unwrap();
-                for recording in list.recordings {
-                    let mut chunk_cursor = None;
-                    loop {
-                        let page = store
-                            .read_recording_page(&recording.id, chunk_cursor, None, 16)
-                            .unwrap();
-                        for frame in page.chunks.iter().flat_map(|chunk| &chunk.frames) {
-                            match &frame.kind {
-                                StoredRecordingFrameKind::Output(bytes) => {
-                                    stored_bytes += bytes.len() as u64
-                                }
-                                StoredRecordingFrameKind::Gap {
-                                    lost_bytes: Some(bytes),
-                                } => lost_bytes += *bytes,
-                                StoredRecordingFrameKind::Gap { lost_bytes: None } => {
-                                    unknown_gaps += 1
-                                }
-                                StoredRecordingFrameKind::Resize { .. } => {}
-                            }
-                        }
-                        chunk_cursor = page.next_cursor;
-                        if chunk_cursor.is_none() {
-                            break;
-                        }
-                    }
-                }
-                recording_cursor = list.next_cursor;
-                if recording_cursor.is_none() {
-                    break;
-                }
-            }
-            eprintln!(
-                "PTY_BENCH_CAPTURE stored_bytes={stored_bytes} lost_bytes={lost_bytes} unknown_gaps={unknown_gaps} lost_pct={:.2}",
-                100.0 * lost_bytes as f64 / (lost_bytes + stored_bytes).max(1) as f64
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn busy_render_snapshot_preserves_damage_and_selection_for_retry() {
         let config = crate::LocalPtyConfig {
             shell: Some(
@@ -991,7 +910,9 @@ wait"#;
         // Reflow may move the beginning of the logical line into scrollback.
         let contents = session.snapshot_with_display_offset(
             next.scrollback_lines,
-            next.rows + next.scrollback_lines, None);
+            next.rows + next.scrollback_lines,
+            None,
+        );
         session.shutdown();
         assert_eq!(
             contents.lines[0]
@@ -1104,7 +1025,8 @@ wait"#;
                         start_col: 0,
                         end_col: 2,
                     },
-                ],
+                ]
+                .into(),
             }]
         );
     }
@@ -1521,7 +1443,9 @@ wait"#;
             &TerminalGraphicsState::default(),
             &TerminalPalette::default(),
             1,
-            4, None);
+            4,
+            None,
+        );
 
         assert_eq!(snapshot.display_offset, 1);
         assert_eq!(snapshot.rows, 3);
@@ -2327,5 +2251,4 @@ wait"#;
             } if cwd == "C:/Users/alice" && host == "desktop"
         )));
     }
-
 }

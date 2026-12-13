@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc, LazyLock, Mutex as StdMutex, RwLock as StdRwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -47,6 +47,7 @@ const AGENT_RPC_TIMEOUT_SECS: u64 = 30;
 const AGENT_COMPRESS_THRESHOLD: usize = 32 * 1024;
 const LEGACY_AGENT_COMPATIBILITY_VERSION: u32 = 1;
 const CURRENT_AGENT_COMPATIBILITY_VERSION: u32 = 7;
+pub const CURRENT_REMOTE_AGENT_COMPATIBILITY_VERSION: u32 = CURRENT_AGENT_COMPATIBILITY_VERSION;
 const INVALID_AGENT_COMPATIBILITY_VERSION: u32 = 0;
 
 static NEXT_AGENT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -119,6 +120,10 @@ impl AgentStatus {
     }
 }
 
+// DashMap allocates its shard array even when empty. All IDE and AI bindings
+// share each lazy initializer so first use never splits a registry by owner.
+type SharedAgentMap<K, V> = Arc<LazyLock<DashMap<K, V>>>;
+
 #[derive(Clone)]
 pub struct NodeAgentIdeFileSystem {
     binding: Option<Arc<RemoteBinding>>,
@@ -126,20 +131,20 @@ pub struct NodeAgentIdeFileSystem {
     scope: Option<Arc<BoundNodeOwner>>,
     router: NodeRouter,
     sftp: NodeSftpIdeFileSystem,
-    registry: Arc<AgentRegistry>,
+    registry: Arc<LazyLock<AgentRegistry>>,
     // Each UI or AI owner keeps a node-scoped lease that can outlive terminal
     // panes. Owners share the NodeRouter transport but release only their own
     // consumer instead of relying on GPUI panes to remember low-level paths.
-    ide_sessions: Arc<DashMap<IdeSessionKey, Arc<IdeRemoteSessionInner>>>,
+    ide_sessions: SharedAgentMap<IdeSessionKey, Arc<IdeRemoteSessionInner>>,
     owner_id: u64,
     mode: NodeAgentMode,
     // Tauri computes node_agent_status by resolving node_id to the current SSH
     // connection id, then querying AgentRegistry by that connection. Keep the
     // same shape here so one node's agent result cannot overwrite another's.
-    agent_statuses: Arc<DashMap<AgentStatusKey, AgentStatus>>,
-    latest_agent_status: Arc<DashMap<String, AgentStatusKey>>,
-    watch_subscriptions: Arc<DashMap<IdeOwnedWatchKey, Arc<IdeWatchShared>>>,
-    watch_lifecycle_locks: Arc<DashMap<IdeWatchKey, Arc<Mutex<()>>>>,
+    agent_statuses: SharedAgentMap<AgentStatusKey, AgentStatus>,
+    latest_agent_status: SharedAgentMap<String, AgentStatusKey>,
+    watch_subscriptions: SharedAgentMap<IdeOwnedWatchKey, Arc<IdeWatchShared>>,
+    watch_lifecycle_locks: SharedAgentMap<IdeWatchKey, Arc<Mutex<()>>>,
     deploy_lock: Arc<Mutex<()>>,
 }
 

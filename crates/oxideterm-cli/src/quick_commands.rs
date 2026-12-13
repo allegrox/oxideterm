@@ -103,13 +103,14 @@ fn list(args: JsonArgs) -> CliResult<()> {
 fn show(args: QuickCommandShowArgs) -> CliResult<()> {
     let settings_path = default_settings_path();
     let snapshot = read_snapshot(args.json)?;
-    let command = find_command(&snapshot.commands, &args.query).ok_or_else(|| {
+    let index = find_command_index(&snapshot.commands, &args.query).ok_or_else(|| {
         CliError::new(
             "quick_command_not_found",
             format!("Quick Command '{}' was not found", args.query),
             args.json,
         )
     })?;
+    let command = snapshot.commands[index].clone();
     match output::format_from_flag(args.json) {
         OutputFormat::Json => output::write_json(&QuickCommandShowResponse {
             path: settings_path.display().to_string(),
@@ -140,6 +141,7 @@ fn create(args: QuickCommandCreateArgs) -> CliResult<i32> {
             match_field: Default::default(),
         },
         confirmation: core_confirmation(args.confirmation),
+        send_enter: true,
         sort_order: snapshot
             .commands
             .iter()
@@ -164,14 +166,15 @@ fn create(args: QuickCommandCreateArgs) -> CliResult<i32> {
 
 fn edit(args: QuickCommandEditArgs) -> CliResult<i32> {
     let mut snapshot = read_snapshot(args.write.json)?;
-    let command = find_command_mut(&mut snapshot.commands, &args.query).ok_or_else(|| {
+    let index = find_command_index(&snapshot.commands, &args.query).ok_or_else(|| {
         CliError::new(
             "quick_command_not_found",
             format!("Quick Command '{}' was not found", args.query),
             args.write.json,
         )
     })?;
-    let before = format_quick_command_identity(command);
+    let stored = &mut snapshot.commands[index];
+    let mut command = stored.clone();
     if let Some(name) = args.name {
         command.name = name;
     }
@@ -206,20 +209,28 @@ fn edit(args: QuickCommandEditArgs) -> CliResult<i32> {
     if let Some(confirmation) = args.confirmation {
         command.confirmation = core_confirmation(confirmation);
     }
-    validate_command_template(command, args.write.json)?;
-    command.updated_at = now_ms();
-    let after = format_quick_command_identity(command);
-    snapshot.updated_at = command.updated_at;
-    let changes = (before != after)
-        .then(|| QuickCommandChange {
-            action: "edit",
-            target: command.id.clone(),
-            before: Some(before),
-            after: Some(after),
-        })
-        .into_iter()
+    validate_command_template(&command, args.write.json)?;
+    let category_ids = snapshot
+        .categories
+        .iter()
+        .map(|category| category.id.clone())
         .collect();
-    finish_write(args.write, changes, snapshot)
+    let mut command = oxideterm_quick_commands::store::sanitize_command(command, &category_ids)
+        .map_err(|error| CliError::new("quick_commands_write_failed", error, args.write.json))?;
+    if command == *stored {
+        return finish_write(args.write, Vec::new(), snapshot);
+    }
+
+    command.updated_at = now_ms();
+    snapshot.updated_at = command.updated_at;
+    let change = QuickCommandChange {
+        action: "edit",
+        target: command.id.clone(),
+        before: Some(format_quick_command_identity(stored)),
+        after: Some(format_quick_command_identity(&command)),
+    };
+    *stored = command;
+    finish_write(args.write, vec![change], snapshot)
 }
 
 fn parse_parameters_json(
@@ -244,6 +255,7 @@ fn core_protocol(protocol: QuickCommandProtocolArg) -> QuickCommandTargetProtoco
         QuickCommandProtocolArg::Local => QuickCommandTargetProtocol::Local,
         QuickCommandProtocolArg::Ssh => QuickCommandTargetProtocol::Ssh,
         QuickCommandProtocolArg::Mosh => QuickCommandTargetProtocol::Mosh,
+        QuickCommandProtocolArg::Et => QuickCommandTargetProtocol::Et,
         QuickCommandProtocolArg::Telnet => QuickCommandTargetProtocol::Telnet,
         QuickCommandProtocolArg::Serial => QuickCommandTargetProtocol::Serial,
         QuickCommandProtocolArg::Tmux => QuickCommandTargetProtocol::Tmux,
@@ -272,9 +284,7 @@ fn validate_command_template(command: &QuickCommand, json_output: bool) -> CliRe
 
 fn delete(args: QuickCommandDeleteArgs) -> CliResult<i32> {
     let mut snapshot = read_snapshot(args.write.json)?;
-    let Some(index) = snapshot.commands.iter().position(|command| {
-        command.id == args.query || command.name.eq_ignore_ascii_case(&args.query)
-    }) else {
+    let Some(index) = find_command_index(&snapshot.commands, &args.query) else {
         return Err(CliError::new(
             "quick_command_not_found",
             format!("Quick Command '{}' was not found", args.query),
@@ -377,20 +387,15 @@ fn read_snapshot(json: bool) -> CliResult<QuickCommandsSnapshot> {
         .map_err(|error| CliError::new("quick_commands_read_failed", error, json))
 }
 
-fn find_command(commands: &[QuickCommand], query: &str) -> Option<QuickCommand> {
+fn find_command_index(commands: &[QuickCommand], query: &str) -> Option<usize> {
     commands
         .iter()
-        .find(|command| command.id == query || command.name.eq_ignore_ascii_case(query))
-        .cloned()
-}
-
-fn find_command_mut<'a>(
-    commands: &'a mut [QuickCommand],
-    query: &str,
-) -> Option<&'a mut QuickCommand> {
-    commands
-        .iter_mut()
-        .find(|command| command.id == query || command.name.eq_ignore_ascii_case(query))
+        .position(|command| command.id == query)
+        .or_else(|| {
+            commands
+                .iter()
+                .position(|command| command.name.eq_ignore_ascii_case(query))
+        })
 }
 
 fn format_quick_command_row(command: &QuickCommand) -> String {

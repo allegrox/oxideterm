@@ -1,6 +1,6 @@
 use crate::entity::{SettingsWorkspaceEntity, SettingsWorkspaceEvent, SettingsWorkspaceToast};
 use gpui::{Context, Task};
-use oxideterm_settings::{GeneralSettings, UpdateChannel};
+use oxideterm_settings::{GeneralSettings, UpdateChannel, UpdateSource};
 use oxideterm_workspace::delivery;
 use std::{
     path::{Path, PathBuf},
@@ -8,10 +8,49 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const AUTOMATIC_NATIVE_UPDATE_DELAY: Duration = Duration::from_secs(8);
+const AUTOMATIC_NATIVE_UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateCheckTimestamp {
+    last_checked_unix_secs: u64,
+}
+
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn update_check_cooldown(settings_path: &Path, now: u64) -> Duration {
+    std::fs::read(settings_path.with_file_name("native-update-check.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<UpdateCheckTimestamp>(&bytes).ok())
+        .and_then(|stamp| now.checked_sub(stamp.last_checked_unix_secs))
+        .map(|elapsed| {
+            AUTOMATIC_NATIVE_UPDATE_INTERVAL.saturating_sub(Duration::from_secs(elapsed))
+        })
+        .unwrap_or_default()
+}
+
+fn record_update_check(settings_path: &Path, now: u64) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(&UpdateCheckTimestamp {
+        last_checked_unix_secs: now,
+    })?;
+    oxideterm_atomic_file::durable_write(
+        &settings_path.with_file_name("native-update-check.json"),
+        &bytes,
+    )
+}
+
+fn initial_update_check_delay(settings_path: &Path, now: u64) -> Duration {
+    update_check_cooldown(settings_path, now).max(AUTOMATIC_NATIVE_UPDATE_DELAY)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeUpdateCheckKind {
@@ -47,10 +86,10 @@ pub enum NativeUpdateRenderState {
     Downloading(Option<oxideterm_update::ResumableUpdateStatus>),
     Verifying(Option<oxideterm_update::ResumableUpdateStatus>),
     Downloaded,
-    Installing(Option<String>),
+    Installing(Option<oxideterm_update::NativeInstallDetail>),
     InstallFinished {
         status: oxideterm_update::NativeInstallStatus,
-        message: String,
+        detail: oxideterm_update::NativeInstallDetail,
     },
     Error(String),
 }
@@ -98,8 +137,12 @@ pub struct NativeUpdateEnvironment<'a> {
 
 pub struct NativeUpdateCheckRequest {
     pub kind: NativeUpdateCheckKind,
+    pub settings_path: PathBuf,
     pub channel: UpdateChannel,
+    pub source: UpdateSource,
     pub current_version: String,
+    pub auto_check_updates: bool,
+    pub skipped_version: Option<String>,
     pub install_flavor: Result<oxideterm_update::InstallFlavor, String>,
     pub update_proxy: oxideterm_settings::UpdateProxySettings,
     pub runtime: Arc<tokio::runtime::Runtime>,
@@ -175,14 +218,22 @@ impl SettingsWorkspaceEntity {
                 .map(|parent| parent.join("updates"))
                 .unwrap_or_else(|| PathBuf::from("updates"))
         };
+        let offline_mode = environment.general.effective_offline_mode();
         match action {
+            NativeUpdateAction::Check(_) | NativeUpdateAction::Download if offline_mode => {
+                return;
+            }
             NativeUpdateAction::Check(kind) => {
                 let install_flavor = install_context().map(|context| context.install_flavor);
                 self.start_native_update_check(
                     NativeUpdateCheckRequest {
                         kind,
+                        settings_path: environment.settings_path.to_owned(),
                         channel: environment.general.update_channel,
+                        source: environment.general.update_source,
                         current_version: environment.current_version.to_owned(),
+                        auto_check_updates: environment.general.auto_check_updates,
+                        skipped_version: environment.general.skipped_update_version.clone(),
                         install_flavor,
                         update_proxy: environment.general.update_proxy.clone(),
                         runtime: environment.runtime,
@@ -193,6 +244,7 @@ impl SettingsWorkspaceEntity {
             NativeUpdateAction::Download => {
                 self.start_native_update_download(
                     download_directory(),
+                    environment.general.update_source,
                     environment.general.update_proxy.clone(),
                     environment.runtime,
                     i18n.t("settings_view.help.update_error"),
@@ -235,15 +287,12 @@ impl SettingsWorkspaceEntity {
             }
             NativeUpdateUiState::Downloaded(_) => NativeUpdateRenderState::Downloaded,
             NativeUpdateUiState::Installing(plan) => {
-                NativeUpdateRenderState::Installing(plan.as_ref().and_then(|plan| {
-                    (plan.strategy != oxideterm_update::InstallStrategy::PortableReplaceArchive)
-                        .then(|| plan.summary.clone())
-                }))
+                NativeUpdateRenderState::Installing(plan.as_ref().map(|plan| plan.detail()))
             }
             NativeUpdateUiState::InstallFinished(outcome) => {
                 NativeUpdateRenderState::InstallFinished {
                     status: outcome.status.clone(),
-                    message: outcome.message.clone(),
+                    detail: outcome.detail.clone(),
                 }
             }
             NativeUpdateUiState::Error(error) => NativeUpdateRenderState::Error(error.clone()),
@@ -280,31 +329,62 @@ impl SettingsWorkspaceEntity {
         Some(NativeUpdateReleaseNotes { body, description })
     }
 
-    pub fn native_update_message(&self) -> Option<&str> {
+    pub fn localized_native_update_message(&self, i18n: &oxideterm_i18n::I18n) -> Option<String> {
         match &self.native_update.state {
-            NativeUpdateUiState::InstallFinished(outcome) => Some(&outcome.message),
-            NativeUpdateUiState::Error(error) => Some(error),
+            NativeUpdateUiState::InstallFinished(outcome) => {
+                Some(localized_native_install_detail(&outcome.detail, i18n))
+            }
+            NativeUpdateUiState::Error(error) => Some(error.clone()),
             _ => None,
         }
     }
 
-    pub fn schedule_automatic_native_update_check(&mut self, cx: &mut Context<Self>) {
+    pub fn schedule_automatic_native_update_check(
+        &mut self,
+        settings_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
         if self.native_update.automatic_check_task.is_some() {
             return;
         }
 
-        // Delay manifest traffic until session restoration and the first frame settle.
+        let mut delay = initial_update_check_delay(&settings_path, unix_seconds());
         self.native_update.automatic_check_task = Some(cx.spawn(async move |settings, cx| {
-            cx.background_executor()
-                .timer(AUTOMATIC_NATIVE_UPDATE_DELAY)
-                .await;
-            let _ = settings.update(cx, |settings, cx| {
-                settings.native_update.automatic_check_task = None;
-                if matches!(settings.native_update.state, NativeUpdateUiState::Idle) {
-                    cx.emit(SettingsWorkspaceEvent::RequestAutomaticNativeUpdateCheck);
+            loop {
+                cx.background_executor().timer(delay).await;
+                // A manual check or another window may have renewed the cooldown.
+                delay = update_check_cooldown(&settings_path, unix_seconds());
+                if !delay.is_zero() {
+                    continue;
                 }
-            });
+                let alive = settings
+                    .update(cx, |settings, cx| {
+                        if matches!(
+                            settings.native_update.state,
+                            NativeUpdateUiState::Idle | NativeUpdateUiState::UpToDate
+                        ) {
+                            cx.emit(SettingsWorkspaceEvent::RequestAutomaticNativeUpdateCheck);
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+                delay = AUTOMATIC_NATIVE_UPDATE_INTERVAL;
+            }
         }));
+    }
+
+    pub fn skip_available_native_update(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        let version = match &self.native_update.state {
+            NativeUpdateUiState::Available(package) => package.version.clone(),
+            _ => return None,
+        };
+        self.native_update.state = NativeUpdateUiState::Idle;
+        self.native_update.package = None;
+        cx.emit(SettingsWorkspaceEvent::ResetNativeUpdateOverlay);
+        cx.notify();
+        Some(version)
     }
 
     pub fn start_native_update_check(
@@ -312,6 +392,9 @@ impl SettingsWorkspaceEntity {
         request: NativeUpdateCheckRequest,
         cx: &mut Context<Self>,
     ) -> bool {
+        if request.kind == NativeUpdateCheckKind::Automatic && !request.auto_check_updates {
+            return false;
+        }
         if self.native_update.receiver.is_some()
             || matches!(
                 self.native_update.state,
@@ -376,14 +459,26 @@ impl SettingsWorkspaceEntity {
                             &request.update_proxy,
                         )?;
                         client
-                            .check(oxideterm_update::NativeUpdateRequest::current(
-                                request.channel,
-                                request.current_version,
-                                install_flavor,
-                            ))
+                            .check(
+                                oxideterm_update::NativeUpdateRequest::current(
+                                    request.channel,
+                                    request.current_version,
+                                    install_flavor,
+                                )
+                                .with_source(request.source),
+                            )
                             .await
                     }
                     .await;
+                    if matches!(
+                        result,
+                        Ok(oxideterm_update::NativeUpdateStatus::UpToDate
+                            | oxideterm_update::NativeUpdateStatus::Available(_))
+                    ) && let Err(error) =
+                        record_update_check(&request.settings_path, unix_seconds())
+                    {
+                        tracing::warn!(%error, "failed to persist native update check timestamp");
+                    }
                     audit.finish(
                         if result.is_ok() {
                             oxideterm_audit::AuditOutcome::Succeeded
@@ -419,6 +514,15 @@ impl SettingsWorkspaceEntity {
                     Ok(oxideterm_update::NativeUpdateStatus::ManagedByNix) => {
                         NativeUpdateUiState::ManagedByNix
                     }
+                    Ok(oxideterm_update::NativeUpdateStatus::Available(package))
+                        if request.kind == NativeUpdateCheckKind::Automatic
+                            && request.skipped_version.as_deref().is_some_and(|skipped| {
+                                oxideterm_update::compare_versions(&package.version, skipped)
+                                    == oxideterm_update::VersionOrdering::Equal
+                            }) =>
+                    {
+                        NativeUpdateUiState::Idle
+                    }
                     Ok(oxideterm_update::NativeUpdateStatus::Available(package)) => {
                         settings.native_update.package = Some(package.clone());
                         cx.emit(SettingsWorkspaceEvent::ShowNativeUpdateNotification);
@@ -439,6 +543,7 @@ impl SettingsWorkspaceEntity {
     pub fn start_native_update_download(
         &mut self,
         directory: std::path::PathBuf,
+        update_source: UpdateSource,
         update_proxy: oxideterm_settings::UpdateProxySettings,
         runtime: Arc<tokio::runtime::Runtime>,
         error_fallback: String,
@@ -447,10 +552,14 @@ impl SettingsWorkspaceEntity {
         if self.native_update.receiver.is_some() {
             return false;
         }
-        let package = match &self.native_update.state {
+        let mut package = match &self.native_update.state {
             NativeUpdateUiState::Available(package) => package.clone(),
             _ => return false,
         };
+        // Re-apply the active download source so switching mirrors after an update check takes
+        // effect immediately without requiring another manifest fetch.
+        package.url =
+            oxideterm_update::rewrite_download_url_for_source(&package.url, update_source);
 
         let (sender, receiver) =
             delivery::ActiveDeliverySender::channel_with_wake(self.native_update.wake.clone());
@@ -720,6 +829,54 @@ impl SettingsWorkspaceEntity {
     }
 }
 
+pub fn localized_native_install_detail(
+    detail: &oxideterm_update::NativeInstallDetail,
+    i18n: &oxideterm_i18n::I18n,
+) -> String {
+    use oxideterm_update::{InstallStrategy, NativeInstallDetail};
+    match detail {
+        NativeInstallDetail::PlanStrategy {
+            strategy,
+            requires_app_exit,
+        } => match strategy {
+            InstallStrategy::MacOpenDmg => i18n.t("settings_view.help.install_open_dmg"),
+            InstallStrategy::PortableReplaceArchive
+            | InstallStrategy::MacReplaceAppBundle
+            | InstallStrategy::MacReplaceAppArchive
+            | InstallStrategy::LinuxReplaceAppImage
+            | InstallStrategy::LinuxReplaceAppImageArchive => {
+                i18n.t("settings_view.help.replacement_scheduled_hint")
+            }
+            InstallStrategy::WindowsRunInstaller if *requires_app_exit => {
+                i18n.t("settings_view.help.replacement_scheduled_hint")
+            }
+            InstallStrategy::WindowsRunInstaller
+            | InstallStrategy::WindowsExtractAndRunInstaller => {
+                i18n.t("settings_view.help.installer_launched_hint")
+            }
+            InstallStrategy::LinuxOpenPackage | InstallStrategy::OpenPackage => {
+                i18n.t("settings_view.help.install_open_package")
+            }
+        },
+        NativeInstallDetail::WindowsExeStaged => {
+            i18n.t("settings_view.help.replacement_scheduled_hint")
+        }
+        NativeInstallDetail::WindowsInstallerLaunched { package_path } => i18n
+            .t("settings_view.help.install_windows_launched_retry")
+            .replace("{{path}}", &package_path.display().to_string()),
+        NativeInstallDetail::MacBundleUnavailable => {
+            i18n.t("settings_view.help.install_mac_bundle_unavailable")
+        }
+        NativeInstallDetail::MacBundleNotWritable {
+            bundle_path,
+            package_path,
+        } => i18n
+            .t("settings_view.help.install_mac_bundle_not_writable")
+            .replace("{{bundle}}", &bundle_path.display().to_string())
+            .replace("{{path}}", &package_path.display().to_string()),
+    }
+}
+
 pub fn native_update_progress_ratio(
     status: &oxideterm_update::ResumableUpdateStatus,
 ) -> Option<f32> {
@@ -755,4 +912,74 @@ fn native_update_format_bytes(bytes: u64) -> String {
         }
     }
     format!("{:.1} TB", value / 1024.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_check_resumes_the_persisted_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        let delay = |now| initial_update_check_delay(&settings, now);
+        assert_eq!(delay(100), Duration::from_secs(8));
+        record_update_check(&settings, 100).unwrap();
+        let bytes = std::fs::read(dir.path().join("native-update-check.json")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({"lastCheckedUnixSecs": 100})
+        );
+        assert_eq!(delay(3_700), Duration::from_secs(23 * 3_600));
+        assert_eq!(delay(86_499), Duration::from_secs(8));
+        assert_eq!(delay(86_501), Duration::from_secs(8));
+    }
+
+    #[test]
+    fn localized_install_details_use_active_locale_and_replace_placeholders() {
+        use oxideterm_update::{InstallStrategy, NativeInstallDetail};
+
+        let i18n = oxideterm_i18n::I18n::new(oxideterm_i18n::Locale::ZhCn);
+        let cases = [
+            (
+                NativeInstallDetail::PlanStrategy {
+                    strategy: InstallStrategy::MacReplaceAppArchive,
+                    requires_app_exit: true,
+                },
+                "OxideTerm 会退出，让暂存安装器替换当前版本并重新启动。",
+            ),
+            (
+                NativeInstallDetail::PlanStrategy {
+                    strategy: InstallStrategy::MacOpenDmg,
+                    requires_app_exit: false,
+                },
+                "请在访达中打开 DMG 完成安装。",
+            ),
+            (
+                NativeInstallDetail::WindowsExeStaged,
+                "OxideTerm 会退出，让暂存安装器替换当前版本并重新启动。",
+            ),
+            (
+                NativeInstallDetail::WindowsInstallerLaunched {
+                    package_path: PathBuf::from("C:/updates/OxideTerm.msi"),
+                },
+                "Windows 安装器已启动。若安装被取消或失败，可重新运行：C:/updates/OxideTerm.msi",
+            ),
+            (
+                NativeInstallDetail::MacBundleUnavailable,
+                "当前程序不在 .app 应用包内，已打开更新包供手动安装。",
+            ),
+            (
+                NativeInstallDetail::MacBundleNotWritable {
+                    bundle_path: PathBuf::from("/Applications/OxideTerm.app"),
+                    package_path: PathBuf::from("/tmp/OxideTerm.app.tar.gz"),
+                },
+                "无法写入 /Applications/OxideTerm.app，已打开已校验的更新包供手动安装：/tmp/OxideTerm.app.tar.gz",
+            ),
+        ];
+
+        for (detail, expected) in cases {
+            assert_eq!(localized_native_install_detail(&detail, &i18n), expected);
+        }
+    }
 }

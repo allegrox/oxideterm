@@ -3,6 +3,7 @@ use oxideterm_gpui_ui::select::{BrowserSelectKeyDirection, browser_select_next_i
 
 mod ai;
 mod capture;
+mod docker_actions;
 
 use gpui::Task;
 #[cfg(not(target_family = "wasm"))]
@@ -92,6 +93,7 @@ pub struct HostToolsEntity {
     selector_open: bool,
     selector_highlighted_index: Option<usize>,
     selector_focus_origin: Option<BrowserFocusOrigin>,
+    selector_scroll_handle: gpui::ScrollHandle,
     // Tool state survives sidebar navigation and visibility changes.
     active_tool: ContextSidebarTool,
     // Visibility is an Entity lifecycle input. It controls only page-scoped
@@ -106,6 +108,7 @@ pub struct HostToolsEntity {
     pub monitoring: oxideterm_settings::HostToolsSettings,
     pub(crate) messages: Option<HostToolsMessages>,
     pub(crate) lifecycle_refresh_task: Option<Task<()>>,
+    window_active: bool,
     #[cfg(all(test, not(target_family = "wasm")))]
     test_resource_sampler: Option<Arc<dyn ResourceSampler>>,
     #[cfg(test)]
@@ -119,6 +122,7 @@ pub struct HostToolsEntity {
     pub topology_transform: TopologyTransform,
     pub(crate) topology_drag: Option<TopologyDragState>,
     pub topology_menu: Option<TopologyNodeMenuState>,
+    pub(crate) runtime_canvas: crate::topology::RuntimeCanvasState,
     compact_monitor_list_state: ListState,
     compact_monitor_list_cache: RefCell<VirtualListSignatureCache>,
     monitor_expanded_cpu_connections: RefCell<HashSet<String>>,
@@ -245,12 +249,6 @@ impl HostToolsEntity {
             Some(HostToolsWindowModalSnapshot::ServiceConfirm(
                 confirm.presence.phase(),
             ))
-        } else if self.host_docker_operations.logs_dialog.is_some() {
-            Some(HostToolsWindowModalSnapshot::DockerLogs)
-        } else if let Some(confirm) = self.host_docker_operations.pending_confirm.as_ref() {
-            Some(HostToolsWindowModalSnapshot::DockerConfirm(
-                confirm.presence.phase(),
-            ))
         } else if self.ui.host_container_input_dialog.is_some() {
             Some(HostToolsWindowModalSnapshot::ContainerInput)
         } else if self.host_container.text_dialog.is_some() {
@@ -315,7 +313,7 @@ impl HostToolsEntity {
             oxideterm_workspace::delivery::ActiveDeliverySender::channel_with_wake(
                 reliable_delivery_wake.clone(),
             );
-        let mut entity = Self {
+        let entity = Self {
             backend,
             updates: HostSamplerUpdates(sampler_delivery_tx),
             bridge_gpu: None,
@@ -348,6 +346,7 @@ impl HostToolsEntity {
             selector_open: false,
             selector_highlighted_index: None,
             selector_focus_origin: None,
+            selector_scroll_handle: gpui::ScrollHandle::new(),
             active_tool: ContextSidebarTool::Monitor,
             visibility: HostToolsVisibility::Hidden,
             lifecycle_runtime: None,
@@ -355,6 +354,7 @@ impl HostToolsEntity {
             monitoring: oxideterm_settings::HostToolsSettings::default(),
             messages: None,
             lifecycle_refresh_task: None,
+            window_active: true,
             #[cfg(all(test, not(target_family = "wasm")))]
             test_resource_sampler: None,
             #[cfg(test)]
@@ -366,6 +366,7 @@ impl HostToolsEntity {
             topology_transform: TopologyTransform::default(),
             topology_drag: None,
             topology_menu: None,
+            runtime_canvas: crate::topology::RuntimeCanvasState::default(),
             compact_monitor_list_state: tauri_virtual_list_state(
                 0,
                 ListAlignment::Top,
@@ -383,7 +384,6 @@ impl HostToolsEntity {
         }
         entity.schedule_sampler_delivery(cx);
         entity.schedule_reliable_delivery(cx);
-        entity.schedule_lifecycle_refresh(cx);
         entity
     }
 
@@ -435,7 +435,6 @@ impl HostToolsEntity {
         // surface; command inputs preserve their surrounding action state.
         match input {
             HostToolsTextInput::ProcessSearch => self.ui.host_process_expanded_pid = None,
-            HostToolsTextInput::DockerSearch => self.ui.host_docker_expanded_id = None,
             HostToolsTextInput::ServiceSearch => self.ui.host_service_expanded_id = None,
             HostToolsTextInput::LogSearch => self.host_logs.expanded_index = None,
             HostToolsTextInput::TmuxSearch => {
@@ -474,12 +473,28 @@ impl HostToolsEntity {
     }
 
     #[cfg(not(target_family = "wasm"))]
+    pub fn set_window_active(&mut self, active: bool) {
+        if self.window_active == active {
+            return;
+        }
+        self.window_active = active;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let throttled = !active;
+            self.profiler_registry.set_background_throttled(throttled);
+            if let Some(task) = self.host_gpu.sampling_task.as_ref() {
+                task.set_background_throttled(throttled);
+            }
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     pub fn profiler_registry(&self) -> &ProfilerRegistry {
         &self.profiler_registry
     }
 
     pub fn refresh_pool_snapshot(&mut self, cx: &mut Context<Self>) {
-        match &self.backend {
+        match &mut self.backend {
             HostBackend::Bridge(bridge) => {
                 let pool = bridge.pool_snapshot();
                 self.pool_stats = pool.stats;
@@ -490,9 +505,27 @@ impl HostToolsEntity {
             HostBackend::Desktop(host) => {
                 self.pool_stats = Some(host.registry.monitor_stats());
                 self.pool_summaries = host.registry.list_connection_summaries();
+                // A reconnect can complete between pool ticks without changing the logical ID.
+                host.profiler_transports.retain(|id, expected| {
+                    use oxideterm_ssh::ConnectionState;
+                    let live = host.registry.get(id).is_some_and(|handle| {
+                        matches!(
+                            handle.state(),
+                            ConnectionState::Active
+                                | ConnectionState::Idle
+                                | ConnectionState::Connecting
+                        ) && handle.has_open_transport()
+                            && handle.transport_identity().as_ref() == Some(&*expected)
+                    });
+                    if !live {
+                        self.profiler_registry.remove(id);
+                    }
+                    live
+                });
                 self.topology_snapshot = Some(host.registry.connection_topology_snapshot());
             }
         }
+        self.retire_stale_docker_action();
         self.last_pool_refresh = Some(Instant::now());
         cx.notify();
     }
@@ -644,12 +677,35 @@ impl HostToolsEntity {
     }
 
     pub fn select_tool(&mut self, tool: ContextSidebarTool, cx: &mut Context<Self>) -> bool {
+        if tool == ContextSidebarTool::Container {
+            // Opening the panel is the on-demand re-probe trigger for hosts that
+            // released their sampling shell because no engine was found.
+            if let Some(connection_id) = self.selected_connection_id_owned() {
+                self.request_container_sampling_refresh(&connection_id);
+            }
+        }
         if self.active_tool == tool {
             return false;
         }
         self.active_tool = tool;
         cx.notify();
         true
+    }
+
+    /// Wake the background container sampler without restarting the profiler.
+    /// Kept on the entity so every caller compiles on wasm, where the desktop
+    /// profiler registry does not exist.
+    pub(crate) fn request_container_sampling_refresh(&self, connection_id: &str) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.profiler_registry
+                .request_container_refresh(connection_id)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = connection_id;
+            false
+        }
     }
 
     pub(crate) fn spawn_redis_snapshot_capture(
@@ -961,9 +1017,6 @@ impl HostToolsEntity {
         if tool != ContextSidebarTool::Processes {
             self.dismiss_process_confirm(cx);
         }
-        if tool != ContextSidebarTool::Docker {
-            self.dismiss_docker_confirm(cx);
-        }
         if tool != ContextSidebarTool::Container {
             self.dismiss_container_confirm(cx);
             // Leaving the panel cancels the capture it opened.
@@ -1022,6 +1075,10 @@ impl HostToolsEntity {
         self.selector_focus_origin
     }
 
+    pub(crate) fn selector_scroll_handle(&self) -> &gpui::ScrollHandle {
+        &self.selector_scroll_handle
+    }
+
     pub fn close_selector(&mut self, clear_focus: bool, cx: &mut Context<Self>) -> bool {
         let changed = self.selector_open
             || self.selector_highlighted_index.is_some()
@@ -1049,6 +1106,7 @@ impl HostToolsEntity {
         } else {
             self.selector_open = true;
             self.selector_highlighted_index = Some(selected_index);
+            self.selector_scroll_handle.scroll_to_item(selected_index);
         }
         cx.notify();
     }
@@ -1069,6 +1127,7 @@ impl HostToolsEntity {
         self.selector_open = true;
         self.selector_highlighted_index = Some(selected_index);
         self.selector_focus_origin = Some(BrowserFocusOrigin::Keyboard);
+        self.selector_scroll_handle.scroll_to_item(selected_index);
         cx.notify();
     }
 
@@ -1082,6 +1141,7 @@ impl HostToolsEntity {
     fn highlight_selector_from_keyboard(&mut self, index: usize, cx: &mut Context<Self>) {
         self.selector_highlighted_index = Some(index);
         self.selector_focus_origin = Some(BrowserFocusOrigin::Keyboard);
+        self.selector_scroll_handle.scroll_to_item(index);
         cx.notify();
     }
 
@@ -1154,8 +1214,9 @@ impl HostToolsEntity {
         cx: &mut Context<Self>,
     ) {
         if self.selected_connection_id.as_deref() != Some(connection_id.as_str()) {
-            if let Some(id) = self.selected_connection_id() {
-                self.cancel_bridge_captures(Some(id));
+            if let Some(id) = self.selected_connection_id_owned() {
+                self.cancel_bridge_captures(Some(&id));
+                self.retire_docker_action(&id);
             }
             self.host_tmux.mux.clear_host();
             // The Redis password belongs to the host it was typed for: never
@@ -1192,7 +1253,6 @@ impl HostToolsEntity {
     ) {
         self.select_connection(connection_id, focus_origin, cx);
         self.dismiss_process_confirm(cx);
-        self.dismiss_docker_confirm(cx);
         self.dismiss_container_confirm(cx);
         // Switching hosts also cancels a running capture: its output belongs
         // to the host that was selected when it was requested.
@@ -1258,7 +1318,6 @@ impl HostToolsEntity {
                 ContextSidebarTool::Monitor
                     | ContextSidebarTool::Gpu
                     | ContextSidebarTool::Processes
-                    | ContextSidebarTool::Docker
                     | ContextSidebarTool::Container
             )
         {
@@ -1346,8 +1405,7 @@ impl HostToolsEntity {
             }
             ContextSidebarTool::Monitor
             | ContextSidebarTool::Gpu
-            | ContextSidebarTool::Processes
-            | ContextSidebarTool::Docker => Vec::new(),
+            | ContextSidebarTool::Processes => Vec::new(),
         };
         for notice in notices {
             cx.emit(HostToolsEvent::ShowNotice(notice));
@@ -1359,6 +1417,7 @@ impl HostToolsEntity {
         let selected = self.selected_connection_id.take();
         if let Some(id) = selected.as_deref() {
             self.cancel_bridge_captures(Some(id));
+            self.retire_docker_action(id);
         }
         self.close_selector(true, cx);
         selected
@@ -1395,15 +1454,16 @@ impl HostToolsEntity {
         self.selected_connection_id.clone()
     }
 
-    pub(crate) fn stop_profiler_sampling(&self) {
-        match &self.backend {
+    pub(crate) fn stop_profiler_sampling(&mut self) {
+        match &mut self.backend {
             HostBackend::Bridge(bridge) => {
                 for id in bridge.profiler_ids() {
                     bridge.stop_profiler(&id);
                 }
             }
             #[cfg(not(target_family = "wasm"))]
-            HostBackend::Desktop(_) => {
+            HostBackend::Desktop(host) => {
+                host.profiler_transports.clear();
                 self.profiler_registry.stop_all();
             }
         }
@@ -1417,11 +1477,12 @@ impl HostToolsEntity {
         }
     }
 
-    pub(crate) fn remove_profiler_connection(&self, connection_id: &str) {
-        match &self.backend {
+    pub(crate) fn remove_profiler_connection(&mut self, connection_id: &str) {
+        match &mut self.backend {
             HostBackend::Bridge(b) => b.stop_profiler(connection_id),
             #[cfg(not(target_family = "wasm"))]
-            HostBackend::Desktop(_) => {
+            HostBackend::Desktop(host) => {
+                host.profiler_transports.remove(connection_id);
                 self.profiler_registry.remove(connection_id);
             }
         }
@@ -1459,7 +1520,7 @@ impl HostToolsEntity {
     }
 
     pub(crate) fn start_profiler(
-        &self,
+        &mut self,
         connection_id: String,
         sampling_config: oxideterm_connection_monitor::ResourceSamplingConfig,
         runtime: HostToolsRuntime,
@@ -1476,14 +1537,22 @@ impl HostToolsEntity {
                 let Some((sampler, os_type)) = self.desktop_sampler(host, &connection_id) else {
                     return;
                 };
-                self.profiler_registry.start_with_sampler_on_config(
-                    connection_id,
+                let transport = host
+                    .registry
+                    .get(&connection_id)
+                    .and_then(|handle| handle.transport_identity());
+                if self.profiler_registry.start_with_sampler_on_config(
+                    connection_id.clone(),
                     sampler,
                     os_type,
                     sampling_config,
                     Some(host.profiler_update_tx.clone()),
                     runtime,
-                );
+                ) && let HostBackend::Desktop(host) = &mut self.backend
+                    && let Some(transport) = transport
+                {
+                    host.profiler_transports.insert(connection_id, transport);
+                }
                 cx.notify();
             }
         }
@@ -1546,13 +1615,17 @@ impl HostToolsEntity {
                 self.host_gpu.snapshot = None;
                 self.host_gpu.expanded_uuid = None;
                 // The Entity owns only the page sampler shell; the registry retains the shared node.
-                self.host_gpu.sampling_task = Some(start_gpu_sampling_on(
+                let task = start_gpu_sampling_on(
                     connection_id,
                     sampler,
                     os_type,
                     self.host_gpu.update_tx.clone(),
                     runtime,
-                ));
+                );
+                if !self.window_active {
+                    task.set_background_throttled(true);
+                }
+                self.host_gpu.sampling_task = Some(task);
                 cx.notify();
             }
         }
@@ -1687,5 +1760,5 @@ impl HostToolsEntity {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests;

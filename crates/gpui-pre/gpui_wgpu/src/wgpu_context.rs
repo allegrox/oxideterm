@@ -1,6 +1,6 @@
 // OxideTerm modification: provide product-scoped GPU backend selection and deterministic fallback ordering.
 
-// Modified for gpui-pre (snapshot of zed@d2a4fb6): adapt device queues and sRGB detection to wgpu 30.0.1.
+// Modified for gpui-pre (snapshot of zed@344bcda): adapt device queues and sRGB detection to wgpu 30.0.1.
 #[cfg(not(target_family = "wasm"))]
 use crate::{WgpuRenderer, WgpuSurfaceConfig};
 #[cfg(not(target_family = "wasm"))]
@@ -104,13 +104,14 @@ enum BackendPreference {
     Auto,
     Vulkan,
     OpenGl,
+    Software,
 }
 
 #[cfg(not(target_family = "wasm"))]
 impl BackendPreference {
     fn enabled_backends(self) -> wgpu::Backends {
         match self {
-            Self::Auto => auto_backends(),
+            Self::Auto | Self::Software => auto_backends(),
             Self::Vulkan => wgpu::Backends::VULKAN,
             Self::OpenGl => wgpu::Backends::GL,
         }
@@ -134,7 +135,8 @@ fn parse_backend_preference(value: &str) -> anyhow::Result<BackendPreference> {
         "auto" => Ok(BackendPreference::Auto),
         "vulkan" => Ok(BackendPreference::Vulkan),
         "opengl" => Ok(BackendPreference::OpenGl),
-        _ => anyhow::bail!("expected one of: auto, vulkan, opengl"),
+        "software" => Ok(BackendPreference::Software),
+        _ => anyhow::bail!("expected one of: auto, vulkan, opengl, software"),
     }
 }
 
@@ -465,6 +467,18 @@ impl WgpuContext {
         }
     }
 
+    pub fn supports_transient_attachments(&self) -> bool {
+        #[cfg(target_family = "wasm")]
+        if self.backend == WgpuBackend::BrowserWebGpu {
+            // wgpu passes usage bits straight to the browser without knowing
+            // whether it recognizes this one.
+            return js_sys::Reflect::get(&js_sys::global(), &"GPUTextureUsage".into())
+                .and_then(|usage| js_sys::Reflect::has(&usage, &"TRANSIENT_ATTACHMENT".into()))
+                .unwrap_or(false);
+        }
+        true
+    }
+
     #[cfg(target_family = "wasm")]
     pub async fn new_web(
         canvas: &web_sys::HtmlCanvasElement,
@@ -558,6 +572,12 @@ impl WgpuContext {
             .contains(wgpu::Features::DUAL_SOURCE_BLENDING);
 
         let mut required_features = wgpu::Features::empty();
+        // Lets benchmarks measure frames on the GPU when the adapter supports it.
+        #[cfg(feature = "bench-support")]
+        {
+            required_features |= adapter.features()
+                & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::PIPELINE_STATISTICS_QUERY);
+        }
         if dual_source_blending {
             required_features |= wgpu::Features::DUAL_SOURCE_BLENDING;
         } else {
@@ -568,8 +588,12 @@ impl WgpuContext {
         }
 
         let color_atlas_texture_format = Self::select_color_texture_format(adapter)?;
-
-        let mut required_limits = wgpu::Limits::downlevel_defaults()
+        let base_limits = if Self::requires_texture_instance_data(adapter) {
+            wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            wgpu::Limits::downlevel_defaults()
+        };
+        let mut required_limits = base_limits
             .using_resolution(adapter.limits())
             .using_alignment(adapter.limits());
 
@@ -649,9 +673,27 @@ impl WgpuContext {
         bool,
         TextureFormat,
     )> {
+        let preference = configured_backend_preference();
         let mut adapters: Vec<_> = instance.enumerate_adapters(wgpu::Backends::all()).await;
 
-        if adapters.is_empty() {
+        if preference == BackendPreference::Software {
+            adapters.retain(|adapter| adapter.get_info().device_type == wgpu::DeviceType::Cpu);
+            if adapters.is_empty()
+                && let Ok(adapter) = instance
+                    .request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::LowPower,
+                        force_fallback_adapter: true,
+                        compatible_surface: Some(surface),
+                        apply_limit_buckets: false,
+                    })
+                    .await
+            {
+                adapters.push(adapter);
+            }
+            if adapters.is_empty() {
+                anyhow::bail!("No software GPU adapter found");
+            }
+        } else if adapters.is_empty() {
             anyhow::bail!("No GPU adapters found");
         }
 
@@ -754,10 +796,12 @@ impl WgpuContext {
         let (surface_config, _, _) =
             WgpuRenderer::surface_configuration(surface, adapter, &device, config)?;
         let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let out_of_memory_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
 
         surface.configure(&device, &surface_config);
 
-        let error = error_scope.pop().await;
+        let out_of_memory_error = out_of_memory_scope.pop().await;
+        let error = error_scope.pop().await.or(out_of_memory_error);
         if let Some(e) = error {
             anyhow::bail!("surface configuration failed: {e}");
         }
@@ -807,8 +851,18 @@ impl WgpuContext {
         self.backend
     }
 
-    pub fn uses_webgl_instance_data(&self) -> bool {
-        matches!(self.backend, WgpuBackend::Gl) && cfg!(target_family = "wasm")
+    pub fn uses_texture_instance_data(&self) -> bool {
+        Self::requires_texture_instance_data(&self.adapter)
+    }
+
+    fn requires_texture_instance_data(adapter: &wgpu::Adapter) -> bool {
+        if adapter.get_info().backend != wgpu::Backend::Gl {
+            return false;
+        }
+        !adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::VERTEX_STORAGE | wgpu::DownlevelFlags::FRAGMENT_STORAGE)
     }
 
     pub fn supports_dual_source_blending(&self) -> bool {
@@ -950,20 +1004,26 @@ mod tests {
             parse_backend_preference("opengl").unwrap(),
             BackendPreference::OpenGl
         );
+        assert_eq!(
+            parse_backend_preference(" Software ").unwrap(),
+            BackendPreference::Software
+        );
         assert!(parse_backend_preference("dx12").is_err());
     }
 
     #[test]
     fn backend_preference_enables_the_expected_backends() {
         #[cfg(target_os = "windows")]
-        assert_eq!(
-            BackendPreference::Auto.enabled_backends(),
-            wgpu::Backends::DX12
-        );
+        let automatic_backends = wgpu::Backends::DX12;
         #[cfg(not(target_os = "windows"))]
+        let automatic_backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
         assert_eq!(
             BackendPreference::Auto.enabled_backends(),
-            wgpu::Backends::VULKAN | wgpu::Backends::GL
+            automatic_backends
+        );
+        assert_eq!(
+            BackendPreference::Software.enabled_backends(),
+            automatic_backends
         );
         assert_eq!(
             BackendPreference::Vulkan.enabled_backends(),

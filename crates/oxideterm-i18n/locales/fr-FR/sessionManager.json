@@ -6,7 +6,8 @@
     "title": "Gestionnaire de sessions",
     "toolbar": {
       "search_placeholder": "Rechercher des connexions...",
-      "new_connection": "Nouvelle connexion"
+      "new_connection": "Nouvelle connexion",
+      "privacy_mode": "Confidentialité"
     },
     "folder_tree": {
       "all_connections": "Toutes les connexions",
@@ -28,6 +29,7 @@
       "no_groups": "Aucun groupe n'a encore été créé.",
       "delete_group": "Supprimer le groupe",
       "new_subgroup": "Nouveau sous-groupe",
+      "connect_group": "Connecter le groupe",
       "confirm_delete_group": "Supprimer le groupe \"{{name}}\" ? Les sessions enregistrées de ce groupe et de ses sous-groupes seront déplacées dans Non groupées."
     },
     "table": {
@@ -55,6 +57,7 @@
     },
     "actions": {
       "connect": "Connecter",
+      "open_sftp_console": "Ouvrir la console SFTP",
       "start_tunnel": "Démarrer le tunnel",
       "stop_tunnel": "Arrêter le tunnel",
       "edit": "Modifier",
@@ -70,7 +73,10 @@
       "title": "Actions groupées",
       "delete": "Supprimer la sélection",
       "move_to_group": "Déplacer vers le groupe",
-      "add_tags": "Ajouter des tags"
+      "add_tags": "Ajouter des tags",
+      "select": "Sélectionner",
+      "done": "Terminé",
+      "selected_of_total": "{{selected}} / {{total}} sélectionné(s)"
     },
     "tags": {
       "add_tag": "Ajouter un tag...",
@@ -81,6 +87,8 @@
       "connections_deleted": "{{count}} connexions supprimées",
       "connection_duplicated": "Connexion dupliquée",
       "connection_not_found": "Connexion enregistrée introuvable",
+      "connect_group_skipped": "{{count}} profils nécessitent des identifiants ou une vérification avant la connexion",
+      "connect_group_skipped_more": "+ {{count}} de plus",
       "group_created": "Groupe créé",
       "create_group_failed": "Échec de la création du groupe",
       "group_renamed": "Groupe renommé",

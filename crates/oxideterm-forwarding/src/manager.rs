@@ -13,8 +13,9 @@ use dashmap::DashMap;
 use oxideterm_ssh::{ConnectionConsumer, SshConnectionHandle, SshConnectionRegistry};
 
 use crate::{
-    ForwardEvent, ForwardEventDeliverySender, ForwardRule, ForwardStats, ForwardStatus,
-    ForwardType, ForwardUpdate, ForwardingError, PortDetectionSnapshot, PortDetectionTracker,
+    ForwardEvent, ForwardEventDeliverySender, ForwardRule, ForwardRuleSnapshot, ForwardStats,
+    ForwardStatus, ForwardType, ForwardUpdate, ForwardingError, PortDetectionSnapshot,
+    PortDetectionTracker,
     detection::{
         PORT_SCAN_MAX_OUTPUT_SIZE, PORT_SCAN_TIMEOUT_SECS, REMOTE_OS_PROBE_TIMEOUT_SECS,
         REMOTE_OS_PROBE_UNIX, REMOTE_OS_PROBE_WINDOWS, RemotePortScanPlatform,
@@ -214,37 +215,48 @@ impl ForwardingManager {
             action,
             Some(&detail),
         );
-        let audit_result =
-            async {
-                rule.normalize_hosts_for_runtime();
-                if self.has_rule(&rule.id) {
-                    return Err(ForwardingError::AlreadyExists(rule.id));
-                }
+        let span = tracing::info_span!(
+            "port_forward",
+            session_id = %self.session_id,
+            rule_id = %rule.id,
+            forward_type = ?rule.forward_type,
+            bind = %format!("{}:{}", rule.bind_address, rule.bind_port),
+            target = %format!("{}:{}", rule.target_host, rule.target_port),
+            automatic
+        );
+        let audit_result = {
+            use tracing::Instrument as _;
+            Box::pin(
+                async {
+                    rule.normalize_hosts_for_runtime();
+                    if self.has_rule(&rule.id) {
+                        return Err(ForwardingError::AlreadyExists(rule.id));
+                    }
 
-                let connection = self.current_ssh_connection();
-                // A listener owns its transport through startup, rollback and stop.
-                // The cached manager and its stopped rules do not pin the physical connection.
-                let lease = self
-                    .ssh_registry
-                    .as_ref()
-                    .map(|registry| {
-                        registry
-                            .lease_consumer(
-                                connection.connection_id(),
-                                ConnectionConsumer::PortForward(format!(
-                                    "{}:{}",
-                                    self.session_id, rule.id
-                                )),
-                            )
-                            .ok_or_else(|| {
-                                ForwardingError::ConnectionFailed(
-                                    "Forwarding connection or rule is no longer available".into(),
+                    let connection = self.current_ssh_connection();
+                    // A listener owns its transport through startup, rollback and stop.
+                    // The cached manager and its stopped rules do not pin the physical connection.
+                    let lease = self
+                        .ssh_registry
+                        .as_ref()
+                        .map(|registry| {
+                            registry
+                                .lease_consumer(
+                                    connection.connection_id(),
+                                    ConnectionConsumer::PortForward(format!(
+                                        "{}:{}",
+                                        self.session_id, rule.id
+                                    )),
                                 )
-                            })
-                    })
-                    .transpose()?;
-                let result =
-                    match rule.forward_type {
+                                .ok_or_else(|| {
+                                    ForwardingError::ConnectionFailed(
+                                        "Forwarding connection or rule is no longer available"
+                                            .into(),
+                                    )
+                                })
+                        })
+                        .transpose()?;
+                    let result = match rule.forward_type {
                         ForwardType::Local => LocalForward::start(rule, connection, lease)
                             .await
                             .map(|forward| {
@@ -269,12 +281,39 @@ impl ForwardingManager {
                             }),
                     };
 
-                if let Ok(active_rule) = &result {
-                    self.emit_status_changed(&active_rule.id, active_rule.status.clone(), None);
+                    match &result {
+                        Ok(active_rule) => {
+                            tracing::info!(
+                                session_id = %self.session_id,
+                                rule_id = %active_rule.id,
+                                forward_type = ?active_rule.forward_type,
+                                bind_port = active_rule.bind_port,
+                                target_port = active_rule.target_port,
+                                automatic,
+                                "Started port forward"
+                            );
+                            self.emit_status_changed(
+                                &active_rule.id,
+                                active_rule.status.clone(),
+                                None,
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                session_id = %self.session_id,
+                                action,
+                                automatic,
+                                error = %error,
+                                "Failed to start port forward"
+                            );
+                        }
+                    }
+                    result
                 }
-                result
-            }
-            .await;
+                .instrument(span),
+            )
+            .await
+        };
         audit.result(&audit_result);
         audit_result
     }
@@ -551,6 +590,56 @@ impl ForwardingManager {
         rules.extend(self.stopped_forwards.iter().map(|entry| entry.clone()));
         rules.sort_by(|left, right| left.id.cmp(&right.id));
         rules
+    }
+
+    /// Collects active and stopped forwards together with live byte/connection counters
+    /// without triggering event delivery side effects.
+    pub fn list_forward_snapshots(&self) -> Vec<ForwardRuleSnapshot> {
+        let connection_id = self.ssh_connection_handle().connection_id().to_owned();
+        let mut snapshots = Vec::new();
+        snapshots.extend(self.local_forwards.iter().map(|entry| ForwardRuleSnapshot {
+            session_id: self.session_id.clone(),
+            connection_id: connection_id.clone(),
+            rule: entry.rule(),
+            stats: entry.stats(),
+        }));
+        snapshots.extend(
+            self.remote_forwards
+                .iter()
+                .map(|entry| ForwardRuleSnapshot {
+                    session_id: self.session_id.clone(),
+                    connection_id: connection_id.clone(),
+                    rule: entry.rule(),
+                    stats: entry.stats(),
+                }),
+        );
+        snapshots.extend(
+            self.dynamic_forwards
+                .iter()
+                .map(|entry| ForwardRuleSnapshot {
+                    session_id: self.session_id.clone(),
+                    connection_id: connection_id.clone(),
+                    rule: entry.rule(),
+                    stats: entry.stats(),
+                }),
+        );
+        snapshots.extend(
+            self.stopped_forwards
+                .iter()
+                .map(|entry| ForwardRuleSnapshot {
+                    session_id: self.session_id.clone(),
+                    connection_id: connection_id.clone(),
+                    rule: entry.clone(),
+                    stats: ForwardStats::default(),
+                }),
+        );
+        snapshots.sort_by(|left, right| {
+            left.rule
+                .bind_port
+                .cmp(&right.rule.bind_port)
+                .then_with(|| left.rule.id.cmp(&right.rule.id))
+        });
+        snapshots
     }
 
     pub fn get_stats(&self, rule_id: &str) -> Result<ForwardStats, ForwardingError> {
@@ -948,6 +1037,15 @@ impl ForwardingManager {
         &self,
         ssh_connection: SshConnectionHandle,
     ) -> Vec<Result<ForwardRule, ForwardingError>> {
+        self.restore_allowed_forwards(ssh_connection, |_| true)
+            .await
+    }
+
+    pub async fn restore_allowed_forwards(
+        &self,
+        ssh_connection: SshConnectionHandle,
+        allows: impl Fn(&ForwardRule) -> bool,
+    ) -> Vec<Result<ForwardRule, ForwardingError>> {
         // Wait until the previous transport has released its ports and published its suspended rules.
         let draining = self.suspension.lock().await;
         self.replace_ssh_connection(ssh_connection);
@@ -956,6 +1054,9 @@ impl ForwardingManager {
         let mut restored = Vec::with_capacity(rules.len());
 
         for rule in rules {
+            if !allows(&rule) {
+                continue;
+            }
             // A racing restore or manual stop can claim the rule after the snapshot.
             let Some((_, mut restarting)) =
                 self.stopped_forwards.remove_if(&rule.id, |_, current| {
@@ -973,6 +1074,14 @@ impl ForwardingManager {
                 suspended.status = ForwardStatus::Suspended;
                 self.stopped_forwards
                     .insert(suspended.id.clone(), suspended);
+            }
+            if let Ok(started) = &result
+                && !allows(started)
+            {
+                if let Err(error) = self.stop_forward(&started.id).await {
+                    restored.push(Err(error));
+                }
+                continue;
             }
             restored.push(result);
         }

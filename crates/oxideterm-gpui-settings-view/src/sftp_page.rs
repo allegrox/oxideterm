@@ -19,6 +19,27 @@ impl SettingsControls<'_> {
                 "settings_view.sftp.opening",
                 "",
                 self.separated_settings_rows(vec![
+                    self.bool_row(
+                        "settings_view.sftp.auto_open_on_connect",
+                        "settings_view.sftp.auto_open_on_connect_hint",
+                        settings.sftp.auto_open_on_connect,
+                        |settings, enabled| settings.sftp.auto_open_on_connect = enabled,
+                        cx,
+                    ),
+                    self.bool_row(
+                        "settings_view.sftp.follow_terminal_directory",
+                        "settings_view.sftp.follow_terminal_directory_hint",
+                        settings.sftp.follow_terminal_directory,
+                        |settings, enabled| settings.sftp.follow_terminal_directory = enabled,
+                        cx,
+                    ),
+                    self.bool_row(
+                        "settings_view.sftp.console_enabled",
+                        "settings_view.sftp.console_enabled_hint",
+                        settings.sftp.console_enabled,
+                        |settings, enabled| settings.sftp.console_enabled = enabled,
+                        cx,
+                    ),
                     self.setting_row(
                         "settings_view.sftp.presentation",
                         "settings_view.sftp.presentation_hint",

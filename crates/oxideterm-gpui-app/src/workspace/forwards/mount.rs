@@ -13,7 +13,7 @@ impl WorkspaceApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.node_allows_session_tools(&node_id) {
+        if !self.node_allows_port_forwarding(&node_id) {
             return;
         }
         let node_title = self
@@ -154,7 +154,7 @@ impl WorkspaceApp {
             tokens: self.tokens,
             i18n: self.i18n.clone(),
             has_background: self.background_surface_active("forwards"),
-            ui_font: settings_ui_font_family(&settings.appearance.ui_font_family).into(),
+            ui_font: settings_ui_font_family(&settings.appearance.ui_font_family),
             cjk_font: tauri_cjk_ui_font_family(&settings.appearance.ui_font_family),
             mono_font: settings_mono_font_family(settings),
         })

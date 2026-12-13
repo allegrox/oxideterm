@@ -336,7 +336,18 @@ impl WorkspaceWindowBackgroundEntity {
     where
         Owner: 'static,
     {
-        cx.new(move |_| {
+        cx.new(move |cx| {
+            cx.on_release(|window_background: &mut Self, cx| {
+                let images = window_background.cache.suspend();
+                if !images.is_empty() {
+                    cx.defer(move |cx| {
+                        for image in images {
+                            cx.drop_image(image, None);
+                        }
+                    });
+                }
+            })
+            .detach();
             let mut cache = BackgroundImageRenderCache::default();
             cache.set_byte_limit(byte_limit);
             Self {
@@ -376,6 +387,10 @@ impl WorkspaceWindowNativeStyle {
                     let _ = session.update(cx, |session, cx| {
                         session.sync_system_appearance(window.appearance(), cx)
                     });
+                    // Linux Wayland/X11 decoration mode transitions notify via
+                    // appearance_changed without toggling light/dark polarity.
+                    #[cfg(target_os = "linux")]
+                    window.refresh();
                 }));
         }
         let (vibrancy_mode, window_opacity, corner_style) =

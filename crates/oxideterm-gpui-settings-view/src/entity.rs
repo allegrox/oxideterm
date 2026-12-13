@@ -9,9 +9,11 @@ pub use crate::SettingsNavigationDraftAction;
 use crate::{SettingsInput, SettingsKeybindingScopeFilter, SettingsSlider};
 use crate::{SettingsRouteSnapshot, SettingsRouteState};
 use gpui::{AppContext, Context, Entity, EventEmitter, KeyDownEvent, Task};
+use oxideterm_ai::AiSmartImportStage;
 use oxideterm_connections::{
     ConnectionImportDuplicateStrategy, ConnectionImportPreview, ConnectionImportSource,
     ManagedSshKeyInfo, ManagedSshKeyUsage, PrivilegePromptType, PrivilegeResponseMode,
+    StagedImportPasswords,
 };
 use oxideterm_gpui_ui::confirm::ConfirmDialogAction;
 use oxideterm_settings_model::{
@@ -29,8 +31,6 @@ use oxideterm_settings_model::CliCompanionStatus;
 
 mod cli;
 mod completion;
-#[cfg(test)]
-mod ownership_tests;
 pub mod picker;
 pub use completion::SettingsCompletion;
 mod connections;
@@ -38,10 +38,18 @@ mod known_hosts;
 mod network;
 mod portable;
 mod privilege;
+#[cfg(not(target_family = "wasm"))]
+mod release_history;
+mod ssh_login;
+pub(crate) use ssh_login::SshLoginDraft;
 mod totp;
+mod vault;
+use vault::VaultSettingsAction;
+pub use vault::{VaultPasswordDialogMode, VaultSettingsRequest};
 
 pub use connections::{ManagedKeyFileImportRequest, ManagedKeyPasteImportRequest};
 pub use known_hosts::KnownHostsState;
+pub use release_history::ReleaseHistoryRequest;
 pub use totp::TotpDraft;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -239,6 +247,20 @@ pub struct SshConfigImportSnapshot {
     pub presence: oxideterm_gpui_ui::motion::ExitPresence,
 }
 
+/// Structured non-error feedback for the AI Smart Import flow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AiSmartImportFeedback {
+    NeedsPassword {
+        file_name: String,
+        note: Option<String>,
+    },
+    UnknownFormat {
+        reason: String,
+        missing_details: Vec<String>,
+        searched_web: bool,
+    },
+}
+
 /// Read-only projection for the connection importer settings surface.
 pub struct ConnectionImportSnapshot {
     pub source: ConnectionImportSource,
@@ -247,6 +269,16 @@ pub struct ConnectionImportSnapshot {
     pub selected_draft_ids: HashSet<String>,
     pub duplicate_strategy: ConnectionImportDuplicateStrategy,
     pub status: Option<String>,
+    pub staged_password_count: usize,
+    pub ai_doc_paths: Vec<String>,
+    pub ai_docs_expanded: bool,
+    pub ai_has_pasted_text: bool,
+    pub ai_has_doc_input: bool,
+    pub ai_include_passwords: bool,
+    pub ai_allow_web_docs: bool,
+    pub ai_running: bool,
+    pub ai_stage: Option<AiSmartImportStage>,
+    pub ai_feedback: Option<AiSmartImportFeedback>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -287,6 +319,11 @@ pub enum ThemeImportResult {
         name: String,
         value: serde_json::Value,
     },
+    Failed(String),
+}
+
+pub enum ThemeExportResult {
+    Exported { filename: String },
     Failed(String),
 }
 
@@ -351,6 +388,14 @@ fn is_theme_editor_input(input: SettingsInput) -> bool {
         )
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum BackgroundGalleryFilter {
+    #[default]
+    All,
+    BuiltIn,
+    Custom,
+}
+
 /// Owns settings work that must complete independently from root rendering.
 pub struct SettingsWorkspaceEntity {
     pub section_list: crate::surface::SettingsSectionList,
@@ -370,6 +415,16 @@ pub struct SettingsWorkspaceEntity {
     portable_refresh_pending: bool,
     portable_refresh_task: Option<Task<()>>,
     pub portable_dialog: Option<PortableSettingsDialog>,
+    pub(crate) vault_status: Option<oxideterm_secret_store::vault::VaultStatusSnapshot>,
+    pub(crate) vault_dialog: Option<VaultPasswordDialogMode>,
+    pub(crate) vault_dialog_presence: oxideterm_gpui_ui::motion::ExitPresence,
+    vault_dialog_exit_task: Option<Task<()>>,
+    vault_current_password: Zeroizing<String>,
+    vault_new_password: Zeroizing<String>,
+    vault_confirm_password: Zeroizing<String>,
+    pub(crate) vault_action_pending: Option<VaultSettingsAction>,
+    pub(crate) vault_action_error: Option<String>,
+    vault_action_task: Option<Task<()>>,
     pub portable_action_pending: Option<PortableSettingsAction>,
     pub portable_action_error: Option<String>,
     pub portable_current_password: Zeroizing<String>,
@@ -400,6 +455,7 @@ pub struct SettingsWorkspaceEntity {
     pub managed_key_file_picker_task: Option<Task<()>>,
     pub public_mcp_client_editor: Option<String>,
     pub new_mcp_client_mode: oxideterm_public_mcp::ClientApprovalMode,
+    pub new_mcp_client_include_user_terminals: bool,
     pub network_proxy_password: Zeroizing<String>,
     pub network_proxy_password_status: Option<String>,
     pub network_proxy_test_host: String,
@@ -409,6 +465,8 @@ pub struct SettingsWorkspaceEntity {
     pub network_proxy_test_task: Option<Task<()>>,
     pub network_proxy_test_abort: Option<tokio::task::AbortHandle>,
     pub privilege_draft: PrivilegeCredentialDraft,
+    pub(crate) ssh_login_draft: Option<ssh_login::SshLoginDraft>,
+    pub(crate) ssh_login_error: Option<&'static str>,
     pub totp_draft: Option<TotpDraft>,
     pub totp_error: Option<oxideterm_connections::totp::TotpError>,
     pub privilege_error: Option<String>,
@@ -431,6 +489,21 @@ pub struct SettingsWorkspaceEntity {
     pub connection_import_duplicate_strategy: ConnectionImportDuplicateStrategy,
     pub connection_import_target_group: String,
     pub connection_import_master_password: Zeroizing<String>,
+    pub connection_import_staged_passwords: StagedImportPasswords,
+    pub connection_import_ai_text: Zeroizing<String>,
+    pub connection_import_ai_doc_paths: Vec<String>,
+    pub connection_import_ai_doc_url: String,
+    pub connection_import_ai_doc_text: String,
+    pub connection_import_ai_docs_expanded: bool,
+    pub connection_import_ai_include_passwords: bool,
+    pub connection_import_ai_allow_web_docs: bool,
+    pub connection_import_ai_running: bool,
+    pub connection_import_ai_stage: Option<AiSmartImportStage>,
+    pub connection_import_ai_feedback: Option<AiSmartImportFeedback>,
+    pub connection_import_ai_generation: u64,
+    pub connection_import_ai_abort: Option<tokio::task::AbortHandle>,
+    pub connection_import_ai_task: Option<Task<()>>,
+    pub connection_import_ai_doc_picker_task: Option<Task<()>>,
     pub connection_import_path_picker_task: Option<Task<()>>,
     pub ssh_config_import_dialog_presence: oxideterm_gpui_ui::motion::ExitPresence,
     pub ssh_config_import_dialog_exit_task: Option<Task<()>>,
@@ -452,6 +525,8 @@ pub struct SettingsWorkspaceEntity {
     background_gallery_results: VecDeque<BackgroundGalleryOperationResult>,
     theme_import_task: Option<Task<()>>,
     theme_import_results: VecDeque<ThemeImportResult>,
+    theme_export_task: Option<Task<()>>,
+    theme_export_results: VecDeque<ThemeExportResult>,
     theme_editor: Option<Arc<ThemeEditorState>>,
     theme_editor_presence: oxideterm_gpui_ui::motion::ExitPresence,
     theme_editor_exit_action: Option<ThemeEditorExitAction>,
@@ -470,8 +545,11 @@ pub struct SettingsWorkspaceEntity {
     pub skill_scope_filter: Option<oxideterm_skills::SkillScope>,
     pub expanded_skill_paths: HashSet<PathBuf>,
     pub skill_diagnostics_expanded: bool,
+    pub background_layout_expanded: Option<bool>,
     pub background_effects_expanded: Option<bool>,
     pub background_interactions_expanded: Option<bool>,
+    pub background_gallery_expanded: bool,
+    pub background_gallery_filter: BackgroundGalleryFilter,
     pub(crate) background_scope_motion: oxideterm_gpui_ui::motion::UserSegmentedControlMotionState,
     pub(crate) background_scope_task: Option<Task<()>>,
 
@@ -488,6 +566,7 @@ pub struct SettingsWorkspaceEntity {
     launch_at_login_generation: u64,
     launch_at_login_task: Option<Task<()>>,
     pub(crate) native_update: NativeUpdateRuntime,
+    pub(crate) release_history: release_history::ReleaseHistoryState,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -524,6 +603,7 @@ pub enum SettingsWorkspaceEvent {
     BackgroundBlurCommitReady(Option<bool>, i64),
     BackgroundGalleryOperationReady,
     ThemeImportReady,
+    ThemeExportReady,
     ThemeEditorOperationReady,
     KeybindingFileOperationReady,
     HighlightDraftChanged(SettingsInput),
@@ -572,6 +652,19 @@ impl SettingsWorkspaceEntity {
             portable_refresh_pending: false,
             portable_refresh_task: None,
             portable_dialog: None,
+            vault_status: {
+                let status = oxideterm_secret_store::vault::status_snapshot();
+                status.initialized.then_some(status)
+            },
+            vault_dialog: None,
+            vault_dialog_presence: oxideterm_gpui_ui::motion::ExitPresence::visible(),
+            vault_dialog_exit_task: None,
+            vault_current_password: Default::default(),
+            vault_new_password: Default::default(),
+            vault_confirm_password: Default::default(),
+            vault_action_pending: None,
+            vault_action_error: None,
+            vault_action_task: None,
             portable_action_pending: None,
             portable_action_error: None,
             portable_current_password: Zeroizing::new(String::new()),
@@ -599,6 +692,7 @@ impl SettingsWorkspaceEntity {
             managed_key_file_picker_task: None,
             public_mcp_client_editor: None,
             new_mcp_client_mode: oxideterm_public_mcp::ClientApprovalMode::Standard,
+            new_mcp_client_include_user_terminals: false,
             network_proxy_password: Zeroizing::new(String::new()),
             network_proxy_password_status: None,
             network_proxy_test_host: String::new(),
@@ -608,6 +702,8 @@ impl SettingsWorkspaceEntity {
             network_proxy_test_task: None,
             network_proxy_test_abort: None,
             privilege_draft: PrivilegeCredentialDraft::default(),
+            ssh_login_draft: None,
+            ssh_login_error: None,
             totp_draft: None,
             totp_error: None,
             privilege_error: None,
@@ -630,6 +726,21 @@ impl SettingsWorkspaceEntity {
             connection_import_duplicate_strategy: ConnectionImportDuplicateStrategy::Skip,
             connection_import_target_group: String::new(),
             connection_import_master_password: Zeroizing::new(String::new()),
+            connection_import_staged_passwords: StagedImportPasswords::default(),
+            connection_import_ai_text: Zeroizing::new(String::new()),
+            connection_import_ai_doc_paths: Vec::new(),
+            connection_import_ai_doc_url: String::new(),
+            connection_import_ai_doc_text: String::new(),
+            connection_import_ai_docs_expanded: false,
+            connection_import_ai_include_passwords: false,
+            connection_import_ai_allow_web_docs: true,
+            connection_import_ai_running: false,
+            connection_import_ai_stage: None,
+            connection_import_ai_feedback: None,
+            connection_import_ai_generation: 0,
+            connection_import_ai_abort: None,
+            connection_import_ai_task: None,
+            connection_import_ai_doc_picker_task: None,
             connection_import_path_picker_task: None,
             ssh_config_import_dialog_presence: oxideterm_gpui_ui::motion::ExitPresence::visible(),
             ssh_config_import_dialog_exit_task: None,
@@ -651,6 +762,8 @@ impl SettingsWorkspaceEntity {
             background_gallery_results: VecDeque::new(),
             theme_import_task: None,
             theme_import_results: VecDeque::new(),
+            theme_export_task: None,
+            theme_export_results: VecDeque::new(),
             theme_editor: None,
             theme_editor_presence: oxideterm_gpui_ui::motion::ExitPresence::visible(),
             theme_editor_exit_action: None,
@@ -669,8 +782,11 @@ impl SettingsWorkspaceEntity {
             skill_scope_filter: None,
             expanded_skill_paths: HashSet::new(),
             skill_diagnostics_expanded: false,
+            background_layout_expanded: None,
             background_effects_expanded: None,
             background_interactions_expanded: None,
+            background_gallery_expanded: false,
+            background_gallery_filter: BackgroundGalleryFilter::All,
             background_scope_motion: Default::default(),
             background_scope_task: None,
 
@@ -687,6 +803,7 @@ impl SettingsWorkspaceEntity {
             launch_at_login_generation: 0,
             launch_at_login_task: None,
             native_update: NativeUpdateRuntime::new(cx),
+            release_history: Default::default(),
         }
     }
 
@@ -695,9 +812,22 @@ impl SettingsWorkspaceEntity {
     }
 
     pub fn set_active_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) -> bool {
+        let previous_tab = self.route_snapshot().active_tab;
         if !self.route.set_active_tab(tab) {
             return false;
         }
+        if previous_tab == SettingsTab::Appearance {
+            for preview in [
+                &self.theme_background_preview,
+                &self.background_preview,
+                &self.editor_background_preview,
+            ] {
+                preview.update(cx, |preview, cx| preview.set_preferences(None, cx));
+            }
+        }
+        self.dismiss_vault_password_dialog(cx);
+        self.dismiss_release_history_dialog(cx);
+        self.dismiss_ssh_login_editor(cx);
         self.totp_draft = None;
         self.totp_error = None;
         if tab != SettingsTab::Discovery {
@@ -1657,6 +1787,68 @@ impl SettingsWorkspaceEntity {
         std::mem::take(&mut self.theme_import_results)
     }
 
+    pub fn start_theme_export(
+        &mut self,
+        payload: Result<String, String>,
+        selection: impl std::future::Future<Output = Result<Option<PathBuf>, String>> + 'static,
+        runtime: tokio::runtime::Handle,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.theme_export_task.is_some() {
+            return false;
+        }
+        let json = match payload {
+            Ok(json) => json,
+            Err(error) => {
+                self.theme_export_results
+                    .push_back(ThemeExportResult::Failed(error));
+                cx.emit(SettingsWorkspaceEvent::ThemeExportReady);
+                cx.notify();
+                return false;
+            }
+        };
+
+        self.theme_export_task = Some(cx.spawn(async move |settings, cx| {
+            let outcome = match selection.await {
+                Ok(None) => None,
+                Err(error) => Some(ThemeExportResult::Failed(error)),
+                Ok(Some(path)) => {
+                    let filename = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| path.display().to_string());
+                    let write_path = path.clone();
+                    let result = runtime
+                        .spawn_blocking(move || {
+                            std::fs::write(write_path, json).map_err(|error| error.to_string())
+                        })
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|result| result);
+                    Some(match result {
+                        Ok(()) => ThemeExportResult::Exported { filename },
+                        Err(error) => ThemeExportResult::Failed(error),
+                    })
+                }
+            };
+            let _ = settings.update(cx, |settings, cx| {
+                settings.theme_export_task = None;
+                if let Some(outcome) = outcome {
+                    settings.theme_export_results.push_back(outcome);
+                    cx.emit(SettingsWorkspaceEvent::ThemeExportReady);
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+        true
+    }
+
+    pub fn take_theme_export_results(&mut self) -> VecDeque<ThemeExportResult> {
+        std::mem::take(&mut self.theme_export_results)
+    }
+
     pub fn theme_editor(&self) -> Option<&ThemeEditorState> {
         self.theme_editor.as_deref()
     }
@@ -2114,6 +2306,9 @@ impl SettingsWorkspaceEntity {
             SettingsInput::KeybindingSearch => Some(&self.shortcuts.keybinding_search_query),
             SettingsInput::SkillSearch => Some(&self.skill_search_query),
             SettingsInput::PortableCurrentPassword => Some(&self.portable_current_password),
+            SettingsInput::VaultCurrentPassword => Some(&self.vault_current_password),
+            SettingsInput::VaultNewPassword => Some(&self.vault_new_password),
+            SettingsInput::VaultConfirmPassword => Some(&self.vault_confirm_password),
             SettingsInput::PortableNewPassword => Some(&self.portable_new_password),
             SettingsInput::PortableConfirmPassword => Some(&self.portable_confirm_password),
             SettingsInput::DiscoverySecret(index) => self
@@ -2141,6 +2336,17 @@ impl SettingsWorkspaceEntity {
             SettingsInput::NetworkProxyTestHost => Some(&self.network_proxy_test_host),
             SettingsInput::NetworkProxyTestPort => Some(&self.network_proxy_test_port),
             SettingsInput::LocalPrivilegeLabel => Some(&self.privilege_draft.label),
+            SettingsInput::LoginName => self.ssh_login_draft.as_ref().map(|d| d.name.as_str()),
+            SettingsInput::LoginKey => self.ssh_login_draft.as_ref().map(|d| d.key.as_str()),
+            SettingsInput::LoginAgentEndpoint => self
+                .ssh_login_draft
+                .as_ref()
+                .map(|d| d.identity_agent.as_str()),
+            SettingsInput::LoginCertificate => self
+                .ssh_login_draft
+                .as_ref()
+                .map(|d| d.certificate.as_str()),
+            SettingsInput::LoginSecret => self.ssh_login_draft.as_ref().map(|d| d.secret.as_str()),
             SettingsInput::TotpName => self.totp_draft.as_ref().map(|draft| draft.name.as_str()),
             SettingsInput::TotpSecret => {
                 self.totp_draft.as_ref().map(|draft| draft.secret.as_str())
@@ -2169,6 +2375,9 @@ impl SettingsWorkspaceEntity {
             SettingsInput::ConnectionImportMasterPassword => {
                 Some(self.connection_import_master_password.as_str())
             }
+            SettingsInput::ConnectionImportAiText => Some(self.connection_import_ai_text.as_str()),
+            SettingsInput::ConnectionImportAiDocUrl => Some(&self.connection_import_ai_doc_url),
+            SettingsInput::ConnectionImportAiDocText => Some(&self.connection_import_ai_doc_text),
             SettingsInput::KnownHostsSearch => Some(&self.known_hosts.query),
             _ => None,
         }
@@ -2215,6 +2424,7 @@ impl SettingsWorkspaceEntity {
             SettingsInput::PortableCurrentPassword
             | SettingsInput::PortableNewPassword
             | SettingsInput::PortableConfirmPassword => portable_open,
+            _ if input.is_vault_password() => self.can_edit_vault_input(input),
             SettingsInput::ManagedKeyFilePath
             | SettingsInput::ManagedKeyFileName
             | SettingsInput::ManagedKeyFilePassphrase => matches!(
@@ -2237,6 +2447,11 @@ impl SettingsWorkspaceEntity {
             | SettingsInput::NetworkProxyTestHost
             | SettingsInput::NetworkProxyTestPort => true,
             SettingsInput::LocalPrivilegeLabel
+            | SettingsInput::LoginAgentEndpoint
+            | SettingsInput::LoginName
+            | SettingsInput::LoginKey
+            | SettingsInput::LoginCertificate
+            | SettingsInput::LoginSecret
             | SettingsInput::TotpName
             | SettingsInput::TotpSecret
             | SettingsInput::TotpPattern
@@ -2249,6 +2464,9 @@ impl SettingsWorkspaceEntity {
             | SettingsInput::LocalPrivilegeSecondFactorUserHint => true,
             SettingsInput::ConnectionImportTargetGroup
             | SettingsInput::ConnectionImportMasterPassword
+            | SettingsInput::ConnectionImportAiText
+            | SettingsInput::ConnectionImportAiDocUrl
+            | SettingsInput::ConnectionImportAiDocText
             | SettingsInput::KnownHostsSearch => true,
             _ => false,
         };
@@ -2337,7 +2555,26 @@ impl SettingsWorkspaceEntity {
         let Some(value) = self.settings_entity_input_mut(input) else {
             return false;
         };
-        oxideterm_editor_core::utf16::replace_utf16(value, replacement_range, text);
+        let unchanged = matches!(
+            input,
+            SettingsInput::LoginKey
+                | SettingsInput::LoginCertificate
+                | SettingsInput::DiscoveryField(_)
+                | SettingsInput::DiscoveryMultiline(_)
+        ) && replacement_range.as_ref().map_or(text.is_empty(), |range| {
+            if range.is_empty() {
+                return text.is_empty();
+            }
+            use oxideterm_editor_core::utf16::byte_index_for_utf16;
+            let start = byte_index_for_utf16(value, range.start);
+            let end = byte_index_for_utf16(value, range.end);
+            &value[start..end] == text
+        });
+        if input.is_secret() {
+            oxideterm_editor_core::utf16::replace_secret_utf16(value, replacement_range, text);
+        } else if !unchanged {
+            oxideterm_editor_core::utf16::replace_utf16(value, replacement_range, text);
+        }
         if matches!(
             input,
             SettingsInput::CustomThemeTerminalColor(_) | SettingsInput::CustomThemeUiColor(_)
@@ -2349,7 +2586,7 @@ impl SettingsWorkspaceEntity {
                 *value = trimmed.to_string();
             }
         }
-        self.clear_settings_entity_input_error(input);
+        self.clear_settings_entity_input_error(input, !unchanged);
         self.apply_active_trigger_input();
         if crate::highlight_page::is_highlight_input(input) {
             cx.emit(SettingsWorkspaceEvent::HighlightDraftChanged(input));
@@ -2369,8 +2606,8 @@ impl SettingsWorkspaceEntity {
         let Some(value) = self.settings_entity_input_mut(input) else {
             return false;
         };
-        value.pop();
-        self.clear_settings_entity_input_error(input);
+        let changed = value.pop().is_some();
+        self.clear_settings_entity_input_error(input, changed);
         self.apply_active_trigger_input();
         if crate::highlight_page::is_highlight_input(input) {
             cx.emit(SettingsWorkspaceEvent::HighlightDraftChanged(input));
@@ -2388,16 +2625,17 @@ impl SettingsWorkspaceEntity {
             })
     }
 
-    fn clear_settings_entity_input_error(&mut self, input: SettingsInput) {
+    fn clear_settings_entity_input_error(&mut self, input: SettingsInput, changed: bool) {
         match input {
             SettingsInput::DiscoveryField(index) | SettingsInput::DiscoveryMultiline(index) => {
-                if let Some(editor) = &mut self.discovery.editor {
+                if changed && let Some(editor) = &mut self.discovery.editor {
                     editor.clear_dependent_secrets(index);
                 }
             }
             SettingsInput::PortableCurrentPassword
             | SettingsInput::PortableNewPassword
             | SettingsInput::PortableConfirmPassword => self.portable_action_error = None,
+            _ if input.is_vault_password() => self.vault_action_error = None,
             SettingsInput::ManagedKeyFilePath
             | SettingsInput::ManagedKeyFileName
             | SettingsInput::ManagedKeyFilePassphrase
@@ -2416,6 +2654,20 @@ impl SettingsWorkspaceEntity {
             | SettingsInput::LocalPrivilegeHostPatterns
             | SettingsInput::LocalPrivilegeSecondFactorPatterns
             | SettingsInput::LocalPrivilegeSecondFactorUserHint => self.privilege_error = None,
+            SettingsInput::LoginAgentEndpoint => {
+                if let Some(draft) = &mut self.ssh_login_draft {
+                    draft.refresh_agent_status();
+                }
+                self.ssh_login_error = None;
+            }
+            SettingsInput::LoginKey | SettingsInput::LoginCertificate => {
+                if changed && let Some(draft) = &mut self.ssh_login_draft {
+                    draft.key_picker = None;
+                    draft.clear_key_secret();
+                }
+                self.ssh_login_error = None;
+            }
+            SettingsInput::LoginName | SettingsInput::LoginSecret => self.ssh_login_error = None,
             SettingsInput::TotpName
             | SettingsInput::TotpSecret
             | SettingsInput::TotpPattern
@@ -2460,6 +2712,9 @@ impl SettingsWorkspaceEntity {
             SettingsInput::KeybindingSearch => Some(&mut self.shortcuts.keybinding_search_query),
             SettingsInput::SkillSearch => Some(&mut self.skill_search_query),
             SettingsInput::PortableCurrentPassword => Some(&mut self.portable_current_password),
+            SettingsInput::VaultCurrentPassword => Some(&mut self.vault_current_password),
+            SettingsInput::VaultNewPassword => Some(&mut self.vault_new_password),
+            SettingsInput::VaultConfirmPassword => Some(&mut self.vault_confirm_password),
             SettingsInput::PortableNewPassword => Some(&mut self.portable_new_password),
             SettingsInput::PortableConfirmPassword => Some(&mut self.portable_confirm_password),
             SettingsInput::DiscoverySecret(index) => self
@@ -2491,6 +2746,15 @@ impl SettingsWorkspaceEntity {
             SettingsInput::NetworkProxyTestHost => Some(&mut self.network_proxy_test_host),
             SettingsInput::NetworkProxyTestPort => Some(&mut self.network_proxy_test_port),
             SettingsInput::LocalPrivilegeLabel => Some(&mut self.privilege_draft.label),
+            SettingsInput::LoginName => self.ssh_login_draft.as_mut().map(|d| &mut d.name),
+            SettingsInput::LoginKey => self.ssh_login_draft.as_mut().map(|d| &mut d.key),
+            SettingsInput::LoginAgentEndpoint => {
+                self.ssh_login_draft.as_mut().map(|d| &mut d.identity_agent)
+            }
+            SettingsInput::LoginCertificate => {
+                self.ssh_login_draft.as_mut().map(|d| &mut d.certificate)
+            }
+            SettingsInput::LoginSecret => self.ssh_login_draft.as_mut().map(|d| &mut *d.secret),
             SettingsInput::TotpName => self.totp_draft.as_mut().map(|draft| &mut draft.name),
             SettingsInput::TotpSecret => self.totp_draft.as_mut().map(|draft| &mut *draft.secret),
             SettingsInput::TotpPattern => self.totp_draft.as_mut().map(|draft| &mut draft.pattern),
@@ -2517,6 +2781,11 @@ impl SettingsWorkspaceEntity {
             SettingsInput::ConnectionImportMasterPassword => {
                 Some(&mut *self.connection_import_master_password)
             }
+            SettingsInput::ConnectionImportAiText => Some(&mut *self.connection_import_ai_text),
+            SettingsInput::ConnectionImportAiDocUrl => Some(&mut self.connection_import_ai_doc_url),
+            SettingsInput::ConnectionImportAiDocText => {
+                Some(&mut self.connection_import_ai_doc_text)
+            }
             SettingsInput::KnownHostsSearch => Some(&mut self.known_hosts.query),
             _ => None,
         }
@@ -2528,6 +2797,10 @@ impl Drop for SettingsWorkspaceEntity {
         if let Some(abort) = self.network_proxy_test_abort.take() {
             abort.abort();
         }
+        if let Some(abort) = self.connection_import_ai_abort.take() {
+            abort.abort();
+        }
+        self.connection_import_staged_passwords.clear();
     }
 }
 

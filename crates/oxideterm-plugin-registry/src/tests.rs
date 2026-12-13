@@ -268,6 +268,25 @@ fn plugin_package(entries: &[(&str, String)]) -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
+fn plugin_tarball(entries: &[(&str, tar::EntryType, u32, &[u8])]) -> Vec<u8> {
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut archive = tar::Builder::new(encoder);
+    for &(name, kind, mode, contents) in entries {
+        let mut header = tar::Header::new_gnu();
+        // Write names as supplied so malformed paths reach the registry validator.
+        header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_entry_type(kind);
+        header.set_mode(mode);
+        if matches!(kind, tar::EntryType::Symlink | tar::EntryType::Link) {
+            header.set_link_name("plugin.json").unwrap();
+        }
+        header.set_size(contents.len() as u64);
+        header.set_cksum();
+        archive.append(&header, contents).unwrap();
+    }
+    archive.into_inner().unwrap().finish().unwrap()
+}
+
 #[cfg(unix)]
 fn executable_plugin_package() -> Vec<u8> {
     let cursor = Cursor::new(Vec::new());
@@ -940,7 +959,7 @@ fn cached_catalog_corrections_apply_on_offline_restart_and_install() {
         .compatibility_corrections
         .push(
             serde_json::from_value(serde_json::json!({
-                "engines": {"oxideterm": format!("={}", env!("CARGO_PKG_VERSION"))},
+                "engines": {"oxideterm": format!("={}", oxideterm_environment::app_version())},
                 "reason": "Verified on this host", "recordedAt": "2026-10-04T01:00:00Z"
             }))
             .unwrap(),
@@ -1213,6 +1232,9 @@ fn plugin_package_install_supports_flat_nested_conflict_and_updates() {
         ("plugin.json", manifest_json("com.example.demo", "1.0.0")),
         ("README.md", "demo".to_string()),
     ]);
+    let preview = NativePluginRegistry::inspect_plugin_package_bytes(&flat_package).unwrap();
+    assert_eq!(preview.archive_format, NativePluginArchiveFormat::Zip);
+    assert_eq!(preview.manifest.id, "com.example.demo");
     let result = NativePluginRegistry::install_plugin_package_from_bytes(
         &settings_path,
         &flat_package,
@@ -1356,6 +1378,119 @@ fn plugin_package_install_supports_flat_nested_conflict_and_updates() {
     .unwrap();
     assert_eq!(expected_manifest.id, "com.example.expected");
     let _ = fs::remove_dir_all(temp_dir);
+}
+
+#[test]
+fn local_tarball_preview_leaves_installation_unchanged_until_overwrite() {
+    let profile = tempfile::tempdir().unwrap();
+    let settings = profile.path().join("settings.json");
+    let archive_path = profile.path().join("example.tgz");
+    let installed_entry = native_plugins_dir(&settings).join("com.example.demo/bin/plugin");
+    for (version, asset, overwrite) in [
+        ("1.0.0", b"first".as_slice(), false),
+        ("2.0.0", b"replacement".as_slice(), true),
+    ] {
+        let mut manifest: Value =
+            serde_json::from_str(&manifest_json("com.example.demo", version)).unwrap();
+        manifest["runtime"] = serde_json::json!({"kind": "process", "entry": "bin/plugin"});
+        let manifest = manifest.to_string();
+        let tarball = plugin_tarball(&[
+            ("demo/", tar::EntryType::Directory, 0o755, b""),
+            (
+                "demo/plugin.json",
+                tar::EntryType::Regular,
+                0o644,
+                manifest.as_bytes(),
+            ),
+            ("demo/bin/plugin", tar::EntryType::Regular, 0o7777, asset),
+        ]);
+        fs::write(&archive_path, &tarball).unwrap();
+        let (bytes, preview) =
+            NativePluginRegistry::read_and_inspect_plugin_package_file(&archive_path).unwrap();
+        assert_eq!(bytes, tarball);
+        assert_eq!(preview.archive_format, NativePluginArchiveFormat::TarGz);
+        assert_eq!(preview.archive_size_bytes, tarball.len() as u64);
+        assert_eq!(preview.manifest.id, "com.example.demo");
+        assert_eq!(preview.manifest.version, version);
+        if overwrite {
+            assert_eq!(fs::read(&installed_entry).unwrap(), b"first".as_slice());
+            let error = NativePluginRegistry::install_plugin_package_from_bytes(
+                &settings, &bytes, None, false,
+            )
+            .unwrap_err();
+            assert_eq!(
+                native_plugin_conflict_id(&error).as_deref(),
+                Some("com.example.demo")
+            );
+        } else {
+            assert!(!native_plugins_dir(&settings).exists());
+        }
+        let result = NativePluginRegistry::install_plugin_package_from_bytes(
+            &settings,
+            &bytes,
+            Some(&preview.sha256),
+            overwrite,
+        )
+        .unwrap();
+        assert_eq!(result.replaced_existing, overwrite);
+        assert_eq!(result.manifest.version, version);
+        assert_eq!(fs::read(&installed_entry).unwrap(), asset);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&installed_entry).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7111, 0o111);
+    }
+}
+
+#[test]
+fn tarball_preview_rejects_unsafe_paths_and_non_regular_entries() {
+    let manifest = manifest_json("com.example.demo", "1.0.0");
+    for (name, kind, message) in [
+        (
+            "nested/../asset",
+            tar::EntryType::Regular,
+            "escapes target dir",
+        ),
+        ("/asset", tar::EntryType::Regular, "escapes target dir"),
+        ("C:asset", tar::EntryType::Regular, "invalid path"),
+        ("nested\\asset", tar::EntryType::Regular, "invalid path"),
+        ("asset", tar::EntryType::Symlink, "unsupported tar entry"),
+        ("asset", tar::EntryType::Link, "unsupported tar entry"),
+        ("asset", tar::EntryType::Fifo, "unsupported tar entry"),
+    ] {
+        let tarball = plugin_tarball(&[
+            (
+                "plugin.json",
+                tar::EntryType::Regular,
+                0o644,
+                manifest.as_bytes(),
+            ),
+            (name, kind, 0o644, b""),
+        ]);
+        let error = NativePluginRegistry::inspect_plugin_package_bytes(&tarball).unwrap_err();
+        assert!(error.contains(message), "{name} ({kind:?}): {error}");
+    }
+}
+
+#[test]
+fn local_plugin_preview_rejects_non_archive_and_oversized_files() {
+    let error =
+        NativePluginRegistry::inspect_plugin_package_bytes(b"{\"id\":\"demo\"}").unwrap_err();
+    assert!(
+        error.contains("expected ZIP or gzip-compressed tar"),
+        "{error}"
+    );
+
+    let archive = tempfile::NamedTempFile::new().unwrap();
+    archive
+        .as_file()
+        .set_len(PLUGIN_PACKAGE_MAX_BYTES + 1)
+        .unwrap();
+    let error =
+        NativePluginRegistry::read_and_inspect_plugin_package_file(archive.path()).unwrap_err();
+    assert!(error.contains("Plugin package too large"), "{error}");
 }
 
 #[test]
@@ -1987,7 +2122,8 @@ fn remote_desktop_plugins_resolve_only_enabled_compatible_trusted_executables() 
             .contains("protocol version")
     );
     manifest.contributes.as_mut().unwrap().remote_desktop = Some(definition);
-    manifest.engines.as_mut().unwrap().oxideterm = Some(format!(">{}", env!("CARGO_PKG_VERSION")));
+    manifest.engines.as_mut().unwrap().oxideterm =
+        Some(format!(">{}", oxideterm_environment::app_version()));
     write_manifest(&directory, &manifest);
     registry = NativePluginRegistry::discover(&settings);
     assert!(registry.remote_desktop_providers().is_empty());
@@ -2119,6 +2255,87 @@ fn mosh_transport_requires_a_compatible_trusted_provider_and_supported_pipe_vers
                 .is_none()
         );
     }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn et_helper_requires_an_enabled_approved_compatible_private_manifest() {
+    let root = unique_temp_dir("et-plugin");
+    let settings = root.join("settings.json");
+    let directory = native_plugins_dir(&settings).join("et");
+    let entry = directory.join("bin/oxideterm-et-plugin");
+    fs::create_dir_all(entry.parent().unwrap()).unwrap();
+    fs::write(&entry, b"fixture").unwrap();
+    let mut manifest = minimal_manifest();
+    manifest.id = "com.oxideterm.terminal.et".into();
+    manifest.runtime = Some(NativePluginRuntime {
+        kind: NativePluginRuntimeKind::Helper,
+        entry: "bin/oxideterm-et-plugin".into(),
+    });
+    manifest.engines = Some(oxideterm_plugin_manifest::NativePluginEngines {
+        oxideterm: Some(">=2.2.2".into()),
+    });
+    manifest.contributes = Some(serde_json::from_value(serde_json::json!({
+        "helper": {"feature": "terminal-transport", "protocol": "oxideterm-et", "protocolVersion": 1}
+    })).unwrap());
+    write_manifest(&directory, &manifest);
+    let mut registry = NativePluginRegistry::discover(&settings);
+    assert_eq!(registry.et_executable(), None);
+    let mut config = load_native_plugin_config(registry.config_path());
+    config
+        .plugins
+        .entry(manifest.id.clone())
+        .or_default()
+        .enabled = true;
+    save_native_plugin_config(registry.config_path(), &config).unwrap();
+    registry = NativePluginRegistry::discover(&settings);
+    assert_eq!(registry.et_executable(), None);
+    registry.set_plugin_enabled(&manifest.id, true).unwrap();
+    assert_eq!(
+        registry.et_executable(),
+        Some(entry.canonicalize().unwrap())
+    );
+    assert_eq!(registry.mosh_executable(), None);
+    assert!(registry.process_activation_plans().is_empty());
+    registry.set_plugin_enabled(&manifest.id, false).unwrap();
+    assert_eq!(registry.et_executable(), None);
+    registry.set_plugin_enabled(&manifest.id, true).unwrap();
+
+    let mut incompatible = manifest.clone();
+    incompatible.engines.as_mut().unwrap().oxideterm = Some("<2.2.2".into());
+    write_manifest(&directory, &incompatible);
+    assert_eq!(
+        NativePluginRegistry::discover(&settings).et_executable(),
+        None
+    );
+
+    let mut no_host_range = manifest.clone();
+    no_host_range.engines = None;
+    assert_eq!(
+        validate_native_plugin_manifest(&no_host_range).unwrap_err(),
+        "Helper plugins must declare a host version range"
+    );
+    let mut wrong_protocol = manifest.clone();
+    wrong_protocol
+        .contributes
+        .as_mut()
+        .unwrap()
+        .helper
+        .as_mut()
+        .unwrap()
+        .protocol_version = 2;
+    assert_eq!(
+        validate_native_plugin_manifest(&wrong_protocol).unwrap_err(),
+        "Unsupported helper feature, protocol or version"
+    );
+    manifest.contributes.as_mut().unwrap().terminal_transport = Some(
+        serde_json::from_value(serde_json::json!({"protocol":"mosh", "protocolVersion":1}))
+            .unwrap(),
+    );
+    assert_eq!(
+        validate_native_plugin_manifest(&manifest).unwrap_err(),
+        "Helper processes cannot declare ordinary plugin contributions"
+    );
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -3629,6 +3846,7 @@ fn sample_contributes() -> NativePluginContributes {
         terminal_transport: None,
         file_previews: None,
         language: None,
+        remote_agents: None,
         remote_desktop: None,
         tabs: Some(vec![NativePluginTabDef {
             id: "demo-tab".to_string(),
@@ -3702,6 +3920,118 @@ fn sample_contributes() -> NativePluginContributes {
             overlay_tab: None,
         }]),
     }
+}
+
+#[test]
+fn remote_agent_packages_stay_manifest_only_and_reject_invalid_payloads() {
+    let build_zip = |manifest: serde_json::Value, payload: &[u8]| -> Vec<u8> {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default();
+        writer.start_file("plugin.json", options).unwrap();
+        writer
+            .write_all(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        writer
+            .start_file("agents/oxideterm-agent-x86_64-linux-musl", options)
+            .unwrap();
+        writer.write_all(payload).unwrap();
+        writer.finish().unwrap().into_inner()
+    };
+
+    let elf_payload = b"\x7fELF\x02\x01\x01\x00synthetic-remote-agent";
+    let elf_sha256 = format!("{:x}", Sha256::digest(elf_payload));
+    let id = "com.oxideterm.ide.agent";
+    let valid_manifest = serde_json::json!({
+        "id": id,
+        "name": "OxideTerm Remote Agent",
+        "version": "1.0.0",
+        "engines": { "oxideterm": ">=2.5.0" },
+        "contributes": {
+            "remoteAgents": {
+                "compatibilityVersion": 7,
+                "targets": {
+                    "x86_64-linux-musl": {
+                        "path": "agents/oxideterm-agent-x86_64-linux-musl",
+                        "sha256": elf_sha256,
+                    }
+                }
+            }
+        }
+    });
+
+    let directory = unique_temp_dir("remote-agent-package");
+    let settings = directory.join("settings.json");
+    let valid_zip = build_zip(valid_manifest.clone(), elf_payload);
+    NativePluginRegistry::install_managed_plugin_package(&settings, id, None, &valid_zip, false)
+        .unwrap();
+
+    let registry = NativePluginRegistry::discover(&settings);
+    let installed = registry
+        .plugins()
+        .iter()
+        .find(|p| p.manifest.id == id)
+        .unwrap();
+    assert_eq!(installed.state, NativePluginState::ReadyManifestOnly);
+    assert_eq!(
+        installed.runtime_plan,
+        NativePluginRuntimePlan::ManifestOnly
+    );
+
+    // Reject executable runtime kinds: remote-agent packs must never run locally.
+    let mut executable_manifest = valid_manifest.clone();
+    executable_manifest["runtime"] = serde_json::json!({
+        "kind": "process",
+        "entry": "agents/oxideterm-agent-x86_64-linux-musl"
+    });
+    let executable_zip = build_zip(executable_manifest, elf_payload);
+    let error = NativePluginRegistry::install_managed_plugin_package(
+        &settings,
+        id,
+        None,
+        &executable_zip,
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("manifest-only"),
+        "expected manifest-only rejection, got: {error}"
+    );
+
+    // Reject non-ELF payloads even when their SHA-256 matches the manifest.
+    let non_elf_payload = b"#!/bin/sh\necho not-an-elf\n";
+    let mut non_elf_manifest = valid_manifest.clone();
+    non_elf_manifest["contributes"]["remoteAgents"]["targets"]["x86_64-linux-musl"]["sha256"] =
+        serde_json::json!(format!("{:x}", Sha256::digest(non_elf_payload)));
+    let non_elf_zip = build_zip(non_elf_manifest, non_elf_payload);
+    let error = NativePluginRegistry::install_managed_plugin_package(
+        &settings,
+        id,
+        None,
+        &non_elf_zip,
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("Linux ELF"),
+        "expected ELF validation rejection, got: {error}"
+    );
+
+    // Reject checksum mismatches.
+    let tampered_zip = build_zip(valid_manifest, b"\x7fELF\x02\x01\x01\x00tampered");
+    let error = NativePluginRegistry::install_managed_plugin_package(
+        &settings,
+        id,
+        None,
+        &tampered_zip,
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("checksum verification"),
+        "expected checksum mismatch rejection, got: {error}"
+    );
+
+    let _ = fs::remove_dir_all(&directory);
 }
 
 pub(super) fn unique_temp_dir(label: &str) -> PathBuf {

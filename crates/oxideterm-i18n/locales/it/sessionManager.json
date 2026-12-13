@@ -6,7 +6,8 @@
     "title": "Gestore sessioni",
     "toolbar": {
       "search_placeholder": "Cerca connessioni...",
-      "new_connection": "Nuova connessione"
+      "new_connection": "Nuova connessione",
+      "privacy_mode": "Privacy"
     },
     "folder_tree": {
       "all_connections": "Tutte le connessioni",
@@ -28,6 +29,7 @@
       "no_groups": "Non è stato ancora creato alcun gruppo.",
       "delete_group": "Elimina gruppo",
       "new_subgroup": "Nuovo sottogruppo",
+      "connect_group": "Connetti gruppo",
       "confirm_delete_group": "Eliminare il gruppo \"{{name}}\"? Le sessioni salvate in questo gruppo e nei sottogruppi verranno spostate in Senza gruppo."
     },
     "table": {
@@ -55,6 +57,7 @@
     },
     "actions": {
       "connect": "Connetti",
+      "open_sftp_console": "Apri console SFTP",
       "start_tunnel": "Avvia tunnel",
       "stop_tunnel": "Ferma tunnel",
       "edit": "Modifica",
@@ -70,7 +73,10 @@
       "title": "Azioni in blocco",
       "delete": "Elimina selezione",
       "move_to_group": "Sposta nel gruppo",
-      "add_tags": "Aggiungi tag"
+      "add_tags": "Aggiungi tag",
+      "select": "Seleziona",
+      "done": "Fine",
+      "selected_of_total": "{{selected}} / {{total}} selezionati"
     },
     "tags": {
       "add_tag": "Aggiungi tag...",
@@ -81,6 +87,8 @@
       "connections_deleted": "{{count}} connessioni eliminate",
       "connection_duplicated": "Connessione duplicata",
       "connection_not_found": "Connessione salvata non trovata",
+      "connect_group_skipped": "{{count}} profili richiedono credenziali o controlli prima della connessione",
+      "connect_group_skipped_more": "+ altri {{count}}",
       "group_created": "Gruppo creato",
       "create_group_failed": "Creazione del gruppo non riuscita",
       "group_renamed": "Gruppo rinominato",

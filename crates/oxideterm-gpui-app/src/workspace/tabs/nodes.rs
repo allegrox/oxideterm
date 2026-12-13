@@ -167,14 +167,12 @@ impl WorkspaceApp {
         });
         self.public_mcp
             .invalidate_disconnected_nodes(&removed_nodes);
-        for node_id in removed_nodes {
-            self.workspace_runtime.update(cx, |runtime, _cx| {
-                runtime.remove_pending_ssh_terminal_opens_for_node(&node_id);
-            });
-            self.remove_ssh_node_record(&node_id);
+        for node_id in &removed_nodes {
+            self.remove_ssh_node_record(node_id);
             self.saved_ssh_nodes
-                .retain(|_, saved_node_id| saved_node_id != &node_id);
+                .retain(|_, saved_node_id| saved_node_id != node_id);
         }
+        self.cancel_proxy_connect_for_nodes(&removed_nodes, cx);
     }
 
     pub(in crate::workspace) fn remove_inactive_session_tree_node(
@@ -202,6 +200,27 @@ impl WorkspaceApp {
         self.persist_session_tree_snapshot();
         self.sync_session_retention(cx);
         cx.notify();
+    }
+
+    pub(in crate::workspace) fn clear_waiting_reconnect_panes(
+        &self,
+        node_id: &NodeId,
+        cx: &mut Context<Self>,
+    ) {
+        for session_id in self
+            .workspace_runtime
+            .read(cx)
+            .ssh_terminal_session_ids_for_node(node_id)
+        {
+            if let Some(location) = self.tab_host.read(cx).terminal_location(session_id)
+                && let Some(pane) = self
+                    .tab_host
+                    .read(cx)
+                    .terminal_pane_for_target(location.pane_id, session_id)
+            {
+                pane.update(cx, |pane, cx| pane.clear_ssh_reconnect_waiting(cx));
+            }
+        }
     }
 
     fn apply_reconnect_worker_effect(
@@ -241,6 +260,7 @@ impl WorkspaceApp {
                         };
                     }
                     self.rebind_sftp_surfaces_for_node(&node_id, cx);
+                    self.notify_sftp_consoles_for_node(&node_id, true);
                     self.public_mcp.rebind_node_leases(&node_id, connection_id);
                     let mut resume_transfers_without_forwards = false;
                     if reconnecting {
@@ -350,25 +370,7 @@ impl WorkspaceApp {
                     error,
                     action,
                 } => {
-                    for session_id in self
-                        .workspace_runtime
-                        .read(cx)
-                        .ssh_terminal_session_ids_for_node(&node_id)
-                    {
-                        if let Some(location) = self.tab_host.read(cx).terminal_location(session_id)
-                            && let Some(pane) = self
-                                .tab_host
-                                .read(cx)
-                                .terminal_pane_for_target(location.pane_id, session_id)
-                        {
-                            // The queued opens for this node are dropped below, so the panes
-                            // still waiting for them must return to a retryable state. A shell
-                            // that already started keeps its StartingShell progress.
-                            pane.update(cx, |pane, cx| {
-                                pane.clear_ssh_reconnect_waiting(cx);
-                            });
-                        }
-                    }
+                    self.clear_waiting_reconnect_panes(&node_id, cx);
                     let active_reconnect_job = !matches!(
                         &action,
                         runtime_entity::ReconnectFailureAction::InitialConnect
@@ -1091,13 +1093,16 @@ impl WorkspaceApp {
             .workspace_runtime
             .read(cx)
             .reconnect_incomplete_sftp_transfers(node_id);
-        let candidates = transfers_by_node.into_iter().flat_map(|entry| {
-            let entry_node_id = NodeId::new(entry.node_id);
-            entry
-                .transfer_ids
-                .into_iter()
-                .map(move |transfer_id| (entry_node_id.clone(), transfer_id))
-        });
+        let candidates = transfers_by_node
+            .into_iter()
+            .filter(|entry| self.node_allows_sftp(&NodeId::new(entry.node_id.clone())))
+            .flat_map(|entry| {
+                let entry_node_id = NodeId::new(entry.node_id);
+                entry
+                    .transfer_ids
+                    .into_iter()
+                    .map(move |transfer_id| (entry_node_id.clone(), transfer_id))
+            });
         let requests = self.workspace_runtime.update(cx, |runtime, _cx| {
             runtime.begin_reconnect_transfer_resumes(node_id, candidates)
         });
@@ -1754,6 +1759,13 @@ impl WorkspaceApp {
             return true;
         };
         let nodes_to_connect = path_node_ids[start_index..].to_vec();
+        tracing::debug!(
+            target_node_id = %node_id.0,
+            hops_to_connect = nodes_to_connect.len(),
+            total_hops = path_node_ids.len(),
+            trace_mode = ?trace_mode,
+            "starting SSH node connection"
+        );
         // A single node with no disconnected jump ancestors (e.g. independent split-pane
         // servers reconnecting after a network outage) owns its own per-node lock and must
         // not be blocked behind another server's global multi-hop connection chain.
@@ -2487,6 +2499,7 @@ mod session_retention_tests {
                 ws.workspace_runtime.update(cx, |runtime, cx| {
                     runtime.queue_ssh_terminal_open(
                         runtime_entity::PendingSshTerminalOpen {
+                            origin: TerminalLaunchOrigin::Other,
                             node_id: node_c.clone(),
                             reconnect_session_id: Some(queued_session),
                             post_connect_command: None,

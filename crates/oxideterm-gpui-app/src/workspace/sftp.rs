@@ -18,6 +18,7 @@ use oxideterm_sftp::{
 use std::{collections::VecDeque, time::Duration};
 
 pub(in crate::workspace) mod bookmarks;
+pub(in crate::workspace) mod console;
 pub(super) mod ftp;
 pub(super) use oxideterm_gpui_sftp::native_video;
 
@@ -73,6 +74,9 @@ pub(super) struct SftpSurfaceLease {
 pub(super) enum SftpRemoteBackend {
     Ftp {
         runtime: Arc<ftp::FtpRuntime>,
+    },
+    Container {
+        runtime: Arc<oxideterm_sftp::ContainerRuntime>,
     },
     Node {
         router: NodeRouter,
@@ -144,12 +148,18 @@ impl SftpRemoteBackend {
             Self::Node { .. } => self.node_connection().await,
             Self::Standalone { handle } => Ok(handle.clone()),
             Self::Ftp { .. } => Err("FTP does not provide an SSH connection".into()),
+            Self::Container { .. } => {
+                Err("Container files do not provide an SSH connection".into())
+            }
         }
     }
 
     async fn acquire_sftp(&self) -> Result<Arc<tokio::sync::Mutex<SftpSession>>, String> {
         match self {
             Self::Ftp { .. } => Err("FTP does not provide an SFTP subsystem".into()),
+            Self::Container { .. } => {
+                Err("Container files do not provide an SFTP subsystem".into())
+            }
             Self::Node { .. } => self
                 .node_connection()
                 .await?
@@ -166,6 +176,9 @@ impl SftpRemoteBackend {
     async fn acquire_transfer_sftp(&self) -> Result<SftpSession, String> {
         match self {
             Self::Ftp { .. } => Err("FTP does not provide an SFTP subsystem".into()),
+            Self::Container { .. } => {
+                Err("Container files do not provide an SFTP subsystem".into())
+            }
             Self::Node {
                 router,
                 node_id,

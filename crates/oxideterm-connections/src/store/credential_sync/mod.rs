@@ -18,9 +18,11 @@ pub const CLEARED_PROFILE_CREDENTIAL_KIND: &str = "cleared_profile_credential";
 pub enum CredentialOwner {
     PluginConnection(String),
     Totp(String),
+    SshLogin(String),
     Connection(String),
     StandaloneSftp(String),
     Mosh(String),
+    Et(String),
     RemoteDesktop(String),
     Telnet(String),
     Ftp(String),
@@ -37,6 +39,7 @@ pub enum CredentialSlot {
     SecondaryPrimary,
     SecondaryHop(usize),
     SecondaryProxy,
+    Jumphost,
 }
 
 /// Portable identity excludes device-local references and all secret values.
@@ -50,10 +53,12 @@ pub struct CredentialTarget {
 #[derive(Clone, Debug, Default)]
 pub struct CredentialSyncSelection {
     pub plugin_connection_ids: BTreeSet<String>,
+    pub ssh_login_ids: BTreeSet<String>,
     pub totp_ids: BTreeSet<String>,
     pub connection_ids: BTreeSet<String>,
     pub sftp_ids: BTreeSet<String>,
     pub mosh_ids: BTreeSet<String>,
+    pub et_ids: BTreeSet<String>,
     pub remote_desktop_ids: BTreeSet<String>,
     pub telnet_ids: BTreeSet<String>,
     pub ftp_ids: BTreeSet<String>,
@@ -65,9 +70,11 @@ impl CredentialSyncSelection {
         match owner {
             CredentialOwner::PluginConnection(id) => self.plugin_connection_ids.contains(id),
             CredentialOwner::Totp(id) => self.totp_ids.contains(id),
+            CredentialOwner::SshLogin(id) => self.ssh_login_ids.contains(id),
             CredentialOwner::Connection(id) => self.connection_ids.contains(id),
             CredentialOwner::StandaloneSftp(id) => self.sftp_ids.contains(id),
             CredentialOwner::Mosh(id) => self.mosh_ids.contains(id),
+            CredentialOwner::Et(id) => self.et_ids.contains(id),
             CredentialOwner::RemoteDesktop(id) => self.remote_desktop_ids.contains(id),
             CredentialOwner::Telnet(id) => self.telnet_ids.contains(id),
             CredentialOwner::Ftp(id) => self.ftp_ids.contains(id),
@@ -96,6 +103,26 @@ impl ConnectionStore {
         owner: &CredentialOwner,
     ) -> bool {
         match owner {
+            CredentialOwner::SshLogin(id) => {
+                selection.ssh_login_ids.contains(id)
+                    || self.data.mosh_profiles.iter().any(|p| {
+                        selection.mosh_ids.contains(&p.id)
+                            && p.ssh_auths()
+                                .any(|a| a.shared_credential_id() == Some(id.as_str()))
+                    })
+                    || self.data.standalone_sftp_profiles.iter().any(|p| {
+                        selection.sftp_ids.contains(&p.id)
+                            && p.ssh_auths()
+                                .any(|a| a.shared_credential_id() == Some(id.as_str()))
+                    })
+                    || self.data.connections.iter().any(|p| {
+                        selection.connection_ids.contains(&p.id)
+                            && (p.auth.shared_credential_id() == Some(id.as_str())
+                                || p.proxy_chain
+                                    .iter()
+                                    .any(|h| h.auth.shared_credential_id() == Some(id.as_str())))
+                    })
+            }
             CredentialOwner::Totp(id) => {
                 selection.totp_ids.contains(id) || self.totp_selected(id, selection)
             }
@@ -111,8 +138,10 @@ impl ConnectionStore {
         self.credential_bindings(global_proxy)
             .iter()
             .filter(|binding| {
-                if matches!(binding.target.owner, CredentialOwner::Connection(_))
-                    && binding.target.slot != CredentialSlot::UpstreamProxy
+                if matches!(
+                    binding.target.owner,
+                    CredentialOwner::Connection(_) | CredentialOwner::SshLogin(_)
+                ) && binding.target.slot != CredentialSlot::UpstreamProxy
                 {
                     return false;
                 }
@@ -151,6 +180,11 @@ impl ConnectionStore {
                 .map(|p| (&p.id, p.updated_at))
                 .collect::<Vec<_>>(),
             self.data
+                .et_profiles
+                .iter()
+                .map(|p| (&p.id, p.updated_at))
+                .collect::<Vec<_>>(),
+            self.data
                 .remote_desktop_profiles
                 .iter()
                 .map(|p| (&p.id, p.updated_at))
@@ -168,7 +202,14 @@ impl ConnectionStore {
                 .map(|p| (&p.id, p.updated_at))
                 .collect::<Vec<_>>(),
             &self.data.ftp_tombstones,
-            &self.data.totp_credentials,
+            (
+                &self.data.totp_credentials,
+                self.data
+                    .ssh_login_credentials
+                    .iter()
+                    .map(|p| (&p.id, &p.revision))
+                    .collect::<Vec<_>>(),
+            ),
         ))
     }
 

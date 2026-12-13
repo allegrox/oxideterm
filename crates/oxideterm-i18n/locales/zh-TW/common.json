@@ -3,6 +3,10 @@
     "required": "連線前請安裝或啟用 Mosh 外掛。",
     "ready": "Mosh 外掛已安裝並啟用。"
   },
+  "et_plugin": {
+    "required": "請先安裝或啟用 Eternal Terminal 外掛後再連線。",
+    "ready": "Eternal Terminal 外掛已安裝並啟用。"
+  },
   "file_preview": {
     "entry_file_offset": "進入點檔案偏移",
     "subject": "主體",
@@ -120,6 +124,7 @@
     "placeholder": "搜尋或輸入 user@host...",
     "no_results": "無匹配結果",
     "section_commands": "指令",
+    "section_quick_commands": "快捷命令",
     "section_connections": "已儲存連線",
     "section_sessions": "活躍工作階段",
     "quick_connect": "快速連線",
@@ -142,9 +147,10 @@
     "placeholder_commands": "搜尋命令...",
     "placeholder_sessions": "搜尋已開啟的標籤頁...",
     "placeholder_connections": "搜尋已儲存的連線...",
+    "placeholder_quick_commands": "搜尋快捷命令...",
     "section_recent": "最近使用",
     "section_plugins": "外掛命令",
-    "mode_hint": "輸入 > 命令, @ 標籤頁, # 連線",
+    "mode_hint": "輸入 > 命令, ! 快捷命令, @ 標籤頁, # 連線",
     "cmd_next_tab": "下一個分頁",
     "cmd_prev_tab": "上一個分頁",
     "cmd_close_other_tabs": "關閉其他分頁",
@@ -163,6 +169,7 @@
     "cmd_sidebar_sessions": "顯示：工作階段",
     "cmd_sidebar_saved": "顯示：已儲存連線",
     "cmd_sidebar_sftp": "顯示：SFTP",
+    "cmd_open_sftp_console": "開啟 SFTP 主控台",
     "cmd_sidebar_forwards": "顯示：連接埠轉發",
     "cmd_sidebar_connections": "顯示：連線",
     "cmd_sidebar_ai": "顯示：OxideSens AI",
@@ -198,7 +205,8 @@
     "cmd_open_serial_terminal": "開啟序列埠終端機",
     "cmd_open_telnet_terminal": "開啟 Telnet 終端機",
     "cmd_open_rdp_preview": "開啟 RDP 預覽",
-    "cmd_open_vnc_preview": "開啟 VNC 預覽"
+    "cmd_open_vnc_preview": "開啟 VNC 預覽",
+    "cmd_privacy_mode": "切換隱私模式"
   },
   "common": {
     "enabled": "已啟用",
@@ -253,10 +261,28 @@
       "navigate_session": "導覽至使用中的工作階段",
       "new_terminal": "新增終端機",
       "open_sftp": "開啟 SFTP",
-      "close_hint": "點擊外部以關閉"
+      "close_hint": "點擊外部以關閉",
+      "open_forwards": "開啟連接埠轉發",
+      "open_ide": "開啟遠端 IDE",
+      "disconnect": "中斷連線"
     },
     "controls": {
       "instructions": "捲動縮放 · 拖曳平移 · 雙擊節點開啟選單"
+    },
+    "canvas": {
+      "local_machine": "此電腦",
+      "no_forwards_session": "活躍工作階段 · 無連接埠轉發",
+      "jump_hop_prefix": "跳板 #",
+      "forwards_running": "{{active}} 條轉發執行中 · {{nodes}} 個活躍節點",
+      "filter_all": "全部",
+      "filter_forwards": "轉發",
+      "filter_attention": "異常",
+      "fit_view": "符合檢視",
+      "reset_layout": "重設版面",
+      "zoom_in": "放大",
+      "zoom_out": "縮小",
+      "new_connection": "新增連線",
+      "attention_title": "需要注意的連線"
     }
   },
   "shortcuts_modal": {
@@ -323,6 +349,7 @@
     "cloud_sync": {
       "causal": {
         "password_mismatch": "目前密碼與此同步空間已使用的密碼不一致。請填回原密碼並儲存，再變更同步密碼；若已忘記原密碼，請改用新的命名空間，再上傳本機設定。",
+        "ssh_login_material_pending": "缺少新版 SSH 登入憑證的密碼或金鑰密語，已保留本機憑證。請在兩台裝置上啟用敏感憑證同步，先同步來源裝置，再於本機重試。",
         "protocol_upgrade_required": "請將同步伺服器升級至支援新版雲端同步協定的版本，然後重新同步。",
         "password_change_pending": "上次密碼變更尚未完成，請使用上次的新密碼重試。",
         "change_password": "變更同步密碼",
@@ -351,7 +378,11 @@
         "configuration": "設定",
         "protected": "受保護的內容",
         "current": "目前裝置",
-        "conflict_hint": "請選擇衝突欄位的版本。未選擇的衝突會保留目前裝置的值。"
+        "conflict_hint": "請選擇衝突欄位的版本。未選擇的衝突會保留目前裝置的值。",
+        "keep_all_current": "全部保留本機",
+        "use_all_remote": "全部採用遠端",
+        "field_presence": "存在狀態",
+        "unresolved_remaining": "尚餘 {{count}} 項衝突待選擇"
       },
       "panel_title": "Oxide 雲端同步",
       "backend": {
@@ -371,7 +402,8 @@
         "checking": "正在檢查遠端",
         "remote_update": "發現遠端更新",
         "conflict": "同步衝突",
-        "error": "同步錯誤"
+        "error": "同步錯誤",
+        "unsaved_changes": "有未儲存變更"
       },
       "actions": {
         "open_tab": "開啟雲端同步",
@@ -396,7 +428,8 @@
         "microsoft_oauth_login": "Microsoft 登入",
         "google_oauth_login": "Google 登入",
         "import_local": "從本機檔案匯入",
-        "export_local": "匯出到本機檔案"
+        "export_local": "匯出到本機檔案",
+        "open_configure": "前往設定"
       },
       "fields": {
         "backend": "後端類型",
@@ -439,7 +472,9 @@
         "local_backup": "本機備份與還原",
         "local_backup_description": "無需設定雲端同步，即可透過加密的 .oxide 檔案備份或還原資料。",
         "notes": "注意事項",
-        "version_info": "版本資訊"
+        "version_info": "版本資訊",
+        "encryption": "端對端加密",
+        "diagnostics": "診斷與涵蓋說明"
       },
       "guide": {
         "webdav_title": "建議的 WebDAV 設定",
@@ -517,6 +552,7 @@
         "sync_ble_profiles": "同步 BLE 設定",
         "sync_telnet_profiles": "同步 Telnet 設定",
         "sync_mosh_profiles": "同步 Mosh 設定",
+        "sync_et_profiles": "同步 Eternal Terminal 設定檔",
         "sync_remote_desktop_profiles": "同步遠端桌面連線",
         "sync_app_settings": "同步應用程式設定",
         "include_local_terminal_env_vars": "包含本機終端環境變數",
@@ -562,6 +598,7 @@
         "ble_profiles_detail": "BLE 裝置設定會參與同步。",
         "telnet_profiles_detail": "Telnet 連線設定會參與同步。",
         "mosh_profiles_detail": "Mosh 連線設定會參與同步，但不包含目前裝置的憑證。",
+        "et_profiles_detail": "包含 Eternal Terminal 連線設定檔，不包含本機憑證。",
         "app_settings_sections_detail": "已選取分組：{{sections}}",
         "app_settings_disabled_detail": "目前同步範圍已排除應用程式設定。",
         "plugin_settings_all_detail": "所有可同步外掛設定都會參與同步。",
@@ -738,6 +775,7 @@
         "ble_profiles_label": "BLE 設定",
         "telnet_profiles_label": "Telnet 設定",
         "mosh_profiles_label": "Mosh 設定",
+        "et_profiles_label": "Eternal Terminal 設定檔",
         "will_import": "將匯入",
         "will_merge": "將合併",
         "will_replace": "將取代",
@@ -759,6 +797,7 @@
         "toggle_ble_profiles": "匯入 BLE 設定（{{count}}）",
         "toggle_telnet_profiles": "匯入 Telnet 設定（{{count}}）",
         "toggle_mosh_profiles": "匯入 Mosh 設定（{{count}}）",
+        "toggle_et_profiles": "匯入 Eternal Terminal 設定檔（{{count}}）",
         "toggle_remote_desktop_profiles": "匯入遠端桌面連線（{{count}}）",
         "section_field_count": "{{count}} 個欄位",
         "section_general": "一般",
@@ -933,6 +972,7 @@
         "protocols": "協定",
         "parameters": "參數",
         "confirmation": "確認策略",
+        "send_enter": "傳送 Enter",
         "port_path": "序列埠路徑",
         "baud_rate": "波特率",
         "data_bits": "資料位元",
@@ -963,11 +1003,21 @@
       },
       "overview": {
         "recent_history": "近期活動",
-        "view_all_history": "查看所有歷史"
+        "view_all_history": "查看所有歷史",
+        "setup_title": "尚未設定雲端同步",
+        "setup_description": "選擇儲存後端並設定加密同步密碼，即可在多裝置間加密同步連線與設定。"
       }
     },
     "refresh": "重新整理",
     "open_plugins_dir": "開啟目錄",
+    "local_import": "本機匯入外掛",
+    "local_import_inspecting": "正在驗證外掛壓縮檔...",
+    "local_import_confirm": "確認安裝",
+    "local_import_replace_confirm": "覆蓋安裝",
+    "local_import_permissions": "要求權限：",
+    "local_import_error": "匯入本機外掛套件失敗：{{error}}",
+    "offline_marketplace_title": "離線模式下外掛市集無法使用",
+    "offline_marketplace_desc": "已停用線上外掛目錄請求，可直接點選下方按鈕匯入本機 .zip 或 .tar.gz 外掛安裝套件。",
     "wasm_runtime_unavailable": "此 OxideTerm 建置不包含 Wasm 外掛支援。",
     "empty_title": "已安裝外掛",
     "empty_description": "將外掛資料夾放入 ~/.oxideterm/plugins/ 即可開始使用。",
@@ -1171,7 +1221,7 @@
     "internal_ownership_title": "節點層級擁有權",
     "internal_ownership_description": "關閉單一終端時，不再連帶終止無關的 SFTP、轉發、編輯或 Host Tools 工作。",
     "internal_security_title": "Pure Rust SSH 與更安全的機密資料處理",
-    "internal_security_description": "russh 搭配 ring、嚴格的主機金鑰驗證、作業系統鑰匙圈儲存，以及明確的機密資料邊界，取代舊有傳輸層。",
+    "internal_security_description": "russh 搭配 aws-lc-rs、嚴格的主機金鑰驗證、作業系統鑰匙圈儲存，以及明確的機密資料邊界，取代舊有傳輸層。",
     "internal_plugins_title": "原生外掛程式架構",
     "internal_plugins_description": "原生資訊清單、Wasm 與程序執行環境，取代舊有的 WebView 外掛程式執行路徑。",
     "internal_sync_title": "內建雲端同步",
@@ -1554,6 +1604,20 @@
     "setup_pending": "正在建立可攜金鑰庫...",
     "unlock_submit": "解鎖並繼續",
     "unlock_pending": "正在解鎖可攜資料..."
+  },
+  "vault_bootstrap": {
+    "title": "本機憑證庫",
+    "setup_description": "無法使用系統鑰匙圈。請設定至少 6 個字元的主密碼，以保護已儲存的憑證。",
+    "unlock_description": "輸入主密碼以解鎖已儲存的憑證。",
+    "retry_description": "本機憑證庫受到系統鑰匙圈保護。請解鎖鑰匙圈或恢復存取權限，再試一次。",
+    "password_label": "主密碼",
+    "confirm_password_label": "確認主密碼",
+    "setup_pending": "正在建立憑證庫...",
+    "unlock_pending": "正在解鎖憑證庫...",
+    "retry_submit": "重試系統鑰匙圈",
+    "retry_pending": "正在重試系統鑰匙圈...",
+    "retry_failed": "仍無法使用系統鑰匙圈。",
+    "restart_required": "請重新啟動 OxideTerm 以開啟工作區。"
   },
   "local_session": {
     "directory": "啟動目錄",

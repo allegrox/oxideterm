@@ -22,7 +22,7 @@ impl HostToolsDialogs {
             .items_center()
             .rounded(px(tokens.radii.sm))
             .cursor_pointer()
-            .text_size(px(10.0))
+            .text_size(px(tokens.metrics.ui_text_2xs))
             .text_color(if accent {
                 rgb(theme.text)
             } else {
@@ -79,22 +79,22 @@ impl HostToolsDialogs {
                 .flex()
                 .items_center()
                 .gap_1()
-                .child(
-                    div().flex_1().min_w_0().child(
-                        self.input(
-                            HostToolsTextInput::RedisRename,
-                            self.host_tools
-                                .read(cx)
-                                .ui
-                                .input_value(HostToolsTextInput::RedisRename)
-                                .unwrap_or_default()
-                                .to_string(),
-                            i18n.t("sidebar.host_redis.rename.placeholder"),
-                            22.0,
-                            cx,
-                        ),
-                    ),
-                )
+                .child({
+                    let value = String::from(
+                        self.host_tools
+                            .read(cx)
+                            .ui
+                            .input_value(HostToolsTextInput::RedisRename)
+                            .unwrap_or_default(),
+                    );
+                    div().flex_1().min_w_0().child(self.input(
+                        HostToolsTextInput::RedisRename,
+                        value,
+                        i18n.t("sidebar.host_redis.rename.placeholder"),
+                        22.0,
+                        cx,
+                    ))
+                })
                 .child(self.render_redis_inline_chip(
                     "host-redis-rename-confirm",
                     i18n.t("sidebar.host_redis.value.confirm"),
@@ -105,6 +105,7 @@ impl HostToolsDialogs {
                         this.host_tools.update(cx, |host_tools, cx| {
                             host_tools.submit_redis_rename(cx);
                         });
+                        this.window.clear_composition(cx);
                         cx.notify();
                     },
                 ))
@@ -136,7 +137,7 @@ impl HostToolsDialogs {
                         .min_w_0()
                         .truncate()
                         .font_family(mono_font_family)
-                        .text_size(px(13.0))
+                        .text_size(px(tokens.metrics.form_text_font_size))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(rgb(theme.text))
                         .child(dialog.key.clone()),
@@ -173,26 +174,26 @@ impl HostToolsDialogs {
                 .gap_1()
                 .child(
                     div()
-                        .text_size(px(10.0))
+                        .text_size(px(tokens.metrics.ui_text_2xs))
                         .text_color(rgb(theme.text_muted))
                         .child(i18n.t("sidebar.host_redis.value.ttl")),
                 )
-                .child(
-                    div().w(px(64.0)).child(
-                        self.input(
-                            HostToolsTextInput::RedisTtl,
-                            self.host_tools
-                                .read(cx)
-                                .ui
-                                .input_value(HostToolsTextInput::RedisTtl)
-                                .unwrap_or_default()
-                                .to_string(),
-                            i18n.t("sidebar.host_redis.value.ttl_placeholder"),
-                            22.0,
-                            cx,
-                        ),
-                    ),
-                )
+                .child({
+                    let value = String::from(
+                        self.host_tools
+                            .read(cx)
+                            .ui
+                            .input_value(HostToolsTextInput::RedisTtl)
+                            .unwrap_or_default(),
+                    );
+                    div().w(px(64.0)).child(self.input(
+                        HostToolsTextInput::RedisTtl,
+                        value,
+                        i18n.t("sidebar.host_redis.value.ttl_placeholder"),
+                        22.0,
+                        cx,
+                    ))
+                })
                 .child(self.render_redis_inline_chip(
                     "host-redis-ttl-save",
                     i18n.t("sidebar.host_redis.value.confirm"),
@@ -203,6 +204,7 @@ impl HostToolsDialogs {
                         this.host_tools.update(cx, |host_tools, cx| {
                             host_tools.submit_redis_ttl(cx);
                         });
+                        this.window.clear_composition(cx);
                         cx.notify();
                     },
                 ))
@@ -216,6 +218,7 @@ impl HostToolsDialogs {
                         this.host_tools.update(cx, |host_tools, cx| {
                             host_tools.submit_redis_ttl_never(cx);
                         });
+                        this.window.clear_composition(cx);
                         cx.notify();
                     },
                 ))
@@ -260,7 +263,7 @@ impl HostToolsDialogs {
                 .rounded(px(tokens.radii.sm))
                 .cursor_pointer()
                 .hover(move |chip| chip.bg(rgb(theme.bg_hover)))
-                .text_size(px(10.0))
+                .text_size(px(tokens.metrics.ui_text_2xs))
                 .text_color(rgb(theme.text_muted))
                 .child(format!(
                     "{} {}",
@@ -331,7 +334,7 @@ impl HostToolsDialogs {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .text_size(px(10.0))
+                            .text_size(px(tokens.metrics.ui_text_2xs))
                             .text_color(rgb(meta_color))
                             .child(div().flex_none().truncate().child(meta_text))
                             .child(ttl_segment),
@@ -528,7 +531,7 @@ impl HostToolsDialogs {
         let mut body = div().w_full().min_w_0().p_4().flex().flex_col().gap_2();
         match kind {
             RedisValueWriteKind::String | RedisValueWriteKind::Json => {
-                body = body.child(self.window.scalar_editor(
+                body = body.child(self.scalar_value_input(
                     &value,
                     editor_height,
                     &dialog.editor_scroll,
@@ -539,7 +542,7 @@ impl HostToolsDialogs {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .text_size(px(10.0))
+                    .text_size(px(self.tokens.metrics.ui_text_2xs))
                     .text_color(rgb(theme.text_muted))
                     .child(if kind == RedisValueWriteKind::Json {
                         i18n.t("sidebar.host_redis.set_value.json_hint")
@@ -597,7 +600,7 @@ impl HostToolsDialogs {
                         .items_center()
                         .rounded(px(self.tokens.radii.md))
                         .cursor_pointer()
-                        .text_size(px(11.0))
+                        .text_size(px(self.tokens.metrics.ui_text_2xs))
                         .text_color(rgb(theme.text))
                         .bg(rgb(theme.bg_hover))
                         .hover(|button| button.bg(rgb(theme.bg_panel)))
@@ -615,7 +618,7 @@ impl HostToolsDialogs {
                 body = body.child(entry_row);
                 body = body.child(
                     div()
-                        .text_size(px(10.0))
+                        .text_size(px(self.tokens.metrics.ui_text_2xs))
                         .text_color(rgb(theme.text_muted))
                         .child(match kind {
                             RedisValueWriteKind::Hash => {
@@ -633,7 +636,7 @@ impl HostToolsDialogs {
                 if entries.is_empty() {
                     body = body.child(
                         div()
-                            .text_size(px(10.0))
+                            .text_size(px(self.tokens.metrics.ui_text_2xs))
                             .text_color(rgb(theme.text_muted))
                             .child(i18n.t("sidebar.host_redis.create_key.entries_empty")),
                     );
@@ -663,7 +666,7 @@ impl HostToolsDialogs {
                                 .py_1()
                                 .rounded(px(self.tokens.radii.md))
                                 .bg(rgb(theme.bg_hover))
-                                .text_size(px(11.0))
+                                .text_size(px(self.tokens.metrics.ui_text_2xs))
                                 .text_color(rgb(theme.text))
                                 .child(
                                     div()
@@ -678,7 +681,7 @@ impl HostToolsDialogs {
                                         .id(("host-redis-set-value-remove", index))
                                         .flex_none()
                                         .cursor_pointer()
-                                        .text_size(px(10.0))
+                                        .text_size(px(self.tokens.metrics.ui_text_2xs))
                                         .text_color(rgb(theme.text_muted))
                                         .hover(|button| button.text_color(rgb(MONITOR_RED)))
                                         .child(i18n.t("sidebar.host_redis.create_key.remove_entry"))
@@ -702,7 +705,7 @@ impl HostToolsDialogs {
         body = body.when_some(error, |body, error| {
             body.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(self.tokens.metrics.ui_text_2xs))
                     .text_color(rgb(MONITOR_RED))
                     .child(error),
             )
@@ -710,7 +713,7 @@ impl HostToolsDialogs {
         if edit_unsupported {
             body = body.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(self.tokens.metrics.ui_text_2xs))
                     .text_color(rgb(MONITOR_RED))
                     .child(i18n.t("sidebar.host_redis.value.edit_unsupported")),
             );
@@ -742,6 +745,7 @@ impl HostToolsDialogs {
                         this.host_tools.update(cx, |host_tools, cx| {
                             host_tools.submit_redis_set_value(cx);
                         });
+                        this.window.clear_composition(cx);
                         cx.notify();
                     }),
                 ));
@@ -886,6 +890,7 @@ impl HostToolsDialogs {
                         this.host_tools.update(cx, |host_tools, cx| {
                             host_tools.dismiss_redis_value(cx);
                         });
+                        this.window.clear_composition(cx);
                         cx.stop_propagation();
                     }),
                 )
@@ -915,7 +920,7 @@ impl HostToolsDialogs {
                             editor_open,
                             &self.tokens,
                             i18n,
-                            mono_font_family.clone(),
+                            mono_font_family,
                             cx,
                         ))
                         .child(body)
@@ -924,7 +929,7 @@ impl HostToolsDialogs {
                                 div()
                                     .px_4()
                                     .pb_3()
-                                    .text_size(px(10.0))
+                                    .text_size(px(self.tokens.metrics.ui_text_2xs))
                                     .text_color(rgb(theme.text_muted))
                                     .child(
                                         i18n.t("sidebar.host_redis.value.truncated")
@@ -948,7 +953,7 @@ impl HostToolsDialogs {
                                         .py_1()
                                         .rounded(px(self.tokens.radii.md))
                                         .hover(|button| button.bg(rgb(theme.bg_hover)))
-                                        .text_size(px(11.0))
+                                        .text_size(px(self.tokens.metrics.ui_text_2xs))
                                         .text_color(rgb(theme.text))
                                         .child(i18n.t("sidebar.host_redis.actions.close"))
                                         .on_mouse_down(
@@ -957,6 +962,7 @@ impl HostToolsDialogs {
                                                 this.host_tools.update(cx, |host_tools, cx| {
                                                     host_tools.dismiss_redis_value(cx);
                                                 });
+                                                this.window.clear_composition(cx);
                                                 cx.stop_propagation();
                                             }),
                                         ),
@@ -1020,7 +1026,7 @@ impl HostToolsDialogs {
                     .items_center()
                     .rounded(px(tokens.radii.md))
                     .cursor_pointer()
-                    .text_size(px(10.0))
+                    .text_size(px(tokens.metrics.ui_text_2xs))
                     .when(active, |tab| {
                         tab.bg(rgb(theme.bg_panel)).text_color(rgb(theme.text))
                     })

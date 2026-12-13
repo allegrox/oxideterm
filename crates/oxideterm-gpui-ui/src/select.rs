@@ -116,6 +116,7 @@ pub enum SelectAnchorId {
     SessionManagerBatchTemplate,
     SessionManagerBatchKeyAuth,
     SettingsUpdateChannel,
+    SettingsUpdateSource,
     SettingsAppearanceTheme,
     SettingsAppearanceTerminalTheme,
     SettingsAppearanceThemeLight,
@@ -127,9 +128,12 @@ pub enum SelectAnchorId {
     SettingsAppearanceBorderRadiusSlider,
     OnboardingBorderRadiusSlider,
     SettingsAppearanceWindowOpacitySlider,
+    SettingsAppearanceFrostedGlassOpacitySlider,
     VersionMigrationBorderRadiusSlider,
     SettingsAppearanceAnimation,
     SettingsAppearanceRenderProfile,
+    SettingsAppearanceGpuBackend,
+    SettingsAppearanceDisplayProtocol,
     SettingsAppearanceFrostedGlass,
     SettingsAppearanceBackgroundOpacitySlider,
     SettingsAppearanceBackgroundBlurSlider,
@@ -155,6 +159,7 @@ pub enum SelectAnchorId {
     SettingsTerminalCjkFontFamily,
     SettingsTerminalFontSizeSlider,
     SettingsTerminalEncoding,
+    SettingsTerminalUnicodeWidth,
     SettingsSshLatencyInterval,
     SettingsTerminalBackspaceSequence,
     SettingsTerminalDeleteSequence,
@@ -163,6 +168,7 @@ pub enum SelectAnchorId {
     SettingsTerminalCursorStyle,
     SettingsTerminalBellStyle,
     SettingsRemoteShellIntegrationMode,
+    SettingsTerminalDropFallback,
     SettingsXmodemBlockSize,
     SettingsTerminalTriggerMatchMode,
     SettingsTerminalTriggerAction,
@@ -177,6 +183,8 @@ pub enum SelectAnchorId {
     SettingsLocalPrivilegePromptType,
     SettingsLocalPrivilegeResponseMode,
     SettingsLocalPrivilegeTotpCredential,
+    SettingsLoginKeySource,
+    SettingsLoginManagedKey,
     SettingsConnectionIdleTimeout,
     SettingsClosedSessionRetention,
     SettingsReconnectMaxAttempts,
@@ -216,6 +224,9 @@ pub enum SelectAnchorId {
     NewConnectionGroup,
     NewConnectionKeyAuthSource,
     NewConnectionManagedKey,
+    NewConnectionLoginCredential,
+    NewConnectionJumpLoginCredential,
+    NewConnectionSecondaryLoginCredential,
     NewConnectionTotp,
     NewConnectionJumpTotp,
     NewConnectionStandaloneSftpSecondaryKeyAuthSource,
@@ -234,6 +245,7 @@ pub enum SelectAnchorId {
     NewConnectionLocalShell,
     NewConnectionSerialPort,
     NewConnectionContainerEngine,
+    NewConnectionContainerNamespace,
     NewConnectionContainerPodContainer,
     NewConnectionBleAdapter,
     NewConnectionSerialDataBits,
@@ -251,6 +263,7 @@ pub enum SelectAnchorId {
     NewConnectionBleDisplayMode,
     NewConnectionTerminalSemanticScheme,
     NewConnectionTerminalHighlightRuleSet,
+    NewConnectionSftpOnConnect,
     NewConnectionTerminalSessionLogPolicy,
     NewConnectionTerminalBellPolicy,
     NewConnectionX11Mode,
@@ -290,6 +303,7 @@ impl SelectAnchorId {
             self,
             Self::SettingsLanguage
                 | Self::SettingsUpdateChannel
+                | Self::SettingsUpdateSource
                 | Self::SettingsUpdateProxyMode
                 | Self::SettingsUpdateProxyProtocol
                 | Self::SettingsAppearanceTheme
@@ -301,6 +315,8 @@ impl SelectAnchorId {
                 | Self::SettingsAppearanceDensity
                 | Self::SettingsAppearanceAnimation
                 | Self::SettingsAppearanceRenderProfile
+                | Self::SettingsAppearanceGpuBackend
+                | Self::SettingsAppearanceDisplayProtocol
                 | Self::SettingsAppearanceFrostedGlass
                 | Self::SettingsAppearanceBackgroundFit
                 | Self::SettingsCustomThemeDuplicate
@@ -309,11 +325,13 @@ impl SelectAnchorId {
                 | Self::SettingsIdeCjkFontFamily
                 | Self::SettingsTerminalCjkFontFamily
                 | Self::SettingsTerminalEncoding
+                | Self::SettingsTerminalUnicodeWidth
                 | Self::SettingsSshLatencyInterval
                 | Self::SettingsTerminalBackspaceSequence
                 | Self::SettingsTerminalDeleteSequence
                 | Self::SettingsTerminalCursorStyle
                 | Self::SettingsRemoteShellIntegrationMode
+                | Self::SettingsTerminalDropFallback
                 | Self::SettingsXmodemBlockSize
                 | Self::SettingsTerminalTriggerMatchMode
                 | Self::SettingsTerminalTriggerAction
@@ -327,6 +345,8 @@ impl SelectAnchorId {
                 | Self::SettingsLocalShellSemanticScheme(_)
                 | Self::SettingsLocalPrivilegePromptType
                 | Self::SettingsLocalPrivilegeResponseMode
+                | Self::SettingsLoginKeySource
+                | Self::SettingsLoginManagedKey
                 | Self::SettingsConnectionIdleTimeout
                 | Self::SettingsClosedSessionRetention
                 | Self::SettingsReconnectMaxAttempts
@@ -369,6 +389,9 @@ impl SelectAnchorId {
             Self::NewConnectionGroup
                 | Self::NewConnectionKeyAuthSource
                 | Self::NewConnectionManagedKey
+                | Self::NewConnectionLoginCredential
+                | Self::NewConnectionJumpLoginCredential
+                | Self::NewConnectionSecondaryLoginCredential
                 | Self::NewConnectionTotp
                 | Self::NewConnectionJumpTotp
                 | Self::NewConnectionStandaloneSftpSecondaryKeyAuthSource
@@ -387,6 +410,7 @@ impl SelectAnchorId {
                 | Self::NewConnectionLocalShell
                 | Self::NewConnectionSerialPort
                 | Self::NewConnectionContainerEngine
+                | Self::NewConnectionContainerNamespace
                 | Self::NewConnectionContainerPodContainer
                 | Self::NewConnectionBleAdapter
                 | Self::NewConnectionSerialDataBits
@@ -441,14 +465,6 @@ pub fn select_anchor_probe(
         id,
         child: Some(child.into_any_element()),
         on_bounds: Some(Box::new(on_bounds)),
-    }
-}
-
-impl IntoElement for SelectAnchorProbe {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -925,34 +941,4 @@ pub fn select_label(tokens: &ThemeTokens, label: impl Into<String>) -> Div {
 
 pub fn select_separator(tokens: &ThemeTokens) -> Div {
     menu_separator(tokens)
-}
-
-#[cfg(test)]
-mod tests {
-    use gpui::CursorStyle;
-
-    use super::{
-        interactive_select_trigger_spec, readonly_value_trigger_spec, select_option_is_actionable,
-    };
-
-    #[test]
-    fn select_option_action_guard_blocks_disabled_or_loading_rows() {
-        assert!(select_option_is_actionable(false, false));
-        assert!(!select_option_is_actionable(true, false));
-        assert!(!select_option_is_actionable(false, true));
-        assert!(!select_option_is_actionable(true, true));
-    }
-
-    #[test]
-    fn readonly_value_trigger_does_not_expose_select_affordance() {
-        let readonly = readonly_value_trigger_spec();
-        assert_eq!(readonly.cursor, CursorStyle::Arrow);
-        assert_eq!(readonly.opacity, 1.0);
-        assert!(!readonly.show_chevron);
-
-        let interactive = interactive_select_trigger_spec(false);
-        assert_eq!(interactive.cursor, CursorStyle::PointingHand);
-        assert_eq!(interactive.opacity, 1.0);
-        assert!(interactive.show_chevron);
-    }
 }

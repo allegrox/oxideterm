@@ -55,6 +55,9 @@ pub fn is_surface_input(input: SettingsInput) -> bool {
             | SettingsInput::DiscoveryMultiline(_)
             | SettingsInput::ConnectionImportTargetGroup
             | SettingsInput::ConnectionImportMasterPassword
+            | SettingsInput::ConnectionImportAiText
+            | SettingsInput::ConnectionImportAiDocUrl
+            | SettingsInput::ConnectionImportAiDocText
             | SettingsInput::NetworkProxyPassword
             | SettingsInput::NetworkProxyTestHost
             | SettingsInput::NetworkProxyTestPort
@@ -65,6 +68,11 @@ pub fn is_surface_input(input: SettingsInput) -> bool {
             | SettingsInput::LocalPrivilegeHostPatterns
             | SettingsInput::LocalPrivilegeSecondFactorPatterns
             | SettingsInput::LocalPrivilegeSecondFactorUserHint
+            | SettingsInput::LoginName
+            | SettingsInput::LoginKey
+            | SettingsInput::LoginAgentEndpoint
+            | SettingsInput::LoginCertificate
+            | SettingsInput::LoginSecret
             | SettingsInput::TotpName
             | SettingsInput::TotpSecret
             | SettingsInput::TotpPattern

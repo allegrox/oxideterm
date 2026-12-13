@@ -10,6 +10,7 @@ use crate::index::Column;
 use crate::vte::ansi::{Color, Hyperlink as VteHyperlink, NamedColor};
 
 mod history;
+pub(crate) use history::CellCore;
 pub use history::{CellRef, PackedHistory};
 
 bitflags! {
@@ -44,7 +45,7 @@ static HYPERLINK_ID_SUFFIX: AtomicU32 = AtomicU32::new(0);
 
 // Combining input does not advance the cursor, so neither screen size nor the
 // scrollback limit bounds its allocation. Retain the first 1 KiB of scalars.
-const MAX_ZEROWIDTH_CHARS: usize = 256;
+pub(crate) const MAX_ZEROWIDTH_CHARS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]

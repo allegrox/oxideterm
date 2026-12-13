@@ -13,7 +13,11 @@ const MAX_TAB_HISTORY: usize = 50;
 pub fn tab_is_renamable(kind: &TabKind) -> bool {
     matches!(
         kind,
-        TabKind::LocalTerminal | TabKind::SshTerminal | TabKind::MoshTerminal | TabKind::Workspace
+        TabKind::LocalTerminal
+            | TabKind::SshTerminal
+            | TabKind::MoshTerminal
+            | TabKind::EtTerminal
+            | TabKind::Workspace
     )
 }
 
@@ -417,11 +421,12 @@ impl<A: Eq + Hash + Clone, M> TabLayout<A, M> {
             .as_ref()
             .and_then(|root| root.session_id_for_pane(pane_id))
             .is_some();
-        if self.zoomed_panes.contains_key(&id) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.zoomed_panes.entry(id)
+        {
             if terminal {
-                self.zoomed_panes.insert(id, pane_id);
+                entry.insert(pane_id);
             } else {
-                self.zoomed_panes.remove(&id);
+                entry.remove();
             }
         }
         true

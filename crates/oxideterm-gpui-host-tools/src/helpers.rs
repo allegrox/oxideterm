@@ -50,7 +50,7 @@ pub(crate) fn host_tools_scoped_tooltip_icon_button(
     listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let actionable = !(options.disabled || options.loading);
-    let tooltip_label = tooltip.clone();
+    let tooltip_label = tooltip;
     let tooltip_tokens = *tokens;
 
     oxideterm_gpui_ui::button::icon_button(
@@ -99,18 +99,14 @@ pub fn host_tools_center_state(
                 .mb_2()
                 .child(render_lucide_icon(icon, 20.0, rgb(color))),
         )
-        .child(
-            div()
-                .text_size(px(14.0))
-                .child(selectable_text.render_label(
-                    HostToolsTextRole::PlainDocument,
-                    "monitor-center-state",
-                    label_key,
-                    label,
-                    color,
-                    cx,
-                )),
-        )
+        .child(div().child(selectable_text.render_label(
+            HostToolsTextRole::PlainDocument,
+            "monitor-center-state",
+            label_key,
+            label,
+            color,
+            cx,
+        )))
         .into_any_element()
 }
 

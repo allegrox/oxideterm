@@ -9,6 +9,45 @@ impl Drop for HostToolsEntity {
 }
 
 impl HostToolsEntity {
+    /// Applies the tool-specific effects after the window persists its monitoring preference.
+    pub fn monitoring_toggled(
+        &mut self,
+        tool: ContextSidebarTool,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use ContextSidebarTool::*;
+        if !enabled {
+            match tool {
+                Services => self.pause_service_refreshes(),
+                Redis => {
+                    // Dropping queued and running reads makes their deliveries stale.
+                    self.ui.clear_input_focus();
+                    self.host_redis.snapshot_pending = None;
+                    self.host_redis.keys_pending = None;
+                    self.host_redis.snapshot_running = None;
+                    self.host_redis.snapshot_in_flight = false;
+                    self.host_redis.keys_running = None;
+                    self.host_redis.keys_in_flight = false;
+                }
+                _ => {}
+            }
+        } else if self.active_tool() == tool {
+            match tool {
+                Monitor => {
+                    if let Some(id) = self.selected_connection_id_owned() {
+                        self.request_profiler_refresh(id, cx);
+                    }
+                }
+                Container => self.request_container_discovery_if_needed(cx),
+                Gpu | Processes => {}
+                _ => self.request_active_tool_snapshot(HostSnapshotFeedback::Silent, cx),
+            }
+        }
+        cx.notify();
+        !enabled && tool == Redis
+    }
+
     /// Container discovery is host-scoped state. Retire the previous host's
     /// engines as soon as the selection moves, so neither a panel render nor a
     /// command builder can resolve an instance that belongs to another host,
@@ -51,16 +90,31 @@ impl HostToolsEntity {
         cx.notify();
     }
 
+    pub(crate) fn sync_lifecycle_refresh_task(&mut self, cx: &mut Context<Self>) {
+        if !self.visibility.is_visible() {
+            // Hidden or occluded Host Tools must not wake on a background timer.
+            self.lifecycle_refresh_task = None;
+            return;
+        }
+        if self.lifecycle_refresh_task.is_none() {
+            self.schedule_lifecycle_refresh(cx);
+        }
+    }
+
     pub(crate) fn schedule_lifecycle_refresh(&mut self, cx: &mut Context<Self>) {
-        // Pool/topology freshness belongs to Host Tools and stops with the Entity.
+        // Pool/topology freshness belongs to Host Tools and runs only while visible.
         let executor = cx.background_executor().clone();
         self.lifecycle_refresh_task = Some(cx.spawn(async move |host_tools, cx| {
             loop {
                 executor.timer(MONITOR_POOL_REFRESH_INTERVAL).await;
                 let should_continue = host_tools
                     .update(cx, |host_tools, cx| {
+                        if !host_tools.visibility.is_visible() {
+                            host_tools.lifecycle_refresh_task = None;
+                            return false;
+                        }
                         host_tools.refresh_lifecycle_tick(cx);
-                        true
+                        host_tools.visibility.is_visible()
                     })
                     .unwrap_or(false);
                 if !should_continue {
@@ -106,6 +160,7 @@ impl HostToolsEntity {
         self.monitoring = monitoring;
         self.sampling_config = sampling_config;
         self.lifecycle_runtime = Some(runtime.clone());
+        self.sync_lifecycle_refresh_task(cx);
         self.retire_foreign_container_state(cx);
         let gpu_visible = self.monitoring.gpu_enabled
             && visibility.sidebar_is_visible()

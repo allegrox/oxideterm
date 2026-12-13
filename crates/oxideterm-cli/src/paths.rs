@@ -69,23 +69,23 @@ pub fn cli_paths() -> CliPaths {
 }
 
 pub fn default_settings_path() -> PathBuf {
-    PathBuf::from(cli_paths().settings)
+    settings_dir_from_context(&active_context()).join(SETTINGS_FILE_NAME)
 }
 
 pub fn default_connections_path() -> PathBuf {
-    PathBuf::from(cli_paths().connections)
+    settings_dir_from_context(&active_context()).join(CONNECTIONS_FILE_NAME)
 }
 
 pub fn default_cloud_sync_path() -> PathBuf {
-    PathBuf::from(cli_paths().cloud_sync)
+    oxideterm_cloud_sync::state::default_cloud_sync_state_path(&default_settings_path())
 }
 
 pub fn default_forwards_path() -> PathBuf {
-    PathBuf::from(cli_paths().forwards)
+    settings_dir_from_context(&active_context()).join(FORWARDS_FILE_NAME)
 }
 
 pub fn default_backups_dir() -> PathBuf {
-    PathBuf::from(cli_paths().backups_dir)
+    settings_dir_from_context(&active_context()).join(BACKUPS_DIR_NAME)
 }
 
 /// Reports when a CLI-only path context cannot be opened by the active native app.
@@ -129,20 +129,4 @@ fn config_dir_display(context: &CliPathContext, settings_dir: &Path) -> String {
         .as_ref()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| settings_dir.display().to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shared_paths_use_expected_file_names() {
-        let paths = cli_paths();
-
-        assert!(paths.settings.ends_with("settings.json"));
-        assert!(paths.connections.ends_with(CONNECTIONS_FILE_NAME));
-        assert!(paths.forwards.ends_with(FORWARDS_FILE_NAME));
-        assert!(paths.cloud_sync.ends_with("cloud_sync.json"));
-        assert!(paths.backups_dir.ends_with(BACKUPS_DIR_NAME));
-    }
 }

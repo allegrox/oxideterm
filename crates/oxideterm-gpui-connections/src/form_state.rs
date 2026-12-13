@@ -2,7 +2,8 @@ use crate::form_model;
 #[cfg(not(target_family = "wasm"))]
 use oxideterm_connections::{
     MoshProfile, MoshUdpPortSelection, RemoteDesktopProfile, SavedAuth, SavedConnection,
-    SavedProxyHop, SerialProfile, TelnetProfile,
+    SavedEtProfile, SavedEtTunnel, SavedEtTunnelEndpoint, SavedProxyHop, SerialProfile,
+    TelnetProfile,
 };
 use std::fmt;
 
@@ -15,8 +16,9 @@ use crate::form_model::{
     transport_username_transition,
 };
 pub use crate::form_model::{
-    ConnectionTransport as NewConnectionTransport, RDP_DEFAULT_PORT_TEXT, SSH_DEFAULT_PORT_TEXT,
-    TELNET_DEFAULT_PORT_TEXT, VNC_DEFAULT_PORT_TEXT,
+    ConnectionTransport as NewConnectionTransport, ET_DEFAULT_PORT_TEXT, ET_DEFAULT_SSH_PORT_TEXT,
+    EtIpFamily, RDP_DEFAULT_PORT_TEXT, SSH_DEFAULT_PORT_TEXT, TELNET_DEFAULT_PORT_TEXT,
+    VNC_DEFAULT_PORT_TEXT,
 };
 
 pub fn remote_desktop_protocol_for_transport(
@@ -239,6 +241,7 @@ pub enum NewConnectionField {
     StandaloneSftpSecondaryUpstreamProxyUsername,
     StandaloneSftpSecondaryUpstreamProxyPassword,
     PostConnectCommand,
+    DefaultProjectDirectory,
     PreConnectCommand,
     ProxyCommand,
     Color,
@@ -264,14 +267,53 @@ pub enum NewConnectionField {
     TelnetProfileName,
     ContainerShell,
     ContainerCommand,
+    ContainerDebugImage,
+    ContainerUser,
+    ContainerWorkdir,
     BleProfileName,
     BleMtu,
     MoshServerExecutable,
     MoshUdpHost,
     MoshUdpPort,
     MoshLocale,
+    EtPort,
+    EtHostOverride,
+    EtServerExecutable,
+    EtServerFifo,
+    EtDisconnectTimeout,
+    EtTunnels,
+    EtReverseTunnels,
+    EtJumphostHost,
+    EtJumphostSshPort,
+    EtJumphostEtPort,
+    EtJumphostUsername,
+    EtJumphostPassword,
+    EtJumphostKeyPath,
+    EtJumphostKeyPassphrase,
+    EtJumphostServerExecutable,
+    EtJumphostServerFifo,
     TunnelTargetHost,
     TunnelTargetPort,
+}
+
+impl NewConnectionField {
+    /// Identifies fields whose plaintext must stay out of the platform text and clipboard APIs.
+    pub fn is_secret(self) -> bool {
+        use NewConnectionField::*;
+        matches!(
+            self,
+            Password
+                | Passphrase
+                | JumpPassword
+                | JumpPassphrase
+                | EtJumphostPassword
+                | EtJumphostKeyPassphrase
+                | UpstreamProxyPassword
+                | StandaloneSftpSecondaryPassword
+                | StandaloneSftpSecondaryPassphrase
+                | StandaloneSftpSecondaryUpstreamProxyPassword
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -283,6 +325,7 @@ pub enum RemoteDesktopSessionFeature {
     AudioCapture,
     MultiMonitor,
     DisableRdpGraphicsPipeline,
+    DisableVncExtendedClipboard,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -338,7 +381,8 @@ pub fn remote_desktop_feature_supported(
         RemoteDesktopSessionFeature::AudioCapture => capabilities.audio_capture,
         RemoteDesktopSessionFeature::MultiMonitor => capabilities.multi_monitor,
         // Compatibility controls are client policy rather than provider capabilities.
-        RemoteDesktopSessionFeature::DisableRdpGraphicsPipeline => true,
+        RemoteDesktopSessionFeature::DisableRdpGraphicsPipeline
+        | RemoteDesktopSessionFeature::DisableVncExtendedClipboard => true,
     }
 }
 
@@ -356,6 +400,9 @@ pub fn remote_desktop_feature_selected(
         RemoteDesktopSessionFeature::MultiMonitor => options.display.use_all_monitors,
         RemoteDesktopSessionFeature::DisableRdpGraphicsPipeline => {
             options.rdp.disable_graphics_pipeline
+        }
+        RemoteDesktopSessionFeature::DisableVncExtendedClipboard => {
+            options.vnc.disable_extended_clipboard
         }
     }
 }
@@ -378,11 +425,16 @@ pub fn toggle_remote_desktop_feature(
         RemoteDesktopSessionFeature::DisableRdpGraphicsPipeline => {
             options.rdp.disable_graphics_pipeline = !selected;
         }
+        RemoteDesktopSessionFeature::DisableVncExtendedClipboard => {
+            options.vnc.disable_extended_clipboard = !selected;
+        }
     }
 }
 
 #[derive(PartialEq)]
 pub struct NewConnectionProxyHop {
+    pub shared_credential_id: Option<String>,
+    pub(crate) login_credential_awaits_endpoint: bool,
     pub totp_credential_id: Option<String>,
     pub totp_picker_expanded: bool,
     pub saved_connection_id: String,
@@ -448,6 +500,8 @@ impl fmt::Debug for NewConnectionProxyHop {
 impl NewConnectionProxyHop {
     pub fn new() -> Self {
         Self {
+            shared_credential_id: None,
+            login_credential_awaits_endpoint: false,
             totp_credential_id: None,
             totp_picker_expanded: false,
             saved_connection_id: String::new(),
@@ -477,6 +531,8 @@ impl NewConnectionProxyHop {
     pub fn from_saved(persisted_proxy_hop_index: usize, hop: &SavedProxyHop) -> Self {
         // Reopen only route metadata; protected credentials stay in their current owner.
         Self {
+            shared_credential_id: hop.auth.shared_credential_id().map(str::to_owned),
+            login_credential_awaits_endpoint: false,
             totp_credential_id: hop.totp_credential_id.clone(),
             totp_picker_expanded: false,
             saved_connection_id: String::new(),
@@ -513,6 +569,27 @@ impl NewConnectionProxyHop {
         !self.host.trim().is_empty() && !self.username.trim().is_empty()
     }
 
+    pub fn select_login_credential(&mut self, id: Option<String>) {
+        if self.shared_credential_id == id {
+            return;
+        }
+        // A credential selected before an endpoint is filled remains selected during initial typing.
+        self.login_credential_awaits_endpoint = id.is_some()
+            && (self.host.trim().is_empty()
+                || self.username.trim().is_empty()
+                || self.port.trim().parse::<u16>().is_err());
+        self.shared_credential_id = id;
+        self.key_path.clear();
+        self.cert_path.clear();
+        self.managed_key_id.clear();
+        self.zeroize_secret_drafts();
+        self.empty_password = false;
+        self.auth_tab = SshAuthTab::Password;
+        // A manual choice replaces both the selected host's credentials and the prior hop owner.
+        self.saved_connection_id.clear();
+        self.persisted_proxy_hop_index = None;
+    }
+
     pub fn has_explicit_secret_draft(&self) -> bool {
         match self.auth_tab {
             SshAuthTab::Password => self.empty_password || !self.password.is_empty(),
@@ -529,6 +606,7 @@ impl NewConnectionProxyHop {
         // A saved secret is reusable only while every authentication endpoint field still
         // matches the selected connection, preventing credentials from reaching an edited host.
         self.saved_connection_id == connection.id
+            && self.shared_credential_id.as_deref() == connection.auth.shared_credential_id()
             && self.totp_credential_id == connection.options.totp_credential_id
             && self.host.trim() == connection.host
             && self.port.trim().parse::<u16>().ok() == Some(connection.port)
@@ -557,6 +635,8 @@ impl NewConnectionProxyHop {
     }
 
     pub fn apply_saved_connection(&mut self, connection: &ConnectionInfo) {
+        self.login_credential_awaits_endpoint = false;
+        self.shared_credential_id = connection.shared_credential_id.clone();
         self.totp_credential_id = connection.totp_credential_id.clone();
         self.saved_connection_id = connection.id.clone();
         self.empty_password = connection.empty_password;
@@ -565,7 +645,7 @@ impl NewConnectionProxyHop {
         self.port = connection.port.to_string();
         self.username = connection.username.clone();
         self.auth_tab = match connection.auth_type {
-            AuthType::Password => SshAuthTab::Password,
+            AuthType::Shared | AuthType::Password => SshAuthTab::Password,
             AuthType::Key
                 if connection
                     .key_path
@@ -605,7 +685,7 @@ impl NewConnectionProxyHop {
 #[cfg(not(target_family = "wasm"))]
 pub fn ssh_auth_tab_from_saved_auth(auth: &SavedAuth) -> SshAuthTab {
     match auth.conventional_fallback() {
-        SavedAuth::Password { .. } => SshAuthTab::Password,
+        SavedAuth::Shared { .. } | SavedAuth::Password { .. } => SshAuthTab::Password,
         SavedAuth::Key { key_path, .. } if key_path.is_empty() => SshAuthTab::DefaultKey,
         SavedAuth::Key { .. } => SshAuthTab::SshKey,
         SavedAuth::ManagedKey { .. } => SshAuthTab::ManagedKey,
@@ -624,6 +704,8 @@ impl Drop for NewConnectionProxyHop {
 }
 
 pub struct StandaloneSftpSecondaryForm {
+    pub shared_credential_id: Option<String>,
+    pub(crate) login_credential_awaits_endpoint: bool,
     pub host: String,
     pub port: String,
     pub username: String,
@@ -669,6 +751,8 @@ pub struct StandaloneSftpSecondaryForm {
 impl Default for StandaloneSftpSecondaryForm {
     fn default() -> Self {
         Self {
+            shared_credential_id: None,
+            login_credential_awaits_endpoint: false,
             host: String::new(),
             port: SSH_DEFAULT_PORT_TEXT.to_string(),
             username: "root".to_string(),
@@ -766,6 +850,28 @@ impl fmt::Debug for StandaloneSftpSecondaryForm {
 }
 
 impl StandaloneSftpSecondaryForm {
+    pub fn select_login_credential(&mut self, id: Option<String>) {
+        if id == self.shared_credential_id {
+            return;
+        }
+        self.login_credential_awaits_endpoint = id.is_some()
+            && (self.host.trim().is_empty()
+                || self.username.trim().is_empty()
+                || self.port.trim().parse::<u16>().is_err());
+        self.shared_credential_id = id;
+        self.auth_tab = SshAuthTab::Password;
+        self.password.zeroize();
+        self.passphrase.zeroize();
+        self.key_path.clear();
+        self.cert_path.clear();
+        self.managed_key_id.clear();
+        self.empty_password = false;
+        self.password_keychain_id = None;
+        self.save_password = false;
+        self.password_visible = false;
+        self.passphrase_visible = false;
+    }
+
     fn zeroize_secret_drafts(&mut self) {
         self.password.zeroize();
         self.passphrase.zeroize();
@@ -792,6 +898,7 @@ pub enum ConnectionFormDrawer {
     Terminal,
     Notes,
     MoshOptions,
+    EtOptions,
     RemoteFeatures,
     VncPreferences,
     SerialParameters,
@@ -801,13 +908,24 @@ pub enum ConnectionFormDrawer {
     StandaloneSftpSecondary,
 }
 
+/// An asynchronous launch retains the initiator even after its UI or plugin request returns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TerminalLaunchOrigin {
+    Manual,
+    #[default]
+    Other,
+}
+
 pub struct NewConnectionForm {
+    pub terminal_origin: TerminalLaunchOrigin,
     #[cfg(not(target_family = "wasm"))]
     pub discovery_origin: Option<oxideterm_discovery::DiscoveryOrigin>,
     #[cfg(not(target_family = "wasm"))]
     pub saved_identity: Option<oxideterm_connections::SavedSshIdentity>,
     pub tunnel_target_host: String,
     pub tunnel_target_port: String,
+    pub shared_credential_id: Option<String>,
+    pub(crate) login_credential_awaits_endpoint: bool,
     pub totp_credential_id: Option<String>,
     // Reauthentication submits into the existing logical session, never a second sidebar row.
     pub standalone_connection_id: Option<String>,
@@ -840,6 +958,7 @@ pub struct NewConnectionForm {
     pub remote_desktop_ssh_gateway_connection_id: Option<String>,
     /// Identifies an existing Mosh asset without creating an SSH node edit owner.
     pub mosh_profile_id: Option<String>,
+    pub et_profile_id: Option<String>,
     /// Identifies an existing serial asset without changing a live serial session.
     pub serial_profile_id: Option<String>,
     /// Identifies an existing Telnet asset without changing a live Telnet session.
@@ -873,6 +992,7 @@ pub struct NewConnectionForm {
     pub notes: String,
     pub sftp_initial_remote_path: String,
     pub post_connect_command: String,
+    pub default_project_directory: String,
     pub pre_connect_command: String,
     pub proxy_command_enabled: bool,
     pub proxy_command: FormSecret,
@@ -940,9 +1060,13 @@ pub struct NewConnectionForm {
     pub keep_alive_count_max: u32,
     pub keep_alive_count_max_text: String,
     pub dedicated_new_terminal_connection: bool,
-    pub open_sftp_on_connect: bool,
+    pub sftp_on_connect_policy: form_model::ConnectionSftpOnConnectPolicy,
+    pub ssh_tools: form_model::ConnectionSshTools,
     pub ssh_channel_strategy: SshChannelStrategy,
     pub x11_forwarding: ConnectionX11ForwardingOptions,
+    pub macos_xquartz_status: Option<form_model::MacOsXQuartzStatus>,
+    pub macos_xquartz_check_pending: bool,
+    pub macos_xquartz_brew_copied: bool,
     pub terminal: ConnectionTerminalOptions,
     pub agent_available: Option<bool>,
     pub save_connection: bool,
@@ -971,6 +1095,26 @@ pub struct NewConnectionForm {
     pub mosh_locale: String,
     pub mosh_ip_family: MoshIpFamily,
     pub mosh_prediction: MoshPredictionMode,
+    pub et_port: String,
+    pub et_host_override: String,
+    pub et_server_executable: String,
+    pub et_server_fifo: String,
+    pub et_disconnect_timeout_secs: String,
+    pub et_tunnels: String,
+    pub et_reverse_tunnels: String,
+    pub et_jumphost_host: String,
+    pub et_jumphost_ssh_port: String,
+    pub et_jumphost_et_port: String,
+    pub et_jumphost_username: String,
+    pub et_jumphost_password: String,
+    pub et_jumphost_key_path: String,
+    pub et_jumphost_key_passphrase: String,
+    pub et_jumphost_server_executable: String,
+    pub et_jumphost_server_fifo: String,
+    pub et_ip_family: EtIpFamily,
+    pub et_jumphost_enabled: bool,
+    pub et_jumphost_auth_tab: SshAuthTab,
+    pub et_jumphost_saved_password_keychain_id: Option<String>,
 }
 
 /// Discovered GATT service summary surfaced by browser Web Bluetooth.
@@ -1138,6 +1282,9 @@ pub enum ContainerFormLaunchMode {
     Shell,
     Command,
     Attach,
+    Logs,
+    Files,
+    Debug,
 }
 
 /// Container-exec draft state of the new-connection form. The listing state
@@ -1152,9 +1299,17 @@ pub struct ContainerFormState {
     /// shared generation so a container list reload during discovery cannot
     /// drop the reply and leave `engines_loading` set forever.
     pub engines_generation: u64,
+    #[cfg(not(target_family = "wasm"))]
     pub engines: Vec<oxideterm_docker::EngineInfo>,
     pub engines_loading: bool,
     pub selected_engine_index: Option<usize>,
+    /// Kube only: active namespace used for pod listing (`""` = `"default"`,
+    /// `KUBE_ALL_NAMESPACES` = all namespaces).
+    pub kube_namespace: String,
+    pub kube_namespaces: Vec<String>,
+    pub kube_namespaces_loading: bool,
+    pub kube_namespaces_generation: u64,
+    #[cfg(not(target_family = "wasm"))]
     pub containers: Vec<oxideterm_docker::ContainerEntry>,
     pub containers_loading: bool,
     pub selected_container_index: Option<usize>,
@@ -1163,12 +1318,20 @@ pub struct ContainerFormState {
     pub pod_container: Option<String>,
     /// Empty draft defers to the backend's POSIX shell candidate fallback.
     pub shell: String,
+    /// Docker/Podman only: optional exec user (`-u`).
+    pub exec_user: String,
+    /// Docker/Podman only: optional exec working directory (`-w`).
+    pub exec_workdir: String,
+    pub starting_container: bool,
     pub launch_mode: ContainerFormLaunchMode,
     /// Command line for the Command launch mode; run through the container
     /// shell so quoting behaves like an interactive session.
     pub custom_command: String,
+    /// Kubernetes only: image used for the ephemeral debug container (`""` defaults to busybox).
+    pub debug_image: String,
     /// Feature parameters (mounts/ports/networks) of the selected container,
     /// refreshed asynchronously with its own generation guard.
+    #[cfg(not(target_family = "wasm"))]
     pub details: Option<oxideterm_docker::ContainerDetails>,
     pub details_loading: bool,
     pub details_generation: u64,
@@ -1180,6 +1343,7 @@ pub struct ContainerFormState {
     /// the current container id at launch time.
     pub profile_id: Option<String>,
     /// Edit backfill: engine target to re-select once discovery returns.
+    #[cfg(not(target_family = "wasm"))]
     pub pending_engine: Option<oxideterm_docker::EngineTarget>,
     /// Edit backfill: container/pod name to pre-select once the list returns.
     pub pending_container_name: Option<String>,
@@ -1192,21 +1356,33 @@ impl Default for ContainerFormState {
         Self {
             generation: 0,
             engines_generation: 0,
+            #[cfg(not(target_family = "wasm"))]
             engines: Vec::new(),
             engines_loading: false,
             selected_engine_index: None,
+            kube_namespace: String::new(),
+            kube_namespaces: Vec::new(),
+            kube_namespaces_loading: false,
+            kube_namespaces_generation: 0,
+            #[cfg(not(target_family = "wasm"))]
             containers: Vec::new(),
             containers_loading: false,
             selected_container_index: None,
             pod_container: None,
             shell: String::new(),
+            exec_user: String::new(),
+            exec_workdir: String::new(),
+            starting_container: false,
             launch_mode: ContainerFormLaunchMode::Shell,
             custom_command: String::new(),
+            debug_image: String::new(),
+            #[cfg(not(target_family = "wasm"))]
             details: None,
             details_loading: false,
             details_generation: 0,
             running_only: false,
             profile_id: None,
+            #[cfg(not(target_family = "wasm"))]
             pending_engine: None,
             pending_container_name: None,
             pending_pod_container: None,
@@ -1214,6 +1390,7 @@ impl Default for ContainerFormState {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl ContainerFormState {
     pub(crate) fn reset_listing(&mut self, entries: Vec<oxideterm_docker::ContainerEntry>) {
         let name = self.pending_container_name.take();
@@ -1236,7 +1413,7 @@ impl ContainerFormState {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 #[test]
 fn container_profile_edit_never_adopts_an_unrelated_only_row() {
     use oxideterm_docker::{ContainerEntry, EngineInfo, EngineKind};
@@ -1266,14 +1443,18 @@ fn container_profile_edit_never_adopts_an_unrelated_only_row() {
 
 impl fmt::Debug for ContainerFormState {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ContainerFormState")
+        let mut state = formatter.debug_struct("ContainerFormState");
+        #[cfg(not(target_family = "wasm"))]
+        state
+            .field("engines", &self.engines)
+            .field("containers", &self.containers)
+            .field("pending_engine", &self.pending_engine.is_some())
+            .field("details", &self.details.is_some());
+        state
             .field("generation", &self.generation)
             .field("engines_generation", &self.engines_generation)
-            .field("engines", &self.engines)
             .field("engines_loading", &self.engines_loading)
             .field("selected_engine_index", &self.selected_engine_index)
-            .field("containers", &self.containers)
             .field("containers_loading", &self.containers_loading)
             .field("selected_container_index", &self.selected_container_index)
             .field("pod_container", &self.pod_container)
@@ -1281,12 +1462,10 @@ impl fmt::Debug for ContainerFormState {
             .field("launch_mode", &self.launch_mode)
             .field("has_custom_command", &!self.custom_command.is_empty())
             .field("profile_id", &self.profile_id)
-            .field("pending_engine", &self.pending_engine.is_some())
             .field(
                 "pending_container_name",
                 &self.pending_container_name.is_some(),
             )
-            .field("details", &self.details.is_some())
             .field("details_loading", &self.details_loading)
             .field("details_generation", &self.details_generation)
             .field("running_only", &self.running_only)
@@ -1321,6 +1500,8 @@ impl fmt::Debug for NewConnectionForm {
                 &self.remote_desktop_ssh_gateway_connection_id,
             )
             .field("mosh_profile_id", &self.mosh_profile_id)
+            .field("et_profile_id", &self.et_profile_id)
+            .field("et_jumphost_enabled", &self.et_jumphost_enabled)
             .field("serial_profile_id", &self.serial_profile_id)
             .field("telnet_profile_id", &self.telnet_profile_id)
             .field(
@@ -1349,6 +1530,7 @@ impl fmt::Debug for NewConnectionForm {
             .field("notes_present", &!self.notes.is_empty())
             .field("sftp_initial_remote_path", &self.sftp_initial_remote_path)
             .field("post_connect_command", &self.post_connect_command)
+            .field("default_project_directory", &self.default_project_directory)
             .field(
                 "pre_connect_command_configured",
                 &!self.pre_connect_command.is_empty(),
@@ -1442,6 +1624,7 @@ impl fmt::Debug for NewConnectionForm {
             )
             .field("ssh_channel_strategy", &self.ssh_channel_strategy)
             .field("x11_forwarding", &self.x11_forwarding)
+            .field("macos_xquartz_status", &self.macos_xquartz_status)
             .field("terminal", &self.terminal)
             .field("agent_available", &self.agent_available)
             .field("save_connection", &self.save_connection)
@@ -1475,8 +1658,11 @@ impl fmt::Debug for NewConnectionForm {
 impl Default for NewConnectionForm {
     fn default() -> Self {
         Self {
+            terminal_origin: TerminalLaunchOrigin::Manual,
             tunnel_target_host: String::new(),
             tunnel_target_port: String::new(),
+            shared_credential_id: None,
+            login_credential_awaits_endpoint: false,
             totp_credential_id: None,
             standalone_connection_id: None,
             transport: NewConnectionTransport::Ssh,
@@ -1504,6 +1690,7 @@ impl Default for NewConnectionForm {
             spice_tls_port_text: String::new(),
             remote_desktop_ssh_gateway_connection_id: None,
             mosh_profile_id: None,
+            et_profile_id: None,
             serial_profile_id: None,
             telnet_profile_id: None,
             telnet_input_line_ending: Default::default(),
@@ -1531,6 +1718,7 @@ impl Default for NewConnectionForm {
             notes: String::new(),
             sftp_initial_remote_path: String::new(),
             post_connect_command: String::new(),
+            default_project_directory: String::new(),
             pre_connect_command: String::new(),
             proxy_command_enabled: false,
             proxy_command: FormSecret::default(),
@@ -1589,9 +1777,13 @@ impl Default for NewConnectionForm {
             keep_alive_count_max: DEFAULT_SSH_KEEP_ALIVE_COUNT_MAX,
             keep_alive_count_max_text: DEFAULT_SSH_KEEP_ALIVE_COUNT_MAX.to_string(),
             dedicated_new_terminal_connection: false,
-            open_sftp_on_connect: false,
+            sftp_on_connect_policy: Default::default(),
+            ssh_tools: Default::default(),
             ssh_channel_strategy: SshChannelStrategy::default(),
             x11_forwarding: ConnectionX11ForwardingOptions::default(),
+            macos_xquartz_status: None,
+            macos_xquartz_check_pending: false,
+            macos_xquartz_brew_copied: false,
             terminal: ConnectionTerminalOptions::default(),
             agent_available: None,
             save_connection: false,
@@ -1623,11 +1815,112 @@ impl Default for NewConnectionForm {
             mosh_locale: String::new(),
             mosh_ip_family: MoshIpFamily::Auto,
             mosh_prediction: MoshPredictionMode::Adaptive,
+            et_port: ET_DEFAULT_PORT_TEXT.to_string(),
+            et_host_override: String::new(),
+            et_server_executable: form_model::ET_DEFAULT_SERVER_EXECUTABLE.to_string(),
+            et_server_fifo: String::new(),
+            et_disconnect_timeout_secs: String::new(),
+            et_tunnels: String::new(),
+            et_reverse_tunnels: String::new(),
+            et_jumphost_host: String::new(),
+            et_jumphost_ssh_port: ET_DEFAULT_SSH_PORT_TEXT.to_string(),
+            et_jumphost_et_port: ET_DEFAULT_PORT_TEXT.to_string(),
+            et_jumphost_username: String::new(),
+            et_jumphost_password: String::new(),
+            et_jumphost_key_path: String::new(),
+            et_jumphost_key_passphrase: String::new(),
+            et_jumphost_server_executable: form_model::ET_DEFAULT_SERVER_EXECUTABLE.to_string(),
+            et_jumphost_server_fifo: String::new(),
+            et_ip_family: EtIpFamily::Auto,
+            et_jumphost_enabled: false,
+            et_jumphost_auth_tab: SshAuthTab::Agent,
+            et_jumphost_saved_password_keychain_id: None,
         }
     }
 }
 
+pub(crate) fn is_container_transport(transport: NewConnectionTransport) -> bool {
+    match transport {
+        #[cfg(not(target_family = "wasm"))]
+        NewConnectionTransport::Container => true,
+        _ => false,
+    }
+}
+
 impl NewConnectionForm {
+    pub(crate) fn normalized_project_directory(&self) -> Option<String> {
+        let path = self.default_project_directory.trim();
+        (!path.is_empty()).then(|| path.to_owned())
+    }
+
+    pub fn select_login_credential(&mut self, id: Option<String>) {
+        if self.shared_credential_id == id {
+            return;
+        }
+        // A credential selected before an endpoint is filled remains selected during initial typing.
+        self.login_credential_awaits_endpoint = id.is_some()
+            && (self.host.trim().is_empty()
+                || self.username.trim().is_empty()
+                || self.port.trim().parse::<u16>().is_err());
+        self.shared_credential_id = id;
+        self.key_path.clear();
+        self.cert_path.clear();
+        self.managed_key_id.clear();
+        self.auth_tab = SshAuthTab::Password;
+        self.password.zeroize();
+        self.passphrase.zeroize();
+        self.empty_password = false;
+        self.saved_password_keychain_id = None;
+        self.save_password = false;
+        self.password_from_store = false;
+        self.password_loaded = true;
+        self.password_visible = false;
+        self.passphrase_visible = false;
+    }
+
+    pub(crate) fn confirm_login_credential_endpoints(&mut self) {
+        self.login_credential_awaits_endpoint = false;
+        for hop in &mut self.proxy_hops {
+            hop.login_credential_awaits_endpoint = false;
+        }
+    }
+
+    pub fn unbind_credential_before_endpoint_edit(&mut self, field: NewConnectionField) {
+        // A bound secret must not follow an edited endpoint without a new selection.
+        match field {
+            NewConnectionField::Host | NewConnectionField::Port | NewConnectionField::Username
+                if !self.login_credential_awaits_endpoint
+                    && self.shared_credential_id.is_some() =>
+            {
+                self.select_login_credential(None)
+            }
+            NewConnectionField::JumpHost
+            | NewConnectionField::JumpPort
+            | NewConnectionField::JumpUsername => {
+                if let Some(hop) = &mut self.jump_server_form
+                    && !hop.login_credential_awaits_endpoint
+                    && hop.shared_credential_id.is_some()
+                {
+                    hop.select_login_credential(None);
+                }
+            }
+            NewConnectionField::StandaloneSftpSecondaryHost
+            | NewConnectionField::StandaloneSftpSecondaryPort
+            | NewConnectionField::StandaloneSftpSecondaryUsername
+                if self
+                    .standalone_sftp_secondary
+                    .shared_credential_id
+                    .is_some()
+                    && !self
+                        .standalone_sftp_secondary
+                        .login_credential_awaits_endpoint =>
+            {
+                self.standalone_sftp_secondary.select_login_credential(None)
+            }
+            _ => {}
+        }
+    }
+
     pub fn feedback_is_success(&self) -> bool {
         self.error
             .as_ref()
@@ -1652,6 +1945,8 @@ impl NewConnectionForm {
         self.passphrase.zeroize();
         self.upstream_proxy_password.zeroize();
         self.proxy_command.zeroize();
+        self.et_jumphost_password.zeroize();
+        self.et_jumphost_key_passphrase.zeroize();
     }
 }
 

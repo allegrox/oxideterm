@@ -175,9 +175,15 @@ impl<T: GridCell + Default> Grid<T> {
             self.scrolled_out_lines = self.scrolled_out_lines
                 .wrapping_add(current_history_size - history_size);
             self.raw.shrink_lines(current_history_size - history_size);
+            self.raw.shrink_capacity();
         }
         self.display_offset = min(self.display_offset, history_size);
         self.max_scroll_limit = history_size;
+    }
+
+    /// Approximate total bytes allocated for visible and scrollback rows in this grid.
+    pub fn memory_bytes(&self) -> usize {
+        self.raw.memory_bytes()
     }
 
     pub fn scroll_display(&mut self, scroll: Scroll) {
@@ -305,7 +311,7 @@ impl<T: GridCell + Default> Grid<T> {
 
     fn scroll_up_packing<D>(
         &mut self, region: &Range<Line>, positions: usize,
-        mut pack: impl FnMut(&mut Row<T>, Option<T::History>, usize) -> Option<(Vec<T>, usize)>,
+        mut pack: impl FnMut(&mut Row<T>, Option<T::History>, usize) -> Option<(row::RowData<T>, usize)>,
     )
     where T: ResetDiscriminant<D>, D: PartialEq {
         if positions != 0 && region.start != 0 {
@@ -507,6 +513,7 @@ impl<T: GridCell> Grid<T> {
         self.history_cleared = self.history_cleared.wrapping_add(1);
         // Explicitly purge all lines from history.
         self.raw.shrink_lines(self.history_size());
+        self.raw.shrink_capacity();
 
         // Reset display offset.
         self.display_offset = 0;

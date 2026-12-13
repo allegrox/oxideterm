@@ -72,7 +72,7 @@ fn migrate_legacy_auth_credentials(
         SavedAuth::KerberosPreferred { fallback, .. } => {
             migrate_legacy_auth_credentials(fallback, keychain)
         }
-        SavedAuth::KeyboardInteractive | SavedAuth::Agent => Ok(false),
+        SavedAuth::Shared { .. } | SavedAuth::KeyboardInteractive | SavedAuth::Agent => Ok(false),
     }
 }
 
@@ -110,7 +110,9 @@ pub(crate) fn canonical_group_name(group: Option<&str>) -> Option<&str> {
 }
 
 fn normalize_optional_group_name(group: Option<&str>) -> Result<Option<String>> {
-    canonical_group_name(group).map(validate_group_name).transpose()
+    canonical_group_name(group)
+        .map(validate_group_name)
+        .transpose()
 }
 
 fn non_empty<'a>(value: &'a str, label: &str) -> Result<&'a str> {
@@ -120,7 +122,7 @@ fn non_empty<'a>(value: &'a str, label: &str) -> Result<&'a str> {
     Ok(value)
 }
 
-fn normalize_optional_text(value: Option<String>) -> Option<String> {
+pub(crate) fn normalize_optional_text(value: Option<String>) -> Option<String> {
     value.and_then(|value| {
         let value = value.trim().to_string();
         (!value.is_empty()).then_some(value)
@@ -180,8 +182,12 @@ fn recover_legacy_hex_managed_private_key(
 fn has_supported_private_key_container(private_key: &str) -> bool {
     let private_key = private_key.trim();
     if private_key.starts_with("PuTTY-User-Key-File-") {
-        return private_key.lines().any(|line| line.starts_with("Private-Lines:"))
-            && private_key.lines().any(|line| line.starts_with("Private-MAC:"));
+        return private_key
+            .lines()
+            .any(|line| line.starts_with("Private-Lines:"))
+            && private_key
+                .lines()
+                .any(|line| line.starts_with("Private-MAC:"));
     }
 
     [
@@ -239,7 +245,18 @@ pub(crate) fn prepare_managed_ssh_key(
     origin: ManagedSshKeyOrigin,
     allow_locked_openssh: bool,
 ) -> Result<ImportedManagedSshKey> {
-    let locked_key = if allow_locked_openssh && passphrase.is_none() {
+    // Store the normalized form so later authentication does not depend on a
+    // decoder-side repair for this Xshell export bug. The repair already
+    // validated and decoded the key, so reuse it instead of decoding again.
+    let (secret, repaired_key) =
+        match crate::ssh_keys::repair_xshell_openssh_ed25519_private_key(secret.expose_secret()) {
+            Some(repaired) => (
+                SecretString::from(repaired.openssh_text),
+                Some(repaired.private_key),
+            ),
+            None => (secret, None),
+        };
+    let locked_key = if repaired_key.is_none() && allow_locked_openssh && passphrase.is_none() {
         // OpenSSH stores the public key alongside the encrypted private data.
         PrivateKey::from_openssh(secret.expose_secret())
             .ok()
@@ -247,7 +264,7 @@ pub(crate) fn prepare_managed_ssh_key(
     } else {
         None
     };
-    let decoded_key = match locked_key {
+    let decoded_key = match repaired_key.or(locked_key) {
         Some(key) => key,
         None => decode_managed_private_key(&secret, passphrase)?,
     };
@@ -335,6 +352,15 @@ fn fallback_name_from_path(path: &Path) -> String {
 
 fn managed_key_usage_from_data(data: &ConnectionStoreData, key_id: &str) -> ManagedSshKeyUsage {
     let mut items = Vec::new();
+    for credential in &data.ssh_login_credentials {
+        if credential.auth.managed_key_id() == Some(key_id) {
+            items.push(ManagedSshKeyUsageItem {
+                connection_id: credential.id.clone(),
+                connection_name: credential.name.clone(),
+                location: "ssh_login_credential".into(),
+            });
+        }
+    }
     for connection in &data.connections {
         if matches!(&connection.auth, SavedAuth::ManagedKey { key_id: id, .. } if id == key_id) {
             items.push(ManagedSshKeyUsageItem {
@@ -429,9 +455,7 @@ fn existing_upstream_proxy_password_keychain_id(
     }
 }
 
-fn existing_proxy_command_keychain_id(
-    proxy_command: Option<&SavedProxyCommand>,
-) -> Option<String> {
+fn existing_proxy_command_keychain_id(proxy_command: Option<&SavedProxyCommand>) -> Option<String> {
     proxy_command.and_then(|command| command.keychain_id.clone())
 }
 
@@ -450,6 +474,21 @@ fn collect_mosh_keychain_ids(profile: &MoshProfile) -> Vec<String> {
         ids.extend(collect_keychain_ids_for_auth(&hop.auth));
     }
     ids
+}
+
+fn collect_et_keychain_ids(profile: &SavedEtProfile) -> Vec<String> {
+    let mut ids = collect_keychain_ids_for_auth(&profile.auth);
+    for hop in &profile.proxy_chain {
+        ids.extend(collect_keychain_ids_for_auth(&hop.auth));
+    }
+    if let Some(jump) = &profile.jumphost {
+        ids.extend(collect_keychain_ids_for_auth(&jump.auth));
+    }
+    ids
+}
+
+fn et_jumphost_identity_matches(left: &SavedEtJumphost, right: &SavedEtJumphost) -> bool {
+    left.host == right.host && left.ssh_port == right.ssh_port && left.username == right.username
 }
 
 fn collect_standalone_sftp_keychain_ids(profile: &StandaloneSftpProfile) -> Vec<String> {
@@ -491,9 +530,7 @@ fn collect_active_privilege_keychain_ids(data: &ConnectionStoreData) -> HashSet<
         .collect()
 }
 
-fn collect_imported_privilege_keychain_ids(
-    connections: &[SavedConnection],
-) -> HashSet<String> {
+fn collect_imported_privilege_keychain_ids(connections: &[SavedConnection]) -> HashSet<String> {
     // Only imported plaintext values can overwrite the protected store. Existing
     // metadata without a secret leaves the local keychain entry unchanged.
     connections
@@ -504,8 +541,10 @@ fn collect_imported_privilege_keychain_ids(
                 .iter()
                 .filter(|credential| credential.plaintext_secret.is_some())
                 .map(|credential| {
-                    let connection_id =
-                        privilege_credential_connection_id(&credential.connection_id, &connection.id);
+                    let connection_id = privilege_credential_connection_id(
+                        &credential.connection_id,
+                        &connection.id,
+                    );
                     privilege_keychain_id(connection_id, &credential.id)
                 })
         })
@@ -648,15 +687,11 @@ fn auth_with_protected_credential(auth: SavedAuth) -> Result<(SavedAuth, String)
         } => {
             let (fallback, reference) = auth_with_protected_credential(*fallback)?;
             Ok((
-                SavedAuth::with_kerberos_preferred(
-                    fallback,
-                    server_identity,
-                    delegate_credentials,
-                ),
+                SavedAuth::with_kerberos_preferred(fallback, server_identity, delegate_credentials),
                 reference,
             ))
         }
-        SavedAuth::KeyboardInteractive | SavedAuth::Agent => {
+        SavedAuth::Shared { .. } | SavedAuth::KeyboardInteractive | SavedAuth::Agent => {
             bail!("The selected authentication method has no stored credential slot")
         }
     }
@@ -732,6 +767,7 @@ fn auth_without_protected_credential(auth: &SavedAuth) -> (SavedAuth, Option<Str
             )
         }
         SavedAuth::KeyboardInteractive => (SavedAuth::KeyboardInteractive, None),
+        SavedAuth::Shared { .. } => (auth.clone(), None),
         SavedAuth::Agent => (SavedAuth::Agent, None),
     }
 }
@@ -802,8 +838,10 @@ fn normalize_privilege_prompt_patterns(
     }
     // Older builds stored narrow English-only defaults. Treat only that exact
     // generated shape as migratable so real custom prompt fragments survive.
-    if matches!(prompt_type, PrivilegePromptType::Sudo | PrivilegePromptType::Su)
-        && patterns == legacy_privilege_prompt_patterns(prompt_type)
+    if matches!(
+        prompt_type,
+        PrivilegePromptType::Sudo | PrivilegePromptType::Su
+    ) && patterns == legacy_privilege_prompt_patterns(prompt_type)
     {
         return default_privilege_prompt_patterns(prompt_type);
     }

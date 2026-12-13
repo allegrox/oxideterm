@@ -522,6 +522,7 @@ mod tests {
             host: "example.test".to_string(),
             port: 22,
             username: "operator".to_string(),
+            shared_credential_id: None,
             auth_type: AuthType::Key,
             key_path: Some("/private/id_ed25519".to_string()),
             cert_path: Some("/private/id_ed25519-cert.pub".to_string()),
@@ -536,6 +537,7 @@ mod tests {
                 host: "jump.example.test".to_string(),
                 port: 22,
                 username: "jump-user".to_string(),
+                shared_credential_id: None,
                 auth_type: AuthType::Key,
                 key_path: Some("/private/jump-key".to_string()),
                 cert_path: None,
@@ -576,6 +578,7 @@ mod tests {
             legacy_ssh_compatibility: false,
             ssh_algorithms: oxideterm_connections::SshAlgorithmPreferences::default(),
             post_connect_command: Some("export TOKEN=private".to_string()),
+            default_project_directory: None,
             pre_connect_command: Some("export TOKEN=private".to_string()),
         };
 
@@ -653,6 +656,7 @@ mod tests {
                 ..oxideterm_quick_commands::QuickCommandAvailability::default()
             },
             confirmation: oxideterm_quick_commands::QuickCommandConfirmationPolicy::Inherit,
+            send_enter: true,
             sort_order: 0,
             created_at: 1,
             updated_at: 2,
@@ -737,6 +741,7 @@ mod tests {
             source_revision: Some("private-backup-revision".to_string()),
             size_bytes: 12,
             bytes_base64: "private-snapshot-content".to_string(),
+            file_path: None,
             metadata: None,
         });
         let progress = CloudSyncProgress {

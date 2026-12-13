@@ -1,5 +1,103 @@
 use super::*;
 
+#[test]
+fn oxide_round_trip_restores_et_credentials_to_their_distinct_slots() {
+    use crate::oxide_file::{
+        ImportConflictStrategy, OxideExportOptions, OxideImportOptions,
+        apply_oxide_import_with_options, export_connections_to_oxide, preview_oxide_import,
+    };
+    let mut source = store();
+    let mut profile = SavedEtProfile::new(
+        "Shell",
+        "shell.test",
+        222,
+        "ops",
+        password_auth(&source, "et-primary-fixture"),
+    );
+    profile.et_port = 2500;
+    profile.proxy_chain.push(SavedProxyHop {
+        totp_credential_id: None,
+        host: "proxy.test".into(),
+        port: 22,
+        username: "proxy-user".into(),
+        auth: password_auth(&source, "et-proxy-fixture"),
+        agent_forwarding: false,
+        identity_agent: None,
+        agent_forwarding_socket: None,
+        legacy_ssh_compatibility: false,
+        ssh_algorithms: Default::default(),
+    });
+    profile.jumphost = Some(SavedEtJumphost {
+        host: "jump.test".into(),
+        ssh_port: 2201,
+        et_port: 2501,
+        username: "jump-user".into(),
+        auth: password_auth(&source, "et-jump-fixture"),
+        server_executable: "etterminal".into(),
+        server_fifo: Some("/run/et.fifo".into()),
+    });
+    let id = profile.id.clone();
+    source.data.et_profiles.push(profile);
+    source.save().unwrap();
+
+    let bytes = export_connections_to_oxide(
+        &source,
+        std::slice::from_ref(&id),
+        "archive-passphrase",
+        OxideExportOptions {
+            include_passwords: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut target = store();
+    let preview = preview_oxide_import(
+        &target,
+        &bytes,
+        "archive-passphrase",
+        ImportConflictStrategy::Merge,
+    )
+    .unwrap();
+    assert_eq!(preview.et_profiles_count, 1);
+    let result = apply_oxide_import_with_options(
+        &mut target,
+        &bytes,
+        "archive-passphrase",
+        OxideImportOptions {
+            import_portable_secrets: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let profile = target.get_et_profile(&id).unwrap();
+    assert_eq!(profile.et_port, 2500);
+    let jump = profile.jumphost.as_ref().unwrap();
+    assert_eq!(
+        (jump.host.as_str(), jump.ssh_port, jump.et_port),
+        ("jump.test", 2201, 2501)
+    );
+    assert_ne!(
+        collect_et_keychain_ids(profile),
+        collect_et_keychain_ids(source.get_et_profile(&id).unwrap())
+    );
+    assert_eq!(result.restored_profile_credentials, 3);
+    let secrets = target.load_et_profile_runtime_secrets(&id).unwrap();
+    let debug = format!("{secrets:?}");
+    let persisted = fs::read_to_string(target.path()).unwrap();
+    for (secret, expected) in [
+        (secrets.auth.as_ref(), "et-primary-fixture"),
+        (secrets.proxy_chain[0].as_ref(), "et-proxy-fixture"),
+        (secrets.jumphost_auth.as_ref(), "et-jump-fixture"),
+    ] {
+        assert_eq!(secret.unwrap().expose_secret(), expected);
+        assert!(!debug.contains(expected));
+        assert!(!persisted.contains(expected));
+    }
+    for path in [source.path(), target.path()] {
+        fs::remove_file(path).unwrap();
+    }
+}
+
 fn store() -> ConnectionStore {
     ConnectionStore::load(
         std::env::temp_dir().join(format!("credential-sync-{}.json", Uuid::new_v4())),
@@ -826,4 +924,157 @@ fn rdp_proxy_save_edit_and_cloud_credentials_round_trip() {
             .get_saved_upstream_proxy_password(&proxy.auth)
             .is_err()
     );
+}
+
+#[test]
+fn shared_login_sync_waits_for_matching_password_or_passphrase_before_retiring_local_material() {
+    for use_key in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = ConnectionStore::load(dir.path().join("source.json")).unwrap();
+        let mut target = ConnectionStore::load(dir.path().join("target.json")).unwrap();
+        let auth = |value: Option<&str>| {
+            let draft = value.map(|s| SecretString::from(s.to_owned()));
+            if use_key {
+                SavedAuth::Key {
+                    key_path: "/fixtures/key".into(),
+                    has_passphrase: draft.is_some(),
+                    passphrase_keychain_id: None,
+                    plaintext_passphrase: draft,
+                }
+            } else {
+                SavedAuth::Password {
+                    empty_password: false,
+                    keychain_id: None,
+                    plaintext_password: draft,
+                }
+            }
+        };
+        let read = |store: &ConnectionStore, auth: &SavedAuth| {
+            if use_key {
+                store.get_saved_auth_passphrase(auth).unwrap()
+            } else {
+                store.get_saved_auth_password_optional(auth).unwrap()
+            }
+        };
+        let original = source
+            .save_ssh_login_credential(None, "Deployment", auth(Some("old-fixture-secret")), None)
+            .unwrap();
+        let selection = CredentialSyncSelection {
+            ssh_login_ids: [original.id.clone()].into_iter().collect(),
+            ..Default::default()
+        };
+        let old_secrets = source.export_sync_credentials(&selection, None).unwrap();
+        target
+            .apply_saved_connections_snapshot(
+                source.export_saved_connections_snapshot().unwrap(),
+                SavedConnectionsConflictStrategy::Replace,
+            )
+            .unwrap();
+        let mut seeded = target
+            .prepare_profile_credentials(&old_secrets, &selection, &mut None)
+            .unwrap();
+        target.save().unwrap();
+        target.commit_profile_credentials(&mut seeded).unwrap();
+        let newer = source
+            .save_ssh_login_credential(
+                Some(&original),
+                "Deployment",
+                auth(Some("new-fixture-secret")),
+                None,
+            )
+            .unwrap();
+        let snapshot = source.export_saved_connections_snapshot().unwrap();
+        let metadata = serde_json::to_string(&snapshot).unwrap();
+        let local_refs = collect_keychain_ids_for_auth(&newer.auth);
+        assert!(!metadata.contains("new-fixture-secret") && !metadata.contains(&local_refs[0]));
+        let current = source.export_sync_credentials(&selection, None).unwrap();
+        let mismatched = |owner, slot| {
+            let mut entry = current[0].clone();
+            entry.id = serde_json::to_string(&CredentialTarget {
+                owner,
+                slot,
+                identity: newer.revision.clone(),
+            })
+            .unwrap();
+            vec![entry]
+        };
+        let wrong_slot = mismatched(
+            CredentialOwner::SshLogin(newer.id.clone()),
+            CredentialSlot::Hop(0),
+        );
+        let wrong_owner = mismatched(
+            CredentialOwner::Connection(newer.id.clone()),
+            CredentialSlot::Primary,
+        );
+        let mut empty = current.clone();
+        zeroize::Zeroize::zeroize(&mut empty[0].secret);
+        for secrets in [
+            &[][..],
+            old_secrets.as_slice(),
+            &wrong_slot,
+            &wrong_owner,
+            &empty,
+        ] {
+            let error = target
+                .prepare_saved_connections_snapshot_with_credentials(
+                    snapshot.clone(),
+                    SavedConnectionsConflictStrategy::Replace,
+                    secrets,
+                )
+                .unwrap_err();
+            assert_eq!(error.to_string(), "sync_ssh_login_material_pending");
+            let kept = target.ssh_login_credential(&original.id).unwrap();
+            assert_eq!(kept.revision, original.revision);
+            assert_eq!(
+                read(&target, &kept.auth).unwrap().expose_secret(),
+                "old-fixture-secret"
+            );
+        }
+        let update = target
+            .prepare_saved_connections_snapshot_with_credentials(
+                snapshot,
+                SavedConnectionsConflictStrategy::Replace,
+                &current,
+            )
+            .unwrap();
+        let old = target
+            .prepare_profile_credentials(&old_secrets, &selection, &mut None)
+            .unwrap();
+        assert_eq!(old.summary.skipped, 1);
+        let imported = target.ssh_login_credential(&original.id).unwrap();
+        assert_eq!(imported.revision, newer.revision);
+        assert!(read(&target, &imported.auth).is_none());
+        let mut prepared = target
+            .prepare_profile_credentials(&current, &selection, &mut None)
+            .unwrap();
+        target.save().unwrap();
+        target.commit_profile_credentials(&mut prepared).unwrap();
+        let mut cleanup = target
+            .commit_prepared_saved_connections_snapshot(update)
+            .unwrap();
+
+        target
+            .finalize_saved_connections_sync_cleanup(&mut cleanup)
+            .unwrap();
+        assert_eq!(
+            read(
+                &target,
+                &target.ssh_login_credential(&original.id).unwrap().auth
+            )
+            .unwrap()
+            .expose_secret(),
+            "new-fixture-secret"
+        );
+        source
+            .save_ssh_login_credential(Some(&newer), "Deployment", auth(None), None)
+            .unwrap();
+        target
+            .apply_saved_connections_snapshot(
+                source.export_saved_connections_snapshot().unwrap(),
+                SavedConnectionsConflictStrategy::Replace,
+            )
+            .unwrap();
+        let cleared = target.ssh_login_credential(&original.id).unwrap();
+        assert!(read(&target, &cleared.auth).is_none());
+    }
 }

@@ -6,6 +6,9 @@ pub use oxideterm_terminal_emulator::search::scrollback::{
 };
 use std::sync::Arc;
 
+mod bounded;
+pub use bounded::{TerminalFindContextRow, TerminalFindResult};
+
 #[derive(Clone)]
 pub struct TerminalSearchSource {
     term: Arc<FairMutex<Term<LocalEventListener>>>,
@@ -15,6 +18,11 @@ pub struct TerminalSearchSource {
 impl TerminalSearchSource {
     pub(crate) fn new(term: Arc<FairMutex<Term<LocalEventListener>>>, cols: usize) -> Self {
         Self { term, cols }
+    }
+
+    pub(crate) fn history_identity_and_switches(&self) -> (u64, u64) {
+        let term = self.term.lock();
+        (term.history_identity(), term.history_switches())
     }
 
     pub fn search_matches(
@@ -53,6 +61,11 @@ impl TerminalSearchSource {
 
     pub fn resolve_search_result(&self, result: TerminalSearchResult) -> Vec<TerminalSearchMatch> {
         result.resolve(|| self.term.lock())
+    }
+
+    /// Non-blocking snapshot of the underlying terminal grid memory usage.
+    pub fn try_memory_bytes(&self) -> Option<usize> {
+        self.term.try_lock_unfair().map(|term| term.memory_bytes())
     }
 }
 
@@ -142,6 +155,14 @@ mod tests {
             .map(|range| (range.line, range.start_col, range.end_col))
             .collect();
         assert_eq!(ranges, vec![(-2, 76, 80), (-1, 0, 2)]);
+
+        let query = TerminalSearchQuery::new("row", TerminalSearchOptions::default()).unwrap();
+        let pending = source.search(&query, &|| false);
+        session.feed_recording_output(b"\x1b[1;1HXXX\x1b[3;1H\r\n");
+        let resolved = source.resolve_search_result(pending);
+        let lines: Vec<_> = resolved.iter().map(|hit| hit.line).collect();
+        // The erased screen hit must disappear while intact history follows the scroll.
+        assert_eq!(lines, (-69..-1).chain([0]).collect::<Vec<_>>());
     }
 
     #[test]

@@ -3,13 +3,15 @@
 
 use serde::Serialize;
 
-use crate::{SshAlgorithmCategory, visible_algorithm_names};
+use crate::{SshAlgorithmCategory, guomi_algorithm_preferences, visible_algorithm_names};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshCapabilityReport {
     pub default_offer: SshAlgorithmOffer,
     pub legacy_compatibility_offer: SshAlgorithmOffer,
+    pub post_quantum_offer: SshAlgorithmOffer,
+    pub guomi_offer: SshAlgorithmOffer,
     pub integration: SshIntegrationCapabilities,
     pub limitations: Vec<SshCapabilityLimitation>,
 }
@@ -60,9 +62,20 @@ pub enum SshCapabilityStatus {
 pub fn ssh_capability_report() -> SshCapabilityReport {
     // Keep this report data-only so diagnostics can inspect SSH capabilities
     // without opening a connection or touching user secrets.
+    let mut guomi = guomi_algorithm_preferences();
+    guomi.cipher.push("sm4-cbc".to_string());
+    guomi.mac.push("hmac-sm3-etm@openssh.com".to_string());
     SshCapabilityReport {
         default_offer: algorithm_offer(&crate::algorithms::baseline_preferred(false)),
         legacy_compatibility_offer: algorithm_offer(&crate::algorithms::baseline_preferred(true)),
+        post_quantum_offer: algorithm_offer(&russh::Preferred::POST_QUANTUM),
+        guomi_offer: SshAlgorithmOffer {
+            kex: guomi.kex,
+            host_key_algorithms: guomi.host_key,
+            ciphers: guomi.cipher,
+            macs: guomi.mac,
+            compression: guomi.compression,
+        },
         integration: integration_capabilities(),
         limitations: known_limitations(),
     }

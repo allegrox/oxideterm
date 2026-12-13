@@ -1159,13 +1159,6 @@ struct RowGlideState {
     updated_at: std::time::Instant,
 }
 
-impl IntoElement for RowGlide {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for RowGlide {
     type RequestLayoutState = AnyElement;
     type PrepaintState = ();
@@ -1254,13 +1247,6 @@ struct GeometryProbe {
     child: Option<AnyElement>,
 }
 
-impl IntoElement for GeometryProbe {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for GeometryProbe {
     type RequestLayoutState = AnyElement;
     type PrepaintState = ();
@@ -1312,13 +1298,6 @@ impl Element for GeometryProbe {
         cx: &mut App,
     ) {
         child.paint(window, cx);
-    }
-}
-
-impl IntoElement for DockRiseElement {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
     }
 }
 

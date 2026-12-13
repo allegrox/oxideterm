@@ -5,17 +5,16 @@ fn is_terminal_tab_kind(kind: &TabKind) -> bool {
     // Terminal focus and display behavior is transport-neutral.
     matches!(
         kind,
-        TabKind::LocalTerminal | TabKind::SshTerminal | TabKind::MoshTerminal | TabKind::Workspace
+        TabKind::LocalTerminal
+            | TabKind::SshTerminal
+            | TabKind::MoshTerminal
+            | TabKind::EtTerminal
+            | TabKind::Workspace
     )
 }
 
 pub(super) use oxideterm_gpui_shell::tabs::geometry::TAB_DRAG_THRESHOLD_PX;
 use oxideterm_gpui_shell::tabs::geometry::tab_exit_visual_index;
-#[cfg(test)]
-use oxideterm_gpui_shell::tabs::geometry::{
-    tab_drag_is_detach, tab_drag_is_horizontal_reorder, tab_reorder_target_visible_index,
-    tabbar_scroll_x_after_wheel, tabbar_wheel_scroll_delta,
-};
 fn focus_terminal_node_projection(
     node_id: &NodeId,
     active_node_id: &mut Option<NodeId>,
@@ -121,6 +120,19 @@ impl WorkspaceApp {
                     .read(cx)
                     .is_outside_main_window(self.tab_host.read(cx).container_tab_id(tab.id))
         }) {
+            if self.active_tab_id(cx) != Some(tab_id) {
+                let kind = self
+                    .tabs(cx)
+                    .iter()
+                    .find(|tab| tab.id == tab_id)
+                    .map(|tab| tab.kind.clone());
+                tracing::debug!(
+                    previous_tab_id = ?self.active_tab_id(cx),
+                    tab_id = ?tab_id,
+                    kind = ?kind,
+                    "workspace tab activated"
+                );
+            }
             if self.active_tab_id(cx) != Some(tab_id)
                 && let Some(previous_tab_id) = self.active_tab_id(cx)
             {
@@ -266,8 +278,8 @@ impl WorkspaceApp {
                 self.active_ssh_node_id = None;
                 self.active_surface = ActiveSurface::Terminal;
             }
-            Some(TabKind::MoshTerminal) => {
-                // Mosh tabs have no SSH node ownership and must not retain a stale host highlight.
+            Some(TabKind::MoshTerminal | TabKind::EtTerminal) => {
+                // Standalone transports have no SSH node to highlight.
                 self.active_surface = ActiveSurface::Terminal;
                 self.active_ssh_node_id = None;
             }
@@ -280,7 +292,7 @@ impl WorkspaceApp {
             }
         }
         self.sync_active_ssh_node_from_terminal_session(cx);
-        self.activate_embedded_sftp_sidebar_if_visible(cx);
+        self.sync_sftp_sidebar_on_pane_selection(cx);
     }
 
     /// Re-derives SSH node ownership for the active surface, putting the
@@ -376,14 +388,18 @@ impl WorkspaceApp {
 
         // Existing terminals register only their consumer identity. The node
         // and registry keep owning the authentication config and transport.
-        let registered = self.workspace_runtime.update(cx, |runtime, _cx| {
-            runtime.register_ssh_terminal_session(session_id, node_id.clone())
+        let registered = self.workspace_runtime.update(cx, |runtime, cx| {
+            let ok = runtime.register_ssh_terminal_session(session_id, node_id.clone());
+            if ok {
+                runtime.sync_background_timers(cx);
+            }
+            ok
         });
         if !registered {
             return Err(anyhow::anyhow!("workspace runtime is shutting down"));
         }
         if let Some(origin) = self.node_router.runtime_store().discovery_origin(node_id) {
-            origin.finish_open_request();
+            origin.hand_off_open_request();
         }
         if let Some(node) = self.ssh_nodes.get_mut(node_id)
             && !node.terminal_ids.contains(&session_id)
@@ -416,8 +432,10 @@ impl WorkspaceApp {
             let _ = forwarding_registry.remove(&forwarding_session_id).await;
         });
 
-        let node_id = self.workspace_runtime.update(cx, |runtime, _cx| {
-            runtime.unregister_ssh_terminal_session(session_id)
+        let node_id = self.workspace_runtime.update(cx, |runtime, cx| {
+            let removed = runtime.unregister_ssh_terminal_session(session_id);
+            runtime.sync_background_timers(cx);
+            removed
         });
         // Tauri terminal close only removes the terminal/session mapping.
         // Do not health-probe here: a closed shell channel is not evidence
@@ -578,6 +596,11 @@ impl WorkspaceApp {
         if nodes_to_disconnect.is_empty() {
             nodes_to_disconnect.push(node_id.clone());
         }
+        tracing::info!(
+            node_id = %node_id.0,
+            subtree_count = nodes_to_disconnect.len(),
+            "disconnecting SSH node"
+        );
         for affected_node_id in &nodes_to_disconnect {
             self.cancel_discovery_open_for_node(affected_node_id);
             // A later connection must not reuse an in-flight operation's old browsing slot.
@@ -590,6 +613,7 @@ impl WorkspaceApp {
                 cx,
             );
             self.close_embedded_sftp_for_node(affected_node_id, cx);
+            self.notify_sftp_consoles_for_node(affected_node_id, false);
         }
         for affected_node_id in &nodes_to_disconnect {
             self.forwarding.update(cx, |forwarding, cx| {
@@ -625,6 +649,7 @@ impl WorkspaceApp {
                 node.terminal_ids.clear();
             }
         }
+        self.cancel_proxy_connect_for_nodes(&nodes_to_disconnect, cx);
         let snapshot_requested = self.sync_session_retention(cx);
         if !snapshot_requested {
             self.persist_session_tree_snapshot();
@@ -1089,6 +1114,9 @@ impl WorkspaceApp {
     }
 
     fn close_tab_at_index(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs(cx).get(index) {
+            tracing::debug!(tab_id = ?tab.id, kind = ?tab.kind, index, "closing workspace tab");
+        }
         if let Some(tab) = self.tabs(cx).get(index)
             && tab.kind == TabKind::Onboarding
         {
@@ -1170,6 +1198,24 @@ impl WorkspaceApp {
             next_active_tab_id,
         } = transition;
         self.close_plugin_connection_tab(tab.id, cx);
+        if tab.kind == TabKind::Settings {
+            if self
+                .settings_workspace
+                .read(cx)
+                .settings_entity_focused_input()
+                .is_some_and(|input| {
+                    input.is_vault_password() || input == SettingsInput::LoginSecret
+                })
+            {
+                self.ime_marked_text = None;
+                self.clear_ime_selection();
+            }
+            self.settings_workspace.update(cx, |settings, cx| {
+                settings.dismiss_ssh_login_editor(cx);
+                settings.dismiss_vault_password_dialog(cx);
+                settings.dismiss_release_history_dialog(cx);
+            });
+        }
         if tab.kind == TabKind::NotificationCenter {
             self.audit.update(cx, |audit, cx| audit.hide_audit_page(cx));
         }
@@ -1242,11 +1288,7 @@ impl WorkspaceApp {
             let endpoint_ids =
                 std::iter::once(binding.primary_endpoint_id).chain(binding.secondary_endpoint_id);
             for endpoint_id in endpoint_ids {
-                if self
-                    .standalone_sftp_tabs
-                    .values()
-                    .any(|open_binding| open_binding.contains_endpoint(&endpoint_id))
-                {
+                if self.standalone_endpoint_has_interactive_users(&endpoint_id) {
                     continue;
                 }
                 if let Some(runtime) = self.standalone_sftp_sessions.remove(&endpoint_id) {
@@ -1255,6 +1297,7 @@ impl WorkspaceApp {
                         .release(&runtime.connection_id, &runtime.consumer);
                 }
                 self.ftp_sessions.remove(&endpoint_id);
+                self.container_file_sessions.remove(&endpoint_id);
             }
         }
         self.ide_workspace.update(cx, |workspace, cx| {
@@ -1282,6 +1325,7 @@ impl WorkspaceApp {
                 standalone_connections::StandaloneConnectionSurface::Terminal(session_id),
             );
             self.release_public_mcp_terminal_for_closed_session(session_id, cx);
+            self.close_sftp_console_for_session(session_id);
             self.serial_terminal_configs.remove(&session_id);
             self.telnet_terminal_profile_ids.remove(&session_id);
             self.terminal_saved_connection_refs.remove(&session_id);
@@ -1421,8 +1465,9 @@ impl WorkspaceApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let wrap = self.settings_store.settings().general.wrap_tab_switching;
         self.tab_shortcut(
-            oxideterm_gpui_shell::shortcuts::TabShortcut::Cycle(forward),
+            oxideterm_gpui_shell::shortcuts::TabShortcut::Cycle { forward, wrap },
             window,
             cx,
         );
@@ -1515,11 +1560,14 @@ impl WorkspaceApp {
         );
     }
     pub(in crate::workspace) fn tab_display_title(&self, tab: &Tab) -> String {
-        let title = match tab.title_source {
+        let mut title = match tab.title_source {
             TabTitleSource::Static => tab.title.clone(),
             TabTitleSource::I18nKey(key) => self.i18n.t(key),
         }
         .replace(['\r', '\n'], " ");
+        if self.privacy_mode && matches!(tab.title_source, TabTitleSource::Static) {
+            title = oxideterm_gpui_ui::mask_text_endpoints(&title);
+        }
         if is_terminal_tab_kind(&tab.kind) {
             let pane_count = tab.root_pane.as_ref().map_or(1, PaneNode::pane_count);
             if pane_count > 1 {
@@ -1609,58 +1657,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tabbar_wheel_scroll_ignores_minor_cross_axis_movement() {
-        for (direction, expected) in [
-            (-1.0, [112.0, 124.0, 136.0, 148.0]),
-            (1.0, [88.0, 76.0, 64.0, 52.0]),
-        ] {
-            let mut scroll_x = 100.0;
-            for (minor_delta, expected_scroll) in [0.0, 0.4, -0.3, 0.0].into_iter().zip(expected) {
-                let delta = tabbar_wheel_scroll_delta(direction * 12.0, minor_delta);
-                scroll_x = tabbar_scroll_x_after_wheel(scroll_x, delta, 500.0);
-                assert_eq!(scroll_x, expected_scroll);
-            }
-        }
-    }
-
-    #[test]
-    fn tabbar_vertical_wheel_scroll_preserves_direction_and_bounds() {
-        for (delta_x, delta_y, current, expected) in [
-            (0.0, -12.0, 100.0, 112.0),
-            (0.4, -12.0, 100.0, 112.0),
-            (-0.3, 12.0, 100.0, 88.0),
-            (0.0, -12.0, 495.0, 500.0),
-            (0.0, 12.0, 5.0, 0.0),
-            (0.0, 0.0, 100.0, 100.0),
-        ] {
-            let delta = tabbar_wheel_scroll_delta(delta_x, delta_y);
-            assert_eq!(tabbar_scroll_x_after_wheel(current, delta, 500.0), expected);
-        }
-    }
-
-    #[test]
-    fn tab_drag_axes_distinguish_reorder_and_detach() {
-        assert!(!tab_drag_is_horizontal_reorder(9.0, 0.0));
-        assert!(!tab_drag_is_horizontal_reorder(0.0, 18.0));
-        assert!(!tab_drag_is_horizontal_reorder(12.0, 24.0));
-        assert!(tab_drag_is_horizontal_reorder(12.0, 8.0));
-        assert!(tab_drag_is_horizontal_reorder(-18.0, 4.0));
-        assert!(!tab_drag_is_detach(4.0, 10.0, 36.0));
-        assert!(!tab_drag_is_detach(36.0, 30.0, 36.0));
-        assert!(!tab_drag_is_detach(4.0, -36.0, 36.0));
-        assert!(tab_drag_is_detach(4.0, 32.0, 36.0));
-    }
-
-    #[test]
-    fn tab_reorder_converts_pre_removal_slots_to_final_visible_indices() {
-        assert_eq!(tab_reorder_target_visible_index(0, 0), 0);
-        assert_eq!(tab_reorder_target_visible_index(0, 2), 1);
-        assert_eq!(tab_reorder_target_visible_index(0, 3), 2);
-        assert_eq!(tab_reorder_target_visible_index(2, 0), 0);
-        assert_eq!(tab_reorder_target_visible_index(1, 2), 1);
-    }
-
-    #[test]
     fn focusing_terminal_selects_and_expands_its_node() {
         let node_id = NodeId("focus-only".to_string());
         let mut active_node_id = None;
@@ -1670,13 +1666,5 @@ mod tests {
 
         assert_eq!(active_node_id, Some(node_id.clone()));
         assert!(expanded_node_ids.contains(&node_id));
-    }
-
-    #[test]
-    fn tab_exit_visual_indices_preserve_parallel_batch_order() {
-        assert_eq!(tab_exit_visual_index(1, &[]), 1);
-        assert_eq!(tab_exit_visual_index(1, &[1]), 2);
-        assert_eq!(tab_exit_visual_index(1, &[1, 2]), 3);
-        assert_eq!(tab_exit_visual_index(0, &[2]), 0);
     }
 }

@@ -38,6 +38,7 @@ pub enum SessionManagerOpenTarget {
     Telnet(String),
     Ftp(String),
     Mosh(String),
+    Et(String),
     StandaloneSftp(String),
     RemoteDesktop(String),
 }
@@ -220,6 +221,10 @@ pub enum SessionManagerDeleteConfirm {
         id: String,
         name: String,
     },
+    EtProfile {
+        id: String,
+        name: String,
+    },
     StandaloneSftpProfile {
         id: String,
         name: String,
@@ -248,6 +253,7 @@ pub enum SessionManagerSelectionTarget {
     Telnet(String),
     Ftp(String),
     Mosh(String),
+    Et(String),
     StandaloneSftp(String),
     RemoteDesktop(String),
 }
@@ -285,6 +291,7 @@ pub enum SessionManagerRowActionTarget {
     Telnet(String),
     Ftp(String),
     Mosh(String),
+    Et(String),
     StandaloneSftp(String),
     RemoteDesktop(String),
     DiscoverySource(String),
@@ -309,6 +316,7 @@ impl SessionManagerRowActionTarget {
             Self::Telnet(id) => Some(SessionManagerOpenTarget::Telnet(id.clone())),
             Self::Ftp(id) => Some(SessionManagerOpenTarget::Ftp(id.clone())),
             Self::Mosh(id) => Some(SessionManagerOpenTarget::Mosh(id.clone())),
+            Self::Et(id) => Some(SessionManagerOpenTarget::Et(id.clone())),
             Self::StandaloneSftp(id) => Some(SessionManagerOpenTarget::StandaloneSftp(id.clone())),
             Self::RemoteDesktop(id) => Some(SessionManagerOpenTarget::RemoteDesktop(id.clone())),
             Self::DiscoverySource(_) | Self::GroupRoot | Self::Group(_) => None,
@@ -340,6 +348,7 @@ pub struct SessionManagerState {
     pub sidebar_search_open: bool,
     pub sidebar_sort_open: bool,
     pub selected_items: HashSet<SessionManagerSelectionTarget>,
+    pub multi_select_mode: bool,
     pub focused_discovery: Option<(String, String)>,
     // The fixed endpoint of the last plain click, used by Shift+click range selection.
     pub selection_anchor: Option<SessionManagerSelectionTarget>,
@@ -348,10 +357,15 @@ pub struct SessionManagerState {
     // Selectable rows in current render order. Range selection needs visual
     // adjacency, which `selected_items` (a HashSet) cannot provide.
     pub visible_selection_targets: Vec<SessionManagerSelectionTarget>,
+    // Deduplicated selectable items matching the active search filter regardless of
+    // collapsed tree folders, used by Select All and total selection counts.
+    pub all_selection_targets: Vec<SessionManagerSelectionTarget>,
     pub view_mode_menu_open: bool,
     pub sort_menu_open: bool,
     pub row_action_menu: Option<SessionManagerRowActionMenu>,
     pub expanded_groups: HashSet<String>,
+    pub collapsed_groups: HashSet<String>,
+    pub expand_groups_by_default: bool,
     pub focused_input: Option<SessionManagerInput>,
     pub group_editor: Option<SessionManagerGroupEditor>,
     pub group_name_draft: String,
@@ -451,15 +465,19 @@ impl Default for SessionManagerState {
             sidebar_search_open: false,
             sidebar_sort_open: false,
             selected_items: HashSet::new(),
+            multi_select_mode: false,
             focused_discovery: None,
             selection_anchor: None,
             keyboard_cursor: None,
             reveal_keyboard_cursor: false,
             visible_selection_targets: Vec::new(),
+            all_selection_targets: Vec::new(),
             view_mode_menu_open: false,
             sort_menu_open: false,
             row_action_menu: None,
             expanded_groups: HashSet::new(),
+            collapsed_groups: HashSet::new(),
+            expand_groups_by_default: false,
             focused_input: None,
             group_editor: None,
             group_name_draft: String::new(),

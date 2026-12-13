@@ -3,6 +3,10 @@
     "required": "连接前请安装或启用 Mosh 插件。",
     "ready": "Mosh 插件已安装并启用。"
   },
+  "et_plugin": {
+    "required": "请先安装或启用 Eternal Terminal 插件后再连接。",
+    "ready": "Eternal Terminal 插件已安装并启用。"
+  },
   "file_preview": {
     "entry_file_offset": "入口文件偏移",
     "subject": "主体",
@@ -120,6 +124,7 @@
     "placeholder": "搜索或输入 user@host...",
     "no_results": "无匹配结果",
     "section_commands": "命令",
+    "section_quick_commands": "快捷命令",
     "section_connections": "已保存连接",
     "section_sessions": "活跃会话",
     "quick_connect": "快速连接",
@@ -142,9 +147,10 @@
     "placeholder_commands": "搜索命令...",
     "placeholder_sessions": "搜索已打开的标签页...",
     "placeholder_connections": "搜索已保存的连接...",
+    "placeholder_quick_commands": "搜索快捷命令...",
     "section_recent": "最近使用",
     "section_plugins": "插件命令",
-    "mode_hint": "输入 > 命令, @ 标签页, # 连接",
+    "mode_hint": "输入 > 命令, ! 快捷命令, @ 标签页, # 连接",
     "cmd_next_tab": "下一个标签页",
     "cmd_prev_tab": "上一个标签页",
     "cmd_close_other_tabs": "关闭其他标签页",
@@ -163,6 +169,7 @@
     "cmd_sidebar_sessions": "显示：会话",
     "cmd_sidebar_saved": "显示：已保存连接",
     "cmd_sidebar_sftp": "显示：SFTP",
+    "cmd_open_sftp_console": "打开 SFTP 控制台",
     "cmd_sidebar_forwards": "显示：端口转发",
     "cmd_sidebar_connections": "显示：连接",
     "cmd_sidebar_ai": "显示：OxideSens AI",
@@ -198,7 +205,8 @@
     "cmd_open_serial_terminal": "打开串口终端",
     "cmd_open_telnet_terminal": "打开 Telnet 终端",
     "cmd_open_rdp_preview": "打开 RDP 预览",
-    "cmd_open_vnc_preview": "打开 VNC 预览"
+    "cmd_open_vnc_preview": "打开 VNC 预览",
+    "cmd_privacy_mode": "切换隐私模式"
   },
   "shortcuts_modal": {
     "title": "键盘快捷键",
@@ -260,10 +268,28 @@
       "navigate_session": "跳转到活动会话",
       "new_terminal": "新建终端",
       "open_sftp": "打开 SFTP",
-      "close_hint": "点击外部关闭"
+      "close_hint": "点击外部关闭",
+      "open_forwards": "打开端口转发",
+      "open_ide": "打开远程 IDE",
+      "disconnect": "断开连接"
     },
     "controls": {
       "instructions": "滚轮缩放 · 拖拽平移 · 双击节点打开菜单"
+    },
+    "canvas": {
+      "local_machine": "此电脑",
+      "no_forwards_session": "活跃会话 · 无端口转发",
+      "jump_hop_prefix": "跳板 #",
+      "forwards_running": "{{active}} 条转发运行中 · {{nodes}} 个活跃节点",
+      "filter_all": "全部",
+      "filter_forwards": "转发",
+      "filter_attention": "异常",
+      "fit_view": "适应视图",
+      "reset_layout": "重置布局",
+      "zoom_in": "放大",
+      "zoom_out": "缩小",
+      "new_connection": "新建连接",
+      "attention_title": "需要关注的连接"
     }
   },
   "plugin": {
@@ -315,6 +341,7 @@
     "cloud_sync": {
       "causal": {
         "password_mismatch": "当前密码与此同步空间已使用的密码不一致。请填回原密码并保存，再更改同步密码；若已忘记原密码，请换用新的命名空间，再上传本机配置。",
+        "ssh_login_material_pending": "缺少新版 SSH 登录凭据的密码或密钥口令，已保留本机凭据。请在两台设备上启用敏感凭据同步，先同步来源设备，再在本机重试。",
         "protocol_upgrade_required": "请将同步服务器升级到支持新版云同步协议的版本，然后重新同步。",
         "password_change_pending": "上次密码变更尚未完成，请使用上次的新密码重试。",
         "change_password": "更改同步密码",
@@ -343,7 +370,11 @@
         "configuration": "配置",
         "protected": "受保护的内容",
         "current": "当前设备",
-        "conflict_hint": "请选择冲突字段的版本。未选择的冲突会保留当前设备的值。"
+        "conflict_hint": "请选择冲突字段的版本。未选择的冲突会保留当前设备的值。",
+        "keep_all_current": "全部保留本机",
+        "use_all_remote": "全部采用远端",
+        "field_presence": "存在状态",
+        "unresolved_remaining": "还剩 {{count}} 项冲突待选择"
       },
       "panel_title": "Oxide 云同步",
       "backend": {
@@ -363,7 +394,8 @@
         "checking": "正在检查远端",
         "remote_update": "发现远端更新",
         "conflict": "同步冲突",
-        "error": "同步错误"
+        "error": "同步错误",
+        "unsaved_changes": "有未保存更改"
       },
       "actions": {
         "open_tab": "打开云同步",
@@ -388,7 +420,8 @@
         "microsoft_oauth_login": "Microsoft 登录",
         "google_oauth_login": "Google 登录",
         "import_local": "从本地文件导入",
-        "export_local": "导出到本地文件"
+        "export_local": "导出到本地文件",
+        "open_configure": "前往配置"
       },
       "fields": {
         "backend": "后端类型",
@@ -431,7 +464,9 @@
         "local_backup": "本地备份与恢复",
         "local_backup_description": "无需配置云同步，即可通过加密的 .oxide 文件备份或恢复数据。",
         "version_info": "版本信息",
-        "notes": "注意事项"
+        "notes": "注意事项",
+        "encryption": "端到端加密",
+        "diagnostics": "诊断与覆盖说明"
       },
       "guide": {
         "webdav_title": "推荐的 WebDAV 配置",
@@ -509,6 +544,7 @@
         "sync_ble_profiles": "同步 BLE 配置",
         "sync_telnet_profiles": "同步 Telnet 配置",
         "sync_mosh_profiles": "同步 Mosh 配置",
+        "sync_et_profiles": "同步 Eternal Terminal 配置",
         "sync_remote_desktop_profiles": "同步远程桌面连接",
         "sync_app_settings": "同步应用设置",
         "include_local_terminal_env_vars": "包含本地终端环境变量",
@@ -554,6 +590,7 @@
         "ble_profiles_detail": "BLE 设备配置会参与同步。",
         "telnet_profiles_detail": "Telnet 连接配置会参与同步。",
         "mosh_profiles_detail": "Mosh 连接配置会参与同步，但不包含当前设备的凭据。",
+        "et_profiles_detail": "包含 Eternal Terminal 连接配置，不包含本机凭据。",
         "app_settings_sections_detail": "已选择分组：{{sections}}",
         "app_settings_disabled_detail": "当前同步范围已排除应用设置。",
         "plugin_settings_all_detail": "所有可同步插件设置都会参与同步。",
@@ -730,6 +767,7 @@
         "ble_profiles_label": "BLE 配置",
         "telnet_profiles_label": "Telnet 配置",
         "mosh_profiles_label": "Mosh 配置",
+        "et_profiles_label": "Eternal Terminal 配置",
         "will_import": "将导入",
         "will_merge": "将合并",
         "will_replace": "将替换",
@@ -751,6 +789,7 @@
         "toggle_ble_profiles": "导入 BLE 配置（{{count}}）",
         "toggle_telnet_profiles": "导入 Telnet 配置（{{count}}）",
         "toggle_mosh_profiles": "导入 Mosh 配置（{{count}}）",
+        "toggle_et_profiles": "导入 Eternal Terminal 配置（{{count}}）",
         "toggle_remote_desktop_profiles": "导入远程桌面连接（{{count}}）",
         "section_field_count": "{{count}} 个字段",
         "section_general": "常规",
@@ -925,6 +964,7 @@
         "protocols": "协议",
         "parameters": "参数",
         "confirmation": "确认策略",
+        "send_enter": "发送回车",
         "port_path": "串口路径",
         "baud_rate": "波特率",
         "data_bits": "数据位",
@@ -955,7 +995,9 @@
       },
       "overview": {
         "recent_history": "近期活动",
-        "view_all_history": "查看全部历史"
+        "view_all_history": "查看全部历史",
+        "setup_title": "尚未配置云同步",
+        "setup_description": "选择存储后端并设置加密同步密码，即可在多设备间加密同步连接与设置。"
       }
     },
     "native_description": "native 插件宿主尚未启用。",
@@ -968,6 +1010,14 @@
     "native_sidebar_empty_description": "打开插件标签页查看 native 当前状态。",
     "refresh": "刷新",
     "open_plugins_dir": "打开目录",
+    "local_import": "本地导入插件",
+    "local_import_inspecting": "正在校验插件压缩包...",
+    "local_import_confirm": "确认安装",
+    "local_import_replace_confirm": "覆盖安装",
+    "local_import_permissions": "申请权限：",
+    "local_import_error": "导入本地插件包失败：{{error}}",
+    "offline_marketplace_title": "离线模式下插件市场不可用",
+    "offline_marketplace_desc": "已禁用在线插件目录请求，可直接点击下方按钮导入本地 .zip 或 .tar.gz 插件安装包。",
     "wasm_runtime_unavailable": "此 OxideTerm 构建不包含 Wasm 插件支持。",
     "empty_title": "已安装插件",
     "empty_description": "将插件文件夹放入 ~/.oxideterm/plugins/ 即可开始使用。",
@@ -1171,7 +1221,7 @@
     "internal_ownership_title": "节点级所有权",
     "internal_ownership_description": "关闭一个终端不再隐式销毁无关的 SFTP、端口转发、编辑或主机工具任务。",
     "internal_security_title": "纯 Rust SSH 与更安全的凭据",
-    "internal_security_description": "russh 与 ring、严格主机密钥、系统钥匙串和明确的敏感信息边界取代旧链路。",
+    "internal_security_description": "russh 与 aws-lc-rs、严格主机密钥、系统钥匙串和明确的敏感信息边界取代旧链路。",
     "internal_plugins_title": "原生插件架构",
     "internal_plugins_description": "原生清单、Wasm 与进程运行时取代基于 WebView 的旧插件执行链路。",
     "internal_sync_title": "内置云同步",
@@ -1554,6 +1604,20 @@
     "setup_pending": "正在创建便携密钥库...",
     "unlock_submit": "解锁并继续",
     "unlock_pending": "正在解锁便携数据..."
+  },
+  "vault_bootstrap": {
+    "title": "本地凭据库",
+    "setup_description": "系统钥匙串不可用。请设置至少 6 个字符的主密码，保护已保存的凭据。",
+    "unlock_description": "输入主密码以解锁已保存的凭据。",
+    "retry_description": "本地凭据库由系统钥匙串保护。请解锁钥匙串或恢复对它的访问，然后重试。",
+    "password_label": "主密码",
+    "confirm_password_label": "确认主密码",
+    "setup_pending": "正在创建凭据库...",
+    "unlock_pending": "正在解锁凭据库...",
+    "retry_submit": "重试系统钥匙串",
+    "retry_pending": "正在重试系统钥匙串...",
+    "retry_failed": "系统钥匙串仍不可用。",
+    "restart_required": "请重新启动 OxideTerm 以打开工作区。"
   },
   "local_session": {
     "directory": "启动目录",

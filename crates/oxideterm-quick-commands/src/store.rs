@@ -667,6 +667,7 @@ fn same_command_content(a: &QuickCommand, b: &QuickCommand) -> bool {
         && a.parameters == b.parameters
         && a.availability == b.availability
         && a.confirmation == b.confirmation
+        && a.send_enter == b.send_enter
         && a.sort_order == b.sort_order
 }
 
@@ -731,7 +732,8 @@ fn sanitize_category(category: QuickCommandCategory) -> Result<QuickCommandCateg
     })
 }
 
-fn sanitize_command(
+/// Applies the same field limits and normalization to edit previews as to saved commands.
+pub fn sanitize_command(
     command: QuickCommand,
     category_ids: &HashSet<String>,
 ) -> Result<QuickCommand, String> {
@@ -795,6 +797,7 @@ fn sanitize_command(
             host_patterns,
         },
         confirmation: command.confirmation,
+        send_enter: command.send_enter,
         sort_order: command.sort_order,
         created_at: command.created_at,
         updated_at: command.updated_at,
@@ -1057,6 +1060,7 @@ fn quick_command(
         parameters: Vec::new(),
         availability: QuickCommandAvailability::default(),
         confirmation: QuickCommandConfirmationPolicy::Inherit,
+        send_enter: true,
         sort_order: 0,
         created_at: 0,
         updated_at: 0,

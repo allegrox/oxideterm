@@ -5,7 +5,7 @@ mod tests;
 
 use oxideterm_connections::{
     ConnectionAuthDraft, ConnectionAuthDraftKind, ConnectionDraft, ConnectionStore,
-    ConnectionX11ForwardingOptions, ProxyHopDraft, SaveConnectionRequest, SavedAuth,
+    ConnectionX11ForwardingOptions, ProxyHopDraft, SaveConnectionWithSftpPolicy, SavedAuth,
     SavedConnection, SavedProxyCommand, SavedUpstreamProxyAuth, SavedUpstreamProxyConfig,
     SavedUpstreamProxyPolicy, SavedUpstreamProxyProtocol, SecretString, save_request_from_draft,
     validate_group_name,
@@ -113,6 +113,15 @@ pub fn form_from_saved_connection(
                 String::new(),
                 false,
             ),
+            SavedAuth::Shared { .. } => (
+                SshAuthTab::Password,
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                false,
+            ),
             SavedAuth::Agent => (
                 SshAuthTab::Agent,
                 String::new(),
@@ -135,6 +144,7 @@ pub fn form_from_saved_connection(
     form.host = conn.host.clone();
     form.port = conn.port.to_string();
     form.username = conn.username.clone();
+    form.shared_credential_id = conn.auth.shared_credential_id().map(str::to_owned);
     form.auth_tab = auth_tab;
     form.password = password;
     form.saved_password_keychain_id = match conn.auth.conventional_fallback() {
@@ -160,6 +170,10 @@ pub fn form_from_saved_connection(
     form.icon = conn.icon.clone().unwrap_or_default();
     form.tags = conn.tags.clone();
     form.post_connect_command = conn.post_connect_command().unwrap_or_default().to_string();
+    form.default_project_directory = conn
+        .default_project_directory()
+        .unwrap_or_default()
+        .to_string();
     form.pre_connect_command = conn.options.pre_connect_command.clone().unwrap_or_default();
     form.proxy_command_enabled = conn.proxy_command.is_some();
     form.proxy_command_keychain_id = conn
@@ -193,7 +207,8 @@ pub fn form_from_saved_connection(
     form.keep_alive_count_max = conn.options.effective_keep_alive_count_max();
     form.keep_alive_count_max_text = form.keep_alive_count_max.to_string();
     form.dedicated_new_terminal_connection = conn.options.dedicated_new_terminal_connection;
-    form.open_sftp_on_connect = conn.options.open_sftp_on_connect;
+    form.sftp_on_connect_policy = conn.options.sftp_on_connect_policy();
+    form.ssh_tools = conn.options.ssh_tools;
     form.ssh_channel_strategy = conn.options.ssh_channel_strategy;
     form.x11_forwarding = conn.options.x11_forwarding;
     if form.ssh_channel_strategy.requires_dedicated_consumers() {
@@ -255,6 +270,7 @@ pub fn form_from_standalone_sftp_profile(
     form.host = profile.host.clone();
     form.port = profile.port.to_string();
     form.username = profile.username.clone();
+    form.shared_credential_id = profile.auth.shared_credential_id().map(str::to_owned);
     form.auth_tab = ssh_auth_tab_from_saved_auth(&profile.auth);
     form.empty_password = profile.auth.uses_empty_password();
     form.saved_password_keychain_id = match profile.auth.conventional_fallback() {
@@ -278,7 +294,7 @@ pub fn form_from_standalone_sftp_profile(
             passphrase_keychain_id,
             ..
         } => passphrase_keychain_id.is_some(),
-        SavedAuth::KeyboardInteractive | SavedAuth::Agent => false,
+        SavedAuth::Shared { .. } | SavedAuth::KeyboardInteractive | SavedAuth::Agent => false,
         SavedAuth::KerberosPreferred { .. } => unreachable!("fallback auth is conventional"),
     };
     form.key_path = profile.auth.key_path().unwrap_or_default().to_string();
@@ -337,6 +353,7 @@ pub fn form_from_standalone_sftp_profile(
         secondary.host = endpoint.host.clone();
         secondary.port = endpoint.port.to_string();
         secondary.username = endpoint.username.clone();
+        secondary.shared_credential_id = endpoint.auth.shared_credential_id().map(str::to_owned);
         secondary.auth_tab = ssh_auth_tab_from_saved_auth(&endpoint.auth);
         secondary.empty_password = endpoint.auth.uses_empty_password();
         secondary.password_keychain_id = match endpoint.auth.conventional_fallback() {
@@ -359,7 +376,7 @@ pub fn form_from_standalone_sftp_profile(
                 passphrase_keychain_id,
                 ..
             } => passphrase_keychain_id.is_some(),
-            SavedAuth::KeyboardInteractive | SavedAuth::Agent => false,
+            SavedAuth::Shared { .. } | SavedAuth::KeyboardInteractive | SavedAuth::Agent => false,
             SavedAuth::KerberosPreferred { .. } => unreachable!("fallback auth is conventional"),
         };
         secondary.key_path = endpoint.auth.key_path().unwrap_or_default().to_string();
@@ -496,7 +513,7 @@ pub fn save_request_from_form_with_proxy_hop_prefix(
     form: &mut NewConnectionForm,
     proxy_hop_prefix: &mut [NewConnectionProxyHop],
     id: Option<String>,
-) -> anyhow::Result<SaveConnectionRequest> {
+) -> anyhow::Result<SaveConnectionWithSftpPolicy> {
     validate_save_form_non_secret(form, proxy_hop_prefix)?;
     let persist_password_draft = form.save_password;
     let mut request = save_request_from_draft(
@@ -517,7 +534,7 @@ pub fn save_request_from_form_with_existing_auth(
     form: &mut NewConnectionForm,
     id: Option<String>,
     existing_auth: Option<&SavedAuth>,
-) -> anyhow::Result<SaveConnectionRequest> {
+) -> anyhow::Result<SaveConnectionWithSftpPolicy> {
     validate_save_form_non_secret(form, &[])?;
     let persist_password_draft = form.password_loaded && !form.password_from_store;
     let mut request = save_request_from_draft(
@@ -609,10 +626,15 @@ fn connection_draft_from_form_with_proxy_hop_prefix(
         keep_alive_interval_seconds: form.keep_alive_interval_seconds,
         keep_alive_count_max: form.keep_alive_count_max,
         dedicated_new_terminal_connection: form.dedicated_new_terminal_connection,
-        open_sftp_on_connect: form.open_sftp_on_connect,
+        ssh_tools: form.ssh_tools,
+        open_sftp_on_connect: form.sftp_on_connect_policy
+            == oxideterm_connections::ConnectionSftpOnConnectPolicy::Enabled,
+        disable_sftp_on_connect: form.sftp_on_connect_policy
+            == oxideterm_connections::ConnectionSftpOnConnectPolicy::Disabled,
         ssh_channel_strategy: form.ssh_channel_strategy,
         x11_forwarding: form.x11_forwarding,
         post_connect_command: form.post_connect_command.clone(),
+        default_project_directory: form.normalized_project_directory(),
         pre_connect_command: form.pre_connect_command.clone(),
         terminal: form.terminal.clone(),
     }
@@ -626,6 +648,7 @@ fn proxy_hop_draft_from_form(hop: &mut NewConnectionProxyHop) -> ProxyHopDraft {
         username: hop.username.clone(),
         auth: ConnectionAuthDraft {
             kind: auth_draft_kind(hop.auth_tab),
+            shared_credential_id: hop.shared_credential_id.clone(),
             empty_password: hop.empty_password,
             gssapi_authentication: hop.gssapi_enabled,
             password: take_secret_from_ui_draft(&mut hop.password),
@@ -652,6 +675,7 @@ pub fn auth_draft_from_form(
 ) -> ConnectionAuthDraft {
     ConnectionAuthDraft {
         kind: auth_draft_kind(form.auth_tab),
+        shared_credential_id: form.shared_credential_id.clone(),
         empty_password: form.empty_password,
         gssapi_authentication: form.gssapi_enabled,
         password: if form.auth_tab == SshAuthTab::Password

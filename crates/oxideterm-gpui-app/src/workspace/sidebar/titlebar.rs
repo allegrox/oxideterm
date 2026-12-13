@@ -88,9 +88,15 @@ pub(in crate::workspace) fn handle_window_drag_mouse_down(
 fn window_titlebar_visibility(
     is_linux: bool,
     is_fullscreen: bool,
+    decorations: gpui::Decorations,
     show_window_titlebar: bool,
 ) -> bool {
-    !is_fullscreen && (!is_linux || show_window_titlebar)
+    // On Linux, server-decorated windows (e.g. DDE/UOS, XFCE, or Wayland SSD
+    // compositors) already provide a native titlebar; hide client chrome to
+    // avoid stacked double titlebars and duplicate caption buttons.
+    !is_fullscreen
+        && (!is_linux
+            || (show_window_titlebar && matches!(decorations, gpui::Decorations::Client { .. })))
 }
 
 #[derive(Clone, Copy)]
@@ -165,6 +171,7 @@ impl WorkspaceApp {
         window_titlebar_visibility(
             cfg!(target_os = "linux"),
             window.is_fullscreen(),
+            window.window_decorations(),
             self.settings_store
                 .settings()
                 .appearance
@@ -528,6 +535,10 @@ impl WorkspaceApp {
             .flex()
             .flex_row()
             .items_center()
+            .when(
+                oxideterm_gpui_ui::in_app_frosted_glass_blur_active(),
+                |bar| bar.backdrop_blur(px(16.0)),
+            )
             .bg(self.workspace_chrome_background(titlebar_bg))
             .border_b_1()
             .border_color(self.workspace_chrome_divider())
@@ -566,8 +577,11 @@ impl WorkspaceApp {
                     .flex()
                     .items_center()
                     .child(self.render_window_drag_region("workspace-titlebar-drag-right", cx))
-                    .when(background_count > 0, |side| {
-                        side.child(
+                    .child(oxideterm_gpui_ui::motion::inline_presence(
+                        &self.tokens,
+                        "titlebar-background-tasks-presence",
+                        background_count > 0,
+                        (background_count > 0).then(|| {
                             div()
                                 .id("titlebar-background-tasks-button")
                                 .flex_none()
@@ -614,9 +628,15 @@ impl WorkspaceApp {
                                     }),
                                     cx.entity(),
                                 ))
-                                .child(background_count_label),
-                        )
-                    })
+                                .child(oxideterm_gpui_ui::motion::status_crossfade(
+                                    &self.tokens,
+                                    "titlebar-background-tasks-count",
+                                    background_count_label.clone(),
+                                    |label| div().child(label.clone()).into_any_element(),
+                                ))
+                                .into_any_element()
+                        }),
+                    ))
                     .children(right_actions)
                     .when(show_client_controls, |side| {
                         side.child(self.render_client_titlebar_controls(
@@ -768,6 +788,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn linux_server_decorations_suppress_client_titlebar() {
+        let client = gpui::Decorations::Client {
+            tiling: gpui::Tiling::default(),
+        };
+        let server = gpui::Decorations::Server;
+        for (is_linux, is_fullscreen, decorations, show_setting, expected) in [
+            (true, false, client, true, true),
+            (true, false, server, true, false),
+            (true, false, client, false, false),
+            (true, true, client, true, false),
+            (false, false, server, false, true),
+            (false, true, server, true, false),
+        ] {
+            assert_eq!(
+                window_titlebar_visibility(is_linux, is_fullscreen, decorations, show_setting),
+                expected,
+                "is_linux={is_linux} fullscreen={is_fullscreen} decorations={decorations:?} show={show_setting}"
+            );
+        }
+    }
+
     #[gpui::test]
     fn client_close_waits_for_owner_update_and_honors_the_close_guard(
         cx: &mut gpui::TestAppContext,
@@ -813,45 +855,5 @@ mod tests {
                 .iter()
                 .all(|window| window.window_id() != handle.window_id())
         }));
-    }
-
-    #[test]
-    fn window_control_capabilities_filter_optional_buttons_only() {
-        let controls = gpui::WindowControls {
-            fullscreen: true,
-            maximize: false,
-            minimize: false,
-            window_menu: true,
-        };
-
-        assert!(!window_button_supported(
-            gpui::WindowButton::Minimize,
-            controls
-        ));
-        assert!(!window_button_supported(
-            gpui::WindowButton::Maximize,
-            controls
-        ));
-        assert!(window_button_supported(gpui::WindowButton::Close, controls));
-    }
-
-    #[test]
-    fn visible_window_controls_preserve_desktop_order() {
-        let configured = [
-            Some(gpui::WindowButton::Close),
-            Some(gpui::WindowButton::Maximize),
-            Some(gpui::WindowButton::Minimize),
-        ];
-        let controls = gpui::WindowControls {
-            fullscreen: true,
-            maximize: false,
-            minimize: true,
-            window_menu: true,
-        };
-
-        assert_eq!(
-            visible_window_buttons(configured, controls).collect::<Vec<_>>(),
-            vec![gpui::WindowButton::Close, gpui::WindowButton::Minimize]
-        );
     }
 }

@@ -14,20 +14,27 @@ use url::Host;
 use zeroize::Zeroizing;
 
 pub mod config;
+mod jms;
 mod local;
+mod xshell;
 pub use local::{LocalTerminalLaunch, MAX_LOCAL_LAUNCH_BYTES};
+#[cfg(not(target_family = "wasm"))]
+pub use xshell::file_url_to_xshell_path;
+pub use xshell::{is_xshell_launch_path, parse_xshell_session_content, parse_xshell_session_file};
 
 /// Default port used by temporary SSH launch targets.
 pub const DEFAULT_SSH_PORT: u16 = 22;
 pub const DEFAULT_TELNET_PORT: u16 = 23;
 pub const DEFAULT_MOSH_SSH_PORT: u16 = 22;
+pub const DEFAULT_ET_SSH_PORT: u16 = DEFAULT_SSH_PORT;
+pub const DEFAULT_ET_PORT: u16 = 2022;
 pub const DEFAULT_RDP_PORT: u16 = 3389;
 pub const DEFAULT_VNC_PORT: u16 = 5900;
 pub const DEFAULT_SPICE_PORT: u16 = 5900;
 
 /// URI schemes accepted by native startup and operating-system deep links.
-pub const SUPPORTED_CONNECTION_URI_SCHEMES: [&str; 6] =
-    ["ssh", "telnet", "mosh", "rdp", "vnc", "spice"];
+pub const SUPPORTED_CONNECTION_URI_SCHEMES: [&str; 8] =
+    ["ssh", "telnet", "mosh", "et", "rdp", "vnc", "spice", "jms"];
 
 /// A native application launch request carried by an owner-only handoff.
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -38,6 +45,7 @@ pub enum NativeConnectionLaunch {
     Ssh(TemporarySshLaunch),
     Telnet(TemporaryTelnetLaunch),
     Mosh(TemporaryMoshLaunch),
+    Et(TemporaryEtLaunch),
     RemoteDesktop(TemporaryRemoteDesktopLaunch),
 }
 
@@ -159,6 +167,49 @@ impl fmt::Debug for TemporaryMoshLaunch {
     }
 }
 
+#[derive(Eq, PartialEq, Serialize, Deserialize)]
+pub struct TemporaryEtLaunch {
+    pub username: String,
+    pub host: String,
+    pub ssh_port: u16,
+    pub et_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jumphost: Option<TemporaryEtJumphost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<Zeroizing<String>>,
+}
+
+impl TemporaryEtLaunch {
+    pub fn title(&self) -> String {
+        format!("{}@{}", self.username, self.host)
+    }
+}
+
+impl fmt::Debug for TemporaryEtLaunch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TemporaryEtLaunch")
+            .field("username", &self.username)
+            .field("host", &self.host)
+            .field("ssh_port", &self.ssh_port)
+            .field("et_port", &self.et_port)
+            .field("jumphost", &self.jumphost)
+            .field(
+                "password",
+                &self.password.as_ref().map(|_| "[redacted secret]"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TemporaryEtJumphost {
+    pub username: String,
+    pub host: String,
+    pub ssh_port: u16,
+    pub et_port: u16,
+}
+
 /// Selects the existing native remote-desktop runtime without coupling this
 /// process-boundary crate to its GPUI or protocol implementation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -270,33 +321,18 @@ pub fn parse_connection_uri(
     let (scheme, remainder) = raw_uri
         .split_once("://")
         .ok_or(ParseConnectionUriError::Invalid)?;
-    let authority = remainder.strip_suffix('/').unwrap_or(remainder);
-    if authority.is_empty()
-        || authority
-            .chars()
-            .any(|character| matches!(character, '/' | '?' | '#'))
-    {
-        return Err(ParseConnectionUriError::UnsupportedComponents);
+    if scheme.eq_ignore_ascii_case("et") {
+        return parse_et_launch(remainder, default_username).map(NativeConnectionLaunch::Et);
     }
-    let (raw_user_info, host_authority) = match authority.rsplit_once('@') {
-        Some((user_info, host_authority)) if !user_info.contains('@') => {
-            (Some(user_info), host_authority)
-        }
-        Some(_) => return Err(ParseConnectionUriError::InvalidUserInfo),
-        None => (None, authority),
-    };
-    let (raw_username, raw_password) = raw_user_info
-        .map(|user_info| {
-            user_info
-                .split_once(':')
-                .map_or((user_info, None), |(username, password)| {
-                    (username, Some(password))
-                })
-        })
-        .unwrap_or(("", None));
-    let username = decode_user_info(raw_username)?;
-    let password = raw_password.map(decode_secret_user_info).transpose()?;
-    let (host, explicit_port) = parse_uri_host_authority(host_authority)?;
+    if scheme.eq_ignore_ascii_case("jms") {
+        return jms::parse_jms_uri(remainder, default_username);
+    }
+    let ParsedUriAuthority {
+        username,
+        password,
+        host,
+        port: explicit_port,
+    } = parse_uri_authority(remainder.strip_suffix('/').unwrap_or(remainder))?;
 
     match scheme.to_ascii_lowercase().as_str() {
         "ssh" => {
@@ -351,6 +387,126 @@ pub fn parse_connection_uri(
         ),
         _ => Err(ParseConnectionUriError::UnsupportedScheme),
     }
+}
+
+struct ParsedUriAuthority {
+    username: String,
+    password: Option<Zeroizing<String>>,
+    host: String,
+    port: Option<u16>,
+}
+
+fn parse_uri_authority(authority: &str) -> Result<ParsedUriAuthority, ParseConnectionUriError> {
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|character| matches!(character, '/' | '?' | '#'))
+    {
+        return Err(ParseConnectionUriError::UnsupportedComponents);
+    }
+    let (raw_user_info, host_authority) = match authority.rsplit_once('@') {
+        Some((user_info, host_authority)) if !user_info.contains('@') => {
+            (Some(user_info), host_authority)
+        }
+        Some(_) => return Err(ParseConnectionUriError::InvalidUserInfo),
+        None => (None, authority),
+    };
+    let (raw_username, raw_password) = raw_user_info
+        .map(|user_info| {
+            user_info
+                .split_once(':')
+                .map_or((user_info, None), |(username, password)| {
+                    (username, Some(password))
+                })
+        })
+        .unwrap_or(("", None));
+    let username = decode_user_info(raw_username)?;
+    let password = raw_password.map(decode_secret_user_info).transpose()?;
+    let (host, port) = parse_uri_host_authority(host_authority)?;
+    Ok(ParsedUriAuthority {
+        username,
+        password,
+        host,
+        port,
+    })
+}
+
+fn parse_et_launch(
+    remainder: &str,
+    default_username: Option<&str>,
+) -> Result<TemporaryEtLaunch, ParseConnectionUriError> {
+    if remainder.contains('#') {
+        return Err(ParseConnectionUriError::UnsupportedComponents);
+    }
+    let (authority, query) = remainder
+        .split_once('?')
+        .map_or((remainder, None), |(authority, query)| {
+            (authority, Some(query))
+        });
+    let target = parse_uri_authority(authority.strip_suffix('/').unwrap_or(authority))?;
+    let username = et_uri_username(target.username, target.password, default_username)?;
+    let mut ssh_port = target.port;
+    let mut et_port = None;
+    let mut jumphost = None;
+    let mut jport = None;
+    if let Some(query) = query {
+        for item in query.split('&') {
+            let (key, value) = item
+                .split_once('=')
+                .ok_or(ParseConnectionUriError::Invalid)?;
+            match key {
+                "ssh_port" if ssh_port.is_none() => ssh_port = Some(parse_et_query_port(value)?),
+                "et_port" if et_port.is_none() => et_port = Some(parse_et_query_port(value)?),
+                "jumphost" if jumphost.is_none() => {
+                    jumphost = Some(parse_uri_authority(value)?);
+                }
+                "jport" if jport.is_none() => jport = Some(parse_et_query_port(value)?),
+                _ => return Err(ParseConnectionUriError::UnsupportedComponents),
+            }
+        }
+    }
+    let jumphost = match (jumphost, jport) {
+        (None, None) => None,
+        (None, Some(_)) => return Err(ParseConnectionUriError::Invalid),
+        (Some(jump), jport) => {
+            if jump.port.is_some() && jport.is_some() {
+                return Err(ParseConnectionUriError::Invalid);
+            }
+            Some(TemporaryEtJumphost {
+                username: et_uri_username(jump.username, jump.password, Some(&username))?,
+                host: jump.host,
+                ssh_port: DEFAULT_ET_SSH_PORT,
+                et_port: jump.port.or(jport).unwrap_or(DEFAULT_ET_PORT),
+            })
+        }
+    };
+    Ok(TemporaryEtLaunch {
+        username,
+        host: target.host,
+        ssh_port: ssh_port.unwrap_or(DEFAULT_ET_SSH_PORT),
+        et_port: et_port.unwrap_or(DEFAULT_ET_PORT),
+        jumphost,
+        password: None,
+    })
+}
+
+fn et_uri_username(
+    username: String,
+    password: Option<Zeroizing<String>>,
+    default_username: Option<&str>,
+) -> Result<String, ParseConnectionUriError> {
+    // Credentials can travel in the owner-only handoff, but not in an ET deep link.
+    if password.is_some() || username.contains(':') {
+        return Err(ParseConnectionUriError::InvalidUserInfo);
+    }
+    connection_username(username, default_username)
+}
+
+fn parse_et_query_port(port: &str) -> Result<u16, ParseConnectionUriError> {
+    if !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ParseConnectionUriError::Invalid);
+    }
+    parse_uri_port(port)
 }
 
 fn parse_remote_desktop_launch(
@@ -418,12 +574,37 @@ fn parse_uri_host_authority(
         Some((host, port)) => (host, Some(parse_uri_port(port)?)),
         None => (authority, None),
     };
-    let host = match Host::parse(host).map_err(|_| ParseConnectionUriError::Invalid)? {
-        Host::Domain(host) if !host.is_empty() => host,
-        Host::Ipv4(host) => host.to_string(),
-        Host::Ipv6(_) | Host::Domain(_) => return Err(ParseConnectionUriError::MissingHost),
-    };
+    let host = normalize_uri_host(host)?;
     Ok((host, port))
+}
+
+pub(crate) fn normalize_uri_host(raw: &str) -> Result<String, ParseConnectionUriError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ParseConnectionUriError::MissingHost);
+    }
+    if let Some(ipv6) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return match Host::parse(&format!("[{ipv6}]"))
+            .map_err(|_| ParseConnectionUriError::Invalid)?
+        {
+            Host::Ipv6(address) => Ok(address.to_string()),
+            _ => Err(ParseConnectionUriError::Invalid),
+        };
+    }
+    if trimmed.contains(':') {
+        return match Host::parse(&format!("[{trimmed}]"))
+            .map_err(|_| ParseConnectionUriError::Invalid)?
+        {
+            Host::Ipv6(address) => Ok(address.to_string()),
+            _ => Err(ParseConnectionUriError::Invalid),
+        };
+    }
+    match Host::parse(trimmed).map_err(|_| ParseConnectionUriError::Invalid)? {
+        Host::Domain(host) if !host.is_empty() => Ok(host),
+        Host::Ipv4(host) => Ok(host.to_string()),
+        Host::Ipv6(host) => Ok(host.to_string()),
+        Host::Domain(_) => Err(ParseConnectionUriError::MissingHost),
+    }
 }
 
 fn parse_uri_port_suffix(suffix: &str) -> Result<Option<u16>, ParseConnectionUriError> {
@@ -860,5 +1041,159 @@ mod tests {
                 saved_connection_id: "connection-1".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn parses_jms_uris_for_ssh_rdp_and_cli_command_payloads() {
+        use base64::Engine as _;
+
+        // Standard base64 JumpServer SSH payload with nested token object.
+        let ssh_json = serde_json::json!({
+            "protocol": "ssh",
+            "endpoint": "koko.example.com:2222",
+            "token": { "id": "JMS-123", "value": "jms-ephemeral-secret" }
+        })
+        .to_string();
+        let ssh_uri = format!(
+            "jms://{}",
+            base64::engine::general_purpose::STANDARD.encode(ssh_json)
+        );
+        let parsed = parse_connection_uri(&ssh_uri, Some("fallback")).unwrap();
+        assert!(!format!("{parsed:?}").contains("jms-ephemeral-secret"));
+        assert!(matches!(
+            parsed,
+            NativeConnectionLaunch::Ssh(TemporarySshLaunch {
+                username,
+                host,
+                port: 2222,
+                password: Some(password),
+            }) if username == "JMS-123"
+                && host == "koko.example.com"
+                && password.as_str() == "jms-ephemeral-secret"
+        ));
+
+        // URL-safe `?data=` JumpServer RDP payload carrying an embedded `.rdp` text config.
+        let rdp_json = serde_json::json!({
+            "protocol": "rdp",
+            "config": "full address:s:lion.example.com:3390\nusername:s:CORP\\alice\n",
+            "value": "rdp-token-secret"
+        })
+        .to_string();
+        let rdp_uri = format!(
+            "jms://open?data={}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rdp_json)
+        );
+        let parsed_rdp = parse_connection_uri(&rdp_uri, None).unwrap();
+        assert!(matches!(
+            parsed_rdp,
+            NativeConnectionLaunch::RemoteDesktop(TemporaryRemoteDesktopLaunch {
+                protocol: RemoteDesktopLaunchProtocol::Rdp,
+                host,
+                port: 3390,
+                username: Some(user),
+                domain: Some(domain),
+                password: Some(password),
+            }) if host == "lion.example.com"
+                && user == "alice"
+                && domain == "CORP"
+                && password.as_str() == "rdp-token-secret"
+        ));
+
+        // Command-based SSH payload.
+        let cmd_json = serde_json::json!({
+            "command": "ssh -p 2202 ops@bastion.example.com"
+        })
+        .to_string();
+        let cmd_uri = format!(
+            "jms://{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(cmd_json)
+        );
+        let parsed_cmd = parse_connection_uri(&cmd_uri, None).unwrap();
+        assert!(matches!(
+            parsed_cmd,
+            NativeConnectionLaunch::Ssh(TemporarySshLaunch {
+                username,
+                host,
+                port: 2202,
+                password: None,
+            }) if username == "ops" && host == "bastion.example.com"
+        ));
+
+        // Unsupported database protocol and malformed base64 are rejected.
+        let db_json = serde_json::json!({ "protocol": "mysql", "host": "db.local", "port": 3306 })
+            .to_string();
+        let db_uri = format!(
+            "jms://{}",
+            base64::engine::general_purpose::STANDARD.encode(db_json)
+        );
+        assert_eq!(
+            parse_connection_uri(&db_uri, None).unwrap_err(),
+            ParseConnectionUriError::UnsupportedScheme
+        );
+        assert_eq!(
+            parse_connection_uri("jms://!!!not-base64!!!", None).unwrap_err(),
+            ParseConnectionUriError::Invalid
+        );
+    }
+
+    #[test]
+    fn parses_xshell_session_files_for_ssh_telnet_and_rdp() {
+        let ssh = parse_xshell_session_content(
+            "[CONNECTION]\nProtocol=SSH\nHost=prod.example.com\nPort=2222\n[CONNECTION:AUTHENTICATION]\nUserName=alice\nPassword=encrypted-value\n",
+            false,
+            Some("fallback"),
+        )
+        .unwrap();
+        assert!(matches!(
+            ssh,
+            NativeConnectionLaunch::Ssh(TemporarySshLaunch {
+                username,
+                host,
+                port: 2222,
+                password: None,
+            }) if username == "alice" && host == "prod.example.com"
+        ));
+
+        let rdp = parse_xshell_session_content(
+            "[CONNECTION]\nProtocol=RDP\nHost=win.example.com\nPort=3389\nUserName=CORP\\bob\n",
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            rdp,
+            NativeConnectionLaunch::RemoteDesktop(TemporaryRemoteDesktopLaunch {
+                protocol: RemoteDesktopLaunchProtocol::Rdp,
+                host,
+                port: 3389,
+                username: Some(user),
+                domain: Some(domain),
+                password: None,
+            }) if host == "win.example.com" && user == "bob" && domain == "CORP"
+        ));
+
+        let telnet = parse_xshell_session_content(
+            "[CONNECTION]\nProtocol=TELNET\nHost=switch.local\nPort=23\n",
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            telnet,
+            NativeConnectionLaunch::Telnet(TemporaryTelnetLaunch {
+                host,
+                port: 23,
+                username: None,
+                password: None,
+            }) if host == "switch.local"
+        ));
+
+        #[cfg(not(target_family = "wasm"))]
+        assert_eq!(
+            file_url_to_xshell_path("file:///tmp/prod.xsh"),
+            Some(std::path::PathBuf::from("/tmp/prod.xsh"))
+        );
+        #[cfg(not(target_family = "wasm"))]
+        assert_eq!(file_url_to_xshell_path("file:///tmp/notes.txt"), None);
     }
 }

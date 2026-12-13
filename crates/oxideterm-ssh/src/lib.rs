@@ -20,6 +20,7 @@ mod monitor;
 mod reconnect;
 mod router;
 mod session_tree_plan;
+mod shared_auth;
 mod transport;
 mod upstream_proxy;
 
@@ -27,8 +28,8 @@ pub use transport::{SSH_LATENCY_TIMEOUT, SshLatencyMonitor, SshLatencySnapshot};
 
 pub use agent_endpoint::ssh_agent_available;
 pub use algorithms::{
-    SshAlgorithmCategory, SshAlgorithmPreferenceError, preferred_algorithms,
-    visible_algorithm_names,
+    SshAlgorithmCategory, SshAlgorithmPreferenceError, guomi_algorithm_preferences,
+    preferred_algorithms, visible_algorithm_names,
 };
 pub use capability::{
     SshAlgorithmOffer, SshCapabilityLayer, SshCapabilityLimitation, SshCapabilityReport,
@@ -40,14 +41,15 @@ pub use connection_registry::{
     ConnectionPoolConfig, ConnectionPoolStats, ConnectionState, ConnectionTransportStatus,
     DedicatedConnectionLease, HEARTBEAT_FAIL_THRESHOLD, HEARTBEAT_INTERVAL, KeepaliveProbeResult,
     ProbeConnectionStatus, RemoteEnvInfo, SftpSessionState, SshConnectionHandle,
-    SshConnectionRegistry, TerminalRouteAdmission, WS_BRIDGE_HEARTBEAT_INTERVAL,
-    WS_BRIDGE_HEARTBEAT_TIMEOUT,
+    SshConnectionRegistry, SshTransportIdentity, TerminalRouteAdmission,
+    WS_BRIDGE_HEARTBEAT_INTERVAL, WS_BRIDGE_HEARTBEAT_TIMEOUT,
 };
 pub use connection_trace::{
     ConnectionChainProgress, ConnectionProgressReporter, ConnectionTraceEvent, ConnectionTraceMode,
     ConnectionTracePlan, ConnectionTraceStage, ConnectionTraceState, ConnectionTraceStatus,
     SshAlgorithmDiagnosticKind, SshAlgorithmNegotiationDiagnostic, connection_trace_failure_stage,
-    parse_algorithm_negotiation_error, server_offers_legacy_cipher, server_only_offers_ssh_rsa,
+    parse_algorithm_negotiation_error, server_offers_guomi_algorithms, server_offers_legacy_cipher,
+    server_only_offers_ssh_rsa,
 };
 pub use host_key::{
     HostKeyReplacement, HostKeyStatus, KnownHostEntry, KnownHostsSnapshot, check_host_key,
@@ -65,7 +67,10 @@ pub use oxideterm_sftp::{
     SftpSession, SftpTransferManager, SftpTransferPermit, SftpTransferRuntimeSettings, SortOrder,
     TransferDirection, TransferProgress, TransferState,
 };
-pub use oxideterm_x11_forwarding::{X11ForwardPolicy, X11ForwardTrust};
+pub use oxideterm_x11_forwarding::{
+    MacOsXQuartzState, MacOsXQuartzStatus, X11ForwardPolicy, X11ForwardTrust, XQUARTZ_DOWNLOAD_URL,
+    XQUARTZ_HOMEBREW_COMMAND, probe_macos_xquartz_status,
+};
 pub use reconnect::{
     MAX_RETAINED_RECONNECT_JOBS, PhaseEvent, PhaseResult, ReconnectForwardRestorePlan,
     ReconnectForwardRule, ReconnectForwardRuleSnapshot, ReconnectIdeFileFormat,
@@ -84,15 +89,17 @@ pub use session_tree_plan::{
     NativeSessionTreeConnectAction, NativeSessionTreeConnectChallenge,
     NativeSessionTreeConnectEndpoint, NativeSessionTreeConnectPlan, NativeSessionTreeConnectStep,
 };
+pub use shared_auth::SharedLoginAuth;
 pub use transport::kerberos_credentials_available;
 pub use transport::{
     BoxedSshForwardStream, KeyboardInteractivePrompt, KeyboardInteractivePromptRequest,
     KeyboardInteractiveResponses, ManagedKeyMaterial, ManagedKeyResolver, RemoteForwardHandler,
     RemoteForwardedTcpIp, SshCommandChannel, SshCommandExecution, SshCommandOutput,
-    SshForwardStream, SshOutputBoundary, SshOutputCancellation, SshOutputChunk, SshPasswordPrompt,
-    SshPasswordResponse, SshPromptError, SshPromptHandler, SshPtyHandle, SshSecretCommandOutput,
-    SshShellChannel, SshTransportClient, SshTransportCommand, SshTransportError, X11ForwardHandler,
-    X11ForwardedChannel, X11ForwardingFailure, X11ForwardingStatus,
+    SshCommandSender, SshForwardStream, SshOutputBoundary, SshOutputCancellation, SshOutputChunk,
+    SshPasswordPrompt, SshPasswordResponse, SshPromptError, SshPromptHandler, SshPtyHandle,
+    SshSecretCommandOutput, SshShellChannel, SshTrackedWriteOutcome, SshTransportClient,
+    SshTransportCommand, SshTransportError, SshWriteGuard, X11ForwardHandler, X11ForwardedChannel,
+    X11ForwardingFailure, X11ForwardingStatus,
 };
 pub use upstream_proxy::{
     UpstreamProxyAuth, UpstreamProxyConfig, UpstreamProxyError, UpstreamProxyProtocol,

@@ -10,9 +10,9 @@ pub mod selection;
 pub mod size;
 mod snapshot;
 
-pub use alacritty_terminal::term::{ClipboardType, TermMode};
+pub use alacritty_terminal::term::{ClipboardType, TermMode, UnicodeWidthPolicy};
 pub use emulator::{TerminalEmulator, TerminalEmulatorEvent, TerminalEmulatorEvents};
-pub use graphics::TerminalGraphicsState;
+pub use graphics::{TerminalGraphicsState, terminal_image_data_bytes};
 pub use palette::TerminalPalette;
 pub use search::{TerminalSearchMatch, TerminalSearchRange};
 pub use selection::TerminalSelectionRange;

@@ -1,0 +1,54 @@
+# Mirrors GitHub Release notes and binary installers to AtomGit Releases
+# (https://atomgit.com/AnalyseDeCircuit/oxideterm). Git commits and tags are already
+# mirrored by AtomGit's built-in sync, so this workflow only runs on release
+# publication or manual dispatch.
+#
+# Required repository secret:
+#   ATOMGIT_TOKEN  AtomGit personal access token with Release write access
+name: Sync AtomGit Release
+
+on:
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing GitHub Release tag to mirror to AtomGit (e.g. v2.5.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-atomgit-release-${{ inputs.release_tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  mirror-release:
+    name: Mirror GitHub Release assets to AtomGit
+    if: github.repository == 'AnalyseDeCircuit/oxideterm'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out mirror script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Mirror release and assets to AtomGit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ATOMGIT_TOKEN: ${{ secrets.ATOMGIT_TOKEN }}
+          ATOMGIT_OWNER: AnalyseDeCircuit
+          ATOMGIT_REPO: oxideterm
+          RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${ATOMGIT_TOKEN}" ]]; then
+            echo "::error::ATOMGIT_TOKEN secret is not configured in GitHub repository secrets."
+            exit 1
+          fi
+          python3 -u .github/scripts/sync_atomgit_release.py

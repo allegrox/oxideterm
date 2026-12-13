@@ -34,14 +34,12 @@ pub fn cloud_sync_sections(
         }
         CloudSyncTab::Configure => {
             sections.push(CloudSyncSection::ConfigConnection);
+            sections.push(CloudSyncSection::Guide);
             sections.push(CloudSyncSection::ConfigScope);
-            sections.push(CloudSyncSection::ConfigCoverage);
             if state.local_dirty {
                 sections.push(CloudSyncSection::ConfigPreflight);
             }
             sections.push(CloudSyncSection::ConfigHealth);
-            sections.push(CloudSyncSection::ConfigNotes);
-            sections.push(CloudSyncSection::Guide);
         }
         CloudSyncTab::History => {
             sections.push(CloudSyncSection::History);
@@ -112,6 +110,7 @@ pub fn cloud_sync_section_signature(
             state.sync_scope.sync_ble_profiles.hash(&mut hasher);
             state.sync_scope.sync_telnet_profiles.hash(&mut hasher);
             state.sync_scope.sync_mosh_profiles.hash(&mut hasher);
+            state.sync_scope.sync_et_profiles.hash(&mut hasher);
             state
                 .sync_scope
                 .sync_remote_desktop_profiles
@@ -174,6 +173,7 @@ pub fn cloud_sync_rollback_backup_signature(backup: &CloudSyncRollbackBackup) ->
         metadata.ble_profiles.hash(&mut hasher);
         metadata.telnet_profiles.hash(&mut hasher);
         metadata.mosh_profiles.hash(&mut hasher);
+        metadata.et_profiles.hash(&mut hasher);
         metadata.sensitive_credentials.hash(&mut hasher);
     }
     hasher.finish()
@@ -193,6 +193,7 @@ pub fn cloud_sync_history_signature(entry: &CloudSyncHistoryEntry) -> u64 {
     entry.summary.ble_profiles.hash(&mut hasher);
     entry.summary.telnet_profiles.hash(&mut hasher);
     entry.summary.mosh_profiles.hash(&mut hasher);
+    entry.summary.et_profiles.hash(&mut hasher);
     entry.summary.sensitive_credentials.hash(&mut hasher);
     entry.summary.has_app_settings.hash(&mut hasher);
     entry.summary.plugin_settings_count.hash(&mut hasher);

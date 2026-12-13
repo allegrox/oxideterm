@@ -49,19 +49,28 @@ fn agent_forwarding_endpoint_key_suffix(
 }
 
 fn authentication_key_suffix(auth: &AuthMethod) -> String {
+    let shared = auth
+        .shared_login_credential()
+        .map_or_else(String::new, |binding| {
+            let mut digest = Sha256::new();
+            digest.update((binding.credential_id().len() as u64).to_be_bytes());
+            digest.update(binding.credential_id().as_bytes());
+            digest.update(binding.revision.as_bytes());
+            format!(":credential={:x}", digest.finalize())
+        });
     let (server_identity, delegate_credentials) = match auth {
         AuthMethod::KerberosPreferred {
             server_identity,
             delegate_credentials,
             ..
         } => (server_identity, delegate_credentials),
-        _ => return String::new(),
+        _ => return shared,
     };
     let identity = server_identity.as_deref().unwrap_or_default();
     // The configured service identity can reveal internal host naming, so the
     // registry key retains only a digest while still separating GSS contexts.
     let digest = Sha256::digest(identity.as_bytes());
-    format!(":gssapi={digest:x}:delegate={delegate_credentials}")
+    format!(":gssapi={digest:x}:delegate={delegate_credentials}{shared}")
 }
 
 fn host_key_policy_suffix(
@@ -113,6 +122,12 @@ fn algorithm_preferences_key_suffix(preferences: &SshAlgorithmPreferences) -> St
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshConfig {
+    // Companion tools belong to the logical node, not the shared transport.
+    #[serde(
+        default,
+        skip_serializing_if = "oxideterm_connections::ConnectionSshTools::is_default"
+    )]
+    pub ssh_tools: oxideterm_connections::ConnectionSshTools,
     #[serde(skip)]
     pub discovery_origin: Option<oxideterm_discovery::DiscoveryOrigin>,
     /// Resolves the explicitly bound credential at authentication time.
@@ -165,6 +180,8 @@ pub struct SshConfig {
     pub x11_forwarding: Option<X11ForwardPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_connect_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_project_directory: Option<String>,
     /// Local command that must succeed before this attempt opens a transport.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_connect_command: Option<String>,
@@ -217,6 +234,10 @@ impl fmt::Debug for SshConfig {
                 .count(),
             )
             .field("x11_forwarding", &self.x11_forwarding)
+            .field(
+                "default_project_directory_configured",
+                &self.default_project_directory.is_some(),
+            )
             .field(
                 "post_connect_command_configured",
                 &self.post_connect_command.is_some(),
@@ -314,8 +335,8 @@ impl SshConfig {
                         ""
                     };
                     let identity_agent_suffix = hop
-                        .identity_agent
-                        .as_deref()
+                        .auth
+                        .login_agent_endpoint(hop.identity_agent.as_deref())
                         .map_or_else(String::new, |endpoint| {
                             agent_endpoint_key_suffix("identity-agent", Some(endpoint))
                         });
@@ -367,8 +388,8 @@ impl SshConfig {
             ""
         };
         let identity_agent_key = self
-            .identity_agent
-            .as_deref()
+            .auth
+            .login_agent_endpoint(self.identity_agent.as_deref())
             .map_or_else(String::new, |endpoint| {
                 agent_endpoint_key_suffix("identity_agent", Some(endpoint))
             });
@@ -484,6 +505,8 @@ pub struct ProxyHopConfig {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AuthMethod {
+    #[serde(skip_deserializing)]
+    Shared(crate::SharedLoginAuth),
     Password {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         prompt: bool,
@@ -516,6 +539,7 @@ pub enum AuthMethod {
 impl fmt::Debug for AuthMethod {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Shared(_) => formatter.write_str("SharedLoginCredential"),
             Self::Password { .. } => formatter
                 .debug_struct("Password")
                 .field("password", &"[redacted secret]")
@@ -577,7 +601,7 @@ impl AuthMethod {
             | Self::ManagedKey { passphrase, .. }
             | Self::Certificate { passphrase, .. } => passphrase.is_some(),
             Self::KerberosPreferred { fallback, .. } => fallback.has_runtime_secret(),
-            Self::Agent | Self::KeyboardInteractive => false,
+            Self::Agent | Self::KeyboardInteractive | Self::Shared(_) => false,
         }
     }
 
@@ -676,6 +700,7 @@ impl AuthMethod {
 impl Default for SshConfig {
     fn default() -> Self {
         Self {
+            ssh_tools: Default::default(),
             discovery_origin: None,
             totp: None,
             host: String::new(),
@@ -702,6 +727,7 @@ impl Default for SshConfig {
             ssh_algorithms: SshAlgorithmPreferences::default(),
             x11_forwarding: None,
             post_connect_command: None,
+            default_project_directory: None,
             pre_connect_command: None,
             pre_connect_completed: false,
         }

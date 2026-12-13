@@ -20,7 +20,9 @@ impl WorkspaceApp {
         const COMMAND_BAR_BORDER_ALPHA: u32 = 0xb3; // Tauri border-theme-border/70
 
         let theme = self.tokens.ui;
-        let command_bar_background = if self.window_background_preferences().is_some() {
+        let command_bar_background = if self.window_background_preferences().is_some()
+            || oxideterm_gpui_ui::in_app_frosted_glass_enabled()
+        {
             self.workspace_chrome_background(theme.bg)
         } else {
             rgba((theme.bg << 8) | COMMAND_BAR_BG_ALPHA)
@@ -29,7 +31,14 @@ impl WorkspaceApp {
         // The visible chip and completion providers share Tauri's target-label
         // inference so local shells that are currently inside SSH show the
         // remote identity consistently in both places.
-        let target_label = self.terminal_command_active_target_label(cx);
+        let target_label = {
+            let raw = self.terminal_command_active_target_label(cx);
+            if self.privacy_mode {
+                oxideterm_gpui_ui::mask_text_endpoints(&raw)
+            } else {
+                raw
+            }
+        };
         let cwd_display_enabled = self.terminal_current_directory_awareness_enabled()
             && self
                 .settings_store
@@ -125,6 +134,10 @@ impl WorkspaceApp {
             .flex_none()
             .border_t_1()
             .border_color(self.workspace_divider_color(theme.border, COMMAND_BAR_BORDER_ALPHA))
+            .when(
+                oxideterm_gpui_ui::in_app_frosted_glass_blur_active(),
+                |bar| bar.backdrop_blur(px(14.0)),
+            )
             .bg(command_bar_background)
             .px(px(12.0))
             .py(px(4.0))
@@ -798,7 +811,7 @@ impl WorkspaceApp {
                     false,
                     ContextMenuActionableStyle::default(),
                     |this| this.terminal_recording_menu_open = false,
-                    |this, _event, _window, cx| this.start_active_terminal_session_log(cx),
+                    |this, _event, window, cx| this.start_active_terminal_session_log(window, cx),
                     cx,
                 ))
             }
@@ -1427,6 +1440,10 @@ impl WorkspaceApp {
                 .flex()
                 .items_center()
                 .gap(px(8.0))
+                .when(
+                    oxideterm_gpui_ui::in_app_frosted_glass_blur_active(),
+                    |bar| bar.backdrop_blur(px(14.0)),
+                )
                 .bg(self.workspace_chrome_background(theme.bg))
                 .border_b_1()
                 .border_color(self.workspace_chrome_divider())

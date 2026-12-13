@@ -43,7 +43,10 @@ impl fmt::Debug for ConnectionStoreCheckpoint {
         formatter
             .debug_struct("ConnectionStoreCheckpoint")
             .field("store_path", &self.store_path)
-            .field("contents", &"[redacted complete connection store checkpoint]")
+            .field(
+                "contents",
+                &"[redacted complete connection store checkpoint]",
+            )
             .finish()
     }
 }
@@ -168,39 +171,79 @@ impl ConnectionStore {
     }
 
     pub fn export_saved_connections_snapshot(&self) -> Result<SavedConnectionsSyncSnapshot> {
-        audit_configuration_snapshot("saved_connections", || build_saved_connections_sync_snapshot(&self.data), |snapshot| snapshot.records.len())
+        audit_configuration_snapshot(
+            "saved_connections",
+            || build_saved_connections_sync_snapshot(&self.data),
+            |snapshot| snapshot.records.len(),
+        )
     }
 
     pub fn export_serial_profiles_snapshot(&self) -> Result<SerialProfilesSyncSnapshot> {
-        audit_configuration_snapshot("serial_profiles", || build_serial_profiles_sync_snapshot(&self.data), |snapshot| snapshot.records.len())
+        audit_configuration_snapshot(
+            "serial_profiles",
+            || build_serial_profiles_sync_snapshot(&self.data),
+            |snapshot| snapshot.records.len(),
+        )
     }
 
     pub fn export_container_profiles_snapshot(&self) -> Result<ContainerProfilesSyncSnapshot> {
-        audit_configuration_snapshot("container_profiles", || build_container_profiles_sync_snapshot(&self.data), |snapshot| snapshot.records.len())
+        audit_configuration_snapshot(
+            "container_profiles",
+            || build_container_profiles_sync_snapshot(&self.data),
+            |snapshot| snapshot.records.len(),
+        )
     }
 
     pub fn export_ble_profiles_snapshot(&self) -> Result<BleProfilesSyncSnapshot> {
-        audit_configuration_snapshot("ble_profiles", || build_ble_profiles_sync_snapshot(&self.data), |snapshot| snapshot.records.len())
+        audit_configuration_snapshot(
+            "ble_profiles",
+            || build_ble_profiles_sync_snapshot(&self.data),
+            |snapshot| snapshot.records.len(),
+        )
     }
 
     pub fn export_telnet_profiles_snapshot(&self) -> Result<TelnetProfilesSyncSnapshot> {
-        audit_configuration_snapshot("telnet_profiles", || build_telnet_profiles_sync_snapshot(&self.data), |snapshot| snapshot.records.len())
+        audit_configuration_snapshot(
+            "telnet_profiles",
+            || build_telnet_profiles_sync_snapshot(&self.data),
+            |snapshot| snapshot.records.len(),
+        )
     }
 
     pub fn export_mosh_profiles_snapshot(&self) -> Result<MoshProfilesSyncSnapshot> {
-        audit_configuration_snapshot("mosh_profiles", || build_mosh_profiles_sync_snapshot(&self.data), |snapshot| snapshot.records.len())
+        audit_configuration_snapshot(
+            "mosh_profiles",
+            || build_mosh_profiles_sync_snapshot(&self.data),
+            |snapshot| snapshot.records.len(),
+        )
+    }
+
+    pub fn export_et_profiles_snapshot(&self) -> Result<EtProfilesSyncSnapshot> {
+        audit_configuration_snapshot(
+            "et_profiles",
+            || build_et_profiles_sync_snapshot(&self.data),
+            |snapshot| snapshot.records.len(),
+        )
     }
 
     pub fn export_standalone_sftp_profiles_snapshot(
         &self,
     ) -> Result<StandaloneSftpProfilesSyncSnapshot> {
-        audit_configuration_snapshot("sftp_profiles", || build_standalone_sftp_profiles_sync_snapshot(&self.data), |snapshot| snapshot.records.len())
+        audit_configuration_snapshot(
+            "sftp_profiles",
+            || build_standalone_sftp_profiles_sync_snapshot(&self.data),
+            |snapshot| snapshot.records.len(),
+        )
     }
 
     pub fn export_remote_desktop_profiles_snapshot(
         &self,
     ) -> Result<RemoteDesktopProfilesSyncSnapshot> {
-        audit_configuration_snapshot("remote_desktop_profiles", || build_remote_desktop_profiles_sync_snapshot(&self.data), |snapshot| snapshot.records.len())
+        audit_configuration_snapshot(
+            "remote_desktop_profiles",
+            || build_remote_desktop_profiles_sync_snapshot(&self.data),
+            |snapshot| snapshot.records.len(),
+        )
     }
 
     pub fn local_sync_metadata(&self) -> Result<LocalSyncMetadata> {
@@ -260,31 +303,31 @@ impl ConnectionStore {
             Some("saved_connections"),
         );
         let audit_result = (|| {
-        let prepared = self.prepare_saved_connections_snapshot(snapshot, strategy)?;
-        let mut cleanup = self.commit_prepared_saved_connections_snapshot(prepared)?;
-        let outcome = cleanup.outcome().clone();
+            let prepared = self.prepare_saved_connections_snapshot(snapshot, strategy)?;
+            let mut cleanup = self.commit_prepared_saved_connections_snapshot(prepared)?;
+            let outcome = cleanup.outcome().clone();
 
-        // Preserve the legacy one-shot API's best-effort cleanup semantics.
-        // Transaction coordinators should use the explicit prepare/rollback/
-        // commit/finalize API so failed cleanup remains available for retry.
-        let _ = self.finalize_saved_connections_sync_cleanup(&mut cleanup);
-        Ok(outcome)
+            // Preserve the legacy one-shot API's best-effort cleanup semantics.
+            // Transaction coordinators should use the explicit prepare/rollback/
+            // commit/finalize API so failed cleanup remains available for retry.
+            let _ = self.finalize_saved_connections_sync_cleanup(&mut cleanup);
+            Ok(outcome)
         })();
         let outcome = match &audit_result {
-                Ok(outcome) => {
-                    audit.summary(&format!(
-                        "saved_connections:applied={},deleted={}",
-                        outcome.result.applied,
-                        outcome.deleted_connection_ids.len(),
-                    ));
-                    if outcome.result.applied == 0 && outcome.deleted_connection_ids.is_empty() {
-                        oxideterm_audit::AuditOutcome::Unchanged
-                    } else {
-                        oxideterm_audit::AuditOutcome::Succeeded
-                    }
+            Ok(outcome) => {
+                audit.summary(&format!(
+                    "saved_connections:applied={},deleted={}",
+                    outcome.result.applied,
+                    outcome.deleted_connection_ids.len(),
+                ));
+                if outcome.result.applied == 0 && outcome.deleted_connection_ids.is_empty() {
+                    oxideterm_audit::AuditOutcome::Unchanged
+                } else {
+                    oxideterm_audit::AuditOutcome::Succeeded
                 }
-                Err(_) => oxideterm_audit::AuditOutcome::Failed,
-            };
+            }
+            Err(_) => oxideterm_audit::AuditOutcome::Failed,
+        };
         audit.finish(
             outcome,
             oxideterm_audit::AuditEvidence::Protocol,
@@ -299,9 +342,48 @@ impl ConnectionStore {
         snapshot: SavedConnectionsSyncSnapshot,
         strategy: SavedConnectionsConflictStrategy,
     ) -> Result<PreparedSavedConnectionsSync> {
+        self.prepare_saved_connections_snapshot_with_credentials(snapshot, strategy, &[])
+    }
+
+    fn validate_ssh_login_replacements(
+        &self,
+        incoming: &[SshLoginCredential],
+        credentials: &[crate::oxide_file::EncryptedPortableSecret],
+    ) -> Result<()> {
+        for next in incoming.iter().filter(|item| item.expects_secret) {
+            if self.ssh_login_credential(&next.id).is_some_and(|old| {
+                old.revision != next.revision
+                    && !collect_keychain_ids_for_auth(&old.auth).is_empty()
+            }) {
+                // A split metadata/secret download must not retire a still-usable local revision.
+                let target = serde_json::to_string(&CredentialTarget {
+                    owner: CredentialOwner::SshLogin(next.id.clone()),
+                    slot: CredentialSlot::Primary,
+                    identity: next.revision.clone(),
+                })?;
+                anyhow::ensure!(
+                    credentials.iter().any(|s| s.kind == PROFILE_CREDENTIAL_KIND
+                        && s.id == target
+                        && !s.secret.is_empty()),
+                    "sync_ssh_login_material_pending"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn prepare_saved_connections_snapshot_with_credentials(
+        &mut self,
+        snapshot: SavedConnectionsSyncSnapshot,
+        strategy: SavedConnectionsConflictStrategy,
+        credentials: &[crate::oxide_file::EncryptedPortableSecret],
+    ) -> Result<PreparedSavedConnectionsSync> {
         let gate = self.revision.gate.clone();
         let generation = gate.lock();
         self.refresh_for_write(generation.get())?;
+        if strategy == SavedConnectionsConflictStrategy::Replace {
+            self.validate_ssh_login_replacements(&snapshot.ssh_login_credentials, credentials)?;
+        }
         let checkpoint = self.create_checkpoint()?;
         let mut result = ApplySavedConnectionsSyncSnapshotResult::default();
         let mut deleted_connection_ids = Vec::new();
@@ -456,6 +538,33 @@ impl ConnectionStore {
                 .flat_map(|p| p.credential_refs.values().flatten().cloned())
                 .collect::<HashSet<_>>();
             keychain_ids_to_delete.extend(old_plugin_refs.difference(&next_plugin_refs).cloned());
+            for item in snapshot.ssh_login_credentials {
+                let existing = self
+                    .data
+                    .ssh_login_credentials
+                    .iter()
+                    .position(|p| p.id == item.id);
+                if existing
+                    .is_some_and(|i| self.data.ssh_login_credentials[i].revision != item.revision)
+                    && strategy != SavedConnectionsConflictStrategy::Replace
+                {
+                    anyhow::bail!("Conflicting SSH login credential revisions");
+                }
+                let item =
+                    item.accept_portable(existing.map(|i| &self.data.ssh_login_credentials[i]))?;
+                if let Some(i) = existing {
+                    if self.data.ssh_login_credentials[i] == item {
+                        continue;
+                    }
+                    keychain_ids_to_delete.extend(collect_keychain_ids_for_auth(
+                        &self.data.ssh_login_credentials[i].auth,
+                    ));
+                    self.data.ssh_login_credentials[i] = item;
+                } else {
+                    self.data.ssh_login_credentials.push(item);
+                }
+                result.applied += 1;
+            }
             result.applied += self.merge_totp_credentials(
                 snapshot.totp_credentials,
                 strategy == SavedConnectionsConflictStrategy::Replace,
@@ -501,6 +610,19 @@ impl ConnectionStore {
         prepared: PreparedSavedConnectionsSync,
     ) -> Result<SavedConnectionsSyncCleanup> {
         self.ensure_saved_connections_sync_store(&prepared.checkpoint.store_path)?;
+        // Cleanup is safe only after the selected material has actually been restored.
+        for old in &prepared.checkpoint.original_data.ssh_login_credentials {
+            if !collect_keychain_ids_for_auth(&old.auth).is_empty()
+                && let Some(next) = self.ssh_login_credential(&old.id)
+                && next.revision != old.revision
+                && next.expects_secret
+            {
+                anyhow::ensure!(
+                    !collect_keychain_ids_for_auth(&next.auth).is_empty(),
+                    "sync_ssh_login_material_pending"
+                );
+            }
+        }
         Ok(SavedConnectionsSyncCleanup {
             store_path: prepared.checkpoint.store_path,
             outcome: prepared.outcome,
@@ -959,10 +1081,41 @@ impl ConnectionStore {
         Ok(applied)
     }
 
+    pub(crate) fn accepts_mosh_profile_update(
+        &self,
+        profile: &MoshProfile,
+        pending: &[DeletedConnectionTombstone],
+    ) -> bool {
+        !profile_deleted_by(
+            &profile.id,
+            profile.updated_at,
+            self.data.mosh_tombstones.iter().chain(pending),
+        ) && self.get_mosh_profile(&profile.id).is_none_or(|existing| {
+            profile_update_is_current(profile.updated_at, existing.updated_at)
+        })
+    }
+
     pub fn apply_mosh_profiles_snapshot(
         &mut self,
         snapshot: MoshProfilesSyncSnapshot,
     ) -> Result<usize> {
+        let (applied, changed) = self.stage_mosh_profiles(snapshot)?;
+        if changed {
+            self.normalize();
+            self.save()?;
+        }
+        Ok(applied)
+    }
+
+    pub(crate) fn stage_mosh_profiles(
+        &mut self,
+        snapshot: MoshProfilesSyncSnapshot,
+    ) -> Result<(usize, bool)> {
+        check_profile_login_bindings(
+            snapshot.records.iter().flat_map(|p| p.ssh_auths()),
+            self.ssh_login_credentials(),
+        )?;
+
         // Mosh snapshots carry portable metadata only; local keychain references stay local.
         for profile in &snapshot.records {
             profile.validate()?;
@@ -987,21 +1140,20 @@ impl ConnectionStore {
         }
         let record_count = self.data.mosh_profiles.len();
         self.data.mosh_profiles.retain(|profile| {
-            !self
-                .data
-                .mosh_tombstones
-                .iter()
-                .any(|t| t.id == profile.id && t.deleted_at >= profile.updated_at)
+            !profile_deleted_by(
+                &profile.id,
+                profile.updated_at,
+                self.data.mosh_tombstones.iter(),
+            )
         });
         changed |= self.data.mosh_profiles.len() != record_count;
         for mut profile in snapshot.records {
-            profile.pre_connect_command = None;
-            if self
-                .data
-                .mosh_tombstones
-                .iter()
-                .any(|t| t.id == profile.id && t.deleted_at >= profile.updated_at)
-            {
+            make_mosh_profile_portable(&mut profile);
+            if profile_deleted_by(
+                &profile.id,
+                profile.updated_at,
+                self.data.mosh_tombstones.iter(),
+            ) {
                 continue;
             }
             if let Some(existing) = self
@@ -1010,7 +1162,7 @@ impl ConnectionStore {
                 .iter_mut()
                 .find(|existing| existing.id == profile.id)
             {
-                if profile.updated_at >= existing.updated_at {
+                if profile_update_is_current(profile.updated_at, existing.updated_at) {
                     preserve_local_auth_secret(&mut profile.auth, &existing.auth);
                     preserve_proxy_chain_local_secrets(
                         &mut profile.proxy_chain,
@@ -1025,12 +1177,102 @@ impl ConnectionStore {
                 applied += 1;
             }
         }
+        Ok((applied, changed || applied > 0))
+    }
+
+    pub fn apply_et_profiles_snapshot(
+        &mut self,
+        snapshot: EtProfilesSyncSnapshot,
+    ) -> Result<usize> {
+        // ET snapshots carry portable metadata only; local keychain references stay local.
+        for profile in &snapshot.records {
+            profile.validate()?;
+        }
+        let old_references = self
+            .data
+            .et_profiles
+            .iter()
+            .flat_map(collect_et_keychain_ids)
+            .collect::<HashSet<_>>();
+        let mut applied = 0usize;
+        let mut changed = false;
+        for tombstone in snapshot.tombstones {
+            if let Some(local) = self
+                .data
+                .et_tombstones
+                .iter_mut()
+                .find(|t| t.id == tombstone.id)
+            {
+                if tombstone.deleted_at > local.deleted_at {
+                    local.deleted_at = tombstone.deleted_at;
+                    changed = true;
+                }
+            } else {
+                self.data.et_tombstones.push(tombstone);
+                changed = true;
+            }
+        }
+        let record_count = self.data.et_profiles.len();
+        self.data.et_profiles.retain(|profile| {
+            !self
+                .data
+                .et_tombstones
+                .iter()
+                .any(|t| t.id == profile.id && t.deleted_at >= profile.updated_at)
+        });
+        changed |= self.data.et_profiles.len() != record_count;
+        for mut profile in snapshot.records {
+            make_et_profile_portable(&mut profile);
+            if self
+                .data
+                .et_tombstones
+                .iter()
+                .any(|t| t.id == profile.id && t.deleted_at >= profile.updated_at)
+            {
+                continue;
+            }
+            if let Some(existing) = self
+                .data
+                .et_profiles
+                .iter_mut()
+                .find(|existing| existing.id == profile.id)
+            {
+                if profile.updated_at >= existing.updated_at {
+                    preserve_et_profile_local_details(&mut profile, existing);
+                    *existing = profile;
+                    applied += 1;
+                }
+            } else {
+                self.data.et_profiles.push(profile);
+                applied += 1;
+            }
+        }
         changed |= applied > 0;
         if changed {
             self.normalize();
             self.save()?;
+            let retained = self.credential_reference_ids();
+            for reference in old_references.difference(&retained) {
+                self.delete_or_queue_connection_keychain_entry(reference.clone())?;
+            }
         }
         Ok(applied)
+    }
+
+    pub(crate) fn accepts_sftp_profile_update(
+        &self,
+        profile: &StandaloneSftpProfile,
+        pending: &[DeletedConnectionTombstone],
+    ) -> bool {
+        !profile_deleted_by(
+            &profile.id,
+            profile.updated_at,
+            self.data.standalone_sftp_tombstones.iter().chain(pending),
+        ) && self
+            .get_standalone_sftp_profile(&profile.id)
+            .is_none_or(|existing| {
+                profile_update_is_current(profile.updated_at, existing.updated_at)
+            })
     }
 
     pub fn apply_standalone_sftp_profiles_snapshot(
@@ -1042,10 +1284,31 @@ impl ConnectionStore {
                 profile.validate()?;
             }
         }
+        let (mut applied, changed) =
+            self.stage_standalone_sftp_profiles(snapshot.records, snapshot.tombstones)?;
+        if let Some(ftp) = snapshot.ftp {
+            applied += self.apply_ftp_profiles_snapshot(ftp)?;
+        }
+        if changed || applied > 0 {
+            self.normalize();
+            self.save()?;
+        }
+        Ok(applied)
+    }
+
+    pub(crate) fn stage_standalone_sftp_profiles(
+        &mut self,
+        records: Vec<StandaloneSftpProfile>,
+        tombstones: Vec<DeletedConnectionTombstone>,
+    ) -> Result<(usize, bool)> {
+        check_profile_login_bindings(
+            records.iter().flat_map(|p| p.ssh_auths()),
+            self.ssh_login_credentials(),
+        )?;
         // Treat every incoming snapshot as portable metadata, even when it came from a .oxide file.
         let mut applied = 0usize;
         let mut changed = false;
-        for tombstone in snapshot.tombstones {
+        for tombstone in tombstones {
             if let Some(local) = self
                 .data
                 .standalone_sftp_tombstones
@@ -1063,25 +1326,21 @@ impl ConnectionStore {
         }
         let record_count = self.data.standalone_sftp_profiles.len();
         self.data.standalone_sftp_profiles.retain(|profile| {
-            !self
-                .data
-                .standalone_sftp_tombstones
-                .iter()
-                .any(|t| t.id == profile.id && t.deleted_at >= profile.updated_at)
+            !profile_deleted_by(
+                &profile.id,
+                profile.updated_at,
+                self.data.standalone_sftp_tombstones.iter(),
+            )
         });
         changed |= self.data.standalone_sftp_profiles.len() != record_count;
-        for mut profile in snapshot.records {
+        for mut profile in records {
             profile.pre_connect_command = None;
-            if self
-                .data
-                .standalone_sftp_tombstones
-                .iter()
-                .any(|t| t.id == profile.id && t.deleted_at >= profile.updated_at)
-            {
+            if profile_deleted_by(
+                &profile.id,
+                profile.updated_at,
+                self.data.standalone_sftp_tombstones.iter(),
+            ) {
                 continue;
-            }
-            if profile.transfer_mode == StandaloneSftpTransferMode::LocalRemote {
-                profile.secondary_endpoint = None;
             }
             make_standalone_sftp_profile_portable(&mut profile);
             profile.validate()?;
@@ -1091,7 +1350,7 @@ impl ConnectionStore {
                 .iter_mut()
                 .find(|existing| existing.id == profile.id)
             {
-                if profile.updated_at >= existing.updated_at {
+                if profile_update_is_current(profile.updated_at, existing.updated_at) {
                     preserve_standalone_sftp_local_secrets(&mut profile, existing);
                     profile.pre_connect_command = existing.pre_connect_command.take();
                     *existing = profile;
@@ -1102,17 +1361,20 @@ impl ConnectionStore {
                 applied += 1;
             }
         }
-        if let Some(ftp) = snapshot.ftp {
-            applied += self.apply_ftp_profiles_snapshot(ftp)?;
-        }
-        changed |= applied > 0;
-        if changed {
-            self.normalize();
-            self.save()?;
-        }
-        Ok(applied)
+        Ok((applied, changed || applied > 0))
     }
+}
 
+fn profile_deleted_by<'a>(
+    id: &str,
+    updated_at: DateTime<Utc>,
+    mut deletions: impl Iterator<Item = &'a DeletedConnectionTombstone>,
+) -> bool {
+    deletions.any(|t| t.id == id && t.deleted_at >= updated_at)
+}
+
+fn profile_update_is_current(incoming: DateTime<Utc>, local: DateTime<Utc>) -> bool {
+    incoming >= local
 }
 
 fn build_saved_connection_from_sync_payload(
@@ -1138,9 +1400,14 @@ fn build_saved_connection_from_sync_payload(
             agent_forwarding: payload.agent_forwarding,
             legacy_ssh_compatibility: payload.legacy_ssh_compatibility,
             ssh_algorithms: payload.ssh_algorithms.clone(),
+            ssh_tools: existing
+                .map(|profile| profile.options.ssh_tools)
+                .unwrap_or_default(),
             post_connect_command: payload.post_connect_command.clone(),
+            default_project_directory: payload.default_project_directory.clone(),
             ..Default::default()
         });
+    options.default_project_directory = normalize_optional_text(options.default_project_directory);
     // A remote snapshot can update metadata, never authorize a local process.
     options.pre_connect_command = existing
         .filter(|connection| connection.id == payload.id)
@@ -1209,6 +1476,12 @@ fn build_saved_connections_sync_snapshot(
     let mut local_terminal_tombstones =
         active_connection_tombstones(&data.local_terminal_tombstones);
     local_terminal_tombstones.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut ssh_login_credentials = data
+        .ssh_login_credentials
+        .iter()
+        .map(SshLoginCredential::portable)
+        .collect::<Vec<_>>();
+    ssh_login_credentials.sort_by(|a, b| a.id.cmp(&b.id));
     let mut totp_credentials = data
         .totp_credentials
         .iter()
@@ -1228,6 +1501,7 @@ fn build_saved_connections_sync_snapshot(
         &local_terminal_profiles,
         &local_terminal_tombstones,
         &totp_credentials,
+        &ssh_login_credentials,
         &plugin_profiles,
         &plugin_tombstones,
     ))?;
@@ -1235,6 +1509,7 @@ fn build_saved_connections_sync_snapshot(
         plugin_profiles,
         plugin_tombstones,
         totp_credentials,
+        ssh_login_credentials,
         revision,
         exported_at: Utc::now().to_rfc3339(),
         records,
@@ -1293,9 +1568,7 @@ fn build_container_profiles_sync_snapshot(
     })
 }
 
-fn build_ble_profiles_sync_snapshot(
-    data: &ConnectionStoreData,
-) -> Result<BleProfilesSyncSnapshot> {
+fn build_ble_profiles_sync_snapshot(data: &ConnectionStoreData) -> Result<BleProfilesSyncSnapshot> {
     let mut records = data.ble_profiles.clone();
     for profile in &mut records {
         profile.pre_connect_command = None;
@@ -1346,16 +1619,34 @@ fn build_telnet_profiles_sync_snapshot(
     })
 }
 
+pub(crate) fn make_mosh_profile_portable(profile: &mut MoshProfile) {
+    profile.default_project_directory =
+        normalize_optional_text(profile.default_project_directory.take());
+    profile.pre_connect_command = None;
+    for auth in profile.ssh_auths_mut() {
+        *auth = portable_mosh_auth(auth);
+    }
+}
+
+fn check_profile_login_bindings<'a>(
+    auths: impl Iterator<Item = &'a SavedAuth>,
+    current: &[SshLoginCredential],
+) -> Result<()> {
+    for id in auths.filter_map(SavedAuth::shared_credential_id) {
+        anyhow::ensure!(
+            current.iter().any(|p| p.id == id),
+            "Shared SSH login credential is missing"
+        );
+    }
+    Ok(())
+}
+
 fn build_mosh_profiles_sync_snapshot(
     data: &ConnectionStoreData,
 ) -> Result<MoshProfilesSyncSnapshot> {
     let mut records = data.mosh_profiles.clone();
     for profile in &mut records {
-        profile.pre_connect_command = None;
-        profile.auth = portable_mosh_auth(&profile.auth);
-        for hop in &mut profile.proxy_chain {
-            hop.auth = portable_mosh_auth(&hop.auth);
-        }
+        make_mosh_profile_portable(profile);
     }
     records.sort_by(|left, right| left.id.cmp(&right.id));
     let mut tombstones = data.mosh_tombstones.clone();
@@ -1373,6 +1664,65 @@ fn build_mosh_profiles_sync_snapshot(
         records,
         tombstones,
     })
+}
+
+fn build_et_profiles_sync_snapshot(data: &ConnectionStoreData) -> Result<EtProfilesSyncSnapshot> {
+    let mut records = data.et_profiles.clone();
+    for profile in &mut records {
+        make_et_profile_portable(profile);
+    }
+    records.sort_by(|left, right| left.id.cmp(&right.id));
+    let mut tombstones = data.et_tombstones.clone();
+    tombstones.sort_by(|left, right| left.id.cmp(&right.id));
+    let revision = sha256_hex(&(
+        records
+            .iter()
+            .map(|profile| (&profile.id, profile.updated_at.to_rfc3339()))
+            .collect::<Vec<_>>(),
+        &tombstones,
+    ))?;
+    Ok(EtProfilesSyncSnapshot {
+        revision,
+        exported_at: Utc::now().to_rfc3339(),
+        records,
+        tombstones,
+    })
+}
+
+pub(crate) fn make_et_profile_portable(profile: &mut SavedEtProfile) {
+    profile.default_project_directory =
+        normalize_optional_text(profile.default_project_directory.take());
+    profile.pre_connect_command = None;
+    profile.post_connect_command = None;
+    profile.auth = portable_mosh_auth(&profile.auth);
+    for hop in &mut profile.proxy_chain {
+        hop.auth = portable_mosh_auth(&hop.auth);
+    }
+    if let Some(jump) = &mut profile.jumphost {
+        jump.auth = portable_mosh_auth(&jump.auth);
+    }
+}
+
+fn preserve_et_profile_local_details(profile: &mut SavedEtProfile, old: &SavedEtProfile) {
+    if profile.host == old.host
+        && profile.ssh_port == old.ssh_port
+        && profile.username == old.username
+    {
+        preserve_local_auth_secret(&mut profile.auth, &old.auth);
+    }
+    preserve_proxy_chain_local_secrets(&mut profile.proxy_chain, &old.proxy_chain);
+    if let (Some(jump), Some(old_jump)) = (&mut profile.jumphost, &old.jumphost) {
+        if et_jumphost_identity_matches(jump, old_jump) {
+            preserve_local_auth_secret(&mut jump.auth, &old_jump.auth);
+        }
+    }
+    // Imported profiles must not schedule commands on someone else's machine or shell.
+    profile
+        .pre_connect_command
+        .clone_from(&old.pre_connect_command);
+    profile
+        .post_connect_command
+        .clone_from(&old.post_connect_command);
 }
 
 fn build_standalone_sftp_profiles_sync_snapshot(
@@ -1413,6 +1763,9 @@ fn build_standalone_sftp_profiles_sync_snapshot(
 }
 
 pub(crate) fn make_standalone_sftp_profile_portable(profile: &mut StandaloneSftpProfile) {
+    if profile.transfer_mode == StandaloneSftpTransferMode::LocalRemote {
+        profile.secondary_endpoint = None;
+    }
     profile.auth = portable_mosh_auth(&profile.auth);
     for hop in &mut profile.proxy_chain {
         hop.auth = portable_mosh_auth(&hop.auth);
@@ -1443,8 +1796,36 @@ fn make_standalone_sftp_endpoint_portable(endpoint: &mut StandaloneSftpEndpoint)
     }
 }
 
+impl SshLoginCredential {
+    pub fn portable(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            revision: self.revision.clone(),
+            expects_secret: self.expects_protected_material(),
+            auth: portable_mosh_auth(&self.auth),
+            identity_agent: self.identity_agent.clone(),
+        }
+    }
+
+    fn accept_portable(mut self, local: Option<&Self>) -> Result<Self> {
+        self.validate()?;
+        self.auth = portable_mosh_auth(&self.auth);
+        if let Some(old) = local.filter(|p| p.revision == self.revision) {
+            anyhow::ensure!(
+                portable_mosh_auth(&old.auth) == self.auth
+                    && old.identity_agent == self.identity_agent,
+                "Conflicting SSH login credential revision"
+            );
+            preserve_local_auth_secret(&mut self.auth, &old.auth);
+        }
+        Ok(self)
+    }
+}
+
 fn portable_mosh_auth(auth: &SavedAuth) -> SavedAuth {
     match auth {
+        SavedAuth::Shared { .. } => auth.clone(),
         SavedAuth::Password { .. } => SavedAuth::Password {
             empty_password: auth.uses_empty_password(),
 
@@ -1463,7 +1844,9 @@ fn portable_mosh_auth(auth: &SavedAuth) -> SavedAuth {
             plaintext_passphrase: None,
         },
         SavedAuth::Certificate {
-            key_path, cert_path, ..
+            key_path,
+            cert_path,
+            ..
         } => SavedAuth::Certificate {
             key_path: key_path.clone(),
             cert_path: cert_path.clone(),
@@ -1494,7 +1877,9 @@ fn conventional_auth_target_matches(left: &SavedAuth, right: &SavedAuth) -> bool
         | (SavedAuth::Agent, SavedAuth::Agent) => true,
         (
             SavedAuth::Key { key_path: left, .. },
-            SavedAuth::Key { key_path: right, .. },
+            SavedAuth::Key {
+                key_path: right, ..
+            },
         ) => left == right,
         (
             SavedAuth::ManagedKey { key_id: left, .. },
@@ -1787,6 +2172,9 @@ fn parse_connection_sync_timestamp(value: &str, field_name: &str) -> Result<Date
 
 fn saved_auth_from_connection_info(payload: &ConnectionInfo) -> SavedAuth {
     let fallback = match payload.auth_type {
+        AuthType::Shared => SavedAuth::Shared {
+            credential_id: payload.shared_credential_id.clone().unwrap_or_default(),
+        },
         AuthType::Password => SavedAuth::Password {
             empty_password: payload.empty_password,
 
@@ -1827,6 +2215,9 @@ fn saved_auth_from_connection_info(payload: &ConnectionInfo) -> SavedAuth {
 
 fn saved_auth_from_proxy_hop_info(hop: &ProxyHopInfo) -> SavedAuth {
     let fallback = match hop.auth_type {
+        AuthType::Shared => SavedAuth::Shared {
+            credential_id: hop.shared_credential_id.clone().unwrap_or_default(),
+        },
         AuthType::Password => SavedAuth::Password {
             empty_password: hop.empty_password,
 
@@ -1909,11 +2300,7 @@ fn portable_upstream_proxy(policy: &SavedUpstreamProxyPolicy) -> SavedUpstreamPr
     match policy {
         SavedUpstreamProxyPolicy::Custom { proxy } => {
             let mut proxy = proxy.clone();
-            if let SavedUpstreamProxyAuth::Password {
-                username,
-                ..
-            } = &proxy.auth
-            {
+            if let SavedUpstreamProxyAuth::Password { username, .. } = &proxy.auth {
                 proxy.auth = SavedUpstreamProxyAuth::Password {
                     username: username.clone(),
                     keychain_id: None,
@@ -2053,10 +2440,8 @@ mod mosh_tests {
 
     #[test]
     fn mosh_snapshot_apply_preserves_matching_local_credential() {
-        let path = std::env::temp_dir().join(format!(
-            "oxideterm-mosh-sync-{}.json",
-            uuid::Uuid::new_v4()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("oxideterm-mosh-sync-{}.json", uuid::Uuid::new_v4()));
         let mut store = ConnectionStore::load(&path).expect("store must load");
         let mut local = password_profile(Some("local-keychain-entry"));
         local.proxy_chain.push(SavedProxyHop {
@@ -2078,6 +2463,7 @@ mod mosh_tests {
         });
         let mut incoming = local.clone();
         incoming.name = "Renamed mobile shell".to_string();
+        incoming.default_project_directory = Some("/srv/mobile".into());
         incoming.updated_at = local.updated_at + chrono::Duration::seconds(1);
         incoming.auth = SavedAuth::with_kerberos_preferred(
             portable_mosh_auth(&incoming.auth),
@@ -2105,6 +2491,10 @@ mod mosh_tests {
         assert_eq!(applied, 1);
         let profile = &store.mosh_profiles()[0];
         assert_eq!(profile.name, "Renamed mobile shell");
+        assert_eq!(
+            profile.default_project_directory.as_deref(),
+            Some("/srv/mobile")
+        );
         assert!(matches!(
                     &profile.auth,
                     SavedAuth::KerberosPreferred {

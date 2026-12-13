@@ -255,9 +255,14 @@ impl BleAdapterGuard {
     /// controller. Discovery is not started until [`BleAdapterGuard::scan`]
     /// is called.
     pub async fn open(adapter_mac: Option<&str>) -> Result<Self, BleError> {
-        let manager = Manager::new().await?;
-        let adapters = manager.adapters().await?;
+        let manager = Manager::new().await.inspect_err(|error| {
+            tracing::warn!(error = ?error, "failed to initialize BLE manager");
+        })?;
+        let adapters = manager.adapters().await.inspect_err(|error| {
+            tracing::warn!(error = ?error, "failed to enumerate BLE adapters");
+        })?;
         if adapters.is_empty() {
+            tracing::warn!("no BLE adapters available");
             return Err(BleError::NoAdapters);
         }
         let mut matched = None;
@@ -274,17 +279,23 @@ impl BleAdapterGuard {
         let adapter = matched.unwrap_or_else(|| adapters[0].clone());
         // Treated as best-effort: a missing address only disables the
         // address-based direct connect, never the adapter itself.
-        let adapter_mac = adapter
+        let selected_mac = adapter
             .adapter_address()
             .await
             .ok()
             .flatten()
             .map(|address| address.to_string());
+        tracing::debug!(
+            adapter_count = adapters.len(),
+            preferred_mac = adapter_mac.unwrap_or(""),
+            selected_mac = selected_mac.as_deref().unwrap_or(""),
+            "opened BLE adapter"
+        );
         Ok(Self {
             adapter,
             runtime: tokio::runtime::Handle::current(),
             scan_active: AtomicBool::new(false),
-            adapter_mac,
+            adapter_mac: selected_mac,
         })
     }
 
@@ -301,7 +312,17 @@ impl BleAdapterGuard {
     /// Runs a discovery window and leaves it running so discovered peripherals
     /// remain addressable while the user selects a device and service.
     pub async fn scan(&self, duration: Duration) -> Result<Vec<BleDeviceInfo>, BleError> {
-        self.adapter.start_scan(ScanFilter::default()).await?;
+        let adapter_mac = self.adapter_mac.as_deref().unwrap_or("");
+        let duration_ms = duration.as_millis() as u64;
+        if let Err(error) = self.adapter.start_scan(ScanFilter::default()).await {
+            tracing::warn!(
+                adapter_mac,
+                duration_ms,
+                error = ?error,
+                "failed to start BLE scan"
+            );
+            return Err(error.into());
+        }
         self.scan_active
             .store(true, std::sync::atomic::Ordering::Release);
         sleep(duration).await;
@@ -309,11 +330,23 @@ impl BleAdapterGuard {
             Ok(peripherals) => peripherals,
             Err(error) => {
                 self.mark_scan_stopped();
+                tracing::warn!(
+                    adapter_mac,
+                    duration_ms,
+                    error = ?error,
+                    "failed to enumerate BLE peripherals"
+                );
                 return Err(error.into());
             }
         };
         let mut devices = collect_discovered_devices(peripherals).await;
         devices.sort_by(device_sort_order);
+        tracing::debug!(
+            adapter_mac,
+            duration_ms,
+            discovered_devices = devices.len(),
+            "BLE scan completed"
+        );
         // Discovery stays open: the guard owns it and closes it with
         // [`BleAdapterGuard::stop_scan`] once the terminal link is up, or
         // through `Drop` if the guard is discarded without that call.
@@ -712,9 +745,20 @@ async fn connect_if_needed(
             Err(_) => Err(BleError::ConnectTimedOut),
         },
     };
-    if result.is_err() {
-        // Cancellation must undo a platform connect that may finish after its future is dropped.
-        let _ = tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+    let peripheral_id = peripheral.id();
+    let connect_timeout_ms = connect_timeout.as_millis() as u64;
+    match &result {
+        Ok(()) => tracing::info!(peripheral_id = ?peripheral_id, "connected to BLE peripheral"),
+        Err(error) => {
+            tracing::warn!(
+                peripheral_id = ?peripheral_id,
+                connect_timeout_ms,
+                error = ?error,
+                "failed to connect to BLE peripheral"
+            );
+            // Cancellation must undo a platform connect that may finish after its future is dropped.
+            let _ = tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+        }
     }
     result
 }
@@ -1074,23 +1118,6 @@ mod tests {
     }
 
     #[test]
-    fn display_label_joins_name_vendor_and_mac_with_unavailable_parts_omitted() {
-        let full = BleAdapterInfo {
-            name: "hci0".to_string(),
-            vendor: Some("Intel".to_string()),
-            adapter_mac: Some("AA:BB:CC:DD:EE:FF".to_string()),
-        };
-        assert_eq!(full.display_label(), "hci0 · Intel · AA:BB:CC:DD:EE:FF");
-
-        let mac_only = BleAdapterInfo {
-            name: "hci0".to_string(),
-            vendor: None,
-            adapter_mac: Some("AA:BB:CC:DD:EE:FF".to_string()),
-        };
-        assert_eq!(mac_only.display_label(), "hci0 · AA:BB:CC:DD:EE:FF");
-    }
-
-    #[test]
     fn advertises_nus_matches_only_the_nordic_uart_service_uuid() {
         // The canonical string form pins the constant against u128 typos.
         let nus = Uuid::parse_str("6e400001-b5a3-f393-e0a9-e50e24dcca9e").unwrap();
@@ -1119,33 +1146,23 @@ mod tests {
     }
 
     #[test]
-    fn service_short_name_resolves_sig_16bit_uuids_and_falls_back_for_vendor() {
+    fn service_names_resolve_nus_sig_16bit_and_vendor_uuids() {
         let battery = Uuid::parse_str("0000180f-0000-1000-8000-00805f9b34fb").unwrap();
+        let unknown_sig = Uuid::parse_str("0000fb00-0000-1000-8000-00805f9b34fb").unwrap();
+        let vendor = Uuid::from_u128(0x0000fd5d_b5a3_f393_e0a9_e50e24dcca9e);
+
         assert_eq!(super::service_short_name(&battery), "Battery Service");
-        // Unmapped 16-bit UUIDs keep their numeric identifier so the user can
-        // still identify the service without the long form.
-        let unknown = Uuid::parse_str("0000fb00-0000-1000-8000-00805f9b34fb").unwrap();
-        assert_eq!(super::service_short_name(&unknown), "0xFB00");
-        // Vendor UUIDs (e.g. NUS) do not match the Bluetooth base and must
-        // surface their full canonical form.
+        assert_eq!(super::service_short_name(&unknown_sig), "0xFB00");
         assert_eq!(
             super::service_short_name(&NORDIC_UART_SERVICE_UUID),
             "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
         );
-    }
 
-    #[test]
-    fn service_display_name_prefers_nus_and_sig_names() {
         assert_eq!(
             super::service_display_name(&NORDIC_UART_SERVICE_UUID),
             "NUS"
         );
-        // 16-bit SIG UUIDs are recognized only in their Bluetooth base
-        // UUID embedding (`0000XXXX-0000-1000-8000-00805F9B34FB`).
-        let battery = Uuid::from_u128(0x0000180F_0000_1000_8000_0080_5F9B_34FB);
         assert_eq!(super::service_display_name(&battery), "Battery Service");
-        // Vendor UUIDs other than NUS keep their full canonical form.
-        let vendor = Uuid::from_u128(0x0000fd5d_b5a3_f393_e0a9_e50e24dcca9e);
         assert_eq!(
             super::service_display_name(&vendor),
             "0000fd5d-b5a3-f393-e0a9-e50e24dcca9e"

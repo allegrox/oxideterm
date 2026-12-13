@@ -10,6 +10,11 @@ set -euo pipefail
 
 echo "::group::Install Linux system dependencies"
 
+SUDO=()
+if [[ "$(id -u)" -ne 0 ]]; then
+  SUDO=(sudo)
+fi
+
 # GitHub ARM runners can advertise unreachable IPv6 mirrors. Prefer IPv4 and
 # let apt retry transient mirror failures before failing the job.
 readonly APT_RETRY_COUNT=3
@@ -28,24 +33,42 @@ APT_SOURCE_FILES=(
 )
 for apt_source_file in "${APT_SOURCE_FILES[@]}"; do
   if [[ -f "${apt_source_file}" ]]; then
-    sudo sed -i \
+    "${SUDO[@]}" sed -i \
       "s|${UBUNTU_PORTS_HTTP_URI}|${UBUNTU_PORTS_HTTPS_URI}|g" \
       "${apt_source_file}"
   fi
 done
 
+# Debian 11 (Bullseye) moved to archive.debian.org after LTS EOL. Point
+# Bullseye containers at the archive mirror and disable Valid-Until checks so
+# x86_64/aarch64 release builds keep their glibc 2.31 baseline.
+if [[ -f /etc/os-release ]] && grep -q '^VERSION_CODENAME=bullseye$' /etc/os-release; then
+  for apt_file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+    if [[ -f "${apt_file}" ]]; then
+      "${SUDO[@]}" sed -i \
+        -e 's|http://deb\.debian\.org|http://archive.debian.org|g' \
+        -e 's|https://deb\.debian\.org|http://archive.debian.org|g' \
+        -e 's|http://security\.debian\.org|http://archive.debian.org|g' \
+        -e 's|https://security\.debian\.org|http://archive.debian.org|g' \
+        "${apt_file}"
+    fi
+  done
+  APT_GET_OPTIONS+=(-o Acquire::Check-Valid-Until=false)
+fi
+
 # Do not continue with stale package indexes when any configured source fails.
-sudo apt-get "${APT_GET_OPTIONS[@]}" -o APT::Update::Error-Mode=any update
+"${SUDO[@]}" apt-get "${APT_GET_OPTIONS[@]}" -o APT::Update::Error-Mode=any update
 
 # GitHub-hosted Ubuntu images may preinstall LLVM libunwind-*-dev packages
 # that conflict with libunwind-dev (required by GStreamer dev packages).
 # Remove ALL LLVM variants with a wildcard before letting apt solve.
 echo "Removing preinstalled LLVM libunwind-*-dev packages…"
-sudo apt-get remove -y 'libunwind-[0-9]*-dev' 2>/dev/null || true
+"${SUDO[@]}" apt-get remove -y 'libunwind-[0-9]*-dev' 2>/dev/null || true
 
 # Base set: GPUI + native Rust crate build requirements on Linux.
 PACKAGES=(
   build-essential
+  cmake
   libasound2-dev
   libclang-dev
   libdbus-1-dev
@@ -62,6 +85,7 @@ PACKAGES=(
   gstreamer1.0-pulseaudio
   libkrb5-dev
   libssl-dev
+  libudev-dev
   libunwind-dev
   libx11-dev
   libxcb-cursor-dev
@@ -86,6 +110,6 @@ if [[ -n "${EXTRA_PACKAGES:-}" ]]; then
 fi
 
 echo "Installing packages: ${PACKAGES[*]}"
-sudo apt-get "${APT_GET_OPTIONS[@]}" install -y "${PACKAGES[@]}"
+"${SUDO[@]}" apt-get "${APT_GET_OPTIONS[@]}" install -y "${PACKAGES[@]}"
 
 echo "::endgroup::"

@@ -107,6 +107,15 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
         ),
         settings_search_entry(
             SettingsTab::General,
+            SettingsSectionId::GeneralOfflineMode,
+            "settings_view.general.offline_mode",
+            &[
+                "settings_view.general.offline_mode_hint",
+                "settings_view.general.offline_mode_env_hint",
+            ],
+        ),
+        settings_search_entry(
+            SettingsTab::General,
             SettingsSectionId::GeneralExternalConnectionUris,
             "settings_view.general.connection_uri_integration",
             &[
@@ -186,6 +195,8 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
                 "settings_view.terminal.bell_style",
                 "settings_view.terminal.bell_style_hint",
                 "settings_view.terminal.encoding",
+                "settings_view.terminal.unicode_width",
+                "settings_view.terminal.unicode_width_hint",
             ],
         ),
         terminal_search_entry(
@@ -195,6 +206,13 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             &[
                 "settings_view.terminal.cursor_style",
                 "settings_view.terminal.cursor_blink",
+                "settings_view.terminal.cursor_trail",
+                "settings_view.terminal.cursor_trail_hint",
+                "settings_view.terminal.cursor_trail_color",
+                "settings_view.terminal.cursor_trail_opacity",
+                "settings_view.terminal.cursor_trail_fast_decay_ms",
+                "settings_view.terminal.cursor_trail_slow_decay_ms",
+                "settings_view.terminal.cursor_trail_start_threshold",
             ],
         ),
         terminal_search_entry(
@@ -307,6 +325,8 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
                 "settings_view.terminal.command_bar_current_directory_awareness",
                 "settings_view.terminal.autosuggest_local_history",
                 "settings_view.terminal.autosuggest_local_history_hint",
+                "settings_view.terminal.autosuggest_ssh_fallback",
+                "settings_view.terminal.autosuggest_ssh_fallback_hint",
                 "terminal.history.save",
                 "terminal.history.save_hint",
                 "terminal.history.retention",
@@ -366,6 +386,8 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
                 "settings_view.terminal.in_band_transfer.max_chunk_bytes",
                 "settings_view.terminal.in_band_transfer.max_file_count",
                 "settings_view.terminal.in_band_transfer.max_total_bytes",
+                "settings_view.terminal.in_band_transfer.drop_fallback",
+                "settings_view.terminal.in_band_transfer.drop_fallback_hint",
             ],
         ),
         terminal_search_entry(
@@ -383,6 +405,7 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             "settings_view.terminal.session_log_title",
             &[
                 "settings_view.terminal.session_log_automatic",
+                "settings_view.terminal.session_log_ask_directory",
                 "settings_view.terminal.session_log_file_name_template",
                 "settings_view.terminal.session_log_file_mode",
                 "settings_view.terminal.session_log_content_template",
@@ -442,6 +465,7 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
                 "settings_view.appearance.system_dark",
                 "settings_view.custom_theme.create",
                 "settings_view.appearance.theme_import",
+                "settings_view.appearance.theme_export",
             ],
         ),
         settings_search_entry(
@@ -468,6 +492,8 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
                 "settings_view.appearance.animation",
                 "settings_view.appearance.render_profile",
                 "settings_view.appearance.frosted_glass",
+                "settings_view.appearance.in_app_frosted_glass",
+                "settings_view.appearance.in_app_frosted_glass_opacity",
             ],
         ),
         settings_search_entry(
@@ -536,6 +562,21 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
         ),
         settings_search_entry(
             SettingsTab::Connections,
+            SettingsSectionId::ConnectionsGroups,
+            "settings_view.connections.groups.title",
+            &["settings_view.connections.expand_groups_by_default"],
+        ),
+        settings_search_entry(
+            SettingsTab::Connections,
+            SettingsSectionId::ConnectionsDisplay,
+            "settings_view.connections.display.title",
+            &[
+                "settings_view.connections.show_connection_type_badges",
+                "settings_view.connections.show_connection_type_badges_hint",
+            ],
+        ),
+        settings_search_entry(
+            SettingsTab::Connections,
             SettingsSectionId::ConnectionsIdleTimeout,
             "settings_view.connections.idle_timeout.title",
             &[
@@ -597,6 +638,12 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
         ),
         settings_search_entry(
             SettingsTab::Privilege,
+            SettingsSectionId::SshLoginCredentials,
+            "settings_view.ssh_login.title",
+            &["settings_view.ssh_login.description"],
+        ),
+        settings_search_entry(
+            SettingsTab::Privilege,
             SettingsSectionId::PrivilegeCredentials,
             "settings_view.privilege_credentials.title",
             &["settings_view.privilege_credentials.description"],
@@ -637,6 +684,12 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             SettingsSectionId::SftpOpening,
             "settings_view.sftp.opening",
             &[
+                "settings_view.sftp.auto_open_on_connect",
+                "settings_view.sftp.auto_open_on_connect_hint",
+                "settings_view.sftp.follow_terminal_directory",
+                "settings_view.sftp.follow_terminal_directory_hint",
+                "settings_view.sftp.console_enabled",
+                "settings_view.sftp.console_enabled_hint",
                 "settings_view.sftp.presentation",
                 "settings_view.sftp.presentation_hint",
                 "settings_view.sftp.protocol",
@@ -748,7 +801,13 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             AiSettingsPage::Context,
             SettingsSectionId::AiContextModelWindows,
             "settings_view.ai.model_context_windows",
-            &["settings_view.ai.model_context_windows_hint"],
+            &[
+                "settings_view.ai.model_context_windows_hint",
+                "settings_view.ai.compaction_title",
+                "settings_view.ai.compaction_auto",
+                "settings_view.ai.compaction_threshold",
+                "settings_view.ai.compaction_prune_tools",
+            ],
         ),
         ai_search_entry(
             AiSettingsPage::Tools,
@@ -838,6 +897,10 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             if desktop_operations {
                 &[
                     "settings_view.help.update_channel_hint",
+                    "settings_view.help.update_source",
+                    "settings_view.help.update_source_hint",
+                    "settings_view.help.auto_check_updates",
+                    "settings_view.help.auto_check_updates_hint",
                     "settings_view.help.check_update",
                     "settings_view.help.release_notes",
                     "settings_view.help.channel_stable",
@@ -847,6 +910,9 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             } else {
                 &[
                     "settings_view.help.update_channel_hint",
+                    "settings_view.help.update_source",
+                    "settings_view.help.update_source_hint",
+                    "settings_view.help.auto_check_updates",
                     "settings_view.help.channel_stable",
                 ]
             },
@@ -915,14 +981,16 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
         ),
     ];
 
-    if !desktop_operations || cfg!(any(target_os = "windows", target_os = "macos")) {
-        specs.push(settings_search_entry(
-            SettingsTab::General,
-            SettingsSectionId::GeneralWindowBehavior,
-            "settings_view.general.window_behavior",
-            &["settings_view.general.window_behavior_hint"],
-        ));
-    }
+    specs.push(settings_search_entry(
+        SettingsTab::General,
+        SettingsSectionId::GeneralWindowBehavior,
+        "settings_view.general.window_behavior",
+        &[
+            "settings_view.general.window_behavior_hint",
+            "settings_view.general.wrap_tab_switching",
+            "settings_view.general.wrap_tab_switching_hint",
+        ],
+    ));
     specs.push(settings_search_entry(
         SettingsTab::General,
         SettingsSectionId::GeneralAppLock,
@@ -932,6 +1000,21 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             "settings_view.general.app_lock_show_sidebar_icon",
         ],
     ));
+    #[cfg(not(target_family = "wasm"))]
+    if desktop_operations && oxideterm_secret_store::vault::is_initialized() {
+        specs.push(settings_search_entry(
+            SettingsTab::General,
+            SettingsSectionId::GeneralAppLock,
+            "settings_view.vault.title",
+            &[
+                "settings_view.vault.set_password",
+                "settings_view.vault.change_password",
+                "settings_view.vault.remove_password",
+                "settings_view.vault.auto_unlock",
+                "settings_view.vault.stop_legacy_lookup",
+            ],
+        ));
+    }
     #[cfg(not(target_os = "macos"))]
     specs.push(terminal_search_entry(
         TerminalSettingsPage::Input,
@@ -956,6 +1039,31 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
         "settings_view.appearance.layout",
         &["settings_view.appearance.show_window_titlebar"],
     ));
+    if cfg!(target_os = "linux") && desktop_operations {
+        specs.extend([
+            settings_search_entry(
+                SettingsTab::Appearance,
+                SettingsSectionId::AppearanceEffects,
+                "settings_view.appearance.gpu_backend",
+                &[
+                    "settings_view.appearance.gpu_backend_hint",
+                    "settings_view.appearance.gpu_backend_vulkan",
+                    "settings_view.appearance.gpu_backend_opengl",
+                    "settings_view.appearance.gpu_backend_software",
+                ],
+            ),
+            settings_search_entry(
+                SettingsTab::Appearance,
+                SettingsSectionId::AppearanceEffects,
+                "settings_view.appearance.display_protocol",
+                &[
+                    "settings_view.appearance.display_protocol_hint",
+                    "settings_view.appearance.display_protocol_wayland",
+                    "settings_view.appearance.display_protocol_x11",
+                ],
+            ),
+        ]);
+    }
     specs
 }
 
@@ -1064,16 +1172,40 @@ mod settings_search_tests {
         let i18n = I18n::new(oxideterm_i18n::Locale::En);
         for (query, tab, terminal_page, section) in [
             (
+                "SFTP follow terminal directory",
+                SettingsTab::Sftp,
+                None,
+                SettingsSectionId::SftpOpening,
+            ),
+            (
+                "SSH login credentials",
+                SettingsTab::Privilege,
+                None,
+                SettingsSectionId::SshLoginCredentials,
+            ),
+            (
                 "Free Type Mode",
                 SettingsTab::Terminal,
                 Some(TerminalSettingsPage::Input),
                 SettingsSectionId::TerminalInputKeyboard,
             ),
             (
+                "SSH client-side command history fallback",
+                SettingsTab::Terminal,
+                Some(TerminalSettingsPage::CommandBar),
+                SettingsSectionId::TerminalCommandBarControls,
+            ),
+            (
                 "OSC 52 Clipboard Read Access",
                 SettingsTab::Terminal,
                 Some(TerminalSettingsPage::Input),
                 SettingsSectionId::TerminalInputClipboard,
+            ),
+            (
+                "Ask Where to Save Manual Logs",
+                SettingsTab::Terminal,
+                Some(TerminalSettingsPage::Logging),
+                SettingsSectionId::TerminalLoggingSession,
             ),
             (
                 "Deploy Path",
@@ -1110,10 +1242,14 @@ mod settings_search_tests {
                 "{query}"
             );
         }
-        for query in ["Memory Diagnostics", "Custom Environment Variables"] {
+        // Removed controls must not reappear as entries even when a live control's
+        // hint mentions overlapping terms such as terminal memory and diagnostics.
+        for removed_label in ["Memory Diagnostics", "Custom Environment Variables"] {
             assert!(
-                settings_search_results(&i18n, query).is_empty(),
-                "unexpected unavailable setting: {query}"
+                !settings_search_results(&i18n, removed_label)
+                    .iter()
+                    .any(|result| result.label == removed_label),
+                "unexpected unavailable setting: {removed_label}"
             );
         }
     }

@@ -40,6 +40,10 @@ const SYNC_UPDATE_TIMEOUT: Duration = Duration::from_millis(150);
 /// Maximum number of bytes read in one synchronized update (2MiB).
 const SYNC_BUFFER_SIZE: usize = 0x20_0000;
 
+/// Capacity cap retained after a large synchronized update completes so
+/// idle terminals do not hold up to 2 MiB forever.
+const SYNC_BUFFER_RETAIN_CAPACITY: usize = 64 * 1024;
+
 /// Number of bytes in the BSU/ESU CSI sequences.
 const SYNC_ESCAPE_LEN: usize = 8;
 
@@ -262,7 +266,9 @@ struct SyncState<T: Timeout> {
 
 impl<T: Timeout> Default for SyncState<T> {
     fn default() -> Self {
-        Self { buffer: Vec::with_capacity(SYNC_BUFFER_SIZE), timeout: Default::default() }
+        // Allocate on demand when a synchronized update arrives so non-sync
+        // terminals do not reserve a 2 MiB buffer up front.
+        Self { buffer: Vec::new(), timeout: Default::default() }
     }
 }
 
@@ -355,6 +361,9 @@ impl<T: Timeout> Processor<T> {
                 handler.unset_private_mode(NamedPrivateMode::SyncUpdate.into());
                 self.state.sync_state.timeout.clear_timeout();
                 self.state.sync_state.buffer.clear();
+                if self.state.sync_state.buffer.capacity() > SYNC_BUFFER_RETAIN_CAPACITY {
+                    self.state.sync_state.buffer.shrink_to(SYNC_BUFFER_RETAIN_CAPACITY);
+                }
             },
         }
     }
@@ -957,6 +966,7 @@ impl PrivateMode {
             1049 => Self::Named(NamedPrivateMode::SwapScreenAndSetRestoreCursor),
             2004 => Self::Named(NamedPrivateMode::BracketedPaste),
             2026 => Self::Named(NamedPrivateMode::SyncUpdate),
+            2027 => Self::Named(NamedPrivateMode::GraphemeCluster),
             2031 => Self::Named(NamedPrivateMode::ReportColorScheme),
             9001 => Self::Named(NamedPrivateMode::Win32Input),
             _ => Self::Unknown(mode),
@@ -1010,6 +1020,8 @@ pub enum NamedPrivateMode {
     BracketedPaste = 2004,
     /// The mode is handled automatically by [`Processor`].
     SyncUpdate = 2026,
+    /// Enable Unicode grapheme cluster width calculation (DEC Mode 2027).
+    GraphemeCluster = 2027,
     /// Notify applications when the host terminal palette changes.
     ReportColorScheme = 2031,
     /// Preserve Windows key identity across the pseudoconsole byte stream.
@@ -2496,8 +2508,17 @@ mod tests {
         let mut parser = Processor::<TestSyncHandler>::new();
         let mut handler = MockHandler::default();
 
+        assert_eq!(parser.state.sync_state.buffer.capacity(), 0);
         assert_eq!(parser.state.sync_state.timeout.is_sync, 0);
         assert!(handler.attr.is_none());
+
+        // A large completed sync frame must release excess capacity back to the retain cap.
+        parser.advance(&mut handler, b"\x1b[?2026h");
+        parser.advance(&mut handler, &vec![b'a'; SYNC_BUFFER_RETAIN_CAPACITY * 4]);
+        assert!(parser.state.sync_state.buffer.capacity() >= SYNC_BUFFER_RETAIN_CAPACITY * 4);
+        parser.advance(&mut handler, b"\x1b[?2026l");
+        assert_eq!(parser.state.sync_state.timeout.is_sync, 0);
+        assert!(parser.state.sync_state.buffer.capacity() <= SYNC_BUFFER_RETAIN_CAPACITY);
 
         // Repeat test twice to ensure internal state is reset properly.
         for _ in 0..2 {

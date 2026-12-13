@@ -58,7 +58,12 @@ pub struct CatalogFrame<Row, Status> {
     pub items: Vec<Row>,
     pub groups: (Vec<String>, HashMap<String, Vec<String>>),
     pub group_counts: HashMap<String, usize>,
+    /// Group paths with at least one openable (non-tunnel) member, including
+    /// ancestors. Connect Group menus read this instead of `items`, which the
+    /// content render takes before menus draw.
+    pub connectable_groups: HashSet<String>,
     pub tunnel_status: HashMap<String, Status>,
+    pub disabled_tunnels: HashSet<String>,
     pub horizontal_chrome_width: f32,
     pub chrome_divider: Rgba,
     pub has_background: bool,
@@ -66,6 +71,9 @@ pub struct CatalogFrame<Row, Status> {
     pub sidebar_background: Rgba,
     pub sidebar_sort_anchor: Option<OverlayAnchor>,
     pub stored_groups: Vec<String>,
+    pub show_protocol_badges: bool,
+    pub sftp_console_enabled: bool,
+    pub privacy_mode: bool,
 }
 
 impl<R, S> Default for CatalogFrame<R, S> {
@@ -74,7 +82,9 @@ impl<R, S> Default for CatalogFrame<R, S> {
             items: Default::default(),
             groups: Default::default(),
             group_counts: Default::default(),
+            connectable_groups: Default::default(),
             tunnel_status: Default::default(),
+            disabled_tunnels: Default::default(),
             horizontal_chrome_width: 0.,
             chrome_divider: Default::default(),
             has_background: false,
@@ -82,6 +92,9 @@ impl<R, S> Default for CatalogFrame<R, S> {
             sidebar_background: Default::default(),
             sidebar_sort_anchor: None,
             stored_groups: Default::default(),
+            show_protocol_badges: true,
+            sftp_console_enabled: false,
+            privacy_mode: false,
         }
     }
 }
@@ -114,6 +127,7 @@ pub enum CatalogAction {
         target: SessionManagerOpenTarget,
         open_sftp: bool,
     },
+    OpenSftpConsole(SessionManagerOpenTarget),
     Edit(SessionManagerOpenTarget),
     Delete(SessionManagerRowActionTarget),
     DeleteSelected,
@@ -129,6 +143,7 @@ pub enum CatalogAction {
     NewGroup,
     NewSubgroup(String),
     RenameGroup(String),
+    ConnectGroup(String),
     Move {
         targets: Vec<SessionManagerSelectionTarget>,
         group: Option<String>,
@@ -136,6 +151,7 @@ pub enum CatalogAction {
     StopTunnel(String),
     StartTunnels(Vec<String>),
     ShowBatchAdd,
+    TogglePrivacyMode,
     MoveSelected(Option<String>),
     CloseSidebarSort,
     CloseGroupManager,
@@ -208,7 +224,10 @@ impl CatalogView {
         if !self.host_tools
             && matches!(
                 action,
-                Action::Test(_) | Action::ShowBatchAdd | Action::OpenImporters
+                Action::Test(_)
+                    | Action::ShowBatchAdd
+                    | Action::TogglePrivacyMode
+                    | Action::OpenImporters
             )
         {
             return;
@@ -351,6 +370,10 @@ impl CatalogView {
             .get(id)
             .cloned()
             .unwrap_or_default()
+    }
+
+    fn is_tunnel_policy_disabled(&self, id: &str) -> bool {
+        self.environment.disabled_tunnels.contains(id)
     }
 
     fn workspace_chrome_divider(&self) -> Rgba {
@@ -643,7 +666,7 @@ impl CatalogView {
                 .border_color(if focused {
                     rgb(theme.accent)
                 } else if search {
-                    self.workspace_chrome_divider().into()
+                    self.workspace_chrome_divider()
                 } else {
                     theme_border_half(theme.border, self.environment.has_background)
                 })
@@ -732,6 +755,32 @@ impl CatalogView {
         });
     }
 
+    fn toggle_session_multi_select_mode(&self, cx: &mut App) {
+        self.session_manager
+            .update(cx, SessionManagerState::toggle_multi_select_mode);
+    }
+
+    fn exit_session_multi_select_mode(&self, cx: &mut App) {
+        self.session_manager.update(cx, |manager, cx| {
+            manager.exit_multi_select_mode(cx);
+        });
+    }
+
+    fn toggle_select_all_sessions(&self, cx: &mut App) {
+        self.session_manager
+            .update(cx, SessionManagerState::toggle_select_all_sessions);
+    }
+
+    fn toggle_group_session_selection(
+        &self,
+        targets: Vec<SessionManagerSelectionTarget>,
+        cx: &mut App,
+    ) {
+        self.session_manager.update(cx, |manager, cx| {
+            manager.toggle_group_selection(targets, cx)
+        });
+    }
+
     fn toggle_session_group_expanded(&self, group: &str, cx: &mut App) {
         self.session_manager.update(cx, |manager, cx| {
             manager.toggle_session_group_expanded(group, cx)
@@ -745,6 +794,16 @@ impl CatalogView {
     ) {
         self.session_manager.update(cx, |manager, _| {
             manager.set_session_manager_visible_selection_targets(targets)
+        });
+    }
+
+    fn set_session_manager_all_selection_targets(
+        &self,
+        targets: Vec<SessionManagerSelectionTarget>,
+        cx: &mut App,
+    ) {
+        self.session_manager.update(cx, |manager, _| {
+            manager.set_session_manager_all_selection_targets(targets)
         });
     }
 }

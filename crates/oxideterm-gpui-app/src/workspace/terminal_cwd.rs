@@ -23,8 +23,7 @@ use oxideterm_ssh::NodeId;
 use super::*;
 
 const TERMINAL_CWD_REMOTE_LIST_TIMEOUT: Duration = Duration::from_secs(15);
-const TERMINAL_CWD_REPORT_POLL_INTERVAL: Duration = Duration::from_millis(40);
-const TERMINAL_CWD_REPORT_POLL_ATTEMPTS: usize = 30;
+const TERMINAL_CWD_REPORT_TIMEOUT: Duration = Duration::from_millis(1_200);
 use oxideterm_gpui_command_sender::cwd::MAX_ENTRIES as TERMINAL_CWD_MAX_ENTRIES;
 const TERMINAL_CWD_LIST_ESTIMATED_HEIGHT: f32 = 42.0;
 const TERMINAL_CWD_LIST_OVERSCAN: usize = 8;
@@ -88,6 +87,8 @@ pub(in crate::workspace) struct TerminalCwdPickerState {
     list_state: ListState,
     list_cache: RefCell<VirtualListSignatureCache>,
     probe_scope: Option<CurrentDirectoryScope>,
+    probe_subscription: Option<gpui::Subscription>,
+    probe_timeout_task: Option<Task<()>>,
     generation: u64,
 }
 
@@ -108,14 +109,22 @@ impl Default for TerminalCwdPickerState {
             list_state: tauri_virtual_list_state(0, ListAlignment::Top, terminal_cwd_list_spec()),
             list_cache: RefCell::new(VirtualListSignatureCache::default()),
             probe_scope: None,
+            probe_subscription: None,
+            probe_timeout_task: None,
             generation: 0,
         }
     }
 }
 
 impl TerminalCwdPickerState {
+    fn clear_probe_wait(&mut self) {
+        self.probe_subscription = None;
+        self.probe_timeout_task = None;
+    }
+
     fn next_generation(&mut self) -> u64 {
         self.local_list_task = None;
+        self.clear_probe_wait();
         self.generation = self.generation.saturating_add(1);
         self.generation
     }
@@ -233,6 +242,7 @@ impl WorkspaceTerminalEntity {
         if !self.cwd_picker.open || self.cwd_picker.generation != generation {
             return;
         }
+        self.cwd_picker.clear_probe_wait();
         self.cwd_picker.loading = false;
         self.cwd_picker.error = Some(TerminalCwdError::Unavailable);
         self.cwd_picker.probe_scope = None;
@@ -264,6 +274,7 @@ impl WorkspaceTerminalEntity {
         self.cwd_picker.snapshot = Some(snapshot);
         self.cwd_picker.error = None;
         self.cwd_picker.probe_scope = None;
+        self.cwd_picker.clear_probe_wait();
 
         match scope {
             CurrentDirectoryScope::Local => {
@@ -277,28 +288,33 @@ impl WorkspaceTerminalEntity {
         }
     }
 
-    pub(in crate::workspace) fn spawn_cwd_report_poll(
+    pub(in crate::workspace) fn begin_cwd_report_wait(
         &mut self,
         generation: u64,
-        pane: gpui::WeakEntity<TerminalPane>,
+        pane: &Entity<TerminalPane>,
         cx: &mut Context<Self>,
     ) {
-        cx.spawn(async move |terminal, cx| {
-            for _ in 0..TERMINAL_CWD_REPORT_POLL_ATTEMPTS {
-                gpui::Timer::after(TERMINAL_CWD_REPORT_POLL_INTERVAL).await;
-                match terminal.update(cx, |terminal, cx| {
-                    terminal.apply_cwd_report_if_ready(generation, &pane, cx)
-                }) {
-                    Ok(true) | Err(_) => return,
-                    Ok(false) => {}
+        let weak_pane = pane.downgrade();
+        if self.apply_cwd_report_if_ready(generation, &weak_pane, cx) {
+            return;
+        }
+        // Wake directly on the pane's OSC 7 / CWD change event instead of
+        // polling on a short interval, bounded by one single-shot timeout.
+        self.cwd_picker.probe_subscription = Some(cx.subscribe(
+            pane,
+            move |terminal, pane, event: &TerminalPaneEvent, cx| {
+                if matches!(event, TerminalPaneEvent::CurrentDirectoryChanged) {
+                    terminal.apply_cwd_report_if_ready(generation, &pane.downgrade(), cx);
                 }
-            }
+            },
+        ));
+        self.cwd_picker.probe_timeout_task = Some(cx.spawn(async move |terminal, cx| {
+            gpui::Timer::after(TERMINAL_CWD_REPORT_TIMEOUT).await;
             let _ = terminal.update(cx, |terminal, cx| {
                 terminal.finish_cwd_report_timeout(generation);
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn apply_cwd_report_if_ready(
@@ -334,6 +350,7 @@ impl WorkspaceTerminalEntity {
         {
             return;
         }
+        self.cwd_picker.clear_probe_wait();
         self.cwd_picker.loading = false;
         self.cwd_picker.error = Some(TerminalCwdError::Unavailable);
     }
@@ -723,6 +740,48 @@ impl WorkspaceApp {
             .map(|snapshot| snapshot.path().to_string())
     }
 
+    pub(in crate::workspace) fn pane_default_project_directory(
+        &self,
+        pane_id: PaneId,
+        cx: &App,
+    ) -> Option<String> {
+        use super::standalone_connections::{
+            StandaloneConnectionLaunch as Launch, StandaloneConnectionSurface,
+        };
+        let session_id = self.session_id_for_pane(pane_id, cx)?;
+        if let Some(node_id) = self
+            .workspace_runtime
+            .read(cx)
+            .ssh_terminal_node_id(session_id)
+        {
+            return self.ssh_node_default_project_directory(&node_id);
+        }
+        let record = self
+            .standalone_connections
+            .records()
+            .iter()
+            .find(|record| {
+                record.surface == Some(StandaloneConnectionSurface::Terminal(session_id))
+            })?;
+        match &record.launch {
+            Launch::SavedMosh { profile_id } => self
+                .connection_store
+                .get_mosh_profile(profile_id)?
+                .default_project_directory
+                .clone(),
+            Launch::SavedEt { profile_id } => self
+                .connection_store
+                .get_et_profile(profile_id)?
+                .default_project_directory
+                .clone(),
+            Launch::RestoredMosh { profile } => profile.default_project_directory.clone(),
+            Launch::RestoredEt { profile } => profile.default_project_directory.clone(),
+            Launch::MoshPreflight { options, .. } => options.default_project_directory.clone(),
+            Launch::EtPreflight { options, .. } => options.default_project_directory.clone(),
+            _ => None,
+        }
+    }
+
     pub(in crate::workspace) fn active_ssh_terminal_cwd_path_for_node(
         &self,
         node_id: &NodeId,
@@ -774,7 +833,7 @@ impl WorkspaceApp {
         Some((scope, pane_id))
     }
 
-    fn terminal_cwd_snapshot_for_pane(
+    pub(in crate::workspace) fn terminal_cwd_snapshot_for_pane(
         &self,
         scope: CurrentDirectoryScope,
         pane_id: PaneId,
@@ -826,9 +885,9 @@ impl WorkspaceApp {
             pane.send_internal_control_command_line(command, cx)
         }) {
             self.terminal.update(cx, |terminal, cx| {
-                // The report task observes the pane weakly so closing the pane
-                // never delays terminal consumer release or shared-node cleanup.
-                terminal.spawn_cwd_report_poll(generation, pane.downgrade(), cx);
+                // Subscribe to the pane's CWD change event with one bounded timeout
+                // so idle probes never wake on a 40ms timer loop.
+                terminal.begin_cwd_report_wait(generation, &pane, cx);
             });
         } else {
             self.terminal.update(cx, |terminal, _cx| {
@@ -1098,56 +1157,6 @@ mod tests {
             assert!(terminal.cwd_picker.entries.is_empty());
             assert!(terminal.cwd_picker.local_list_task.is_none());
         });
-    }
-
-    #[gpui::test]
-    #[ignore = "manual local directory picker responsiveness benchmark"]
-    fn local_cwd_picker_performance(cx: &mut gpui::TestAppContext) {
-        let terminal = new_terminal_entity(cx);
-        for count in [1000, 10000] {
-            let directory = tempfile::tempdir().unwrap();
-            std::fs::create_dir(directory.path().join("folder")).unwrap();
-            for index in 0..count {
-                std::fs::File::create(directory.path().join(format!("file-{index:05}"))).unwrap();
-            }
-            let snapshot = CurrentDirectorySnapshot::new(
-                CurrentDirectoryScope::Local,
-                directory.path().to_string_lossy(),
-                CurrentDirectorySource::UserAction,
-            )
-            .unwrap();
-            let expected: Vec<_> = std::iter::once("folder".to_string())
-                .chain((0..159).map(|index| format!("file-{index:05}")))
-                .collect();
-            let mut foreground = Duration::ZERO;
-            let mut total = Duration::ZERO;
-            for _ in 0..5 {
-                let start = std::time::Instant::now();
-                terminal.update(cx, |terminal, cx| {
-                    terminal.open_cwd_picker_for_snapshot(snapshot.clone(), cx)
-                });
-                foreground += start.elapsed();
-                cx.run_until_parked();
-                total += start.elapsed();
-                terminal.read_with(cx, |terminal, _| {
-                    assert_eq!(
-                        terminal
-                            .cwd_picker
-                            .entries
-                            .iter()
-                            .map(|entry| entry.name())
-                            .collect::<Vec<_>>(),
-                        expected
-                    );
-                    assert!(!terminal.cwd_picker.loading);
-                });
-            }
-            eprintln!(
-                "files={count} handler_mean_ms={:.3} completion_mean_ms={:.3}",
-                foreground.as_secs_f64() * 200.0,
-                total.as_secs_f64() * 200.0
-            );
-        }
     }
 
     #[tokio::test]

@@ -40,6 +40,19 @@ async fn execute_live_resource(
 ) -> AiActionResultLite {
     use AiLiveFileOwner::{Ide, Sftp};
     use AiLiveResourceRequest::{Read, Transfer, Write};
+    if let Sftp(owner) = &owner
+        && !services
+            .node_router
+            .available_node_ssh_tools(&owner.node_id)
+            .is_some_and(|tools| tools.sftp)
+    {
+        let operation = match &request {
+            Read(_) => AiSftpOperation::Read,
+            Write(_) => AiSftpOperation::Write,
+            Transfer(_) => return snapshot.missing_sftp_transfer_owner(),
+        };
+        return snapshot.sftp_session_changed(operation, false, post_user_approval);
+    }
     match (owner, request) {
         (
             Ide {
@@ -385,7 +398,7 @@ impl AiLiveToolServices {
                 let execution = async {
                     let request = match snapshot.decode_live_resource(operation, &args) {
                         Ok(request) => request,
-                        Err(result) => return result,
+                        Err(result) => return *result,
                     };
                     execute_live_resource(&snapshot, &self, owner, request, post_user_approval)
                         .await

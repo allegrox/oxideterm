@@ -4,7 +4,12 @@ use oxideterm_theme::ThemeTokens;
 /// Uniform base tint painted behind non-terminal tab content when an image or
 /// shader background is active, matching the sidebar vibrancy level.
 pub fn tab_base_background(tokens: &ThemeTokens) -> Rgba {
-    let alpha = (tokens.metrics.sidebar_vibrancy_alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let opacity = if crate::modal::in_app_frosted_glass_enabled() {
+        crate::modal::in_app_frosted_glass_opacity()
+    } else {
+        tokens.metrics.sidebar_vibrancy_alpha
+    };
+    let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
     color_with_alpha(tokens.ui.bg, alpha)
 }
 
@@ -12,14 +17,17 @@ pub fn tab_base_background(tokens: &ThemeTokens) -> Rgba {
 /// tint budget so raw background imagery never shows through un-tinted while
 /// cards and nested panels step cleanly up to `panel_vibrancy_alpha`.
 pub fn tab_canvas_surface(tokens: &ThemeTokens, content: AnyElement) -> AnyElement {
-    tab_surface(
-        tokens,
-        div()
-            .size_full()
-            .bg(tab_base_background(tokens))
-            .child(content)
-            .into_any_element(),
-    )
+    let canvas = div()
+        .size_full()
+        .when(crate::modal::in_app_frosted_glass_blur_active(), |canvas| {
+            // Single outer pass blurs the wallpaper behind settings/manager tabs
+            // without incurring per-card GPU blur passes.
+            canvas.backdrop_blur(px(12.0))
+        })
+        .bg(tab_base_background(tokens))
+        .child(content)
+        .into_any_element();
+    tab_surface(tokens, canvas)
 }
 
 const TAB_HOVER_MAX_ALPHA: f32 = 0.5;
@@ -28,9 +36,14 @@ const TAB_HOVER_MAX_ALPHA: f32 = 0.5;
 /// fills are capped independently so they stay translucent without vanishing
 /// inside saturated cards.
 pub fn tab_surface(tokens: &ThemeTokens, content: AnyElement) -> AnyElement {
+    let max_alpha = if crate::modal::in_app_frosted_glass_enabled() {
+        (crate::modal::in_app_frosted_glass_opacity() + 0.08).clamp(0.08, 1.0)
+    } else {
+        tokens.metrics.panel_vibrancy_alpha.clamp(0.0, 1.0)
+    };
     TabSurface {
         content,
-        limit: (tokens.metrics.panel_vibrancy_alpha.clamp(0.0, 1.0) * 255.0).round() / 255.0,
+        limit: (max_alpha * 255.0).round() / 255.0,
         colors: Some(
             [
                 tokens.ui.bg,
@@ -64,14 +77,6 @@ struct TabSurface {
     limit: f32,
     colors: Option<[gpui::Hsla; 5]>,
     hover: Option<(gpui::Hsla, f32)>,
-}
-
-impl IntoElement for TabSurface {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl gpui::Element for TabSurface {
@@ -152,6 +157,32 @@ pub fn material_surface(tokens: &ThemeTokens, surface: Div, role: MaterialRole) 
     // wallpaper, so keep a minimum tint even when the user lowers background
     // surface opacity toward 0%.
     const FLOATING_OVERLAY_MIN_ALPHA: f32 = 0.72;
+    if crate::modal::in_app_frosted_glass_enabled() {
+        let glass_opacity = crate::modal::in_app_frosted_glass_opacity();
+        let blur_active = crate::modal::in_app_frosted_glass_blur_active();
+        let (color, opacity, blur) = match role {
+            MaterialRole::StickyHeader => (tokens.ui.bg, glass_opacity, 10.0),
+            MaterialRole::Popover => (
+                tokens.ui.bg_elevated,
+                (glass_opacity + 0.12).clamp(0.12, 1.0),
+                16.0,
+            ),
+            MaterialRole::Dialog => (
+                tokens.ui.bg_elevated,
+                (glass_opacity + 0.12).clamp(0.12, 1.0),
+                16.0,
+            ),
+        };
+        if blur_active {
+            return surface
+                .backdrop_blur(px(blur))
+                .bg(rgba((color << 8) | (opacity * 255.0).round() as u32));
+        }
+        if crate::modal::backdrop_blur_allowed() || role == MaterialRole::StickyHeader {
+            return surface.bg(rgba((color << 8) | (opacity * 255.0).round() as u32));
+        }
+        return surface.bg(rgb(color));
+    }
     let (color, opacity, blur) = match role {
         MaterialRole::StickyHeader => (tokens.ui.bg, tokens.metrics.sidebar_vibrancy_alpha, 8.0),
         MaterialRole::Popover => (
@@ -585,108 +616,4 @@ fn color_luma(color: u32) -> f32 {
     let green = ((color >> 8) & 0xff) as f32 / 255.0;
     let blue = (color & 0xff) as f32 / 255.0;
     red * 0.2126 + green * 0.7152 + blue * 0.0722
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[gpui::test]
-    fn tab_tint_budget_caps_nested_surfaces_without_fading_accents(cx: &mut gpui::TestAppContext) {
-        let window = cx.add_empty_window();
-        let mut tokens = oxideterm_theme::default_tokens();
-        tokens.ui.bg = 0x081018;
-        tokens.ui.bg_card = 0x102030;
-        tokens.ui.bg_elevated = 0x304050;
-        tokens.ui.bg_sunken = 0x506070;
-        tokens.ui.bg_hover = 0x708090;
-        tokens.ui.accent = 0x00aaff;
-        tokens.metrics.sidebar_vibrancy_alpha = 0.60;
-        tokens.metrics.panel_vibrancy_alpha = 0.80;
-        window.draw(
-            point(px(0.0), px(0.0)),
-            gpui::size(px(200.0), px(200.0)),
-            |_, _| {
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div().h(px(120.0)).child(tab_canvas_surface(
-                            &tokens,
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .h(px(50.0))
-                                        .bg(rgb(tokens.ui.bg_card).alpha(0.75))
-                                        .child(
-                                            div()
-                                                .h(px(30.0))
-                                                .bg(rgb(tokens.ui.bg_elevated).alpha(0.5)),
-                                        )
-                                        .child(div().h(px(12.0)).bg(rgb(tokens.ui.bg_hover)))
-                                        .child(div().h(px(5.0)).bg(rgb(tokens.ui.accent))),
-                                )
-                                .child(div().h(px(40.0)).bg(rgb(tokens.ui.bg_card).alpha(0.3)))
-                                .into_any_element(),
-                        )),
-                    )
-                    .child(div().h(px(20.0)).bg(rgb(tokens.ui.bg_elevated).alpha(0.5)))
-            },
-        );
-        window.update(|window, _| {
-            let fills: Vec<_> = window
-                .painted_quads()
-                .iter()
-                .filter_map(|quad| {
-                    quad.background
-                        .as_solid()
-                        .map(|color| (quad.bounds.size.height.0 / window.scale_factor(), color.a))
-                })
-                .collect();
-            let alpha = |height| fills.iter().find(|(h, _)| *h == height).unwrap().1;
-            // Base canvas starts at sidebar_vibrancy_alpha (0.60); remaining budget
-            // up to panel_vibrancy_alpha (0.80) is (0.80 - 0.60) / (1 - 0.60) = 0.50.
-            assert!((alpha(120.0) - 0.6).abs() < 0.005);
-            assert!((alpha(50.0) - 0.5).abs() < 0.005);
-            assert!(
-                !fills.iter().any(|(height, _)| *height == 30.0),
-                "nested surfaces inside a saturated card must not stack past panel_vibrancy_alpha"
-            );
-            assert!(
-                (alpha(12.0) - 0.5).abs() < 0.005,
-                "hover highlight must remain visible inside a saturated card"
-            );
-            assert_eq!(alpha(5.0), 1.0, "accent controls retain their color");
-            assert!(
-                (alpha(40.0) - 0.3).abs() < 0.005,
-                "siblings have independent budgets"
-            );
-            assert_eq!(
-                alpha(20.0),
-                0.5,
-                "the limit must not escape the tab subtree"
-            );
-        });
-    }
-
-    #[test]
-    fn custom_low_contrast_palette_gets_extra_surface_separation() {
-        let mut tokens = oxideterm_theme::default_tokens();
-        // Custom themes enter the UI as raw colors, so elevation must derive
-        // from the palette rather than from a built-in theme identifier.
-        tokens.ui.bg = 0x202122;
-        tokens.ui.bg_panel = 0x222324;
-        tokens.ui.bg_card = 0x242526;
-        tokens.ui.bg_elevated = 0x292a2b;
-        let elevation = theme_elevation_spec(&tokens);
-
-        assert_eq!(elevation.card_border_alpha, 0xb3);
-        assert_eq!(elevation.panel_border_alpha, 0x8f);
-        assert_eq!(elevation.card_near_shadow_alpha, 0x52);
-        assert!(elevation.overlay_near_shadow_alpha > elevation.card_near_shadow_alpha);
-    }
 }

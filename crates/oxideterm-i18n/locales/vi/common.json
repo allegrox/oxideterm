@@ -3,6 +3,10 @@
     "required": "Cài đặt hoặc bật plugin Mosh trước khi kết nối.",
     "ready": "Plugin Mosh đã được cài đặt và bật."
   },
+  "et_plugin": {
+    "required": "Hãy cài đặt hoặc bật plugin Eternal Terminal trước khi kết nối.",
+    "ready": "Plugin Eternal Terminal đã được cài đặt và bật."
+  },
   "file_preview": {
     "entry_file_offset": "Vị trí điểm vào trong tệp",
     "subject": "Chủ thể",
@@ -120,6 +124,7 @@
     "placeholder": "Tìm hoặc nhập user@host...",
     "no_results": "Không có kết quả",
     "section_commands": "Lệnh",
+    "section_quick_commands": "Lệnh nhanh",
     "section_connections": "Kết nối đã lưu",
     "section_sessions": "Phiên hoạt động",
     "quick_connect": "Kết nối nhanh",
@@ -142,9 +147,10 @@
     "placeholder_commands": "Tìm kiếm lệnh...",
     "placeholder_sessions": "Tìm kiếm tab đang mở...",
     "placeholder_connections": "Tìm kiếm kết nối đã lưu...",
+    "placeholder_quick_commands": "Tìm lệnh nhanh...",
     "section_recent": "Sử dụng gần đây",
     "section_plugins": "Lệnh plugin",
-    "mode_hint": "Nhập > lệnh, @ tab, # kết nối",
+    "mode_hint": "Nhập > lệnh, ! lệnh nhanh, @ tab, # kết nối",
     "cmd_next_tab": "Tab tiếp theo",
     "cmd_prev_tab": "Tab trước",
     "cmd_close_other_tabs": "Đóng các tab khác",
@@ -163,6 +169,7 @@
     "cmd_sidebar_sessions": "Hiển thị: Phiên",
     "cmd_sidebar_saved": "Hiển thị: Kết nối đã lưu",
     "cmd_sidebar_sftp": "Hiển thị: SFTP",
+    "cmd_open_sftp_console": "Mở bảng điều khiển SFTP",
     "cmd_sidebar_forwards": "Hiển thị: Chuyển tiếp cổng",
     "cmd_sidebar_connections": "Hiển thị: Kết nối",
     "cmd_sidebar_ai": "Hiển thị: OxideSens AI",
@@ -198,7 +205,8 @@
     "cmd_open_serial_terminal": "Mở terminal serial",
     "cmd_open_telnet_terminal": "Mở terminal Telnet",
     "cmd_open_rdp_preview": "Mở bản xem trước RDP",
-    "cmd_open_vnc_preview": "Mở bản xem trước VNC"
+    "cmd_open_vnc_preview": "Mở bản xem trước VNC",
+    "cmd_privacy_mode": "Bật/tắt chế độ riêng tư"
   },
   "common": {
     "enabled": "Đã bật",
@@ -253,10 +261,28 @@
       "navigate_session": "Điều hướng đến phiên hoạt động",
       "new_terminal": "Terminal mới",
       "open_sftp": "Mở SFTP",
-      "close_hint": "Nhấn ra ngoài để đóng"
+      "close_hint": "Nhấn ra ngoài để đóng",
+      "open_forwards": "Mở chuyển tiếp cổng",
+      "open_ide": "Mở IDE",
+      "disconnect": "Ngắt kết nối"
     },
     "controls": {
       "instructions": "Cuộn để zoom · Kéo để di chuyển · Nhấn đúp vào nút để mở menu"
+    },
+    "canvas": {
+      "local_machine": "Cục bộ",
+      "no_forwards_session": "Phiên hoạt động · Không có chuyển tiếp",
+      "jump_hop_prefix": "Chặng #",
+      "forwards_running": "{{active}} chuyển tiếp đang chạy · {{nodes}} nút hoạt động",
+      "filter_all": "Tất cả",
+      "filter_forwards": "Chuyển tiếp",
+      "filter_attention": "Cảnh báo",
+      "fit_view": "Vừa khung hình",
+      "reset_layout": "Đặt lại bố cục",
+      "zoom_in": "Phóng to",
+      "zoom_out": "Thu nhỏ",
+      "new_connection": "Kết nối mới",
+      "attention_title": "Kết nối cần chú ý"
     }
   },
   "shortcuts_modal": {
@@ -323,6 +349,7 @@
     "cloud_sync": {
       "causal": {
         "password_mismatch": "Mật khẩu hiện tại không khớp với mật khẩu đã dùng cho không gian đồng bộ này. Hãy nhập và lưu mật khẩu cũ trước khi đổi. Nếu đã quên mật khẩu cũ, hãy dùng một không gian tên mới rồi tải cấu hình của thiết bị này lên.",
+        "ssh_login_material_pending": "Thiếu mật khẩu SSH hoặc cụm mật khẩu khóa mới. Thông tin xác thực trên thiết bị này đã được giữ lại. Hãy bật đồng bộ thông tin xác thực nhạy cảm trên cả hai thiết bị, đồng bộ thiết bị nguồn rồi thử lại tại đây.",
         "protocol_upgrade_required": "Hãy nâng cấp máy chủ đồng bộ lên phiên bản hỗ trợ giao thức đồng bộ đám mây mới, rồi đồng bộ lại.",
         "password_change_pending": "Lần đổi mật khẩu trước chưa hoàn tất. Hãy thử lại bằng mật khẩu mới đã nhập lần trước.",
         "change_password": "Đổi mật khẩu đồng bộ",
@@ -351,7 +378,11 @@
         "configuration": "Cấu hình",
         "protected": "Giá trị được bảo vệ",
         "current": "Thiết bị này",
-        "conflict_hint": "Chọn phiên bản cho các trường xung đột. Các trường chưa chọn sẽ giữ giá trị hiện tại của thiết bị này."
+        "conflict_hint": "Chọn phiên bản cho các trường xung đột. Các trường chưa chọn sẽ giữ giá trị hiện tại của thiết bị này.",
+        "keep_all_current": "Giữ bản hiện tại cho tất cả",
+        "use_all_remote": "Dùng bản từ xa cho tất cả",
+        "field_presence": "Trạng thái tồn tại",
+        "unresolved_remaining": "Còn {{count}} xung đột chưa chọn"
       },
       "panel_title": "Đồng bộ đám mây Oxide",
       "backend": {
@@ -371,7 +402,8 @@
         "checking": "Đang kiểm tra",
         "remote_update": "Có bản cập nhật từ xa",
         "conflict": "Xung đột đồng bộ",
-        "error": "Lỗi đồng bộ"
+        "error": "Lỗi đồng bộ",
+        "unsaved_changes": "Thay đổi chưa lưu"
       },
       "actions": {
         "open_tab": "Mở Cloud Sync",
@@ -396,7 +428,8 @@
         "microsoft_oauth_login": "Đăng nhập Microsoft",
         "google_oauth_login": "Đăng nhập Google",
         "import_local": "Nhập từ tệp cục bộ",
-        "export_local": "Xuất ra tệp cục bộ"
+        "export_local": "Xuất ra tệp cục bộ",
+        "open_configure": "Mở cấu hình"
       },
       "fields": {
         "backend": "Backend",
@@ -439,7 +472,9 @@
         "local_backup": "Sao lưu và khôi phục cục bộ",
         "local_backup_description": "Sao lưu hoặc khôi phục tệp .oxide đã mã hóa mà không cần cấu hình đồng bộ đám mây.",
         "notes": "Ghi chú",
-        "version_info": "Thông tin phiên bản"
+        "version_info": "Thông tin phiên bản",
+        "encryption": "Mã hóa đầu cuối",
+        "diagnostics": "Chẩn đoán & Phạm vi"
       },
       "guide": {
         "webdav_title": "Cấu hình WebDAV khuyến nghị",
@@ -517,6 +552,7 @@
         "sync_ble_profiles": "Đồng bộ hồ sơ BLE",
         "sync_telnet_profiles": "Đồng bộ hồ sơ Telnet",
         "sync_mosh_profiles": "Đồng bộ hồ sơ Mosh",
+        "sync_et_profiles": "Đồng bộ hồ sơ Eternal Terminal",
         "sync_remote_desktop_profiles": "Đồng bộ kết nối máy tính từ xa",
         "sync_app_settings": "Đồng bộ cài đặt ứng dụng",
         "include_local_terminal_env_vars": "Bao gồm biến môi trường terminal cục bộ",
@@ -562,6 +598,7 @@
         "ble_profiles_detail": "Hồ sơ thiết bị BLE được đưa vào.",
         "telnet_profiles_detail": "Hồ sơ kết nối Telnet được đưa vào.",
         "mosh_profiles_detail": "Hồ sơ kết nối Mosh được đưa vào nhưng không có thông tin xác thực cục bộ của thiết bị.",
+        "et_profiles_detail": "Hồ sơ kết nối Eternal Terminal được bao gồm mà không có thông tin xác thực cục bộ.",
         "app_settings_sections_detail": "Phần đã chọn: {{sections}}",
         "app_settings_disabled_detail": "Cài đặt ứng dụng bị loại trừ khỏi phạm vi đồng bộ hiện tại.",
         "plugin_settings_all_detail": "Tất cả cài đặt plugin có thể đồng bộ đều được đưa vào.",
@@ -738,6 +775,7 @@
         "ble_profiles_label": "Hồ sơ BLE",
         "telnet_profiles_label": "Hồ sơ Telnet",
         "mosh_profiles_label": "Hồ sơ Mosh",
+        "et_profiles_label": "Hồ sơ Eternal Terminal",
         "will_import": "Sẽ nhập",
         "will_merge": "Sẽ được gộp",
         "will_replace": "Sẽ được thay thế",
@@ -759,6 +797,7 @@
         "toggle_ble_profiles": "Nhập hồ sơ BLE ({{count}})",
         "toggle_telnet_profiles": "Nhập hồ sơ Telnet ({{count}})",
         "toggle_mosh_profiles": "Nhập hồ sơ Mosh ({{count}})",
+        "toggle_et_profiles": "Nhập hồ sơ Eternal Terminal ({{count}})",
         "toggle_remote_desktop_profiles": "Nhập kết nối máy tính từ xa ({{count}})",
         "section_field_count": "{{count}} trường",
         "section_general": "Chung",
@@ -933,6 +972,7 @@
         "protocols": "Giao thức",
         "parameters": "Tham số",
         "confirmation": "Chính sách xác nhận",
+        "send_enter": "Gửi Enter",
         "port_path": "Đường dẫn cổng serial",
         "baud_rate": "Tốc độ baud",
         "data_bits": "Bit dữ liệu",
@@ -963,11 +1003,21 @@
       },
       "overview": {
         "recent_history": "Hoạt động gần đây",
-        "view_all_history": "Xem tất cả lịch sử"
+        "view_all_history": "Xem tất cả lịch sử",
+        "setup_title": "Đồng bộ đám mây chưa được cấu hình",
+        "setup_description": "Chọn dịch vụ lưu trữ và đặt mật khẩu mã hóa để đồng bộ kết nối và cài đặt giữa các thiết bị."
       }
     },
     "refresh": "Làm mới",
     "open_plugins_dir": "Mở thư mục",
+    "local_import": "Nhập gói cục bộ",
+    "local_import_inspecting": "Đang kiểm tra gói plugin...",
+    "local_import_confirm": "Cài đặt",
+    "local_import_replace_confirm": "Thay thế & cài đặt",
+    "local_import_permissions": "Quyền yêu cầu:",
+    "local_import_error": "Nhập gói plugin thất bại: {{error}}",
+    "offline_marketplace_title": "Kho plugin không khả dụng ở chế độ ngoại tuyến",
+    "offline_marketplace_desc": "Các yêu cầu danh mục trực tuyến đã bị tắt. Dùng Nhập gói cục bộ để cài tệp .zip hoặc .tar.gz.",
     "wasm_runtime_unavailable": "Bản dựng OxideTerm này không hỗ trợ plugin Wasm.",
     "empty_title": "Plugin đã cài đặt",
     "empty_description": "Đặt thư mục plugin vào ~/.oxideterm/plugins/ để bắt đầu.",
@@ -1363,7 +1413,7 @@
     "internal_ownership_title": "Quyền sở hữu cấp nút",
     "internal_ownership_description": "Đóng một terminal không còn ngầm hủy những tác vụ SFTP, chuyển tiếp, chỉnh sửa hoặc Công cụ máy chủ không liên quan.",
     "internal_security_title": "SSH thuần Rust và bí mật an toàn hơn",
-    "internal_security_description": "russh cùng ring, khóa máy chủ nghiêm ngặt, lưu trữ bằng keychain của hệ điều hành và ranh giới bí mật rõ ràng thay thế các lớp truyền tải cũ.",
+    "internal_security_description": "russh cùng aws-lc-rs, khóa máy chủ nghiêm ngặt, lưu trữ bằng keychain của hệ điều hành và ranh giới bí mật rõ ràng thay thế các lớp truyền tải cũ.",
     "internal_plugins_title": "Kiến trúc plugin native",
     "internal_plugins_description": "Manifest native, Wasm và môi trường chạy theo tiến trình thay thế luồng thực thi plugin cũ dựa trên WebView.",
     "internal_sync_title": "Tích hợp đồng bộ đám mây",
@@ -1554,6 +1604,20 @@
     "setup_pending": "Đang tạo kho khóa portable...",
     "unlock_submit": "Mở khóa và tiếp tục",
     "unlock_pending": "Đang mở khóa dữ liệu portable..."
+  },
+  "vault_bootstrap": {
+    "title": "Kho thông tin đăng nhập cục bộ",
+    "setup_description": "Không thể truy cập chuỗi khóa hệ thống. Hãy tạo mật khẩu chính gồm ít nhất 6 ký tự để bảo vệ thông tin đăng nhập đã lưu.",
+    "unlock_description": "Nhập mật khẩu chính để mở khóa thông tin đăng nhập đã lưu.",
+    "retry_description": "Kho cục bộ được bảo vệ bằng chuỗi khóa hệ thống. Hãy mở khóa chuỗi khóa hoặc khôi phục quyền truy cập rồi thử lại.",
+    "password_label": "Mật khẩu chính",
+    "confirm_password_label": "Xác nhận mật khẩu chính",
+    "setup_pending": "Đang tạo kho...",
+    "unlock_pending": "Đang mở khóa kho...",
+    "retry_submit": "Thử lại với chuỗi khóa hệ thống",
+    "retry_pending": "Đang thử truy cập lại chuỗi khóa...",
+    "retry_failed": "Vẫn không thể truy cập chuỗi khóa hệ thống.",
+    "restart_required": "Khởi động lại OxideTerm để mở không gian làm việc."
   },
   "local_session": {
     "directory": "Thư mục khởi động",

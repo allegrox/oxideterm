@@ -44,12 +44,18 @@ fn ssh_client_config_with_keepalive(
     Ok(config)
 }
 
-async fn open_direct_tcpip_stream(
+async fn open_proxy_tunnel(
     handle: &client::Handle<NativeClientHandler>,
     host: &str,
     port: u16,
+    timeout_secs: u64,
 ) -> Result<russh::ChannelStream<client::Msg>, SshTransportError> {
-    open_direct_tcpip_stream_with_origin(handle, host, port, "127.0.0.1", 0).await
+    timeout(
+        Duration::from_secs(timeout_secs),
+        open_direct_tcpip_stream_with_origin(handle, host, port, "127.0.0.1", 0),
+    )
+    .await
+    .map_err(|_| SshTransportError::Timeout)?
 }
 
 async fn open_direct_tcpip_stream_with_origin(
@@ -396,6 +402,7 @@ fn ssh_protocol_diagnostic(error: &russh::Error) -> String {
         | russh::Error::IndexOutOfBounds
         | russh::Error::UnknownKey
         | russh::Error::WrongServerSig
+        | russh::Error::InvalidServerKeyLength { .. }
         | russh::Error::PacketSize(_)
         | russh::Error::WrongChannel
         | russh::Error::ChannelOpenFailure(_)
@@ -464,7 +471,8 @@ impl client::Handler for NativeClientHandler {
         tracing::debug!(
             kex = names.kex.as_ref(),
             host_key_algorithm = names.key.as_str(),
-            cipher = names.cipher.as_ref(),
+            client_cipher = names.client_cipher.as_ref(),
+            server_cipher = names.server_cipher.as_ref(),
             client_mac = names.client_mac.as_ref(),
             server_mac = names.server_mac.as_ref(),
             client_compression = compression_algorithm_label(&names.client_compression),
@@ -785,6 +793,16 @@ async fn authenticate_flow(
         auth => auth,
     };
 
+    let resolved;
+    let auth = match auth {
+        AuthMethod::Shared(binding) => {
+            // Only the handshake owns the decrypted value. Router snapshots keep the reference.
+            resolved = binding.resolve_for_handshake().await?;
+            &resolved
+        }
+        auth => auth,
+    };
+
     // Local password requests must bypass server-prompt matching, including
     // when the user has configured a broad TOTP regular expression.
     let password_prompt_handler = prompt_handler;
@@ -808,12 +826,15 @@ async fn authenticate_flow(
                     host: config.host.clone(),
                     port: config.port,
                     username: config.username.clone(),
+                    allow_profile_save: config.auth.shared_login_credential().is_none(),
                 };
                 let response = audit
                     .password_prompt(handler, request)
                     .await
                     .map_err(|error| SshTransportError::AuthenticationFailed(error.to_string()))?;
-                if response.on_authenticated.is_some() {
+                if config.auth.shared_login_credential().is_none()
+                    && response.on_authenticated.is_some()
+                {
                     // The whole authentication flow, including any second factor, owns this secret.
                     *password_to_save = Some(response);
                     &password_to_save.as_ref().unwrap().password
@@ -915,7 +936,7 @@ async fn authenticate_flow(
         }
         AuthMethod::Agent => {
             tracing::debug!("SSH agent authentication starting");
-            let agent_attempt = authenticate_agent(handle, config, audit).await;
+            let agent_attempt = authenticate_agent(handle, config, audit).await?;
             if let Some(result) = agent_attempt.result.as_ref() {
                 log_auth_result("agent", result);
                 if result.success() {
@@ -1028,6 +1049,7 @@ async fn authenticate_flow(
             result
         }
         AuthMethod::KerberosPreferred { .. } => unreachable!("Kerberos plans are unwrapped above"),
+        AuthMethod::Shared(_) => unreachable!("shared credentials cannot contain references"),
     };
 
     if result.success() {
@@ -1040,7 +1062,10 @@ async fn authenticate_flow(
         tracing::debug!("SSH chained keyboard-interactive authentication succeeded");
         Ok(!matches!(auth, AuthMethod::Password { prompt: true, .. }))
     } else {
-        tracing::debug!("SSH authentication flow failed");
+        tracing::warn!(
+            auth_method = auth_method_label(auth),
+            "SSH authentication flow failed"
+        );
         Err(SshTransportError::AuthenticationFailed(
             authentication_failure_message(&result),
         ))
@@ -1049,6 +1074,7 @@ async fn authenticate_flow(
 
 fn auth_method_label(auth: &AuthMethod) -> &'static str {
     match auth {
+        AuthMethod::Shared(_) => "shared-credential",
         AuthMethod::Password { .. } => "password",
         AuthMethod::Key { .. } => "publickey",
         AuthMethod::Agent => "agent",
@@ -1188,7 +1214,7 @@ async fn authenticate_password(
     let result = audit
         .authenticate("password", None, async {
             tokio::time::timeout(
-                PASSWORD_AUTH_TIMEOUT,
+                AUTH_NETWORK_TIMEOUT,
                 handle.authenticate_password(config.username.clone(), password),
             )
             .await
@@ -1211,7 +1237,7 @@ async fn authenticate_password(
         audit
             .authenticate("password", None, async {
                 tokio::time::timeout(
-                    PASSWORD_AUTH_TIMEOUT,
+                    AUTH_NETWORK_TIMEOUT,
                     handle.authenticate_password(config.username.clone(), password),
                 )
                 .await

@@ -19,6 +19,12 @@ struct ActivePaneSplitTarget {
 enum TerminalSplitSource {
     Local,
     Ssh(NodeId),
+    SftpConsole {
+        remote_id: oxideterm_gpui_sftp::SftpRemoteId,
+        title: String,
+        remote_cwd: Option<String>,
+        local_cwd: Option<std::path::PathBuf>,
+    },
 }
 
 fn terminal_split_supported(
@@ -27,7 +33,7 @@ fn terminal_split_supported(
 ) -> bool {
     use oxideterm_terminal::TerminalSessionKind;
     match kind {
-        TerminalSessionKind::LocalPty => true,
+        TerminalSessionKind::LocalPty | TerminalSessionKind::SftpConsole => true,
         TerminalSessionKind::SshPty => ssh_node_ready,
         _ => false,
     }
@@ -36,7 +42,12 @@ fn terminal_split_supported(
 fn terminal_auto_closes_on_exit(kind: oxideterm_terminal::TerminalSessionKind) -> bool {
     // A remote channel or device can end independently of the user's task. Retain
     // its pane and scrollback until explicitly closed, even if the node stays connected.
-    kind == oxideterm_terminal::TerminalSessionKind::LocalPty
+    // An SFTP console only exits on explicit user quit/Ctrl+D, so auto-closing matches LocalPty.
+    matches!(
+        kind,
+        oxideterm_terminal::TerminalSessionKind::LocalPty
+            | oxideterm_terminal::TerminalSessionKind::SftpConsole
+    )
 }
 
 fn serial_profile_line_ending(
@@ -76,6 +87,7 @@ fn serial_profile_display_mode(
 #[derive(Clone)]
 struct TerminalInputBroadcastRoute {
     source_pane_id: PaneId,
+    source_is_sftp_console: bool,
     session_id: TerminalSessionId,
     ai_runtime: gpui::WeakEntity<crate::workspace::ai_runtime_context::AiRuntimeContextEntity>,
     agent_resources: oxideterm_ai::agent::AgentResourceCoordinator,
@@ -97,13 +109,29 @@ impl LinePasteTargets {
 
 impl TerminalInputBroadcastRoute {
     fn targets(&self, cx: &mut App) -> Vec<PaneId> {
+        if self.source_is_sftp_console {
+            return Vec::new();
+        }
         let (Some(tab_host), Some(terminal)) = (self.tab_host.upgrade(), self.terminal.upgrade())
         else {
             return Vec::new();
         };
         let (live_panes, mut candidates) = {
             let tab_host = tab_host.read(cx);
-            let live_panes = tab_host.panes().keys().copied().collect::<HashSet<_>>();
+            // Exclude in-process SFTP consoles so broadcast shell commands never
+            // leak into interactive SFTP prompts. Skip reading the source pane
+            // itself because `targets()` runs synchronously inside that pane's
+            // active `update` lease during text/key input.
+            let live_panes = tab_host
+                .panes()
+                .iter()
+                .filter(|(id, pane)| {
+                    **id == self.source_pane_id
+                        || pane.read(cx).session_kind()
+                            != oxideterm_terminal::TerminalSessionKind::SftpConsole
+                })
+                .map(|(id, _)| *id)
+                .collect::<HashSet<_>>();
             let mut candidates = Vec::new();
             for tab in tab_host.tabs() {
                 if let Some(root) = tab.root_pane.as_ref() {
@@ -251,9 +279,16 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) {
         let window_handle = window.window_handle();
-        let terminal_label = pane.read(cx).title().to_string();
+        let (terminal_label, is_sftp_console) = {
+            let pane_ref = pane.read(cx);
+            (
+                pane_ref.title().to_string(),
+                pane_ref.session_kind() == oxideterm_terminal::TerminalSessionKind::SftpConsole,
+            )
+        };
         let route = TerminalInputBroadcastRoute {
             source_pane_id: pane_id,
+            source_is_sftp_console: is_sftp_console,
             session_id,
             ai_runtime: self.ai.authority.downgrade(),
             agent_resources: self.ai.state.read(cx).agents.services.resources.clone(),
@@ -268,8 +303,12 @@ impl WorkspaceApp {
         pane.update(cx, |pane, _cx| {
             // Weak routing endpoints follow pane remounts without taking
             // ownership of the pane, its SSH channel, or the physical node.
-            pane.set_input_broadcaster(Some(broadcaster));
-            pane.set_line_paste_broadcast_factory(Rc::new(move |cx| route.capture_line_paste(cx)));
+            if !is_sftp_console {
+                pane.set_input_broadcaster(Some(broadcaster));
+                pane.set_line_paste_broadcast_factory(Rc::new(move |cx| {
+                    route.capture_line_paste(cx)
+                }));
+            }
             // Plugin input hooks attribute keystrokes to this session id.
             pane.set_plugin_session_id(Some(session_id.0.to_string()));
         });
@@ -426,6 +465,7 @@ impl WorkspaceApp {
                 self.handle_sftp_terminal_clipboard_image_paste(pane_id, session_id, image, cx);
             }
             TerminalPaneEvent::CurrentDirectoryChanged => {
+                self.maybe_auto_follow_sftp_terminal_directory(Some(pane_id), cx);
                 if self.active_pane_id(cx) == Some(pane_id) {
                     self.sync_active_terminal_metadata_context(cx);
                 }
@@ -703,7 +743,12 @@ impl WorkspaceApp {
     pub(super) fn close_terminal_pane(&mut self, pane_id: &PaneId, cx: &mut Context<Self>) {
         if let Some(pane) = self.unmount_terminal_pane(pane_id, cx) {
             self.close_plugin_connection_terminal(&pane.read(cx).shared_session(), cx);
-            pane.update(cx, |pane, _| pane.shutdown());
+            pane.update(cx, |pane, cx| {
+                // Unmounted panes leave tab_host.panes before sync_terminal_render_caches
+                // runs, so suspend their GPU atlas images explicitly on close.
+                pane.set_render_cache_visible(false, cx);
+                pane.shutdown();
+            });
         }
     }
 
@@ -864,6 +909,17 @@ impl WorkspaceApp {
                 }
                 TerminalSplitSource::Ssh(node)
             }
+            oxideterm_terminal::TerminalSessionKind::SftpConsole => {
+                let session_id = self.session_id_for_pane(active_pane_id, cx)?;
+                let (remote_id, title, snapshot) = self.sftp_console_snapshot(session_id)?;
+                let remote_cwd = (!snapshot.remote_cwd.is_empty()).then_some(snapshot.remote_cwd);
+                TerminalSplitSource::SftpConsole {
+                    remote_id,
+                    title,
+                    remote_cwd,
+                    local_cwd: Some(snapshot.local_cwd),
+                }
+            }
             _ => return None,
         };
         Some(ActivePaneSplitTarget {
@@ -882,9 +938,35 @@ impl WorkspaceApp {
         let Some(target) = self.active_pane_split_target(cx) else {
             return;
         };
+        tracing::debug!(
+            tab_id = ?target.tab_id,
+            active_pane_id = ?target.active_pane_id,
+            direction = ?direction,
+            "splitting active pane"
+        );
         if let TerminalSplitSource::Ssh(node_id) = &target.source {
             let node_id = node_id.clone();
             self.split_ssh_terminal_pane(target, node_id, direction, window, cx);
+            return;
+        }
+        if let TerminalSplitSource::SftpConsole {
+            remote_id,
+            title,
+            remote_cwd,
+            local_cwd,
+        } = target.source
+        {
+            self.split_sftp_console_pane(
+                target.tab_id,
+                target.active_pane_id,
+                remote_id,
+                title,
+                remote_cwd,
+                local_cwd,
+                direction,
+                window,
+                cx,
+            );
             return;
         }
 
@@ -953,12 +1035,16 @@ impl WorkspaceApp {
             });
             self.register_terminal_pane(pane_id, session_id, pane.clone(), window, cx);
             self.bind_terminal_location(target.tab_id, pane_id, session_id, cx);
-            self.activate_embedded_sftp_sidebar_if_visible(cx);
+            self.mark_manual_terminal_split(target.active_pane_id, session_id, cx);
+            self.sync_sftp_sidebar_on_pane_selection(cx);
             self.needs_active_pane_focus = true;
             pane.update(cx, |pane, cx| pane.focus(window, cx));
             cx.notify();
         } else {
-            let _ = pane.update(cx, |pane, _cx| pane.shutdown());
+            let _ = pane.update(cx, |pane, cx| {
+                pane.set_render_cache_visible(false, cx);
+                pane.shutdown();
+            });
         }
     }
 
@@ -988,7 +1074,8 @@ impl WorkspaceApp {
         });
         if mounted {
             self.bind_terminal_location(target.tab_id, pane_id, session_id, cx);
-            self.activate_embedded_sftp_sidebar_if_visible(cx);
+            self.mark_manual_terminal_split(target.active_pane_id, session_id, cx);
+            self.sync_sftp_sidebar_on_pane_selection(cx);
             self.needs_active_pane_focus = true;
             self.focus_active_pane(window, cx);
             cx.notify();
@@ -1024,6 +1111,12 @@ impl WorkspaceApp {
         if pane_count <= 1 {
             return;
         }
+        tracing::debug!(
+            tab_id = ?tab_id,
+            pane_id = ?active_pane_id,
+            pane_count,
+            "closing active pane"
+        );
 
         if let Some(page) = self
             .tab_by_id(tab_id, cx)
@@ -1040,6 +1133,16 @@ impl WorkspaceApp {
         tab_id: TabId,
         active_pane_id: PaneId,
         window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.remove_terminal_pane_in_tab(tab_id, active_pane_id, Some(window), cx);
+    }
+
+    pub(in crate::workspace) fn remove_terminal_pane_in_tab(
+        &mut self,
+        tab_id: TabId,
+        active_pane_id: PaneId,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         if let Some((_, surface)) = self
@@ -1060,7 +1163,15 @@ impl WorkspaceApp {
             return;
         };
         if root.pane_count() == 1 {
-            self.close_tab_by_id(tab_id, window, cx);
+            if let Some(window) = window {
+                self.close_tab_by_id(tab_id, window, cx);
+            } else if let Some(index) = self.tabs(cx).iter().position(|tab| tab.id == tab_id)
+                && let Some(transition) = self
+                    .tab_host
+                    .update(cx, |host, _| host.remove_tab_at(index))
+            {
+                self.finish_tab_removal(transition, None, None, cx);
+            }
             return;
         }
         let session_id = Some(session_id);
@@ -1069,6 +1180,7 @@ impl WorkspaceApp {
                 standalone_connections::StandaloneConnectionSurface::Terminal(session_id),
             );
             self.release_public_mcp_terminal_for_closed_session(session_id, cx);
+            self.close_sftp_console_for_session(session_id);
             self.serial_terminal_configs.remove(&session_id);
             self.telnet_terminal_profile_ids.remove(&session_id);
             self.terminal_saved_connection_refs.remove(&session_id);
@@ -1090,7 +1202,9 @@ impl WorkspaceApp {
             if self.active_tab_id(cx) == Some(tab_id) {
                 self.sync_active_tab_surface(cx);
             }
-            if self.active_tab_id(cx) == Some(tab_id) || self.tab_host.read(cx).is_detached(tab_id)
+            if let Some(window) = window
+                && (self.active_tab_id(cx) == Some(tab_id)
+                    || self.tab_host.read(cx).is_detached(tab_id))
             {
                 self.focus_tab_terminal(tab_id, window, cx);
             }
@@ -1422,8 +1536,8 @@ impl PaneHost for WorkspaceApp {
                     self.sync_active_terminal_metadata_context(cx);
                     self.sync_active_terminal_recording_elapsed_tick(cx);
                     self.sync_active_privilege_prompt_inline_hint(cx);
-                } else {
-                    self.remember_ssh_terminal_pane(pane_id, cx);
+                } else if self.remember_ssh_terminal_pane(pane_id, cx) {
+                    self.maybe_auto_follow_sftp_terminal_directory(Some(pane_id), cx);
                 }
                 if let Some(pane) = self.tab_host.read(cx).panes().get(&pane_id).cloned() {
                     pane.update(cx, |pane, cx| pane.focus(window, cx));
@@ -1448,6 +1562,9 @@ fn x11_forwarding_notice(
         X11ForwardingStatus::Unavailable(failure) => (
             "ssh.x11.unavailable",
             match failure {
+                X11ForwardingFailure::LocalServerNotInstalled => {
+                    "ssh.x11.local_server_not_installed"
+                }
                 X11ForwardingFailure::LocalDisplayUnavailable => {
                     "ssh.x11.local_display_unavailable"
                 }
@@ -1508,6 +1625,10 @@ mod tests {
         assert_eq!(accepted.status_text, None);
         for (failure, description) in [
             (
+                X11ForwardingFailure::LocalServerNotInstalled,
+                "No local X11 server was found. Install XQuartz on macOS and restart or log out and back in before using X11 forwarding.",
+            ),
+            (
                 X11ForwardingFailure::LocalDisplayUnavailable,
                 "No valid local display address was found. Start a local X server and configure DISPLAY before starting OxideTerm.",
             ),
@@ -1539,6 +1660,7 @@ mod tests {
             (SshPty, false),
             (Telnet, false),
             (Mosh, false),
+            (Et, false),
             (Serial, false),
         ] {
             assert_eq!(terminal_auto_closes_on_exit(kind), auto_close, "{kind:?}");
@@ -1555,6 +1677,7 @@ mod tests {
             (Serial, true, false),
             (Telnet, true, false),
             (Mosh, true, false),
+            (Et, true, false),
         ] {
             assert_eq!(
                 terminal_split_supported(kind, ready),
@@ -1562,5 +1685,129 @@ mod tests {
                 "{kind:?}, ready={ready}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn broadcast_targets_skip_leased_source_and_sftp_console(cx: &mut gpui::TestAppContext) {
+        use oxideterm_terminal::{TerminalSession, TerminalSessionKind};
+
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("create test runtime"),
+        );
+        let registry = SshConnectionRegistry::new(ConnectionPoolConfig::default());
+        let node_router = NodeRouter::new(registry);
+        let settings_dir = tempfile::tempdir().expect("create temp settings dir");
+        let settings_path = settings_dir.path().join("settings.json");
+
+        let tab_host = cx.new(|_| tabs::WorkspaceTabHostEntity::new());
+        let terminal =
+            cx.new(|cx| WorkspaceTerminalEntity::new(runtime, node_router, &settings_path, cx));
+        let ai_runtime =
+            cx.new(|_| crate::workspace::ai_runtime_context::AiRuntimeContextEntity::new());
+        let agent_resources = oxideterm_ai::agent::AgentResourceCoordinator::default();
+
+        let window_handle: gpui::AnyWindowHandle = cx.add_empty_window().window_handle().into();
+        let make_pane = |kind: TerminalSessionKind, title: &str, cx: &mut gpui::TestAppContext| {
+            let (session, handle) = TerminalSession::new_in_process(kind, title, 80, 24, 500);
+            let shared = Arc::new(parking_lot::Mutex::new(session));
+            let pane = cx
+                .update_window(window_handle, |_, window, cx| {
+                    cx.new(|cx| {
+                        TerminalPane::from_shared_session(
+                            shared,
+                            TerminalUiPreferences::default(),
+                            window,
+                            cx,
+                        )
+                        .expect("create in-process test pane")
+                    })
+                })
+                .expect("update test window");
+            (pane, handle)
+        };
+
+        let (source_pane, _source_handle) = make_pane(TerminalSessionKind::LocalPty, "source", cx);
+        let (target_pane, _target_handle) = make_pane(TerminalSessionKind::SshPty, "target", cx);
+        let (console_pane, _console_handle) =
+            make_pane(TerminalSessionKind::SftpConsole, "sftp", cx);
+
+        let (source_id, target_id, console_id) = (PaneId(1), PaneId(2), PaneId(3));
+        let (source_session, target_session, console_session) = (
+            TerminalSessionId(1),
+            TerminalSessionId(2),
+            TerminalSessionId(3),
+        );
+
+        tab_host.update(cx, |host, cx| {
+            host.register_terminal_pane(
+                source_id,
+                source_session,
+                source_pane.clone(),
+                window_handle,
+                cx,
+            );
+            host.register_terminal_pane(
+                target_id,
+                target_session,
+                target_pane.clone(),
+                window_handle,
+                cx,
+            );
+            host.register_terminal_pane(
+                console_id,
+                console_session,
+                console_pane.clone(),
+                window_handle,
+                cx,
+            );
+            for (tab_id, pane_id, session_id, title) in [
+                (TabId(1), source_id, source_session, "source"),
+                (TabId(2), target_id, target_session, "target"),
+                (TabId(3), console_id, console_session, "sftp"),
+            ] {
+                host.insert_and_select_main_tab(Tab {
+                    id: tab_id,
+                    kind: TabKind::LocalTerminal,
+                    title: title.into(),
+                    title_source: TabTitleSource::Static,
+                    root_pane: Some(PaneNode::leaf(pane_id, session_id)),
+                    active_pane_id: Some(pane_id),
+                });
+            }
+        });
+
+        terminal.update(cx, |terminal, _| {
+            for pane_id in [source_id, target_id, console_id] {
+                terminal.toggle_broadcast_target(pane_id);
+            }
+            terminal.toggle_broadcast();
+        });
+
+        let make_route = |pane_id: PaneId, session_id: TerminalSessionId, is_console: bool| {
+            TerminalInputBroadcastRoute {
+                source_pane_id: pane_id,
+                source_is_sftp_console: is_console,
+                session_id,
+                ai_runtime: ai_runtime.downgrade(),
+                agent_resources: agent_resources.clone(),
+                tab_host: tab_host.downgrade(),
+                terminal: terminal.downgrade(),
+            }
+        };
+
+        let source_route = make_route(source_id, source_session, false);
+        let source_targets = source_pane.update(cx, |_, cx| source_route.targets(cx));
+        assert_eq!(source_targets, vec![target_id]);
+
+        let target_route = make_route(target_id, target_session, false);
+        let target_targets = target_pane.update(cx, |_, cx| target_route.targets(cx));
+        assert_eq!(target_targets, vec![source_id]);
+
+        let console_route = make_route(console_id, console_session, true);
+        let console_targets = console_pane.update(cx, |_, cx| console_route.targets(cx));
+        assert!(console_targets.is_empty());
     }
 }

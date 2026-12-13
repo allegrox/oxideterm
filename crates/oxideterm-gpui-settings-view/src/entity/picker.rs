@@ -152,9 +152,27 @@ impl SettingsWorkspaceEntity {
         );
     }
 
+    pub fn pick_ai_import_docs(&mut self, i18n: &I18n, cx: &mut Context<Self>) {
+        let prompt = i18n.t("settings_view.connections.importers.ai_choose_doc_files");
+        let selection = pick_paths(cx, prompt, false, true);
+        self.start_ai_import_doc_picker(
+            async move {
+                let paths = selection.await?;
+                (!paths.is_empty()).then(|| {
+                    paths
+                        .into_iter()
+                        .map(|path| path.display().to_string())
+                        .collect()
+                })
+            },
+            cx,
+        );
+    }
+
     pub fn export_ssh_config(
         &mut self,
         connections: Vec<SavedConnection>,
+        logins: Vec<oxideterm_connections::SshLoginCredential>,
         i18n: &I18n,
         cx: &mut Context<Self>,
     ) {
@@ -176,7 +194,7 @@ impl SettingsWorkspaceEntity {
                     let result = cx
                         .background_executor()
                         .spawn(async move {
-                            write_connections_to_ssh_config_file(&write_path, &connections)
+                            write_connections_to_ssh_config_file(&write_path, &connections, &logins)
                         })
                         .await;
                     Some(match result {
@@ -207,6 +225,31 @@ impl SettingsWorkspaceEntity {
     ) {
         let selection = pick_path(cx, i18n.t("settings_view.appearance.theme_import"), false);
         self.start_theme_import(target, self.editing_scheme(), selection, runtime, cx);
+    }
+
+    pub fn pick_theme_export(
+        &mut self,
+        target: ThemeTarget,
+        settings: &PersistedSettings,
+        system_dark: bool,
+        runtime: tokio::runtime::Handle,
+        cx: &mut Context<Self>,
+    ) {
+        let dark = self.appearance_edit_dark.unwrap_or(system_dark);
+        let theme_id = target.scheme_id(settings, dark);
+        match oxideterm_settings_model::export_theme(settings, theme_id) {
+            Ok((suggested_filename, json)) => {
+                let selection = pick_save_path(
+                    cx,
+                    default_ssh_config_export_directory(),
+                    &suggested_filename,
+                );
+                self.start_theme_export(Ok(json), selection, runtime, cx);
+            }
+            Err(error) => {
+                self.start_theme_export(Err(error), async { Ok(None) }, runtime, cx);
+            }
+        }
     }
 
     pub fn editing_scheme(&self) -> Option<bool> {

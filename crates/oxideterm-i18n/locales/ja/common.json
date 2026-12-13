@@ -3,6 +3,10 @@
     "required": "接続する前に Mosh プラグインをインストールまたは有効にしてください。",
     "ready": "Mosh プラグインはインストール済みで有効です。"
   },
+  "et_plugin": {
+    "required": "接続する前に Eternal Terminal プラグインをインストールまたは有効化してください。",
+    "ready": "Eternal Terminal プラグインはインストールされ有効です。"
+  },
   "file_preview": {
     "entry_file_offset": "エントリーポイントのファイル位置",
     "subject": "主体",
@@ -120,6 +124,7 @@
     "placeholder": "検索または user@host を入力...",
     "no_results": "結果が見つかりません",
     "section_commands": "コマンド",
+    "section_quick_commands": "クイックコマンド",
     "section_connections": "保存済み接続",
     "section_sessions": "アクティブセッション",
     "quick_connect": "クイック接続",
@@ -142,9 +147,10 @@
     "placeholder_commands": "コマンドを検索...",
     "placeholder_sessions": "開いているタブを検索...",
     "placeholder_connections": "保存済み接続を検索...",
+    "placeholder_quick_commands": "クイックコマンドを検索...",
     "section_recent": "最近使用",
     "section_plugins": "プラグインコマンド",
-    "mode_hint": "> コマンド, @ タブ, # 接続",
+    "mode_hint": "> コマンド, ! クイックコマンド, @ タブ, # 接続",
     "cmd_next_tab": "次のタブ",
     "cmd_prev_tab": "前のタブ",
     "cmd_close_other_tabs": "他のタブを閉じる",
@@ -163,6 +169,7 @@
     "cmd_sidebar_sessions": "表示：セッション",
     "cmd_sidebar_saved": "表示：保存済み接続",
     "cmd_sidebar_sftp": "表示：SFTP",
+    "cmd_open_sftp_console": "SFTP コンソールを開く",
     "cmd_sidebar_forwards": "表示：ポート転送",
     "cmd_sidebar_connections": "表示：接続",
     "cmd_sidebar_ai": "表示：OxideSens AI",
@@ -198,7 +205,8 @@
     "cmd_open_serial_terminal": "シリアルターミナルを開く",
     "cmd_open_telnet_terminal": "Telnet ターミナルを開く",
     "cmd_open_rdp_preview": "RDP プレビューを開く",
-    "cmd_open_vnc_preview": "VNC プレビューを開く"
+    "cmd_open_vnc_preview": "VNC プレビューを開く",
+    "cmd_privacy_mode": "プライバシーモード切替"
   },
   "common": {
     "enabled": "有効",
@@ -253,10 +261,28 @@
       "navigate_session": "アクティブセッションに移動",
       "new_terminal": "新規ターミナル",
       "open_sftp": "SFTPを開く",
-      "close_hint": "外側をクリックして閉じる"
+      "close_hint": "外側をクリックして閉じる",
+      "open_forwards": "ポートフォワードを開く",
+      "open_ide": "リモート IDE を開く",
+      "disconnect": "切断"
     },
     "controls": {
       "instructions": "スクロールでズーム · ドラッグでパン · ノードをダブルクリックでメニュー"
+    },
+    "canvas": {
+      "local_machine": "ローカル",
+      "no_forwards_session": "アクティブセッション · 転送なし",
+      "jump_hop_prefix": "経由 #",
+      "forwards_running": "{{active}} 件の転送が稼働中 · {{nodes}} ノード",
+      "filter_all": "すべて",
+      "filter_forwards": "転送",
+      "filter_attention": "要注意",
+      "fit_view": "全体表示",
+      "reset_layout": "レイアウトをリセット",
+      "zoom_in": "拡大",
+      "zoom_out": "縮小",
+      "new_connection": "新規接続",
+      "attention_title": "注意が必要な接続"
     }
   },
   "shortcuts_modal": {
@@ -323,6 +349,7 @@
     "cloud_sync": {
       "causal": {
         "password_mismatch": "現在のパスワードは、この同期領域で使用したものと一致しません。元のパスワードを入力して保存してから、パスワードを変更してください。忘れた場合は、新しい名前空間を指定して、この端末の設定をアップロードしてください。",
+        "ssh_login_material_pending": "更新後の SSH パスワードまたは鍵のパスフレーズがないため、この端末の認証情報を保持しました。両方の端末で機密性の高い認証情報の同期を有効にし、更新元の端末を同期してから、ここで再試行してください。",
         "protocol_upgrade_required": "同期サーバーを新しいクラウド同期プロトコルに対応したバージョンに更新してから、再度同期してください。",
         "password_change_pending": "パスワードの変更が未完了です。前回入力した新しいパスワードで再試行してください。",
         "change_password": "同期パスワードを変更",
@@ -351,7 +378,11 @@
         "configuration": "設定",
         "protected": "保護された値",
         "current": "このデバイス",
-        "conflict_hint": "競合する項目のバージョンを選んでください。未選択の項目はこのデバイスの現在の値を保持します。"
+        "conflict_hint": "競合する項目のバージョンを選んでください。未選択の項目はこのデバイスの現在の値を保持します。",
+        "keep_all_current": "すべて現在を保持",
+        "use_all_remote": "すべてリモートを使用",
+        "field_presence": "存在状態",
+        "unresolved_remaining": "残り {{count}} 件の競合"
       },
       "panel_title": "Oxide クラウド同期",
       "backend": {
@@ -371,7 +402,8 @@
         "checking": "リモート確認中",
         "remote_update": "リモート更新あり",
         "conflict": "同期コンフリクト",
-        "error": "同期エラー"
+        "error": "同期エラー",
+        "unsaved_changes": "未保存の変更"
       },
       "actions": {
         "open_tab": "クラウド同期を開く",
@@ -396,7 +428,8 @@
         "microsoft_oauth_login": "Microsoft ログイン",
         "google_oauth_login": "Google ログイン",
         "import_local": "ローカルファイルからインポート",
-        "export_local": "ローカルファイルへエクスポート"
+        "export_local": "ローカルファイルへエクスポート",
+        "open_configure": "設定を開く"
       },
       "fields": {
         "backend": "バックエンド",
@@ -439,7 +472,9 @@
         "local_backup": "ローカルのバックアップと復元",
         "local_backup_description": "クラウド同期を設定せずに、暗号化された .oxide ファイルをバックアップまたは復元します。",
         "notes": "注意事項",
-        "version_info": "バージョン情報"
+        "version_info": "バージョン情報",
+        "encryption": "エンドツーエンド暗号化",
+        "diagnostics": "診断と同期対象"
       },
       "guide": {
         "webdav_title": "推奨の WebDAV 設定",
@@ -517,6 +552,7 @@
         "sync_ble_profiles": "BLE プロファイルを同期",
         "sync_telnet_profiles": "Telnet プロファイルを同期",
         "sync_mosh_profiles": "Mosh プロファイルを同期",
+        "sync_et_profiles": "Eternal Terminal プロファイルを同期",
         "sync_remote_desktop_profiles": "リモートデスクトップ接続を同期",
         "sync_app_settings": "アプリ設定を同期",
         "include_local_terminal_env_vars": "ローカル端末の環境変数を含める",
@@ -562,6 +598,7 @@
         "ble_profiles_detail": "BLE デバイスプロファイルが含まれます。",
         "telnet_profiles_detail": "Telnet 接続プロファイルが含まれます。",
         "mosh_profiles_detail": "端末固有の認証情報を除いた Mosh 接続プロファイルが含まれます。",
+        "et_profiles_detail": "Eternal Terminal 接続プロファイルはデバイスローカルの認証情報なしで含まれます。",
         "app_settings_sections_detail": "選択済みセクション: {{sections}}",
         "app_settings_disabled_detail": "現在の同期範囲ではアプリケーション設定は除外されています。",
         "plugin_settings_all_detail": "同期可能なすべてのプラグイン設定が含まれます。",
@@ -738,6 +775,7 @@
         "ble_profiles_label": "BLE プロファイル",
         "telnet_profiles_label": "Telnet プロファイル",
         "mosh_profiles_label": "Mosh プロファイル",
+        "et_profiles_label": "Eternal Terminal プロファイル",
         "will_import": "インポート対象",
         "will_merge": "マージ対象",
         "will_replace": "置換対象",
@@ -759,6 +797,7 @@
         "toggle_ble_profiles": "BLE プロファイルをインポート ({{count}})",
         "toggle_telnet_profiles": "Telnet プロファイルをインポート ({{count}})",
         "toggle_mosh_profiles": "Mosh プロファイルをインポート ({{count}})",
+        "toggle_et_profiles": "Eternal Terminal プロファイルをインポート（{{count}}）",
         "toggle_remote_desktop_profiles": "リモートデスクトップ接続をインポート ({{count}})",
         "section_field_count": "{{count}} 項目",
         "section_general": "一般",
@@ -933,6 +972,7 @@
         "protocols": "プロトコル",
         "parameters": "パラメーター",
         "confirmation": "確認ポリシー",
+        "send_enter": "Enter を送信",
         "port_path": "シリアルポートパス",
         "baud_rate": "ボーレート",
         "data_bits": "データビット",
@@ -963,11 +1003,21 @@
       },
       "overview": {
         "recent_history": "最近のアクティビティ",
-        "view_all_history": "すべての履歴を表示"
+        "view_all_history": "すべての履歴を表示",
+        "setup_title": "クラウド同期はまだ設定されていません",
+        "setup_description": "ストレージバックエンドを選択し暗号化パスワードを設定すると、デバイス間で接続と設定を同期できます。"
       }
     },
     "refresh": "更新",
     "open_plugins_dir": "ディレクトリを開く",
+    "local_import": "パッケージをインポート",
+    "local_import_inspecting": "プラグインアーカイブを検証中...",
+    "local_import_confirm": "インストール",
+    "local_import_replace_confirm": "上書きインストール",
+    "local_import_permissions": "要求される権限:",
+    "local_import_error": "プラグインパッケージのインポートに失敗しました: {{error}}",
+    "offline_marketplace_title": "オフラインモードではマーケットプレイスを利用できません",
+    "offline_marketplace_desc": "オンラインカタログへの接続は無効です。ローカルの .zip または .tar.gz プラグインパッケージをインポートしてください。",
     "wasm_runtime_unavailable": "この OxideTerm ビルドでは Wasm プラグインはサポートされていません。",
     "empty_title": "インストール済みプラグイン",
     "empty_description": "~/.oxideterm/plugins/ にプラグインフォルダを配置して始めましょう。",
@@ -1171,7 +1221,7 @@
     "internal_ownership_title": "ノード単位の所有権",
     "internal_ownership_description": "ひとつのターミナルを閉じても、無関係な SFTP、フォワーディング、編集、Host Tools の処理が暗黙に終了することはなくなりました。",
     "internal_security_title": "Pure Rust SSH と安全性を高めたシークレット管理",
-    "internal_security_description": "russh と ring、厳格なホストキー検証、OS キーチェーンへの保存、明確なシークレット境界が、従来のトランスポート層に代わります。",
+    "internal_security_description": "russh と aws-lc-rs、厳格なホストキー検証、OS キーチェーンへの保存、明確なシークレット境界が、従来のトランスポート層に代わります。",
     "internal_plugins_title": "ネイティブプラグイン基盤",
     "internal_plugins_description": "ネイティブマニフェスト、Wasm、プロセスランタイムが、従来の WebView ベースのプラグイン実行経路に代わります。",
     "internal_sync_title": "クラウド同期を標準搭載",
@@ -1554,6 +1604,20 @@
     "setup_pending": "ポータブルキーストアを作成しています...",
     "unlock_submit": "解除して続行",
     "unlock_pending": "ポータブルデータを解除しています..."
+  },
+  "vault_bootstrap": {
+    "title": "ローカル認証情報保管庫",
+    "setup_description": "システムのキーチェーンを利用できません。認証情報を保護するため、6 文字以上のマスターパスワードを設定してください。",
+    "unlock_description": "マスターパスワードを入力して、保存した認証情報のロックを解除してください。",
+    "retry_description": "この保管庫はシステムのキーチェーンで保護されています。キーチェーンのロックを解除するか、アクセスできる状態にしてから、もう一度お試しください。",
+    "password_label": "マスターパスワード",
+    "confirm_password_label": "マスターパスワードの確認",
+    "setup_pending": "保管庫を作成しています...",
+    "unlock_pending": "保管庫のロックを解除しています...",
+    "retry_submit": "システムのキーチェーンで再試行",
+    "retry_pending": "キーチェーンへのアクセスを再試行しています...",
+    "retry_failed": "システムのキーチェーンをまだ利用できません。",
+    "restart_required": "OxideTerm を再起動してワークスペースを開いてください。"
   },
   "local_session": {
     "directory": "開始ディレクトリ",

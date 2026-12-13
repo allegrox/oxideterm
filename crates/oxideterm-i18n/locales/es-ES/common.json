@@ -3,6 +3,10 @@
     "required": "Instala o activa el complemento Mosh antes de conectarte.",
     "ready": "El complemento Mosh está instalado y activado."
   },
+  "et_plugin": {
+    "required": "Instala o habilita el complemento Eternal Terminal antes de conectar.",
+    "ready": "El complemento Eternal Terminal está instalado y habilitado."
+  },
   "file_preview": {
     "entry_file_offset": "Desplazamiento de entrada",
     "subject": "Sujeto",
@@ -120,6 +124,7 @@
     "placeholder": "Buscar o escribir user@host...",
     "no_results": "Sin resultados",
     "section_commands": "Comandos",
+    "section_quick_commands": "Comandos rápidos",
     "section_connections": "Conexiones guardadas",
     "section_sessions": "Sesiones activas",
     "quick_connect": "Conexión rápida",
@@ -142,9 +147,10 @@
     "placeholder_commands": "Buscar comandos...",
     "placeholder_sessions": "Buscar pestañas abiertas...",
     "placeholder_connections": "Buscar conexiones guardadas...",
+    "placeholder_quick_commands": "Buscar comandos rápidos...",
     "section_recent": "Usados recientemente",
     "section_plugins": "Comandos de plugins",
-    "mode_hint": "Escriba > comandos, @ pestañas, # conexiones",
+    "mode_hint": "Escriba > comandos, ! comandos rápidos, @ pestañas, # conexiones",
     "cmd_next_tab": "Siguiente pestaña",
     "cmd_prev_tab": "Pestaña anterior",
     "cmd_close_other_tabs": "Cerrar otras pestañas",
@@ -163,6 +169,7 @@
     "cmd_sidebar_sessions": "Mostrar: Sesiones",
     "cmd_sidebar_saved": "Mostrar: Conexiones guardadas",
     "cmd_sidebar_sftp": "Mostrar: SFTP",
+    "cmd_open_sftp_console": "Abrir consola SFTP",
     "cmd_sidebar_forwards": "Mostrar: Reenvío de puertos",
     "cmd_sidebar_connections": "Mostrar: Conexiones",
     "cmd_sidebar_ai": "Mostrar: OxideSens AI",
@@ -198,7 +205,8 @@
     "cmd_open_serial_terminal": "Abrir terminal serie",
     "cmd_open_telnet_terminal": "Abrir terminal Telnet",
     "cmd_open_rdp_preview": "Abrir vista previa RDP",
-    "cmd_open_vnc_preview": "Abrir vista previa VNC"
+    "cmd_open_vnc_preview": "Abrir vista previa VNC",
+    "cmd_privacy_mode": "Alternar modo de privacidad"
   },
   "common": {
     "enabled": "Activado",
@@ -253,10 +261,28 @@
       "navigate_session": "Ir a sesión activa",
       "new_terminal": "Nueva terminal",
       "open_sftp": "Abrir SFTP",
-      "close_hint": "Clic fuera para cerrar"
+      "close_hint": "Clic fuera para cerrar",
+      "open_forwards": "Abrir reenvíos",
+      "open_ide": "Abrir IDE",
+      "disconnect": "Desconectar"
     },
     "controls": {
       "instructions": "Scroll para zoom · Arrastra para mover · Doble clic en nodo para menú"
+    },
+    "canvas": {
+      "local_machine": "Local",
+      "no_forwards_session": "Sesión activa · Sin reenvíos",
+      "jump_hop_prefix": "Salto #",
+      "forwards_running": "{{active}} reenvíos activos · {{nodes}} nodos activos",
+      "filter_all": "Todo",
+      "filter_forwards": "Reenvíos",
+      "filter_attention": "Atención",
+      "fit_view": "Ajustar vista",
+      "reset_layout": "Restablecer diseño",
+      "zoom_in": "Acercar",
+      "zoom_out": "Alejar",
+      "new_connection": "Nueva conexión",
+      "attention_title": "Conexiones que requieren atención"
     }
   },
   "shortcuts_modal": {
@@ -323,6 +349,7 @@
     "cloud_sync": {
       "causal": {
         "password_mismatch": "La contraseña actual no coincide con la de este espacio de sincronización. Introduce y guarda la contraseña original antes de cambiarla. Si la has olvidado, utiliza un espacio de nombres nuevo y sube la configuración de este dispositivo.",
+        "ssh_login_material_pending": "Falta la nueva contraseña o frase de paso de SSH. Se ha conservado la credencial local. Activa la sincronización de credenciales sensibles en ambos dispositivos, sincroniza el dispositivo de origen y vuelve a intentarlo aquí.",
         "protocol_upgrade_required": "Actualiza el servidor de sincronización a una versión compatible con el nuevo protocolo de sincronización en la nube y vuelve a sincronizar.",
         "password_change_pending": "Hay un cambio de contraseña pendiente. Reinténtalo con la misma contraseña nueva.",
         "change_password": "Cambiar contraseña de sincronización",
@@ -351,7 +378,11 @@
         "configuration": "Configuración",
         "protected": "Valor protegido",
         "current": "Este dispositivo",
-        "conflict_hint": "Elige una versión para los campos en conflicto. Los que no selecciones conservarán el valor actual de este dispositivo."
+        "conflict_hint": "Elige una versión para los campos en conflicto. Los que no selecciones conservarán el valor actual de este dispositivo.",
+        "keep_all_current": "Mantener actual en todos",
+        "use_all_remote": "Usar remoto en todos",
+        "field_presence": "Presencia",
+        "unresolved_remaining": "Quedan {{count}} conflicto(s)"
       },
       "panel_title": "Oxide sincronización en la nube",
       "backend": {
@@ -371,7 +402,8 @@
         "checking": "Comprobando",
         "remote_update": "Actualización remota disponible",
         "conflict": "Conflicto de sincronización",
-        "error": "Error de sincronización"
+        "error": "Error de sincronización",
+        "unsaved_changes": "Cambios sin guardar"
       },
       "actions": {
         "open_tab": "Abrir sincronización en la nube",
@@ -396,7 +428,8 @@
         "microsoft_oauth_login": "Iniciar sesión con Microsoft",
         "google_oauth_login": "Iniciar sesión con Google",
         "import_local": "Importar desde archivo local",
-        "export_local": "Exportar a archivo local"
+        "export_local": "Exportar a archivo local",
+        "open_configure": "Abrir configuración"
       },
       "fields": {
         "backend": "Backend",
@@ -439,7 +472,9 @@
         "local_backup": "Copia de seguridad y restauración local",
         "local_backup_description": "Crea o restaura una copia cifrada .oxide sin configurar la sincronización en la nube.",
         "notes": "Notas",
-        "version_info": "Información de versión"
+        "version_info": "Información de versión",
+        "encryption": "Cifrado de extremo a extremo",
+        "diagnostics": "Diagnóstico y cobertura"
       },
       "guide": {
         "webdav_title": "Configuración WebDAV recomendada",
@@ -517,6 +552,7 @@
         "sync_ble_profiles": "Sincronizar perfiles BLE",
         "sync_telnet_profiles": "Sincronizar perfiles Telnet",
         "sync_mosh_profiles": "Sincronizar perfiles Mosh",
+        "sync_et_profiles": "Sincronizar perfiles de Eternal Terminal",
         "sync_remote_desktop_profiles": "Sincronizar conexiones de escritorio remoto",
         "sync_app_settings": "Sincronizar ajustes de la aplicación",
         "include_local_terminal_env_vars": "Incluir variables de entorno del terminal local",
@@ -562,6 +598,7 @@
         "ble_profiles_detail": "Se incluyen los perfiles de dispositivos BLE.",
         "telnet_profiles_detail": "Se incluyen los perfiles de conexión Telnet.",
         "mosh_profiles_detail": "Se incluyen los perfiles Mosh sin las credenciales locales del dispositivo.",
+        "et_profiles_detail": "Los perfiles de conexión de Eternal Terminal se incluyen sin credenciales locales del dispositivo.",
         "app_settings_sections_detail": "Secciones seleccionadas: {{sections}}",
         "app_settings_disabled_detail": "La configuración de la aplicación está excluida del alcance de sincronización actual.",
         "plugin_settings_all_detail": "Se incluyen todos los ajustes de plugins sincronizables.",
@@ -738,6 +775,7 @@
         "ble_profiles_label": "Perfiles BLE",
         "telnet_profiles_label": "Perfiles Telnet",
         "mosh_profiles_label": "Perfiles Mosh",
+        "et_profiles_label": "Perfiles de Eternal Terminal",
         "will_import": "Se importará",
         "will_merge": "Se fusionará",
         "will_replace": "Se reemplazará",
@@ -759,6 +797,7 @@
         "toggle_ble_profiles": "Importar perfiles BLE ({{count}})",
         "toggle_telnet_profiles": "Importar perfiles Telnet ({{count}})",
         "toggle_mosh_profiles": "Importar perfiles Mosh ({{count}})",
+        "toggle_et_profiles": "Importar perfiles de Eternal Terminal ({{count}})",
         "toggle_remote_desktop_profiles": "Importar conexiones de escritorio remoto ({{count}})",
         "section_field_count": "{{count}} campos",
         "section_general": "General",
@@ -933,6 +972,7 @@
         "protocols": "Protocolos",
         "parameters": "Parámetros",
         "confirmation": "Política de confirmación",
+        "send_enter": "Enviar Intro",
         "port_path": "Ruta del puerto serie",
         "baud_rate": "Baudios",
         "data_bits": "Bits de datos",
@@ -963,11 +1003,21 @@
       },
       "overview": {
         "recent_history": "Actividad reciente",
-        "view_all_history": "Ver todo el historial"
+        "view_all_history": "Ver todo el historial",
+        "setup_title": "La sincronización en la nube aún no está configurada",
+        "setup_description": "Elige un backend de almacenamiento y establece una contraseña de cifrado para sincronizar conexiones y ajustes."
       }
     },
     "refresh": "Actualizar",
     "open_plugins_dir": "Abrir directorio",
+    "local_import": "Importar paquete",
+    "local_import_inspecting": "Inspeccionando archivo de complemento...",
+    "local_import_confirm": "Instalar",
+    "local_import_replace_confirm": "Reemplazar e instalar",
+    "local_import_permissions": "Permisos:",
+    "local_import_error": "No se pudo importar el paquete del complemento: {{error}}",
+    "offline_marketplace_title": "Mercado no disponible en modo sin conexión",
+    "offline_marketplace_desc": "Las solicitudes al catálogo en línea están desactivadas. Usa Importar paquete para instalar archivos locales .zip o .tar.gz.",
     "wasm_runtime_unavailable": "Esta compilación de OxideTerm no incluye compatibilidad con complementos Wasm.",
     "empty_title": "Complementos instalados",
     "empty_description": "Coloque carpetas de complementos en ~/.oxideterm/plugins/ para comenzar.",
@@ -1363,7 +1413,7 @@
     "internal_ownership_title": "Propiedad a nivel de nodo",
     "internal_ownership_description": "Cerrar un terminal ya no destruye implícitamente trabajos independientes de SFTP, reenvío, edición o Herramientas del host.",
     "internal_security_title": "SSH íntegramente en Rust y secretos más seguros",
-    "internal_security_description": "russh con ring, claves de host estrictas, almacenamiento en el llavero del sistema operativo y límites explícitos para los secretos sustituyen a las capas de transporte anteriores.",
+    "internal_security_description": "russh con aws-lc-rs, claves de host estrictas, almacenamiento en el llavero del sistema operativo y límites explícitos para los secretos sustituyen a las capas de transporte anteriores.",
     "internal_plugins_title": "Arquitectura nativa de plugins",
     "internal_plugins_description": "Los manifiestos nativos y los entornos de ejecución Wasm y de procesos sustituyen la antigua ruta de ejecución de plugins basada en WebView.",
     "internal_sync_title": "Sincronización en la nube integrada",
@@ -1554,6 +1604,20 @@
     "setup_pending": "Creando el almacén de claves portátil...",
     "unlock_submit": "Desbloquear y continuar",
     "unlock_pending": "Desbloqueando los datos portátiles..."
+  },
+  "vault_bootstrap": {
+    "title": "Bóveda local de credenciales",
+    "setup_description": "El llavero del sistema no está disponible. Crea una contraseña maestra de al menos 6 caracteres para proteger tus credenciales.",
+    "unlock_description": "Introduce tu contraseña maestra para desbloquear las credenciales guardadas.",
+    "retry_description": "El llavero del sistema protege tu bóveda local. Desbloquea el llavero o restablece el acceso y vuelve a intentarlo.",
+    "password_label": "Contraseña maestra",
+    "confirm_password_label": "Confirmar contraseña maestra",
+    "setup_pending": "Creando la bóveda...",
+    "unlock_pending": "Desbloqueando la bóveda...",
+    "retry_submit": "Reintentar con el llavero del sistema",
+    "retry_pending": "Reintentando el acceso al llavero...",
+    "retry_failed": "El llavero del sistema sigue sin estar disponible.",
+    "restart_required": "Reinicia OxideTerm para abrir el espacio de trabajo."
   },
   "local_session": {
     "directory": "Directorio inicial",

@@ -863,6 +863,24 @@ pub fn sanitize_settings_value(raw: Value) -> Result<SanitizedSettings> {
         ),
         ("terminal.sessionLog.retentionDays", 30, 0, 3650),
         ("terminal.sessionLog.maxFileSizeMib", 100, 0, 4096),
+        (
+            "terminal.cursorTrail.fastDecayMs",
+            DEFAULT_CURSOR_TRAIL_FAST_DECAY_MS,
+            MIN_CURSOR_TRAIL_DECAY_MS,
+            MAX_CURSOR_TRAIL_DECAY_MS,
+        ),
+        (
+            "terminal.cursorTrail.slowDecayMs",
+            DEFAULT_CURSOR_TRAIL_SLOW_DECAY_MS,
+            MIN_CURSOR_TRAIL_DECAY_MS,
+            MAX_CURSOR_TRAIL_DECAY_MS,
+        ),
+        (
+            "terminal.cursorTrail.startThreshold",
+            DEFAULT_CURSOR_TRAIL_START_THRESHOLD,
+            0,
+            MAX_CURSOR_TRAIL_START_THRESHOLD,
+        ),
     ] {
         let segments: Vec<_> = path.split('.').collect();
         if let Some(value) = get_path_mut(&mut settings, &segments) {
@@ -950,15 +968,52 @@ pub fn sanitize_settings_value(raw: Value) -> Result<SanitizedSettings> {
             MAX_TERMINAL_BACKGROUND_OPACITY,
         ),
         (
+            "terminal.cursorTrail.opacity",
+            DEFAULT_CURSOR_TRAIL_OPACITY,
+            MIN_CURSOR_TRAIL_OPACITY,
+            MAX_CURSOR_TRAIL_OPACITY,
+        ),
+        (
             "appearance.windowOpacity",
             DEFAULT_WINDOW_OPACITY,
             MIN_WINDOW_OPACITY,
             MAX_WINDOW_OPACITY,
         ),
+        (
+            "appearance.inAppFrostedGlassOpacity",
+            DEFAULT_IN_APP_FROSTED_GLASS_OPACITY,
+            MIN_IN_APP_FROSTED_GLASS_OPACITY,
+            MAX_IN_APP_FROSTED_GLASS_OPACITY,
+        ),
     ] {
         let segments: Vec<_> = path.split('.').collect();
         if let Some(value) = get_path_mut(&mut settings, &segments) {
             clamp_f64(value, fallback, min, max, path, &mut validation_warnings);
+        }
+    }
+
+    if let (Some(fast), Some(slow)) = (
+        settings
+            .pointer("/terminal/cursorTrail/fastDecayMs")
+            .and_then(Value::as_i64),
+        settings
+            .pointer("/terminal/cursorTrail/slowDecayMs")
+            .and_then(Value::as_i64),
+    ) && slow < fast
+        && let Some(value) =
+            get_path_mut(&mut settings, &["terminal", "cursorTrail", "slowDecayMs"])
+    {
+        *value = json!(fast);
+        validation_warnings
+            .push("Raised terminal.cursorTrail.slowDecayMs to match fastDecayMs".to_string());
+    }
+    if let Some(value) = get_path_mut(&mut settings, &["terminal", "cursorTrail", "color"]) {
+        match value.as_str().and_then(normalize_cursor_trail_color) {
+            Some(normalized) => *value = json!(normalized),
+            None => {
+                *value = json!("");
+                validation_warnings.push("Reset invalid terminal.cursorTrail.color".to_string());
+            }
         }
     }
 
@@ -981,6 +1036,13 @@ pub fn sanitize_settings_value(raw: Value) -> Result<SanitizedSettings> {
             UpdateChannel::Stable => "stable",
             UpdateChannel::Beta => "beta",
         },
+        &mut validation_warnings,
+    );
+    sanitize_enum(
+        &mut settings,
+        &["general", "updateSource"],
+        &["github", "atomgit"],
+        "github",
         &mut validation_warnings,
     );
     sanitize_enum(
@@ -1051,6 +1113,13 @@ pub fn sanitize_settings_value(raw: Value) -> Result<SanitizedSettings> {
     );
     sanitize_enum(
         &mut settings,
+        &["terminal", "unicode", "widthMode"],
+        &["auto", "codepoint", "grapheme"],
+        "codepoint",
+        &mut validation_warnings,
+    );
+    sanitize_enum(
+        &mut settings,
         &["terminal", "adaptiveRenderer"],
         &["auto", "always-60", "off"],
         "auto",
@@ -1100,6 +1169,20 @@ pub fn sanitize_settings_value(raw: Value) -> Result<SanitizedSettings> {
     );
     sanitize_enum(
         &mut settings,
+        &["appearance", "gpuBackend"],
+        &["auto", "vulkan", "opengl", "software"],
+        "auto",
+        &mut validation_warnings,
+    );
+    sanitize_enum(
+        &mut settings,
+        &["appearance", "displayProtocol"],
+        &["auto", "wayland", "x11"],
+        "auto",
+        &mut validation_warnings,
+    );
+    sanitize_enum(
+        &mut settings,
         &["sftp", "conflictAction"],
         &["ask", "overwrite", "skip", "rename"],
         "ask",
@@ -1132,6 +1215,13 @@ pub fn sanitize_settings_value(raw: Value) -> Result<SanitizedSettings> {
         &["terminal", "xmodemBlockSize"],
         &["128", "1024"],
         "128",
+        &mut validation_warnings,
+    );
+    sanitize_enum(
+        &mut settings,
+        &["terminal", "terminalDropFallback"],
+        &["off", "zmodem", "trzsz"],
+        "off",
         &mut validation_warnings,
     );
     sanitize_enum(
@@ -1186,6 +1276,28 @@ mod tests {
                     .validation_warnings
                     .iter()
                     .any(|warning| warning.contains("terminal.xmodemBlockSize")),
+                warns
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_drop_fallback_accepts_known_modes_and_resets_invalid_values() {
+        for (input, expected, warns) in [
+            (json!("off"), TerminalDropFallback::Off, false),
+            (json!("zmodem"), TerminalDropFallback::Zmodem, false),
+            (json!("trzsz"), TerminalDropFallback::Trzsz, false),
+            (json!("rz"), TerminalDropFallback::Off, true),
+        ] {
+            let sanitized =
+                sanitize_settings_value(json!({"terminal":{"terminalDropFallback":input}}))
+                    .unwrap();
+            assert_eq!(sanitized.settings.terminal.terminal_drop_fallback, expected);
+            assert_eq!(
+                sanitized
+                    .validation_warnings
+                    .iter()
+                    .any(|warning| warning.contains("terminal.terminalDropFallback")),
                 warns
             );
         }

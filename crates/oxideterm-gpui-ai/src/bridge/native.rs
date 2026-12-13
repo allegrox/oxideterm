@@ -75,6 +75,49 @@ impl AiProviderHost for DesktopProvider {
             Ok(start)
         })
     }
+    fn prepare_compaction(
+        &self,
+        mut config: oxideterm_ai::AiChatStreamConfig,
+        source_messages: Vec<oxideterm_ai::AiChatMessage>,
+        context_window: usize,
+        focus: Option<String>,
+    ) -> HostFuture<Result<super::PreparedSummary, super::ProviderKeyError>> {
+        let runtime = self.runtime.clone();
+        let keys = self.keys.clone();
+        Box::pin(async move {
+            let required = oxideterm_ai::provider_chat_requires_key(&config.provider_type);
+            let result = if let Some(id) = config.provider_id.clone() {
+                runtime
+                    .spawn_blocking(move || keys.get_provider_key(&id))
+                    .await
+                    .map_err(|_| ())
+                    .and_then(|r| r.map_err(|_| ()))
+            } else {
+                Ok(None)
+            };
+            match result {
+                Ok(None) if required => return Err(super::ProviderKeyError::Missing),
+                Err(()) if required => return Err(super::ProviderKeyError::Unavailable),
+                Ok(key) => config.api_key = key.map(oxideterm_ai::SharedAiProviderKey::new),
+                Err(()) => {}
+            }
+            let start: super::PreparedSummary = Box::new(move |reply| {
+                runtime
+                    .spawn(async move {
+                        let summary = oxideterm_ai::stream_state::run_ai_compaction_summary(
+                            config,
+                            source_messages,
+                            context_window,
+                            focus,
+                        )
+                        .await;
+                        reply(summary);
+                    })
+                    .into()
+            });
+            Ok(start)
+        })
+    }
     fn inline(
         &self,
         mut config: oxideterm_ai::AiChatStreamConfig,
@@ -277,7 +320,7 @@ impl AiAcpMetadataHost for DesktopProvider {
                         } else {
                             match oxideterm_ai::initialize_acp_agent(
                                 launcher,
-                                env!("CARGO_PKG_VERSION").to_string(),
+                                oxideterm_environment::app_version().to_string(),
                                 capability_policy,
                             )
                             .await
@@ -340,7 +383,7 @@ impl AiAcpMetadataHost for DesktopProvider {
                 let config_options = match oxideterm_ai::build_acp_stdio_launcher(launch_config) {
                     Ok(launcher) => oxideterm_ai::discover_acp_session_config_options(
                         launcher,
-                        env!("CARGO_PKG_VERSION").to_string(),
+                        oxideterm_environment::app_version().to_string(),
                         capability_policy,
                         session_cwd,
                     )
@@ -372,6 +415,19 @@ struct DesktopMcp {
     runtime: Arc<Runtime>,
     registry: oxideterm_ai::McpRegistry,
 }
+
+impl DesktopMcp {
+    fn run(&self, operation: impl Future<Output = ()> + Send + 'static) -> HostFuture<()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            // GPUI may drop a duplicate before polling. Once accepted, Tokio owns the I/O.
+            if let Err(error) = runtime.spawn(operation).await {
+                tracing::warn!(error = %error, "MCP runtime task exited abnormally");
+            }
+        })
+    }
+}
+
 impl AiMcpHost for DesktopMcp {
     fn bootstrap(&self, configs: Vec<serde_json::Value>) {
         let registry = self.registry.clone();
@@ -397,30 +453,64 @@ impl AiMcpHost for DesktopMcp {
     }
     fn refresh(&self, id: String) -> HostFuture<()> {
         let registry = self.registry.clone();
-        Box::pin(async move {
+        self.run(async move {
             let _ = registry.refresh_tools(&id).await;
         })
     }
     fn connect(&self, config: oxideterm_ai::McpServerConfig) -> HostFuture<()> {
         let registry = self.registry.clone();
-        Box::pin(async move {
+        self.run(async move {
             registry.connect_config(config).await;
         })
     }
     fn disconnect(&self, id: String) -> HostFuture<()> {
         let registry = self.registry.clone();
-        Box::pin(async move {
+        self.run(async move {
             registry.disconnect_server(&id).await;
         })
     }
     fn remove(&self, id: String) -> HostFuture<()> {
         let registry = self.registry.clone();
-        let runtime = self.runtime.clone();
-        Box::pin(async move {
+        self.run(async move {
             registry.disconnect_server(&id).await;
-            let _ = runtime
-                .spawn_blocking(move || registry.delete_auth_token(&id))
-                .await;
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || registry.delete_auth_token(&id)).await
+            {
+                tracing::warn!(error = %error, "MCP token cleanup task exited abnormally");
+            }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_actions_can_be_polled_outside_tokio() {
+        let host = DesktopMcp {
+            runtime: Arc::new(Runtime::new().unwrap()),
+            registry: oxideterm_ai::McpRegistry::new(AiProviderKeyStore::new()),
+        };
+        // Use a synthetic ID that cannot name a real native credential.
+        let id = format!("mcp-test-{}\0", uuid::Uuid::new_v4());
+        let config = serde_json::from_value(serde_json::json!({
+            "id": id, "name": "Retry fixture", "transport": "streamable-http",
+            "authHeaderMode": "none", "enabled": true, "retryOnDisconnect": true
+        }))
+        .unwrap();
+
+        futures::executor::block_on(async {
+            // A missing URL schedules a retry via tokio::spawn without sending a request.
+            host.connect(config).await;
+            assert_eq!(
+                host.snapshots()[0].error.as_deref(),
+                Some("MCP HTTP server requires url")
+            );
+            host.refresh(id.clone()).await;
+            host.disconnect(id.clone()).await;
+            assert_eq!(host.snapshots()[0].status, "disconnected");
+            host.remove(id).await;
+        });
     }
 }

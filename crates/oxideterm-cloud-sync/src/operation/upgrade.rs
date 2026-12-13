@@ -53,6 +53,7 @@ impl CloudSyncOperationService {
                     manifest.sections.telnet_profiles.as_ref(),
                 ),
                 (ResourceKind::Mosh, manifest.sections.mosh_profiles.as_ref()),
+                (ResourceKind::Et, manifest.sections.et_profiles.as_ref()),
                 (
                     ResourceKind::StandaloneSftp,
                     manifest.sections.standalone_sftp_profiles.as_ref(),
@@ -195,8 +196,13 @@ fn insert_archive(
     mut payload: EncryptedPayload,
     scope: &crate::SyncScope,
 ) -> Result<()> {
-    let mut decoded =
-        decode_archive_sync_connections(connections, std::mem::take(&mut payload.connections))?;
+    let mut decoded = decode_archive_sync_connections(
+        connections,
+        std::mem::take(&mut payload.connections),
+        std::mem::take(&mut payload.ssh_login_credentials),
+        payload.mosh_profiles_json.as_deref(),
+        payload.standalone_sftp_profiles_json.as_deref(),
+    )?;
     decoded.snapshot.plugin_profiles = std::mem::take(&mut payload.plugin_profiles)
         .into_iter()
         .map(|profile| profile.portable())
@@ -261,6 +267,9 @@ fn insert_archive(
         if let Some(json) = json {
             insert_records(view, kind, json.as_bytes())?;
         }
+    }
+    for record in payload.et_profiles {
+        view.insert(ResourceKind::Et, &record.id, &record)?;
     }
     for record in payload.plugin_settings {
         view.insert_secret(

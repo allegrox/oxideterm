@@ -67,6 +67,109 @@ fn replicas() -> (SyncReplica, SyncReplica, SyncValues, BTreeSet<SyncResource>) 
 }
 
 #[test]
+fn et_profile_merges_display_and_transport_edits_with_selected_jumphost_credential() {
+    use oxideterm_connections::{
+        ConnectionStore, CredentialOwner, CredentialSlot, CredentialTarget,
+    };
+    use oxideterm_forwarding::ForwardingRegistry;
+    use oxideterm_settings::SettingsStore;
+
+    let directory = std::env::temp_dir().join(format!("et-sync-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("connections.json");
+    // Legacy plaintext fixtures exercise collection without touching the system keychain.
+    let profile = |id: &str, secret: &str| {
+        serde_json::json!({
+            "id": id, "name": "Shell", "host": "shell.test", "username": "ops",
+            "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-01T00:00:00Z",
+            "auth": {"type": "agent"},
+            "jumphost": {
+                "host": "jump.test", "username": "jump-user",
+                "auth": {"type":"password", "password":secret}
+            }
+        })
+    };
+    let data = serde_json::json!({"et_profiles": [
+        profile("selected", "selected-jump-fixture"),
+        profile("excluded", "excluded-jump-fixture"),
+    ]});
+    std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+    let store = ConnectionStore::load_read_only(&path).unwrap();
+    let settings = SettingsStore::load_from_path(directory.join("settings.json")).unwrap();
+    let scope = crate::SyncScope {
+        sync_sensitive_credentials: true,
+        ..Default::default()
+    };
+    let filter = crate::operation::StructuredUploadItemFilter {
+        et_profile_ids: Some(BTreeSet::from(["selected".into()])),
+        ..Default::default()
+    };
+    let selection = crate::credentials::credential_selection(&store, &scope, &filter);
+    let mut view =
+        ConfigurationView::collect(&store, &ForwardingRegistry::new(), &settings, &scope).unwrap();
+    view.include_credentials(store.export_sync_credentials(&selection, None).unwrap())
+        .unwrap();
+    let selected = view.selected(std::iter::empty(), &scope, &filter);
+    let baseline = &view.values;
+    let mut local = SyncReplica::new(Uuid::new_v4());
+    local
+        .capture_local(&SyncValues::new(), baseline, &selected)
+        .unwrap();
+    let mut remote = SyncReplica::load(local.snapshot(), Uuid::new_v4()).unwrap();
+    let resource = SyncResource {
+        kind: ResourceKind::Et,
+        id: "selected".into(),
+    };
+    let name_field = SyncField {
+        resource: resource.clone(),
+        group: "name".into(),
+    };
+    let config_field = SyncField {
+        resource,
+        group: "configuration".into(),
+    };
+
+    let mut left = baseline.clone();
+    left.insert(name_field, FieldValue::encode(&"Renamed locally").unwrap());
+    local.capture_local(baseline, &left, &selected).unwrap();
+    let mut right = baseline.clone();
+    let mut configuration: serde_json::Value = baseline[&config_field].decode().unwrap();
+    configuration["et_port"] = serde_json::json!(2202);
+    right.insert(config_field, FieldValue::encode(&configuration).unwrap());
+    remote.capture_local(baseline, &right, &selected).unwrap();
+
+    local.merge(remote.snapshot()).unwrap();
+    let restored = local.materialize(&SyncValues::new(), &selected).unwrap();
+    let resolved = view.resolved_connections(&restored).unwrap();
+    let [profile] = resolved.et_profiles.as_slice() else {
+        panic!("expected only the selected ET profile")
+    };
+    assert_eq!(
+        (profile.id.as_str(), profile.name.as_str(), profile.et_port),
+        ("selected", "Renamed locally", 2202)
+    );
+    let jump = profile.jumphost.as_ref().unwrap();
+    assert_eq!(
+        (jump.host.as_str(), jump.ssh_port, jump.et_port),
+        ("jump.test", 22, 2022)
+    );
+    let credentials = view.resolved_credentials(&restored).unwrap();
+    let [secret] = credentials.as_slice() else {
+        panic!("expected only the selected ET jumphost secret")
+    };
+    let target: CredentialTarget = serde_json::from_str(&secret.id).unwrap();
+    assert_eq!(
+        (target.owner, target.slot),
+        (
+            CredentialOwner::Et("selected".into()),
+            CredentialSlot::Jumphost
+        )
+    );
+    assert_eq!(secret.secret.as_str(), "selected-jump-fixture");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn independent_changes_and_repeated_delivery_preserve_both_edits() {
     let (mut left, mut right, baseline, selected) = replicas();
     let local = values("Renamed locally", "original note");
@@ -232,6 +335,158 @@ fn preparing_sync_does_not_lock_password_and_old_unused_bindings_can_be_replaced
     }
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn shared_login_publications_merge_later_v3_edits_without_exposing_bindings_to_v3_readers() {
+    use automerge::{Automerge, ROOT, ReadDoc};
+    use oxideterm_connections::oxide_file::{
+        OxideBatchDecryptionContext, OxideBatchEncryptionContext, OxideDocumentKind,
+        open_oxide_document,
+    };
+    use serde::Deserialize;
+
+    let (mut legacy, mut upgraded, baseline, selected) = replicas();
+    let legacy_writer = Uuid::from_u128(1);
+    let upgraded_writer = Uuid::from_u128(2);
+    let encryption = OxideBatchEncryptionContext::new("sync-fixture").unwrap();
+    let mut decryption = OxideBatchDecryptionContext::new("sync-fixture").unwrap();
+    let original =
+        PublishedReplica::encode(upgraded_writer, 1, upgraded.snapshot(), &encryption).unwrap();
+    let binding = FieldValue::encode(&serde_json::json!({
+        "proxy_chain": [{"auth_type": "shared", "shared_credential_id": "jump-login"}]
+    }))
+    .unwrap();
+    let mut bound = baseline.clone();
+    bound.insert(field("configuration"), binding.clone());
+    upgraded
+        .capture_local(&baseline, &bound, &selected)
+        .unwrap();
+    let updated =
+        PublishedReplica::encode(upgraded_writer, 2, upgraded.snapshot(), &encryption).unwrap();
+    let visible_to_v3 = [&original, &updated]
+        .into_iter()
+        .filter(|p| p.path.ends_with(".oxide"))
+        .collect::<Vec<_>>();
+    assert_eq!(visible_to_v3.len(), 1);
+    // Read the released envelope and inspect its causal keys independently of the new decoder.
+    #[derive(Deserialize)]
+    struct V3Envelope {
+        schema: u32,
+        writer: Uuid,
+        sequence: u64,
+        snapshot: V3Snapshot,
+    }
+    #[derive(Deserialize)]
+    struct V3Snapshot {
+        schema: u32,
+        document: Vec<u8>,
+    }
+    let plaintext = open_oxide_document(
+        &visible_to_v3[0].bytes,
+        OxideDocumentKind::SyncSnapshot,
+        &mut decryption,
+    )
+    .unwrap();
+    let envelope: V3Envelope = rmp_serde::from_slice(&plaintext).unwrap();
+    assert_eq!(
+        (
+            envelope.schema,
+            envelope.snapshot.schema,
+            envelope.writer,
+            envelope.sequence
+        ),
+        (3, 3, upgraded_writer, 1)
+    );
+    let document = Automerge::load(&envelope.snapshot.document).unwrap();
+    assert_eq!(document.keys(ROOT).collect::<BTreeSet<_>>(), ["$present", "name", "note"].into_iter().map(|group| {
+        format!(r#"{{"resource":{{"kind":"connection","id":"connection-1"}},"group":"{group}"}}"#)
+    }).collect());
+    let new_id = PublicationId::parse(&updated.path).unwrap();
+    let snapshot = PublishedReplica::decode(&new_id, &updated.bytes, &mut decryption)
+        .unwrap()
+        .snapshot;
+    let forged_v3 = PublicationId::parse(updated.path.strip_suffix("-v4").unwrap()).unwrap();
+    assert!(PublishedReplica::decode(&forged_v3, &updated.bytes, &mut decryption).is_err());
+
+    let renamed = values("Name from V3", "original note");
+    legacy
+        .capture_local(&baseline, &renamed, &selected)
+        .unwrap();
+    let late = PublishedReplica::encode(legacy_writer, 1, legacy.snapshot(), &encryption).unwrap();
+    assert!(late.path.ends_with(".oxide"));
+    let late_id = PublicationId::parse(&late.path).unwrap();
+    let late = PublishedReplica::decode(&late_id, &late.bytes, &mut decryption).unwrap();
+    // A third device can receive both histories independently of listing order.
+    for reverse in [false, true] {
+        let mut receiver = SyncReplica::new(Uuid::from_u128(3));
+        let mut arrivals = [late.snapshot.clone(), snapshot.clone()];
+        if reverse {
+            arrivals.reverse();
+        }
+        for arrival in arrivals {
+            receiver.merge(arrival).unwrap();
+        }
+        let mut expected = renamed.clone();
+        expected.insert(field("configuration"), binding.clone());
+        assert_eq!(
+            receiver.materialize(&SyncValues::new(), &selected).unwrap(),
+            expected
+        );
+        receiver
+            .capture_local(&expected, &renamed, &selected)
+            .unwrap();
+        let next =
+            PublishedReplica::encode(Uuid::from_u128(3), 1, receiver.snapshot(), &encryption)
+                .unwrap();
+        assert!(
+            next.path.ends_with(".oxide-v4"),
+            "removing a binding retains its causal history"
+        );
+    }
+}
+
+#[test]
+fn shared_login_metadata_and_material_publish_outside_the_v3_listing_even_without_a_profile() {
+    use oxideterm_connections::oxide_file::OxideBatchEncryptionContext;
+    let encryption = OxideBatchEncryptionContext::new("sync-fixture").unwrap();
+    let writer = Uuid::from_u128(4);
+    let target =
+        r#"{"owner":{"type":"ssh_login","id":"fleet"},"slot":"primary","identity":"revision"}"#;
+    for (resource, config) in [
+        (
+            SyncResource {
+                kind: ResourceKind::SshLoginCredential,
+                id: "fleet".into(),
+            },
+            serde_json::json!({"revision":"revision","auth":{"type":"password"},"expects_secret":true}),
+        ),
+        (
+            SyncResource {
+                kind: ResourceKind::Credential,
+                id: target.into(),
+            },
+            serde_json::json!({"id":target,"kind":"profile_credential","secret":"fixture"}),
+        ),
+    ] {
+        let presence = SyncField::presence(resource.clone());
+        let configuration = SyncField {
+            resource: resource.clone(),
+            group: "configuration".into(),
+        };
+        let selected = BTreeSet::from([resource]);
+        let fields = [
+            (presence, FieldValue::encode(&true).unwrap()),
+            (configuration, FieldValue::encode(&config).unwrap()),
+        ]
+        .into();
+        let mut replica = SyncReplica::new(writer);
+        replica
+            .capture_local(&SyncValues::new(), &fields, &selected)
+            .unwrap();
+        let pending = PublishedReplica::encode(writer, 1, replica.snapshot(), &encryption).unwrap();
+        assert!(pending.path.ends_with(".oxide-v4"), "{selected:?}");
+    }
 }
 
 #[test]
@@ -431,7 +686,7 @@ fn plugin_connections_sync_without_provider_registry_and_keep_unknown_configurat
         .into()
     );
     let prepared = connections
-        .prepare_resolved_configuration(resolved)
+        .prepare_resolved_configuration(resolved, &[], |_| Ok(false))
         .unwrap();
     let mut cleanup = connections
         .commit_prepared_saved_connections_snapshot(prepared)
@@ -458,7 +713,9 @@ fn plugin_connections_sync_without_provider_registry_and_keep_unknown_configurat
     left.capture_local(&merged, &remaining, &selected).unwrap();
     let deleted = left.materialize(&merged, &selected).unwrap();
     let prepared = connections
-        .prepare_resolved_configuration(view.resolved_connections(&deleted).unwrap())
+        .prepare_resolved_configuration(view.resolved_connections(&deleted).unwrap(), &[], |_| {
+            Ok(false)
+        })
         .unwrap();
     let mut cleanup = connections
         .commit_prepared_saved_connections_snapshot(prepared)
@@ -627,7 +884,7 @@ fn domain_mapping_and_recovery_restore_interrupted_writes_then_keep_committed_va
     let journal =
         RecoveryJournal::begin(&store, &local, &connections, &forwards, &settings).unwrap();
     let prepared = connections
-        .prepare_resolved_configuration(resolved)
+        .prepare_resolved_configuration(resolved, &[], |_| Ok(false))
         .unwrap();
     let _cleanup = connections
         .commit_prepared_saved_connections_snapshot(prepared)
@@ -661,7 +918,9 @@ fn domain_mapping_and_recovery_restore_interrupted_writes_then_keep_committed_va
     let mut journal =
         RecoveryJournal::begin(&store, &local, &connections, &forwards, &settings).unwrap();
     let prepared = connections
-        .prepare_resolved_configuration(view.resolved_connections(&desired).unwrap())
+        .prepare_resolved_configuration(view.resolved_connections(&desired).unwrap(), &[], |_| {
+            Ok(false)
+        })
         .unwrap();
     let cleanup = connections
         .commit_prepared_saved_connections_snapshot(prepared)

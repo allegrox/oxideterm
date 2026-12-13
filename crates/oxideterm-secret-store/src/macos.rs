@@ -38,6 +38,12 @@ fn store_password_with_security_tool(service: &str, account: &str, secret: &str)
     if output.status.success() {
         Ok(())
     } else {
+        tracing::warn!(
+            service,
+            operation = "add-generic-password",
+            exit_code = ?output.status.code(),
+            "macOS keychain CLI command failed"
+        );
         anyhow::bail!("failed to store a secret in the macOS keychain")
     }
 }
@@ -52,6 +58,7 @@ pub(super) fn get(service: &str, account: &str) -> Result<Option<Zeroizing<Strin
 pub(super) fn get_preserving_text(
     service: &str,
     account: &str,
+    migrate_in_keychain: bool,
 ) -> Result<Option<Zeroizing<String>>> {
     if let Some(secret) = read_versioned_password(service, account)? {
         return Ok(Some(secret));
@@ -70,13 +77,16 @@ pub(super) fn get_preserving_text(
     let native_secret = read_password_with_native_keychain(service, account)?.ok_or_else(|| {
         anyhow::anyhow!("macOS keychain entry disappeared during legacy secret migration")
     })?;
-    migrate_legacy_password(service, account, &native_secret)?;
+    if migrate_in_keychain {
+        migrate_legacy_password(service, account, &native_secret)?;
+    }
     Ok(Some(native_secret))
 }
 
 pub(super) fn get_preserving_multiline(
     service: &str,
     account: &str,
+    migrate_in_keychain: bool,
 ) -> Result<Option<Zeroizing<String>>> {
     if let Some(secret) = read_versioned_password(service, account)? {
         return Ok(Some(secret));
@@ -85,7 +95,9 @@ pub(super) fn get_preserving_multiline(
     let Some(secret) = read_password_with_native_keychain(service, account)? else {
         return Ok(None);
     };
-    migrate_legacy_password(service, account, &secret)?;
+    if migrate_in_keychain {
+        migrate_legacy_password(service, account, &secret)?;
+    }
     Ok(Some(secret))
 }
 
@@ -103,6 +115,12 @@ fn delete_password_with_security_tool(service: &str, account: &str) -> Result<()
     if output.status.success() || output.status.code() == Some(SECURITY_ITEM_NOT_FOUND_EXIT_CODE) {
         Ok(())
     } else {
+        tracing::warn!(
+            service,
+            operation = "delete-generic-password",
+            exit_code = ?output.status.code(),
+            "macOS keychain CLI command failed"
+        );
         anyhow::bail!("failed to delete a secret from the macOS keychain")
     }
 }
@@ -125,6 +143,12 @@ fn password_exists_with_security_tool(service: &str, account: &str) -> Result<bo
     if output.status.code() == Some(SECURITY_ITEM_NOT_FOUND_EXIT_CODE) {
         return Ok(false);
     }
+    tracing::warn!(
+        service,
+        operation = "find-generic-password-exists",
+        exit_code = ?output.status.code(),
+        "macOS keychain CLI command failed"
+    );
     anyhow::bail!("failed to inspect a macOS keychain entry")
 }
 
@@ -171,11 +195,12 @@ fn read_password_with_security_tool(
         .args(["find-generic-password", "-s", service, "-a", account, "-w"])
         .output()
         .context("failed to run the macOS keychain tool to load a secret")?;
+    let stdout = Zeroizing::new(output.stdout);
+    let _stderr = Zeroizing::new(output.stderr);
     if output.status.success() {
         // The subprocess buffer owns secret bytes and is scrubbed after the
         // decoded value moves into the caller's zeroizing allocation.
-        let output = Zeroizing::new(output.stdout);
-        let secret = std::str::from_utf8(output.as_slice())
+        let secret = std::str::from_utf8(stdout.as_slice())
             .context("macOS keychain secret is not valid UTF-8")?;
         return Ok(Some(Zeroizing::new(
             secret.trim_end_matches(['\r', '\n']).to_owned(),
@@ -184,6 +209,12 @@ fn read_password_with_security_tool(
     if output.status.code() == Some(SECURITY_ITEM_NOT_FOUND_EXIT_CODE) {
         Ok(None)
     } else {
+        tracing::warn!(
+            service,
+            operation = "find-generic-password",
+            exit_code = ?output.status.code(),
+            "macOS keychain CLI command failed"
+        );
         anyhow::bail!("failed to load a secret from the macOS keychain")
     }
 }
@@ -196,8 +227,8 @@ fn read_password_with_native_keychain(
     // from the CLI. Versioned values stay on the prompt-free CLI path.
     let entry = Entry::new(service, account)
         .context("failed to open a macOS keychain entry for secret loading")?;
-    match entry.get_password() {
-        Ok(secret) => Ok(Some(Zeroizing::new(secret))),
+    match super::read_keyring_password(entry) {
+        Ok(secret) => Ok(Some(secret)),
         Err(KeyringError::NoEntry) => Ok(None),
         Err(error) => Err(error).context("failed to load a secret from the macOS keychain"),
     }

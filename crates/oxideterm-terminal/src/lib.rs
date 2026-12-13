@@ -50,7 +50,7 @@ pub use tmux::{
 };
 
 pub use activity::TerminalActivityReceiver;
-pub use alacritty_terminal::term::TermMode;
+pub use alacritty_terminal::term::{TermMode, UnicodeWidthPolicy};
 pub use editor_integration::{
     EMACS_FREE_TYPE_INTEGRATION_SOURCE, TerminalEditorApplication, TerminalEditorCapabilities,
     TerminalEditorClipboardEvent, TerminalEditorClipboardOperation, TerminalEditorIntegrationEvent,
@@ -63,6 +63,7 @@ pub use local_command::{
 };
 pub use local_shell::{
     LocalCommand, LocalPtyConfig, ShellInfo, default_shell, is_shell_executable, scan_shells,
+    scan_shells_fast,
 };
 pub use local_shell_integration::TerminalCwdIntegrationLaunchState;
 pub use oxideterm_modem_transfer::{
@@ -97,7 +98,8 @@ pub use remote_shell_integration::{
     remove_remote_shell_integration,
 };
 pub use search::{
-    TerminalSearchOptions, TerminalSearchQuery, TerminalSearchResult, TerminalSearchSource,
+    TerminalFindContextRow, TerminalFindResult, TerminalSearchOptions, TerminalSearchQuery,
+    TerminalSearchResult, TerminalSearchSource,
 };
 pub use selection::TerminalSelectionRange;
 // Re-exported so UI layers can hold the scan adapter without depending on
@@ -105,18 +107,21 @@ pub use selection::TerminalSelectionRange;
 pub use oxideterm_ble::BleAdapterGuard;
 pub use session::{
     BLE_GATT_PROPERTY_INDICATE, BLE_GATT_PROPERTY_NOTIFY, BLE_GATT_PROPERTY_READ,
-    BLE_GATT_PROPERTY_WRITE, BLE_GATT_PROPERTY_WRITE_WITHOUT_RESPONSE,
+    BLE_GATT_PROPERTY_WRITE, BLE_GATT_PROPERTY_WRITE_WITHOUT_RESPONSE, InProcessInput,
+    InProcessTerminalHandle, InProcessTerminalSession,
 };
 pub use session::{
     BleConnectionStatus, BleGattCharacteristicInfo, BleGattError, BleGattHandle,
     BleGattServiceInfo, BleResolveError, BleResolveStage, BleResolvedLink, BleSessionConfig,
-    DockerExecSessionConfig, MoshConnectionStatus, MoshPredictionDisplay, MoshTerminalConfig,
-    SerialControlLine, SerialControlState, SerialDisplayMode, SerialError, SerialErrorCode,
-    SerialFlowControl, SerialLineEnding, SerialParity, SerialPortInfo, SerialRuntimeOptions,
-    SerialSendMode, SerialSessionConfig, SshPtySession, SshSessionConfig, TelnetControlCommand,
-    TelnetLineEndings, TelnetLoginCredentials, TelnetSessionConfig, TerminalDrainBudget,
-    TerminalDrainReport, TerminalMagicKind, TerminalOutputProcessor, TerminalResize,
-    TerminalSession, TerminalSessionBackend, TerminalSessionKind, TerminalSessionStatus,
+    DockerExecSessionConfig, EtConnectionStatus, EtTerminalConfig, EtTerminalSession,
+    EtTerminalStatus, EtTunnelStatus, MoshConnectionStatus, MoshPredictionDisplay,
+    MoshTerminalConfig, ObservedInputOutcome, SerialControlLine, SerialControlState,
+    SerialDisplayMode, SerialError, SerialErrorCode, SerialFlowControl, SerialLineEnding,
+    SerialParity, SerialPortInfo, SerialRuntimeOptions, SerialSendMode, SerialSessionConfig,
+    SshPtySession, SshSessionConfig, SshShellReadiness, TelnetControlCommand, TelnetLineEndings,
+    TelnetLoginCredentials, TelnetSessionConfig, TerminalDrainBudget, TerminalDrainReport,
+    TerminalMagicKind, TerminalOutputProcessor, TerminalResize, TerminalSession,
+    TerminalSessionBackend, TerminalSessionKind, TerminalSessionStatus,
     ble_device_reservation_label, ble_resolve_profile_to_session, serial_list_ports,
 };
 pub use shell_completion::{
@@ -132,6 +137,7 @@ pub use shell_integration::{
 };
 
 pub use oxideterm_terminal_emulator::TerminalPalette;
+pub use oxideterm_terminal_emulator::terminal_image_data_bytes;
 use oxideterm_terminal_emulator::{
     TerminalGraphicsState, TerminalSize,
     convert::{

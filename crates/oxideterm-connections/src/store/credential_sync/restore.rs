@@ -123,6 +123,18 @@ fn update_reference(
                 .context("Plugin credential field is unavailable")?;
             *slot = reference;
         }
+        CredentialOwner::SshLogin(id) => {
+            anyhow::ensure!(
+                target.slot == CredentialSlot::Primary,
+                "Invalid SSH login credential slot"
+            );
+            let item = data
+                .ssh_login_credentials
+                .iter_mut()
+                .find(|p| &p.id == id && p.revision == target.identity)
+                .context("SSH login credential revision is unavailable")?;
+            set_auth_reference(&mut item.auth, reference)?;
+        }
         CredentialOwner::Totp(id) => {
             let credential = data
                 .totp_credentials
@@ -171,6 +183,14 @@ fn update_reference(
                 _ => bail!("Invalid Mosh credential slot"),
             };
             set_auth_reference(auth, reference)?;
+        }
+        CredentialOwner::Et(id) => {
+            let p = data
+                .et_profiles
+                .iter_mut()
+                .find(|p| &p.id == id)
+                .context("ET profile is unavailable")?;
+            set_auth_reference(p.et_credential_auth_mut(&target.slot)?, reference)?;
         }
         CredentialOwner::StandaloneSftp(id) => {
             let p = data

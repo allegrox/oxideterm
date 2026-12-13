@@ -85,6 +85,8 @@ fn available_algorithms(
     for algorithm in preference_algorithms(&report.legacy_compatibility_offer, category)
         .iter()
         .chain(preference_algorithms(&report.default_offer, category))
+        .chain(preference_algorithms(&report.post_quantum_offer, category))
+        .chain(preference_algorithms(&report.guomi_offer, category))
     {
         if !enabled.contains(algorithm) && !available.contains(algorithm) {
             available.push(algorithm.clone());
@@ -218,6 +220,8 @@ impl<'a> SshAlgorithmEditor<'a> {
         let report = &self.report;
         let available = available_algorithms(&report, category, &enabled);
         let modern = preference_algorithms(&report.default_offer, category);
+        let post_quantum = preference_algorithms(&report.post_quantum_offer, category);
+        let guomi = preference_algorithms(&report.guomi_offer, category);
         let mono_font = SharedString::from(self.tokens.metrics.markdown_code_font_family);
         let row_divider = rgba((theme.border << 8) | 0x45);
 
@@ -524,13 +528,23 @@ impl<'a> SshAlgorithmEditor<'a> {
                         }))
                         .child(name.clone()),
                 )
-                .when(!modern.contains(name), |row| {
+                .when(guomi.contains(name), |row| {
                     row.child(status_pill(
                         self.tokens,
-                        self.i18n.t("ssh.form.ssh_algorithms_legacy"),
-                        StatusPillOptions::new(StatusTone::Warning).compact(),
+                        self.i18n.t("ssh.form.ssh_algorithms_guomi"),
+                        StatusPillOptions::new(StatusTone::Accent).compact(),
                     ))
                 })
+                .when(
+                    !guomi.contains(name) && !modern.contains(name) && !post_quantum.contains(name),
+                    |row| {
+                        row.child(status_pill(
+                            self.tokens,
+                            self.i18n.t("ssh.form.ssh_algorithms_legacy"),
+                            StatusPillOptions::new(StatusTone::Warning).compact(),
+                        ))
+                    },
+                )
                 .when(checked && enabled_len > 1, |row| {
                     row.child(
                         div()
@@ -916,6 +930,9 @@ impl AlgorithmDraft<'_> {
 pub struct FormAlgorithmCapabilities {
     pub default_offer: SshAlgorithmPreferences,
     pub legacy_compatibility_offer: SshAlgorithmPreferences,
+    pub post_quantum_offer: SshAlgorithmPreferences,
+    pub guomi_offer: SshAlgorithmPreferences,
+    pub guomi_preset: SshAlgorithmPreferences,
 }
 pub(super) fn handle_key(
     state: &mut ConnectionFormState,

@@ -1,241 +1,123 @@
-use std::{
-    collections::HashMap,
-    sync::{Arc, RwLock},
-};
+use std::{io::Read as _, sync::OnceLock};
 
-use serde_json::Value;
+use flate2::read::ZlibDecoder;
 
-const EN_PARTS: &[&str] = &[
-    include_str!("../locales/en/common.json"),
-    include_str!("../locales/en/menu.json"),
-    include_str!("../locales/en/sidebar.json"),
-    include_str!("../locales/en/settings.json"),
-    include_str!("../locales/en/settings_view.json"),
-    include_str!("../locales/en/sessionManager.json"),
-    include_str!("../locales/en/modals.json"),
-    include_str!("../locales/en/connections.json"),
-    include_str!("../locales/en/eventLog.json"),
-    include_str!("../locales/en/profiler.json"),
-    include_str!("../locales/en/forwards.json"),
-    include_str!("../locales/en/sftp.json"),
-    include_str!("../locales/en/ssh.json"),
-    include_str!("../locales/en/terminal.json"),
-    include_str!("../locales/en/mosh.json"),
-    include_str!("../locales/en/ide.json"),
-    include_str!("../locales/en/fileManager.json"),
-    include_str!("../locales/en/graphics.json"),
-    include_str!("../locales/en/ai.json"),
-];
-const DE_PARTS: &[&str] = &[
-    include_str!("../locales/de/common.json"),
-    include_str!("../locales/de/menu.json"),
-    include_str!("../locales/de/sidebar.json"),
-    include_str!("../locales/de/settings.json"),
-    include_str!("../locales/de/settings_view.json"),
-    include_str!("../locales/de/sessionManager.json"),
-    include_str!("../locales/de/modals.json"),
-    include_str!("../locales/de/connections.json"),
-    include_str!("../locales/de/eventLog.json"),
-    include_str!("../locales/de/profiler.json"),
-    include_str!("../locales/de/forwards.json"),
-    include_str!("../locales/de/sftp.json"),
-    include_str!("../locales/de/ssh.json"),
-    include_str!("../locales/de/terminal.json"),
-    include_str!("../locales/de/mosh.json"),
-    include_str!("../locales/de/ide.json"),
-    include_str!("../locales/de/fileManager.json"),
-    include_str!("../locales/de/graphics.json"),
-    include_str!("../locales/de/ai.json"),
-];
-const ES_ES_PARTS: &[&str] = &[
-    include_str!("../locales/es-ES/common.json"),
-    include_str!("../locales/es-ES/menu.json"),
-    include_str!("../locales/es-ES/sidebar.json"),
-    include_str!("../locales/es-ES/settings.json"),
-    include_str!("../locales/es-ES/settings_view.json"),
-    include_str!("../locales/es-ES/sessionManager.json"),
-    include_str!("../locales/es-ES/modals.json"),
-    include_str!("../locales/es-ES/connections.json"),
-    include_str!("../locales/es-ES/eventLog.json"),
-    include_str!("../locales/es-ES/profiler.json"),
-    include_str!("../locales/es-ES/forwards.json"),
-    include_str!("../locales/es-ES/sftp.json"),
-    include_str!("../locales/es-ES/ssh.json"),
-    include_str!("../locales/es-ES/terminal.json"),
-    include_str!("../locales/es-ES/mosh.json"),
-    include_str!("../locales/es-ES/ide.json"),
-    include_str!("../locales/es-ES/fileManager.json"),
-    include_str!("../locales/es-ES/graphics.json"),
-    include_str!("../locales/es-ES/ai.json"),
-];
-const FR_FR_PARTS: &[&str] = &[
-    include_str!("../locales/fr-FR/common.json"),
-    include_str!("../locales/fr-FR/menu.json"),
-    include_str!("../locales/fr-FR/sidebar.json"),
-    include_str!("../locales/fr-FR/settings.json"),
-    include_str!("../locales/fr-FR/settings_view.json"),
-    include_str!("../locales/fr-FR/sessionManager.json"),
-    include_str!("../locales/fr-FR/modals.json"),
-    include_str!("../locales/fr-FR/connections.json"),
-    include_str!("../locales/fr-FR/eventLog.json"),
-    include_str!("../locales/fr-FR/profiler.json"),
-    include_str!("../locales/fr-FR/forwards.json"),
-    include_str!("../locales/fr-FR/sftp.json"),
-    include_str!("../locales/fr-FR/ssh.json"),
-    include_str!("../locales/fr-FR/terminal.json"),
-    include_str!("../locales/fr-FR/mosh.json"),
-    include_str!("../locales/fr-FR/ide.json"),
-    include_str!("../locales/fr-FR/fileManager.json"),
-    include_str!("../locales/fr-FR/graphics.json"),
-    include_str!("../locales/fr-FR/ai.json"),
-];
-const IT_PARTS: &[&str] = &[
-    include_str!("../locales/it/common.json"),
-    include_str!("../locales/it/menu.json"),
-    include_str!("../locales/it/sidebar.json"),
-    include_str!("../locales/it/settings.json"),
-    include_str!("../locales/it/settings_view.json"),
-    include_str!("../locales/it/sessionManager.json"),
-    include_str!("../locales/it/modals.json"),
-    include_str!("../locales/it/connections.json"),
-    include_str!("../locales/it/eventLog.json"),
-    include_str!("../locales/it/profiler.json"),
-    include_str!("../locales/it/forwards.json"),
-    include_str!("../locales/it/sftp.json"),
-    include_str!("../locales/it/ssh.json"),
-    include_str!("../locales/it/terminal.json"),
-    include_str!("../locales/it/mosh.json"),
-    include_str!("../locales/it/ide.json"),
-    include_str!("../locales/it/fileManager.json"),
-    include_str!("../locales/it/graphics.json"),
-    include_str!("../locales/it/ai.json"),
-];
-const JA_PARTS: &[&str] = &[
-    include_str!("../locales/ja/common.json"),
-    include_str!("../locales/ja/menu.json"),
-    include_str!("../locales/ja/sidebar.json"),
-    include_str!("../locales/ja/settings.json"),
-    include_str!("../locales/ja/settings_view.json"),
-    include_str!("../locales/ja/sessionManager.json"),
-    include_str!("../locales/ja/modals.json"),
-    include_str!("../locales/ja/connections.json"),
-    include_str!("../locales/ja/eventLog.json"),
-    include_str!("../locales/ja/profiler.json"),
-    include_str!("../locales/ja/forwards.json"),
-    include_str!("../locales/ja/sftp.json"),
-    include_str!("../locales/ja/ssh.json"),
-    include_str!("../locales/ja/terminal.json"),
-    include_str!("../locales/ja/mosh.json"),
-    include_str!("../locales/ja/ide.json"),
-    include_str!("../locales/ja/fileManager.json"),
-    include_str!("../locales/ja/graphics.json"),
-    include_str!("../locales/ja/ai.json"),
-];
-const KO_PARTS: &[&str] = &[
-    include_str!("../locales/ko/common.json"),
-    include_str!("../locales/ko/menu.json"),
-    include_str!("../locales/ko/sidebar.json"),
-    include_str!("../locales/ko/settings.json"),
-    include_str!("../locales/ko/settings_view.json"),
-    include_str!("../locales/ko/sessionManager.json"),
-    include_str!("../locales/ko/modals.json"),
-    include_str!("../locales/ko/connections.json"),
-    include_str!("../locales/ko/eventLog.json"),
-    include_str!("../locales/ko/profiler.json"),
-    include_str!("../locales/ko/forwards.json"),
-    include_str!("../locales/ko/sftp.json"),
-    include_str!("../locales/ko/ssh.json"),
-    include_str!("../locales/ko/terminal.json"),
-    include_str!("../locales/ko/mosh.json"),
-    include_str!("../locales/ko/ide.json"),
-    include_str!("../locales/ko/fileManager.json"),
-    include_str!("../locales/ko/graphics.json"),
-    include_str!("../locales/ko/ai.json"),
-];
-const PT_BR_PARTS: &[&str] = &[
-    include_str!("../locales/pt-BR/common.json"),
-    include_str!("../locales/pt-BR/menu.json"),
-    include_str!("../locales/pt-BR/sidebar.json"),
-    include_str!("../locales/pt-BR/settings.json"),
-    include_str!("../locales/pt-BR/settings_view.json"),
-    include_str!("../locales/pt-BR/sessionManager.json"),
-    include_str!("../locales/pt-BR/modals.json"),
-    include_str!("../locales/pt-BR/connections.json"),
-    include_str!("../locales/pt-BR/eventLog.json"),
-    include_str!("../locales/pt-BR/profiler.json"),
-    include_str!("../locales/pt-BR/forwards.json"),
-    include_str!("../locales/pt-BR/sftp.json"),
-    include_str!("../locales/pt-BR/ssh.json"),
-    include_str!("../locales/pt-BR/terminal.json"),
-    include_str!("../locales/pt-BR/mosh.json"),
-    include_str!("../locales/pt-BR/ide.json"),
-    include_str!("../locales/pt-BR/fileManager.json"),
-    include_str!("../locales/pt-BR/graphics.json"),
-    include_str!("../locales/pt-BR/ai.json"),
-];
-const VI_PARTS: &[&str] = &[
-    include_str!("../locales/vi/common.json"),
-    include_str!("../locales/vi/menu.json"),
-    include_str!("../locales/vi/sidebar.json"),
-    include_str!("../locales/vi/settings.json"),
-    include_str!("../locales/vi/settings_view.json"),
-    include_str!("../locales/vi/sessionManager.json"),
-    include_str!("../locales/vi/modals.json"),
-    include_str!("../locales/vi/connections.json"),
-    include_str!("../locales/vi/eventLog.json"),
-    include_str!("../locales/vi/profiler.json"),
-    include_str!("../locales/vi/forwards.json"),
-    include_str!("../locales/vi/sftp.json"),
-    include_str!("../locales/vi/ssh.json"),
-    include_str!("../locales/vi/terminal.json"),
-    include_str!("../locales/vi/mosh.json"),
-    include_str!("../locales/vi/ide.json"),
-    include_str!("../locales/vi/fileManager.json"),
-    include_str!("../locales/vi/graphics.json"),
-    include_str!("../locales/vi/ai.json"),
-];
-const ZH_CN_PARTS: &[&str] = &[
-    include_str!("../locales/zh-CN/common.json"),
-    include_str!("../locales/zh-CN/menu.json"),
-    include_str!("../locales/zh-CN/sidebar.json"),
-    include_str!("../locales/zh-CN/settings.json"),
-    include_str!("../locales/zh-CN/settings_view.json"),
-    include_str!("../locales/zh-CN/sessionManager.json"),
-    include_str!("../locales/zh-CN/modals.json"),
-    include_str!("../locales/zh-CN/connections.json"),
-    include_str!("../locales/zh-CN/eventLog.json"),
-    include_str!("../locales/zh-CN/profiler.json"),
-    include_str!("../locales/zh-CN/forwards.json"),
-    include_str!("../locales/zh-CN/sftp.json"),
-    include_str!("../locales/zh-CN/ssh.json"),
-    include_str!("../locales/zh-CN/terminal.json"),
-    include_str!("../locales/zh-CN/mosh.json"),
-    include_str!("../locales/zh-CN/ide.json"),
-    include_str!("../locales/zh-CN/fileManager.json"),
-    include_str!("../locales/zh-CN/graphics.json"),
-    include_str!("../locales/zh-CN/ai.json"),
-];
-const ZH_TW_PARTS: &[&str] = &[
-    include_str!("../locales/zh-TW/common.json"),
-    include_str!("../locales/zh-TW/menu.json"),
-    include_str!("../locales/zh-TW/sidebar.json"),
-    include_str!("../locales/zh-TW/settings.json"),
-    include_str!("../locales/zh-TW/settings_view.json"),
-    include_str!("../locales/zh-TW/sessionManager.json"),
-    include_str!("../locales/zh-TW/modals.json"),
-    include_str!("../locales/zh-TW/connections.json"),
-    include_str!("../locales/zh-TW/eventLog.json"),
-    include_str!("../locales/zh-TW/profiler.json"),
-    include_str!("../locales/zh-TW/forwards.json"),
-    include_str!("../locales/zh-TW/sftp.json"),
-    include_str!("../locales/zh-TW/ssh.json"),
-    include_str!("../locales/zh-TW/terminal.json"),
-    include_str!("../locales/zh-TW/mosh.json"),
-    include_str!("../locales/zh-TW/ide.json"),
-    include_str!("../locales/zh-TW/fileManager.json"),
-    include_str!("../locales/zh-TW/graphics.json"),
-    include_str!("../locales/zh-TW/ai.json"),
-];
+include!(concat!(env!("OUT_DIR"), "/catalogs.rs"));
+
+const ABSENT_ENTRY_LEN: u32 = u32::MAX;
+const LOCALE_COUNT: usize = 11;
+
+static KEY_TABLE: OnceLock<StringTable> = OnceLock::new();
+static LOCALE_TABLES: [OnceLock<StringTable>; LOCALE_COUNT] =
+    [const { OnceLock::new() }; LOCALE_COUNT];
+
+struct StringTable {
+    bytes: Box<str>,
+    offsets: Box<[u32]>,
+    // Allocated only when a catalog has absent entries so complete catalogs
+    // avoid extra memory and bitset checks on every lookup.
+    present: Option<Box<[u64]>>,
+}
+
+impl StringTable {
+    fn decode_compressed(blob: &[u8]) -> Self {
+        let mut decoder = ZlibDecoder::new(blob);
+        let mut raw = Vec::new();
+        decoder
+            .read_to_end(&mut raw)
+            .expect("built-in i18n catalog must be valid zlib data");
+        Self::decode_raw(raw)
+    }
+
+    fn decode_raw(mut raw: Vec<u8>) -> Self {
+        assert!(raw.len() >= 4, "i18n table truncated before entry count");
+        let count = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+        let header_len = 4usize
+            .checked_add(count.checked_mul(4).expect("i18n header length overflow"))
+            .expect("i18n header length overflow");
+        assert!(
+            raw.len() >= header_len,
+            "i18n table truncated inside length header"
+        );
+
+        let mut offsets = Vec::with_capacity(count + 1);
+        let mut present: Option<Vec<u64>> = None;
+        let mut cursor = 0u32;
+        offsets.push(0);
+
+        for index in 0..count {
+            let offset = 4 + index * 4;
+            let len = u32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap());
+            if len == ABSENT_ENTRY_LEN {
+                let words = present.get_or_insert_with(|| vec![u64::MAX; count.div_ceil(64)]);
+                words[index / 64] &= !(1u64 << (index % 64));
+            } else {
+                cursor = cursor
+                    .checked_add(len)
+                    .expect("i18n payload byte offset overflow");
+            }
+            offsets.push(cursor);
+        }
+
+        let payload_bytes = raw.split_off(header_len);
+        assert_eq!(
+            payload_bytes.len(),
+            cursor as usize,
+            "i18n payload byte length mismatch"
+        );
+        let payload =
+            String::from_utf8(payload_bytes).expect("i18n payload must contain valid UTF-8");
+        for &offset in &offsets {
+            assert!(
+                payload.is_char_boundary(offset as usize),
+                "i18n entry offset is not a UTF-8 char boundary"
+            );
+        }
+
+        Self {
+            bytes: payload.into_boxed_str(),
+            offsets: offsets.into_boxed_slice(),
+            present: present.map(Vec::into_boxed_slice),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    fn get(&self, index: usize) -> Option<&str> {
+        if index >= self.len() {
+            return None;
+        }
+        if let Some(present) = &self.present
+            && (present[index / 64] & (1u64 << (index % 64))) == 0
+        {
+            return None;
+        }
+        let start = self.offsets[index] as usize;
+        let end = self.offsets[index + 1] as usize;
+        Some(&self.bytes[start..end])
+    }
+
+    fn index_of(&self, target: &str) -> Option<usize> {
+        let mut low = 0usize;
+        let mut high = self.len();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let current = self.get(mid).unwrap_or("");
+            match current.cmp(target) {
+                std::cmp::Ordering::Less => low = mid + 1,
+                std::cmp::Ordering::Greater => high = mid,
+                std::cmp::Ordering::Equal => return Some(mid),
+            }
+        }
+        None
+    }
+}
+
+fn key_table() -> &'static StringTable {
+    KEY_TABLE.get_or_init(|| StringTable::decode_compressed(KEYS_BLOB))
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Locale {
@@ -252,25 +134,53 @@ pub enum Locale {
     ZhTw,
 }
 
+impl Locale {
+    fn slot(self) -> usize {
+        match self {
+            Self::De => 0,
+            Self::En => 1,
+            Self::EsEs => 2,
+            Self::FrFr => 3,
+            Self::It => 4,
+            Self::Ja => 5,
+            Self::Ko => 6,
+            Self::PtBr => 7,
+            Self::Vi => 8,
+            Self::ZhCn => 9,
+            Self::ZhTw => 10,
+        }
+    }
+
+    fn compressed_blob(self) -> &'static [u8] {
+        match self {
+            Self::De => DE_BLOB,
+            Self::En => EN_BLOB,
+            Self::EsEs => ES_ES_BLOB,
+            Self::FrFr => FR_FR_BLOB,
+            Self::It => IT_BLOB,
+            Self::Ja => JA_BLOB,
+            Self::Ko => KO_BLOB,
+            Self::PtBr => PT_BR_BLOB,
+            Self::Vi => VI_BLOB,
+            Self::ZhCn => ZH_CN_BLOB,
+            Self::ZhTw => ZH_TW_BLOB,
+        }
+    }
+
+    fn table(self) -> &'static StringTable {
+        LOCALE_TABLES[self.slot()]
+            .get_or_init(|| StringTable::decode_compressed(self.compressed_blob()))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct I18n {
     locale: Locale,
-    fallback_locale: Locale,
-    catalogs: Arc<RwLock<HashMap<Locale, LocaleCatalog>>>,
 }
 
 impl I18n {
     pub fn new(locale: Locale) -> Self {
-        let i18n = Self {
-            locale,
-            fallback_locale: Locale::En,
-            catalogs: Arc::new(RwLock::new(HashMap::new())),
-        };
-        // Preload the visible locale and English fallback so the startup UI does
-        // not parse every catalog, while the first render has its two hot paths.
-        i18n.ensure_catalog(Locale::En);
-        i18n.ensure_catalog(locale);
-        i18n
+        Self { locale }
     }
 
     pub fn locale(&self) -> Locale {
@@ -278,16 +188,19 @@ impl I18n {
     }
 
     pub fn set_locale(&mut self, locale: Locale) {
-        // Locale changes are synchronous in the settings flow; preloading here
-        // avoids moving JSON parsing into the next render pass.
-        self.ensure_catalog(locale);
         self.locale = locale;
     }
 
     pub fn t(&self, key: &str) -> String {
-        self.catalog_message(self.locale, key)
-            .or_else(|| self.catalog_message(self.fallback_locale, key))
-            .unwrap_or_else(|| key.to_string())
+        let Some(index) = key_table().index_of(key) else {
+            return key.to_owned();
+        };
+        if self.locale != Locale::En
+            && let Some(message) = self.locale.table().get(index)
+        {
+            return message.to_owned();
+        }
+        Locale::En.table().get(index).unwrap_or(key).to_owned()
     }
 
     /// Translates a message and substitutes `{name}` placeholders with the
@@ -303,103 +216,11 @@ impl I18n {
         }
         message
     }
-
-    fn ensure_catalog(&self, locale: Locale) {
-        if self
-            .catalogs
-            .read()
-            .expect("native locale catalog lock poisoned")
-            .contains_key(&locale)
-        {
-            return;
-        }
-        let mut catalogs = self
-            .catalogs
-            .write()
-            .expect("native locale catalog lock poisoned");
-        catalogs
-            .entry(locale)
-            .or_insert_with(|| LocaleCatalog::from_json_parts(locale_parts(locale)));
-    }
-
-    fn catalog_message(&self, locale: Locale, key: &str) -> Option<String> {
-        self.ensure_catalog(locale);
-        self.catalogs
-            .read()
-            .expect("native locale catalog lock poisoned")
-            .get(&locale)
-            .and_then(|catalog| catalog.get(key).map(str::to_string))
-    }
-
-    #[cfg(test)]
-    fn loaded_catalog_count(&self) -> usize {
-        self.catalogs
-            .read()
-            .expect("native locale catalog lock poisoned")
-            .len()
-    }
 }
 
 impl Default for I18n {
     fn default() -> Self {
         Self::new(Locale::ZhCn)
-    }
-}
-
-#[derive(Clone, Debug)]
-struct LocaleCatalog {
-    messages: HashMap<String, String>,
-}
-
-impl LocaleCatalog {
-    fn from_json_parts(parts: &[&str]) -> Self {
-        let mut messages = HashMap::new();
-        for source in parts {
-            let value: Value =
-                serde_json::from_str(source).expect("invalid native locale catalog part");
-            flatten_json("", &value, &mut messages);
-        }
-        Self { messages }
-    }
-
-    fn get(&self, key: &str) -> Option<&str> {
-        self.messages.get(key).map(String::as_str)
-    }
-}
-
-fn locale_parts(locale: Locale) -> &'static [&'static str] {
-    match locale {
-        Locale::De => DE_PARTS,
-        Locale::En => EN_PARTS,
-        Locale::EsEs => ES_ES_PARTS,
-        Locale::FrFr => FR_FR_PARTS,
-        Locale::It => IT_PARTS,
-        Locale::Ja => JA_PARTS,
-        Locale::Ko => KO_PARTS,
-        Locale::PtBr => PT_BR_PARTS,
-        Locale::Vi => VI_PARTS,
-        Locale::ZhCn => ZH_CN_PARTS,
-        Locale::ZhTw => ZH_TW_PARTS,
-    }
-}
-
-fn flatten_json(prefix: &str, value: &Value, messages: &mut HashMap<String, String>) {
-    match value {
-        Value::Object(object) => {
-            for (key, child) in object {
-                let key = if prefix.is_empty() {
-                    key.to_string()
-                } else {
-                    format!("{prefix}.{key}")
-                };
-                flatten_json(&key, child, messages);
-            }
-        }
-        Value::String(message) => {
-            let previous = messages.insert(prefix.to_string(), message.clone());
-            assert!(previous.is_none(), "duplicate native locale key: {prefix}");
-        }
-        _ => {}
     }
 }
 
@@ -444,25 +265,6 @@ mod tests {
     }
 
     #[test]
-    fn loads_only_active_locale_and_fallback_until_switch() {
-        let mut i18n = I18n::new(Locale::ZhCn);
-        assert_eq!(i18n.loaded_catalog_count(), 2);
-
-        i18n.set_locale(Locale::Ja);
-        assert_eq!(i18n.loaded_catalog_count(), 3);
-        assert_eq!(i18n.t("menu.new_terminal"), "新しいターミナル");
-    }
-
-    #[test]
-    #[should_panic(expected = "duplicate native locale key")]
-    fn duplicate_keys_are_rejected() {
-        let _ = LocaleCatalog::from_json_parts(&[
-            r#"{"menu":{"copy":"Copy"}}"#,
-            r#"{"menu":{"copy":"Duplicate"}}"#,
-        ]);
-    }
-
-    #[test]
     fn locale_catalogs_have_the_same_complete_key_set() {
         use std::collections::BTreeSet;
 
@@ -479,16 +281,17 @@ mod tests {
             Locale::ZhCn,
             Locale::ZhTw,
         ];
-        let english_keys: BTreeSet<_> = LocaleCatalog::from_json_parts(EN_PARTS)
-            .messages
-            .into_keys()
-            .collect();
+        let keys = |locale: Locale| {
+            let shared_keys = key_table();
+            let table = locale.table();
+            (0..shared_keys.len())
+                .filter_map(|index| table.get(index).map(|_| shared_keys.get(index).unwrap()))
+                .collect::<BTreeSet<_>>()
+        };
+        let english_keys = keys(Locale::En);
 
         for locale in locales {
-            let localized_keys: BTreeSet<_> = LocaleCatalog::from_json_parts(locale_parts(locale))
-                .messages
-                .into_keys()
-                .collect();
+            let localized_keys = keys(locale);
             let missing: Vec<_> = english_keys.difference(&localized_keys).collect();
             let unexpected: Vec<_> = localized_keys.difference(&english_keys).collect();
 
@@ -534,5 +337,49 @@ mod tests {
                 assert_eq!(i18n.t(key), value);
             }
         }
+    }
+
+    #[test]
+    fn sparse_string_table_distinguishes_absent_empty_and_utf8_entries() {
+        // Span past one 64-bit word to exercise multi-word presence bitset indexing.
+        let count = 67usize;
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(count as u32).to_le_bytes());
+        let mut payload = Vec::new();
+        for index in 0..count {
+            match index {
+                0 => {
+                    raw.extend_from_slice(&0u32.to_le_bytes());
+                }
+                1 | 65 => {
+                    raw.extend_from_slice(&ABSENT_ENTRY_LEN.to_le_bytes());
+                }
+                2 => {
+                    let s = "Привет";
+                    raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                    payload.extend_from_slice(s.as_bytes());
+                }
+                66 => {
+                    let s = "Łódź";
+                    raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                    payload.extend_from_slice(s.as_bytes());
+                }
+                _ => {
+                    raw.extend_from_slice(&1u32.to_le_bytes());
+                    payload.push(b'x');
+                }
+            }
+        }
+        raw.extend_from_slice(&payload);
+
+        let table = StringTable::decode_raw(raw);
+        assert_eq!(table.len(), count);
+        assert_eq!(table.get(0), Some(""));
+        assert_eq!(table.get(1), None);
+        assert_eq!(table.get(2), Some("Привет"));
+        assert_eq!(table.get(64), Some("x"));
+        assert_eq!(table.get(65), None);
+        assert_eq!(table.get(66), Some("Łódź"));
+        assert_eq!(table.get(count), None);
     }
 }

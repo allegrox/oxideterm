@@ -136,7 +136,18 @@ impl PublicMcpHost {
             let _ = self.stop_recording(client, &id, runtime, &mut pane);
         }
         if forget {
-            self.forget_client_recordings(client);
+            if let Some(terminal) = terminal {
+                let mut recordings = self.recordings.lock();
+                for (_, record) in recordings.extract_if(|_, record| {
+                    &record.client_ref == client && &record.terminal_ref == terminal
+                }) {
+                    for artifact in record.artifact_refs {
+                        self.state.artifacts.revoke(client, &artifact);
+                    }
+                }
+            } else {
+                self.forget_client_recordings(client);
+            }
         }
     }
 
@@ -187,10 +198,10 @@ impl PublicMcpBackground {
         &self,
         request: DomainRequest,
         recording_ref: RecordingRef,
-    ) -> Result<(), DomainRequest> {
+    ) -> Result<(), Box<DomainRequest>> {
         let status = recording_status(&self.recordings.lock(), &request.client_ref, &recording_ref);
         match status {
-            Ok(PublicMcpRecordingStatus::Live(_)) => Err(request),
+            Ok(PublicMcpRecordingStatus::Live(_)) => Err(Box::new(request)),
             Ok(PublicMcpRecordingStatus::Stopped(value)) => {
                 finish_serialized(request, json!({ "recording": value }));
                 Ok(())

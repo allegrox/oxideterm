@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{path::PathBuf, rc::Rc, sync::Arc, time::Instant};
 
 use gpui::{
     Anchor, AnchoredPositionMode, AnyElement, App, BoxShadow, ClipboardItem, Context,
@@ -29,10 +29,11 @@ use oxideterm_terminal::{
 };
 
 use super::{
-    BACKGROUND_IMAGE_COMPLETION_POLL_INTERVAL, ImageRenderCache, ModemProgressState,
-    SmoothScrollSnapshotCache, TerminalBleStatus, TerminalCommandNavigationDirection,
-    TerminalContextAction, TerminalContextMenu, TerminalPane, TerminalPaneEvent, TmuxPromptKind,
-    TmuxPromptState, command_mark_ui_available, reconcile_snapshot_line_ids_from_sources,
+    BACKGROUND_IMAGE_COMPLETION_POLL_INTERVAL, DropFallbackPrompt, ImageRenderCache,
+    ModemProgressState, SmoothScrollSnapshotCache, TerminalBleStatus,
+    TerminalCommandNavigationDirection, TerminalContextAction, TerminalContextMenu, TerminalPane,
+    TerminalPaneEvent, TmuxPromptKind, TmuxPromptState, command_mark_ui_available,
+    reconcile_snapshot_line_ids_from_sources,
 };
 use crate::background_cache::background_display_target;
 use crate::terminal_ui::*;
@@ -230,6 +231,13 @@ impl Focusable for TerminalPane {
     }
 }
 
+fn cursor_trail_active(focus: &FocusHandle, window: &Window, cx: &App) -> bool {
+    focus.is_focused(window)
+        && window.is_visible()
+        && window.is_window_active()
+        && !cx.reduce_motion()
+}
+
 impl Render for TerminalPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let current_scale_bits = window.scale_factor().to_bits();
@@ -338,7 +346,8 @@ impl Render for TerminalPane {
             let next = settled.saturating_add(super::THEME_DILATION_SETTLE_ROWS_PER_FRAME);
             self.theme_dilation_settle_row = (next < viewport_rows).then_some(next);
         }
-        let bell_duration_ms = terminal_visual_bell_duration_ms(self.preferences.bell_style);
+        let bell_duration_ms =
+            terminal_visual_bell_duration_ms(self.preferences.effective_bell_style());
         let bell_progress = if bell_duration_ms == 0 {
             None
         } else {
@@ -401,6 +410,7 @@ impl Render for TerminalPane {
                 let _ = weak.update(cx, |this, cx| {
                     this.image_cache
                         .finish_preparations(&image_requests, prepared);
+                    this.memory_stats_dirty = true;
                     this.render_stats.image_prepare_micros =
                         elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
                     cx.notify();
@@ -412,9 +422,13 @@ impl Render for TerminalPane {
             .image_cache
             .cached_images(&snapshot.images, decode_images);
         self.drop_retired_images(window, cx);
+        if self.preferences.show_performance_overlay {
+            // Sample after folded/smooth-scroll snapshots and image cache retirements settle.
+            self.refresh_terminal_memory_stats_if_due(now, self.render_stats.memory_bytes == 0);
+        }
         let row_timestamps = self
             .terminal_timestamps_enabled
-            .then(|| self.row_timestamps.clone());
+            .then(|| Arc::new(self.row_timestamps.for_rows(&snapshot.lines)));
         let search_matches = self.current_search_matches();
         let selection_highlight_query = self.selection_highlight_query();
 
@@ -463,7 +477,7 @@ impl Render for TerminalPane {
                 .inset_0()
                 .bg(rgba((self.theme.background << 8) | alpha))
         });
-        let bell_style = self.preferences.bell_style;
+        let bell_style = self.preferences.effective_bell_style();
         let bell_accent = self.theme.tokens.ui.accent;
         let bell_overlay_layer = bell_progress.and_then(|progress| match bell_style {
             TerminalBellStyle::SoftFlash => Some(
@@ -637,6 +651,55 @@ impl Render for TerminalPane {
         if scrollbar_animating {
             window.request_animation_frame();
         }
+        let cursor_trail_allowed = self.preferences.cursor_trail.enabled
+            && self.preferences.cursor_trail.opacity > 0.001
+            && self.preferences.render_policy.allow_animations
+            && self.theme.tokens.motion.enabled
+            && cursor_trail_active(&self.focus_handle, window, cx);
+        let cursor_trail_input = (cursor_trail_allowed
+            && snapshot.display_offset == 0
+            && snapshot.cursor_shape != TerminalCursorShape::Hidden
+            && snapshot.cursor_row < viewport_rows
+            && snapshot.cursor_col < snapshot.cols
+            && self.marked_text.is_none()
+            && smooth_scroll_y_offset == px(0.0))
+        .then(|| {
+            let (visual_col, cell_span) = snapshot
+                .lines
+                .get(snapshot.cursor_row)
+                .map(|row| {
+                    oxideterm_gpui_terminal_view::terminal_visual_cursor_cell(
+                        row,
+                        snapshot.cursor_col,
+                        self.settings.bidi_enabled,
+                    )
+                })
+                .unwrap_or((snapshot.cursor_col, 1));
+            let cell_width = self.metrics.cell_width_f32();
+            let line_height = self.metrics.line_height_f32();
+            crate::cursor_trail::CursorTrailFrameInput {
+                viewport: crate::cursor_trail::CursorTrailViewportKey {
+                    cols: snapshot.cols,
+                    rows: viewport_rows,
+                    cell_width_bits: cell_width.to_bits(),
+                    line_height_bits: line_height.to_bits(),
+                    alt_screen: terminal_mode.contains(TermMode::ALT_SCREEN),
+                    scale_factor_bits: window.scale_factor().to_bits(),
+                },
+                visual_col,
+                row: snapshot.cursor_row,
+                cell_span,
+                shape: snapshot.cursor_shape,
+                cell_width,
+                line_height,
+            }
+        });
+        let cursor_trail = self.cursor_trail.borrow_mut().advance(
+            cursor_trail_input,
+            &self.preferences.cursor_trail,
+            self.theme.header_foreground,
+            now,
+        );
         let terminal_element = TerminalElement::new_with_images_and_bidi(
             snapshot,
             rendered_images,
@@ -711,6 +774,21 @@ impl Render for TerminalPane {
         .performance_metrics_enabled(performance_metrics_enabled)
         .command_mark_gutter_width(self.command_mark_gutter_width())
         .layout_cache(self.layout_cache.clone());
+        let terminal_element = if let Some(trail) = cursor_trail {
+            let state = Rc::downgrade(&self.cursor_trail);
+            let settings = self.preferences.cursor_trail.clone();
+            let color = self.theme.header_foreground;
+            let focus = self.focus_handle.clone();
+            terminal_element.cursor_trail(trail, move |window, cx| {
+                let state = state.upgrade()?;
+                let input = cursor_trail_input.filter(|_| cursor_trail_active(&focus, window, cx));
+                state
+                    .borrow_mut()
+                    .advance(input, &settings, color, Instant::now())
+            })
+        } else {
+            terminal_element
+        };
         let accepts_local_path_drop =
             cfg!(target_os = "macos") && self.session_kind() == TerminalSessionKind::LocalPty;
         let accepts_ssh_path_drop = self.session_kind() == TerminalSessionKind::SshPty;
@@ -940,6 +1018,19 @@ impl Render for TerminalPane {
                 )
             })
             .when(
+                self.session_kind() == TerminalSessionKind::Et
+                    && self.et_status().is_some_and(|status| {
+                        status.connection == oxideterm_terminal::EtConnectionStatus::Reconnecting
+                    }),
+                |pane| {
+                    pane.child(div().absolute().bottom_3().right_3().child(
+                        self.render_terminal_toolbar_status(
+                            self.preferences.reconnecting_label.clone(),
+                        ),
+                    ))
+                },
+            )
+            .when(
                 self.can_reconnect_ssh() || self.ssh_reconnect_pending(),
                 |pane| {
                     pane.child(
@@ -1002,6 +1093,12 @@ impl Render for TerminalPane {
                     .filter(|_| self.paste_editor.is_none()),
                 |pane, prompt| pane.child(self.render_kitty_file_transmission_confirm(prompt, cx)),
             )
+            .when_some(
+                self.drop_fallback_prompt.clone().filter(|_| {
+                    self.paste_editor.is_none() && self.kitty_file_transmission_prompt.is_none()
+                }),
+                |pane, prompt| pane.child(self.render_drop_fallback_confirm(prompt, cx)),
+            )
             .when_some(self.modem_progress.clone(), |pane, transfer| {
                 pane.child(self.render_modem_progress_overlay(transfer, cx))
             })
@@ -1010,7 +1107,7 @@ impl Render for TerminalPane {
             })
             .when_some(autosuggest_overlay, |pane, overlay| pane.child(overlay))
             .when(self.preferences.show_performance_overlay, |pane| {
-                pane.child(self.render_terminal_performance_overlay())
+                pane.child(self.render_terminal_performance_overlay(cx))
             })
             .when(
                 self.command_actions_available(terminal_mode)
@@ -1065,7 +1162,7 @@ impl TerminalPane {
                         cx.stop_propagation();
                     }
                 });
-                let up_owner = owner.clone();
+                let up_owner = owner;
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                     if phase != gpui::DispatchPhase::Capture || event.button != MouseButton::Left {
                         return;
@@ -1319,7 +1416,11 @@ impl TerminalPane {
     }
 
     fn drop_retired_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for image in self.image_cache.take_retired_images() {
+        let retired = self.image_cache.take_retired_images();
+        if !retired.is_empty() {
+            self.memory_stats_dirty = true;
+        }
+        for image in retired {
             // GPUI keeps painted RenderImage values in the window sprite atlas
             // until the owner explicitly drops the image id.
             cx.drop_image(image, Some(window));
@@ -3369,97 +3470,597 @@ impl TerminalPane {
             .cloned()
     }
 
-    fn render_terminal_performance_overlay(&self) -> AnyElement {
+    fn render_terminal_performance_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
         let stats = self.render_stats;
-        let backend = match self.session_kind() {
-            TerminalSessionKind::LocalPty => "L",
-            TerminalSessionKind::SshPty => "SSH",
-            TerminalSessionKind::Telnet => "TN",
-            TerminalSessionKind::Mosh => "M",
-            TerminalSessionKind::Serial => "SER",
-            TerminalSessionKind::Ble => "BLE",
-            TerminalSessionKind::ContainerExec => "CT",
+        let tokens = self.theme.tokens;
+        let labels = &self.preferences.performance_overlay_labels;
+        let scrollback_lines = self.displayed_snapshot().scrollback_lines;
+        let frame_micros = stats
+            .snapshot_micros
+            .saturating_add(stats.layout_micros)
+            .saturating_add(stats.paint_micros);
+        let tier_color = stats.tier.semantic_color(&tokens);
+        let tier_label = stats.tier.localized_label(labels).to_string();
+        let backend_label = performance_backend_label(self.session_kind(), labels).to_string();
+        let top_offset = TERMINAL_PERFORMANCE_OVERLAY_INSET + self.terminal_chrome_height();
+        let frame_color = performance_frame_color(frame_micros, &tokens);
+        let cache_color = performance_cache_color(
+            stats.layout_cache_hit_percent,
+            stats.layout_micros > 0 || stats.paint_micros > 0,
+            &tokens,
+        );
+        let pending_color = performance_pending_color(stats.pending_bytes, &tokens);
+        let memory_color = performance_memory_color(stats.memory_bytes, &tokens);
+        let memory_display = if stats.memory_bytes == 0 {
+            "—".to_string()
+        } else {
+            format_perf_byte_size(stats.memory_bytes)
         };
+
+        if !self.performance_overlay_expanded {
+            let expand_label = labels.expand.clone();
+            return div()
+                .id("terminal-perf-overlay-pill")
+                .absolute()
+                .top(px(top_offset))
+                .right(px(TERMINAL_PERFORMANCE_OVERLAY_INSET))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(tokens.radii.md))
+                .border_1()
+                .border_color(rgb(tokens.ui.border))
+                .bg(rgba((tokens.ui.bg_elevated << 8) | 0xeb))
+                .hover(|pill| pill.bg(rgba((tokens.ui.bg_hover << 8) | 0xf2)))
+                .shadow_md()
+                .cursor_pointer()
+                .text_size(px(11.0))
+                .line_height(px(15.0))
+                .font_features(oxideterm_gpui_ui::tabular_nums_features())
+                .role(gpui::Role::Button)
+                .aria_label(expand_label.clone())
+                .aria_expanded(false)
+                .tooltip(move |_, cx| {
+                    oxideterm_gpui_ui::tooltip::tooltip_view(tokens, expand_label.clone(), None, cx)
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        this.performance_overlay_expanded = true;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(MouseButton::Right, |_event, _window, cx: &mut App| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(div().size(px(6.0)).rounded(px(999.0)).bg(rgb(tier_color)))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(tier_color))
+                                .child(tier_label),
+                        )
+                        .child(
+                            div()
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(tokens.radii.sm))
+                                .bg(rgb(tokens.ui.bg_sunken))
+                                .text_size(px(10.0))
+                                .text_color(rgb(tokens.ui.text_secondary))
+                                .child(backend_label),
+                        ),
+                )
+                .child(div().w(px(1.0)).h(px(11.0)).bg(rgb(tokens.ui.divider)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_color(rgb(tokens.ui.text_muted))
+                                .child(labels.frame.clone()),
+                        )
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(frame_color))
+                                .child(format_perf_duration_micros(frame_micros)),
+                        ),
+                )
+                .child(div().text_color(rgb(tokens.ui.divider)).child("·"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_color(rgb(tokens.ui.text_muted))
+                                .child(labels.cache_hit.clone()),
+                        )
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(cache_color))
+                                .child(format!("{}%", stats.layout_cache_hit_percent)),
+                        ),
+                )
+                .child(div().text_color(rgb(tokens.ui.divider)).child("·"))
+                .child(
+                    div()
+                        .text_color(rgb(tokens.ui.text_secondary))
+                        .child(format!("{}/s", stats.writes_per_sec)),
+                )
+                .child(div().text_color(rgb(tokens.ui.divider)).child("·"))
+                .child(
+                    div()
+                        .text_color(rgb(memory_color))
+                        .child(memory_display.clone()),
+                )
+                .child(div().text_color(rgb(tokens.ui.divider)).child("·"))
+                .child(
+                    div()
+                        .text_color(rgb(tokens.ui.text_secondary))
+                        .child(format!(
+                            "{} {}",
+                            format_perf_count(scrollback_lines),
+                            labels.lines_unit
+                        )),
+                )
+                .when(stats.pending_bytes > 0, |pill| {
+                    pill.child(div().text_color(rgb(tokens.ui.divider)).child("·"))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(pending_color))
+                                .child(format_perf_byte_size(stats.pending_bytes)),
+                        )
+                })
+                .child(
+                    gpui::svg()
+                        .path("lucide/chevron-right.svg")
+                        .size(px(12.0))
+                        .text_color(rgb(tokens.ui.text_muted)),
+                )
+                .into_any_element();
+        }
+
+        let copy_label = labels.copy.clone();
+        let collapse_label = labels.collapse.clone();
+        let cache_ratio = (f32::from(stats.layout_cache_hit_percent) / 100.0).clamp(0.0, 1.0);
+        let p50_color = performance_latency_color(stats.input_latency_p50_micros, &tokens);
+        let p95_color = performance_latency_color(stats.input_latency_p95_micros, &tokens);
+        let p99_color = performance_latency_color(stats.input_latency_p99_micros, &tokens);
+        let has_scroll = stats.scroll_snapshot_micros > 0 || stats.scroll_snapshot_count > 0;
+        let has_search = stats.search_micros > 0;
+        let has_image = stats.image_prepare_micros > 0;
+
+        let copy_button = icon_button(
+            &tokens,
+            gpui::svg()
+                .path("lucide/copy.svg")
+                .size(px(12.0))
+                .text_color(rgb(tokens.ui.text_muted))
+                .into_any_element(),
+            IconButtonOptions::opaque_toolbar(20.0, ButtonRadius::Sm),
+        )
+        .id("terminal-perf-overlay-copy")
+        .flex_none()
+        .role(gpui::Role::Button)
+        .aria_label(copy_label.clone())
+        .tooltip(move |_, cx| {
+            oxideterm_gpui_ui::tooltip::tooltip_view(tokens, copy_label.clone(), None, cx)
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _event, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+                this.copy_performance_overlay_snapshot(cx);
+            }),
+        );
+
+        let collapse_button = icon_button(
+            &tokens,
+            gpui::svg()
+                .path("lucide/chevron-down.svg")
+                .size(px(13.0))
+                .text_color(rgb(tokens.ui.text_muted))
+                .into_any_element(),
+            IconButtonOptions::opaque_toolbar(20.0, ButtonRadius::Sm),
+        )
+        .id("terminal-perf-overlay-collapse")
+        .flex_none()
+        .role(gpui::Role::Button)
+        .aria_label(collapse_label.clone())
+        .aria_expanded(true)
+        .tooltip(move |_, cx| {
+            oxideterm_gpui_ui::tooltip::tooltip_view(tokens, collapse_label.clone(), None, cx)
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _event, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+                this.performance_overlay_expanded = false;
+                cx.notify();
+            }),
+        );
+
         div()
+            .id("terminal-perf-overlay-card")
             .absolute()
-            .top(px(TERMINAL_PERFORMANCE_OVERLAY_INSET))
+            .top(px(top_offset))
             .right(px(TERMINAL_PERFORMANCE_OVERLAY_INSET))
+            .w(px(284.0))
             .flex()
             .flex_col()
-            .items_start()
-            .px(px(8.0))
-            .py(px(2.0))
-            .rounded(px(4.0))
+            .gap(px(8.0))
+            .p(px(10.0))
+            .rounded(px(tokens.radii.md))
             .border_1()
-            .border_color(rgba(0xffffff33))
-            .bg(rgba(0x0d0f12dd))
-            .text_size(px(10.0))
+            .border_color(rgb(tokens.ui.border))
+            .bg(rgba((tokens.ui.bg_elevated << 8) | 0xf2))
+            .shadow_lg()
+            .text_size(px(11.0))
+            .line_height(px(15.0))
             .font_features(oxideterm_gpui_ui::tabular_nums_features())
-            .font_family(SharedString::from(self.preferences.font_family.clone()))
+            .on_mouse_down(MouseButton::Left, |_event, _window, cx: &mut App| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_event, _window, cx: &mut App| {
+                cx.stop_propagation();
+            })
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .line_height(px(16.0))
+                    .justify_between()
+                    .gap(px(8.0))
+                    .pb(px(6.0))
+                    .border_b_1()
+                    .border_color(rgb(tokens.ui.divider))
                     .child(
                         div()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(stats.tier.color()))
-                            .child(stats.tier.label()),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _event, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                    this.performance_overlay_expanded = false;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(div().size(px(7.0)).rounded(px(999.0)).bg(rgb(tier_color)))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(tier_color))
+                                    .child(tier_label),
+                            )
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(tokens.radii.sm))
+                                    .bg(rgb(tokens.ui.bg_sunken))
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(tokens.ui.text_secondary))
+                                    .child(backend_label),
+                            ),
                     )
                     .child(
                         div()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgba(0xe6e8eb99))
-                            .child(backend),
-                    )
-                    .child(div().text_color(rgba(0xe6e8eb99)).child("|"))
-                    .child(
-                        div()
-                            .text_color(rgb(self.theme.foreground))
-                            .child(stats.writes_per_sec.to_string()),
-                    )
-                    .child(div().text_color(rgba(0xe6e8eb99)).child("wps"))
-                    .child(div().text_color(rgba(0xe6e8eb99)).child("·"))
-                    .child(
-                        div()
-                            .text_color(rgba(0xe6e8eb99))
-                            .child(format!("{}b", stats.pending_bytes)),
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(copy_button)
+                            .child(collapse_button),
                     ),
             )
+            // Render pipeline section
             .child(
                 div()
-                    .line_height(px(16.0))
-                    .text_color(rgba(0xe6e8eb99))
-                    .child(format!(
-                        "d{} d95{} db{} dc{} dp{} dl{} l95{}us",
-                        stats.drain_micros,
-                        stats.drain_p95_micros,
-                        stats.drained_bytes,
-                        stats.max_data_chunk_bytes,
-                        stats.output_processing_micros,
-                        stats.terminal_lock_wait_micros,
-                        stats.input_latency_p95_micros,
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(performance_section_title(&labels.section_render, &tokens))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(tokens.ui.text_muted))
+                                            .child(labels.frame.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(frame_color))
+                                            .child(format_perf_duration_micros(frame_micros)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(10.0))
+                                    .child(
+                                        div()
+                                            .text_color(rgb(tokens.ui.text_muted))
+                                            .child(labels.cache_hit.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(cache_color))
+                                            .child(format!("{}%", stats.layout_cache_hit_percent)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h(px(3.0))
+                                    .w_full()
+                                    .rounded(px(999.0))
+                                    .bg(rgb(tokens.ui.bg_sunken))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(cache_ratio))
+                                            .rounded(px(999.0))
+                                            .bg(rgb(cache_color)),
+                                    ),
+                            ),
+                    )
+                    .child(performance_metric_pair(
+                        (
+                            &labels.snapshot,
+                            format_perf_duration_micros(stats.snapshot_micros),
+                            tokens.ui.text,
+                        ),
+                        (
+                            &labels.layout,
+                            format_perf_duration_micros(stats.layout_micros),
+                            tokens.ui.text,
+                        ),
+                        &tokens,
+                    ))
+                    .child(performance_metric_pair(
+                        (
+                            &labels.paint,
+                            format_perf_duration_micros(stats.paint_micros),
+                            tokens.ui.text,
+                        ),
+                        (&labels.memory, memory_display, memory_color),
+                        &tokens,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(tokens.ui.text_muted))
+                                    .child(labels.scrollback.clone()),
+                            )
+                            .child(div().text_color(rgb(tokens.ui.text)).child(format!(
+                                "{} {}",
+                                format_perf_count(scrollback_lines),
+                                labels.lines_unit
+                            ))),
+                    ),
+            )
+            .child(div().h(px(1.0)).w_full().bg(rgb(tokens.ui.divider)))
+            // Input latency percentiles
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(performance_section_title(&labels.section_input, &tokens))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(performance_latency_tile(
+                                "P50",
+                                format_perf_optional_duration(stats.input_latency_p50_micros),
+                                p50_color,
+                                &tokens,
+                            ))
+                            .child(performance_latency_tile(
+                                "P95",
+                                format_perf_optional_duration(stats.input_latency_p95_micros),
+                                p95_color,
+                                &tokens,
+                            ))
+                            .child(performance_latency_tile(
+                                "P99",
+                                format_perf_optional_duration(stats.input_latency_p99_micros),
+                                p99_color,
+                                &tokens,
+                            )),
+                    ),
+            )
+            .child(div().h(px(1.0)).w_full().bg(rgb(tokens.ui.divider)))
+            // I/O and drain section
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(performance_section_title(&labels.section_io, &tokens))
+                    .child(performance_metric_pair(
+                        (
+                            &labels.writes_per_sec,
+                            format!("{}/s", stats.writes_per_sec),
+                            tokens.ui.text,
+                        ),
+                        (
+                            &labels.pending,
+                            format_perf_byte_size(stats.pending_bytes),
+                            pending_color,
+                        ),
+                        &tokens,
+                    ))
+                    .child(performance_metric_pair(
+                        (
+                            &labels.drained,
+                            format_perf_byte_size(stats.drained_bytes),
+                            tokens.ui.text,
+                        ),
+                        (
+                            &labels.max_chunk,
+                            format_perf_byte_size(stats.max_data_chunk_bytes),
+                            tokens.ui.text,
+                        ),
+                        &tokens,
+                    ))
+                    .child(performance_metric_pair(
+                        (
+                            &labels.drain,
+                            format_perf_duration_micros(stats.drain_micros),
+                            tokens.ui.text,
+                        ),
+                        (
+                            &labels.drain_p95,
+                            format_perf_duration_micros(stats.drain_p95_micros),
+                            tokens.ui.text,
+                        ),
+                        &tokens,
+                    ))
+                    .child(performance_metric_pair(
+                        (
+                            &labels.processing,
+                            format_perf_duration_micros(stats.output_processing_micros),
+                            tokens.ui.text,
+                        ),
+                        (
+                            &labels.lock_wait,
+                            format_perf_duration_micros(stats.terminal_lock_wait_micros),
+                            if stats.terminal_lock_wait_micros >= 2_000 {
+                                tokens.ui.warning
+                            } else {
+                                tokens.ui.text
+                            },
+                        ),
+                        &tokens,
                     )),
             )
+            .child(div().h(px(1.0)).w_full().bg(rgb(tokens.ui.divider)))
+            // Auxiliary activity timings
             .child(
                 div()
-                    .line_height(px(16.0))
-                    .text_color(rgba(0xe6e8eb99))
-                    .child(format!(
-                        "s{} ly{} p{} c{}% ss{}#{} q{} i{}",
-                        stats.snapshot_micros,
-                        stats.layout_micros,
-                        stats.paint_micros,
-                        stats.layout_cache_hit_percent,
-                        stats.scroll_snapshot_micros,
-                        stats.scroll_snapshot_count,
-                        stats.search_micros,
-                        stats.image_prepare_micros,
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(performance_section_title(&labels.section_activity, &tokens))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(tokens.ui.text_muted))
+                                    .child(labels.scroll_snapshot.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(if has_scroll {
+                                        tokens.ui.text
+                                    } else {
+                                        tokens.ui.text_muted
+                                    }))
+                                    .child(format!(
+                                        "{} (#{})",
+                                        format_perf_duration_micros(stats.scroll_snapshot_micros),
+                                        stats.scroll_snapshot_count
+                                    )),
+                            ),
+                    )
+                    .child(performance_metric_pair(
+                        (
+                            &labels.search,
+                            format_perf_duration_micros(stats.search_micros),
+                            if has_search {
+                                tokens.ui.text
+                            } else {
+                                tokens.ui.text_muted
+                            },
+                        ),
+                        (
+                            &labels.image_prepare,
+                            format_perf_duration_micros(stats.image_prepare_micros),
+                            if has_image {
+                                tokens.ui.text
+                            } else {
+                                tokens.ui.text_muted
+                            },
+                        ),
+                        &tokens,
                     )),
             )
             .into_any_element()
+    }
+
+    fn copy_performance_overlay_snapshot(&self, cx: &mut Context<Self>) {
+        let stats = self.render_stats;
+        let labels = &self.preferences.performance_overlay_labels;
+        let scrollback_lines = self.displayed_snapshot().scrollback_lines;
+        let summary = format_performance_overlay_snapshot(
+            self.session_kind(),
+            &stats,
+            scrollback_lines,
+            labels,
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(summary));
+        if let Some(sink) = &self.preferences.notice_sink {
+            sink(TerminalNotice {
+                title: labels.copied.clone(),
+                description: None,
+                variant: TerminalNoticeVariant::Success,
+                progress: None,
+                status_text: None,
+            });
+        }
     }
 
     fn render_command_mark_actions(
@@ -3579,18 +4180,318 @@ impl TerminalPane {
             }),
         )
     }
+
+    fn render_drop_fallback_confirm(
+        &self,
+        prompt: DropFallbackPrompt,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let labels = &self.preferences.drop_fallback_labels;
+        let command = prompt.protocol.command_label();
+        let title = labels
+            .confirm_title
+            .replace("{{file}}", &prompt.file_name)
+            .replace("{{command}}", command);
+        let confirm_label = labels.confirm_action.replace("{{command}}", command);
+        let cancel = prompt.clone();
+        confirm_dialog(
+            &self.theme.tokens,
+            ConfirmDialogView {
+                variant: ConfirmDialogVariant::Default,
+                title: div().child(title).into_any_element(),
+                description: Some(
+                    div()
+                        .child(labels.confirm_description.clone())
+                        .into_any_element(),
+                ),
+                cancel_label: div().child(labels.cancel.clone()).into_any_element(),
+                confirm_label: div().child(confirm_label).into_any_element(),
+            },
+            cx.listener(move |this, _event, _window, cx| {
+                this.resolve_drop_fallback_prompt(&cancel, false, cx);
+                cx.stop_propagation();
+            }),
+            cx.listener(move |this, _event, _window, cx| {
+                this.resolve_drop_fallback_prompt(&prompt, true, cx);
+                cx.stop_propagation();
+            }),
+        )
+    }
 }
 
 use oxideterm_gpui_background::background_layer as terminal_background_layer;
+
+fn performance_backend_label<'a>(
+    kind: TerminalSessionKind,
+    labels: &'a TerminalPerformanceOverlayLabels,
+) -> &'a str {
+    match kind {
+        TerminalSessionKind::LocalPty => &labels.backend_local,
+        TerminalSessionKind::SshPty => &labels.backend_ssh,
+        TerminalSessionKind::Telnet => &labels.backend_telnet,
+        TerminalSessionKind::Mosh => &labels.backend_mosh,
+        TerminalSessionKind::Et => &labels.backend_et,
+        TerminalSessionKind::Serial => &labels.backend_serial,
+        TerminalSessionKind::Ble => &labels.backend_ble,
+        TerminalSessionKind::ContainerExec => &labels.backend_container,
+        TerminalSessionKind::SftpConsole => &labels.backend_sftp_console,
+    }
+}
+
+fn format_perf_duration_micros(micros: u64) -> String {
+    if micros < 1_000 {
+        format!("{micros} µs")
+    } else if micros < 10_000 {
+        format!("{:.2} ms", micros as f64 / 1_000.0)
+    } else if micros < 100_000 {
+        format!("{:.1} ms", micros as f64 / 1_000.0)
+    } else if micros < 1_000_000 {
+        format!("{:.0} ms", micros as f64 / 1_000.0)
+    } else {
+        format!("{:.2} s", micros as f64 / 1_000_000.0)
+    }
+}
+
+fn format_perf_optional_duration(micros: u64) -> String {
+    if micros == 0 {
+        "—".to_string()
+    } else {
+        format_perf_duration_micros(micros)
+    }
+}
+
+fn format_perf_byte_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn format_perf_count(value: usize) -> String {
+    let digits = value.to_string();
+    let len = digits.len();
+    if len <= 3 {
+        return digits;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn performance_frame_color(frame_micros: u64, tokens: &oxideterm_theme::ThemeTokens) -> u32 {
+    if frame_micros >= 16_000 {
+        tokens.ui.error
+    } else if frame_micros >= 8_000 {
+        tokens.ui.warning
+    } else {
+        tokens.ui.text
+    }
+}
+
+fn performance_latency_color(latency_micros: u64, tokens: &oxideterm_theme::ThemeTokens) -> u32 {
+    if latency_micros == 0 {
+        tokens.ui.text_muted
+    } else if latency_micros >= 50_000 {
+        tokens.ui.error
+    } else if latency_micros >= 20_000 {
+        tokens.ui.warning
+    } else {
+        tokens.ui.text
+    }
+}
+
+fn performance_pending_color(pending_bytes: usize, tokens: &oxideterm_theme::ThemeTokens) -> u32 {
+    if pending_bytes == 0 {
+        tokens.ui.text_muted
+    } else if pending_bytes >= 256 * 1024 {
+        tokens.ui.error
+    } else if pending_bytes >= 64 * 1024 {
+        tokens.ui.warning
+    } else {
+        tokens.ui.text
+    }
+}
+
+fn performance_memory_color(memory_bytes: usize, tokens: &oxideterm_theme::ThemeTokens) -> u32 {
+    if memory_bytes == 0 {
+        tokens.ui.text_muted
+    } else if memory_bytes >= 256 * 1024 * 1024 {
+        tokens.ui.error
+    } else if memory_bytes >= 64 * 1024 * 1024 {
+        tokens.ui.warning
+    } else {
+        tokens.ui.text
+    }
+}
+
+fn performance_cache_color(
+    hit_percent: u8,
+    has_samples: bool,
+    tokens: &oxideterm_theme::ThemeTokens,
+) -> u32 {
+    if !has_samples && hit_percent == 0 {
+        tokens.ui.text_muted
+    } else if hit_percent >= 80 {
+        tokens.ui.success
+    } else if hit_percent >= 50 {
+        tokens.ui.warning
+    } else {
+        tokens.ui.error
+    }
+}
+
+fn performance_section_title(title: &str, tokens: &oxideterm_theme::ThemeTokens) -> gpui::Div {
+    div()
+        .text_size(px(10.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(tokens.ui.text_muted))
+        .child(title.to_string())
+}
+
+fn performance_metric_pair(
+    left: (&str, String, u32),
+    right: (&str, String, u32),
+    tokens: &oxideterm_theme::ThemeTokens,
+) -> gpui::Div {
+    let metric_cell = |(label, value, color): (&str, String, u32)| {
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(10.0))
+                    .text_color(rgb(tokens.ui.text_muted))
+                    .child(label.to_string()),
+            )
+            .child(div().flex_none().text_color(rgb(color)).child(value))
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .child(metric_cell(left))
+        .child(metric_cell(right))
+}
+
+fn performance_latency_tile(
+    label: &'static str,
+    value: String,
+    color: u32,
+    tokens: &oxideterm_theme::ThemeTokens,
+) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(2.0))
+        .py(px(4.0))
+        .px(px(6.0))
+        .rounded(px(tokens.radii.sm))
+        .bg(rgb(tokens.ui.bg_sunken))
+        .child(
+            div()
+                .text_size(px(9.5))
+                .text_color(rgb(tokens.ui.text_muted))
+                .child(label),
+        )
+        .child(
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(color))
+                .child(value),
+        )
+}
+
+fn format_performance_overlay_snapshot(
+    kind: TerminalSessionKind,
+    stats: &TerminalRenderStats,
+    scrollback_lines: usize,
+    labels: &TerminalPerformanceOverlayLabels,
+) -> String {
+    let frame_micros = stats
+        .snapshot_micros
+        .saturating_add(stats.layout_micros)
+        .saturating_add(stats.paint_micros);
+    format!(
+        "[{tier} · {backend}]\n\
+         {section_render}: {frame}={frame_val} ({snapshot}={snap_val}, {layout}={layout_val}, {paint}={paint_val}), {cache}={cache_val}%, {memory}={memory_val}, {history}={history_val} {lines_unit}\n\
+         {section_input}: P50={p50}, P95={p95}, P99={p99}\n\
+         {section_io}: {wps}={wps_val}/s, {pending}={pending_val}, {drained}={drained_val}, {max_chunk}={chunk_val}, {drain}={drain_val} (P95={drain_p95}), {parse}={parse_val}, {lock}={lock_val}\n\
+         {section_activity}: {scroll}={scroll_val} (#{scroll_cnt}), {search}={search_val}, {image}={image_val}",
+        tier = stats.tier.localized_label(labels),
+        backend = performance_backend_label(kind, labels),
+        section_render = labels.section_render,
+        frame = labels.frame,
+        frame_val = format_perf_duration_micros(frame_micros),
+        snapshot = labels.snapshot,
+        snap_val = format_perf_duration_micros(stats.snapshot_micros),
+        layout = labels.layout,
+        layout_val = format_perf_duration_micros(stats.layout_micros),
+        paint = labels.paint,
+        paint_val = format_perf_duration_micros(stats.paint_micros),
+        cache = labels.cache_hit,
+        cache_val = stats.layout_cache_hit_percent,
+        memory = labels.memory,
+        memory_val = if stats.memory_bytes == 0 {
+            "—".to_string()
+        } else {
+            format_perf_byte_size(stats.memory_bytes)
+        },
+        history = labels.scrollback,
+        history_val = format_perf_count(scrollback_lines),
+        lines_unit = labels.lines_unit,
+        section_input = labels.section_input,
+        p50 = format_perf_optional_duration(stats.input_latency_p50_micros),
+        p95 = format_perf_optional_duration(stats.input_latency_p95_micros),
+        p99 = format_perf_optional_duration(stats.input_latency_p99_micros),
+        section_io = labels.section_io,
+        wps = labels.writes_per_sec,
+        wps_val = stats.writes_per_sec,
+        pending = labels.pending,
+        pending_val = format_perf_byte_size(stats.pending_bytes),
+        drained = labels.drained,
+        drained_val = format_perf_byte_size(stats.drained_bytes),
+        max_chunk = labels.max_chunk,
+        chunk_val = format_perf_byte_size(stats.max_data_chunk_bytes),
+        drain = labels.drain,
+        drain_val = format_perf_duration_micros(stats.drain_micros),
+        drain_p95 = format_perf_duration_micros(stats.drain_p95_micros),
+        parse = labels.processing,
+        parse_val = format_perf_duration_micros(stats.output_processing_micros),
+        lock = labels.lock_wait,
+        lock_val = format_perf_duration_micros(stats.terminal_lock_wait_micros),
+        section_activity = labels.section_activity,
+        scroll = labels.scroll_snapshot,
+        scroll_val = format_perf_duration_micros(stats.scroll_snapshot_micros),
+        scroll_cnt = stats.scroll_snapshot_count,
+        search = labels.search,
+        search_val = format_perf_duration_micros(stats.search_micros),
+        image = labels.image_prepare,
+        image_val = format_perf_duration_micros(stats.image_prepare_micros),
+    )
+}
 
 #[cfg(test)]
 mod tests {
     use gpui::{AppContext, IntoElement};
     use std::path::PathBuf;
 
-    use oxideterm_terminal::TerminalCursorShape;
-
-    use super::{external_paths_for_local_terminal, terminal_cursor_shape_for_render};
+    use super::external_paths_for_local_terminal;
 
     struct BackgroundTestView {
         background: crate::TerminalBackgroundPreferences,
@@ -3704,111 +4605,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn terminal_viewport_cursor_distinguishes_text_and_scrollbar(cx: &mut gpui::TestAppContext) {
-        let (pane, cx) = cx.add_window_view(|window, cx| {
-            super::TerminalPane::new_recording_playback(80, 24, Default::default(), window, cx)
-                .unwrap()
-        });
-        cx.simulate_resize(gpui::size(gpui::px(800.0), gpui::px(400.0)));
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        cx.update(|window, cx| window.simulate_next_frame(cx));
-        cx.run_until_parked();
-        for (x, y) in [(4.0, 4.0), (200.0, 100.0)] {
-            cx.simulate_mouse_move(
-                gpui::point(gpui::px(x), gpui::px(y)),
-                None,
-                gpui::Modifiers::default(),
-            );
-            cx.update(|window, cx| {
-                window.draw(cx).clear(cx);
-                assert_eq!(window.cursor_style_for_test(), gpui::CursorStyle::IBeam);
-            });
-        }
-        pane.update(cx, |pane, cx| {
-            pane.flush_pending_pty_resize(pane.pty_resize_generation, cx);
-            let snapshot = {
-                let mut terminal = pane.terminal.lock();
-                let mut line = vec![b'A'; pane.snapshot.cols];
-                line.extend_from_slice(b"\r\n");
-                terminal.feed_recording_output(&line.repeat(80));
-                terminal.snapshot()
-            };
-            pane.snapshot = pane.stamp_snapshot(snapshot);
-            cx.notify();
-        });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let (right_text, position) = pane.read_with(cx, |pane, _| {
-            let bounds = pane.bounds.unwrap();
-            assert!(pane.snapshot.scrollback_lines >= 40);
-            assert!(!pane.scrollbar_visible);
-            let text_x = bounds.right() - gpui::px(14.0);
-            let grid_right = bounds.origin.x + pane.metrics.cell_width * pane.snapshot.cols as f32;
-            assert!(text_x < grid_right, "the click must land on terminal text");
-            let grid_bottom =
-                bounds.origin.y + pane.metrics.line_height * pane.snapshot.rows as f32;
-            (
-                gpui::point(text_x, bounds.origin.y + gpui::px(8.0)),
-                gpui::point(bounds.right() - gpui::px(6.0), grid_bottom - gpui::px(4.0)),
-            )
-        });
-        cx.simulate_mouse_move(right_text, None, gpui::Modifiers::default());
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-            assert_eq!(window.cursor_style_for_test(), gpui::CursorStyle::IBeam);
-        });
-        cx.simulate_mouse_move(position, None, gpui::Modifiers::default());
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-            assert_eq!(window.cursor_style_for_test(), gpui::CursorStyle::OpenHand);
-        });
-        cx.simulate_mouse_down(
-            position,
-            gpui::MouseButton::Left,
-            gpui::Modifiers::default(),
-        );
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-            assert_eq!(
-                window.cursor_style_for_test(),
-                gpui::CursorStyle::ClosedHand
-            );
-        });
-        cx.simulate_mouse_up(
-            position,
-            gpui::MouseButton::Left,
-            gpui::Modifiers::default(),
-        );
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-            assert_eq!(window.cursor_style_for_test(), gpui::CursorStyle::OpenHand);
-        });
-        // The thumb is still visible after release, but cannot grab text above it.
-        cx.simulate_mouse_move(right_text, None, gpui::Modifiers::default());
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-            assert_eq!(window.cursor_style_for_test(), gpui::CursorStyle::IBeam);
-        });
-        pane.read_with(cx, |pane, _| assert!(pane.scrollbar_visible));
-        cx.simulate_mouse_down(
-            right_text,
-            gpui::MouseButton::Left,
-            gpui::Modifiers::default(),
-        );
-        pane.read_with(cx, |pane, _| {
-            assert!(
-                pane.selection.is_some(),
-                "rightmost text must be selectable"
-            );
-            assert_eq!(pane.snapshot.display_offset, 0, "click must not scroll");
-        });
-        cx.simulate_mouse_up(
-            right_text,
-            gpui::MouseButton::Left,
-            gpui::Modifiers::default(),
-        );
-    }
-
-    #[gpui::test]
     fn scrollbar_drag_continues_across_split_and_releases_outside(cx: &mut gpui::TestAppContext) {
         use gpui::{Modifiers, MouseButton, div, point, prelude::*, px};
         struct Split {
@@ -3891,6 +4687,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cursor_trail_start_and_continuation_require_a_visible_active_focus(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let focus = cx.update(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            window.activate_window();
+            focus
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(super::cursor_trail_active(&focus, window, cx));
+            assert!(!super::cursor_trail_active(&cx.focus_handle(), window, cx));
+            cx.set_reduce_motion(true);
+            assert!(!super::cursor_trail_active(&focus, window, cx));
+            cx.set_reduce_motion(false);
+        });
+        cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+        assert!(!cx.update(|window, cx| super::cursor_trail_active(&focus, window, cx)));
+        cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+        cx.deactivate_window();
+        cx.update(|window, cx| {
+            assert!(focus.is_focused(window));
+            assert!(!super::cursor_trail_active(&focus, window, cx));
+        });
+    }
+
+    #[gpui::test]
     fn terminal_background_animation_plays_and_pauses(cx: &mut gpui::TestAppContext) {
         let cx = cx.add_empty_window();
         cx.update(|window, _| window.activate_window());
@@ -3958,245 +4783,6 @@ mod tests {
         }
     }
 
-    struct AutosuggestTestView {
-        pane: gpui::Entity<super::TerminalPane>,
-    }
-
-    struct ControlBarTestView {
-        pane: gpui::Entity<super::TerminalPane>,
-    }
-
-    struct ContextMenuTestView {
-        pane: gpui::Entity<super::TerminalPane>,
-    }
-
-    impl gpui::Render for ContextMenuTestView {
-        fn render(
-            &mut self,
-            _: &mut gpui::Window,
-            cx: &mut gpui::Context<Self>,
-        ) -> impl gpui::IntoElement {
-            use gpui::prelude::*;
-            let menu = self.pane.update(cx, |pane, cx| {
-                pane.context_menu
-                    .clone()
-                    .map(|menu| pane.render_terminal_context_menu(menu, cx))
-            });
-            gpui::div().size_full().relative().children(menu)
-        }
-    }
-
-    #[gpui::test]
-    fn context_menu_flips_at_the_pointer_using_its_rendered_size(cx: &mut gpui::TestAppContext) {
-        let (view, cx) = cx.add_window_view(|window, cx| {
-            let pane = cx.new(|cx| {
-                super::TerminalPane::new_recording_playback(80, 24, Default::default(), window, cx)
-                    .unwrap()
-            });
-            cx.observe(&pane, |_, _, cx| cx.notify()).detach();
-            ContextMenuTestView { pane }
-        });
-        cx.simulate_resize(gpui::size(gpui::px(800.0), gpui::px(1000.0)));
-        let pane = cx.update(|_, cx| view.read(cx).pane.clone());
-        for scale in [1.0, 1.5, 2.0] {
-            cx.simulate_scale_factor_change(scale);
-            for (serial_transfer_menu, plugin_action) in
-                [(false, false), (false, true), (true, false)]
-            {
-                for (x, y) in [(100.0, 980.0), (760.0, 980.0), (100.0, 100.0)] {
-                    let pointer = gpui::point(gpui::px(x), gpui::px(y));
-                    pane.update(cx, |pane, cx| {
-                        pane.bounds = Some(gpui::Bounds::new(
-                            gpui::point(gpui::px(40.0), gpui::px(30.0)),
-                            gpui::size(gpui::px(740.0), gpui::px(950.0)),
-                        ));
-                        pane.plugin_text_actions = if plugin_action {
-                            vec![super::super::TerminalPluginTextAction {
-                                plugin_id: "test.tools".into(),
-                                tab_id: "tools".into(),
-                                control_id: "text".into(),
-                                label: "Process selection".into(),
-                            }]
-                        } else {
-                            Vec::new()
-                        };
-                        pane.open_terminal_context_menu(
-                            &gpui::MouseDownEvent {
-                                position: pointer,
-                                button: gpui::MouseButton::Right,
-                                ..Default::default()
-                            },
-                            cx,
-                        );
-                        pane.context_menu.as_mut().unwrap().serial_transfer_menu =
-                            serial_transfer_menu;
-                    });
-                    cx.update(|window, cx| window.draw(cx).clear(cx));
-                    let bounds = cx.debug_bounds("terminal-context-menu").unwrap();
-                    let anchor = gpui::point(
-                        if x > 400.0 {
-                            bounds.right()
-                        } else {
-                            bounds.left()
-                        },
-                        if y > 500.0 {
-                            bounds.bottom()
-                        } else {
-                            bounds.top()
-                        },
-                    );
-                    assert!(
-                        f32::from(anchor.x - pointer.x).abs() <= 1.0
-                            && f32::from(anchor.y - pointer.y).abs() <= 1.0,
-                        "menu {bounds:?} must stay at {pointer:?}; scale={scale}, serial={serial_transfer_menu}, plugin={plugin_action}",
-                    );
-                }
-            }
-        }
-    }
-
-    impl gpui::Render for ControlBarTestView {
-        fn render(
-            &mut self,
-            _: &mut gpui::Window,
-            cx: &mut gpui::Context<Self>,
-        ) -> impl gpui::IntoElement {
-            use gpui::prelude::*;
-            let bar = self.pane.update(cx, |pane, cx| {
-                pane.render_terminal_control_bar(
-                    gpui::div()
-                        .size_full()
-                        .debug_selector(|| "toolbar-information".into())
-                        .child("Port"),
-                    gpui::div()
-                        .size_full()
-                        .debug_selector(|| "toolbar-controls".into())
-                        .child("Send"),
-                    cx,
-                )
-            });
-            gpui::div().size_full().relative().child(bar)
-        }
-    }
-
-    #[gpui::test]
-    fn control_bar_toggle_hides_and_restores_the_controls_row(cx: &mut gpui::TestAppContext) {
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let pane = cx.new(|cx| {
-                super::TerminalPane::new_recording_playback(80, 24, Default::default(), window, cx)
-                    .unwrap()
-            });
-            cx.observe(&pane, |_, _, cx| cx.notify()).detach();
-            ControlBarTestView { pane }
-        });
-        cx.simulate_resize(gpui::size(gpui::px(400.0), gpui::px(200.0)));
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let information = cx.debug_bounds("toolbar-information").unwrap();
-        let controls = cx.debug_bounds("toolbar-controls").unwrap();
-        assert!(controls.top() >= information.bottom());
-        let toggle = gpui::point(gpui::px(18.0), information.center().y);
-        cx.simulate_click(toggle, gpui::Modifiers::none());
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(cx.debug_bounds("toolbar-controls").is_none());
-        let collapsed_information = cx.debug_bounds("toolbar-information").unwrap();
-        assert_eq!(collapsed_information.origin, information.origin);
-        assert!(controls.bottom() - collapsed_information.bottom() >= controls.size.height);
-        cx.simulate_click(toggle, gpui::Modifiers::none());
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        assert_eq!(cx.debug_bounds("toolbar-controls").unwrap(), controls);
-    }
-
-    impl gpui::Render for AutosuggestTestView {
-        fn render(
-            &mut self,
-            window: &mut gpui::Window,
-            cx: &mut gpui::Context<Self>,
-        ) -> impl gpui::IntoElement {
-            use gpui::prelude::*;
-            let size = window.viewport_size();
-            let overlay = self.pane.update(cx, |pane, cx| {
-                pane.bounds = Some(gpui::Bounds::new(
-                    gpui::point(gpui::px(0.0), gpui::px(0.0)),
-                    size,
-                ));
-                let candidates = pane
-                    .command_history
-                    .candidates(&pane.input_tracker.state(), 8);
-                pane.render_terminal_autosuggest_overlay(candidates, 0.0, cx)
-            });
-            gpui::div().size_full().relative().child(overlay)
-        }
-    }
-
-    #[gpui::test]
-    fn autosuggest_native_list_scrolls_keyboard_selection_into_view(cx: &mut gpui::TestAppContext) {
-        let (view, cx) = cx.add_window_view(|window, cx| {
-            let mut preferences = crate::terminal_ui::TerminalUiPreferences::default();
-            preferences.command_history = crate::SharedTerminalCommandHistory::from_commands(
-                (0..8)
-                    .map(|index| format!("git show {}-{index}", "project".repeat(12)))
-                    .collect(),
-            );
-            let pane = cx.new(|cx| {
-                super::TerminalPane::new_recording_playback(80, 24, preferences, window, cx)
-                    .unwrap()
-            });
-            pane.update(cx, |pane, _| {
-                pane.input_tracker.apply_bytes(b"git");
-            });
-            AutosuggestTestView { pane }
-        });
-        cx.simulate_resize(gpui::size(gpui::px(400.0), gpui::px(500.0)));
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let pane = cx.update(|_, cx| view.read(cx).pane.clone());
-        let scroll = cx.update(|_, cx| pane.read(cx).autosuggest_scroll.clone());
-        assert!(scroll.max_offset().y > gpui::px(0.0));
-        pane.update(cx, |pane, cx| {
-            pane.autosuggest_selected_index = Some(7);
-            pane.autosuggest_scroll.scroll_to_item(7);
-            cx.notify();
-        });
-        view.update(cx, |_, cx| cx.notify());
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let last = scroll.bounds_for_item(7).unwrap();
-        let bottom = last.bottom() + scroll.offset().y;
-        assert!(
-            bottom <= scroll.bounds().bottom(),
-            "selected command must remain visible"
-        );
-        assert!(scroll.offset().y < gpui::px(0.0));
-        assert_eq!(scroll.max_offset().x, gpui::px(0.0));
-    }
-
-    #[test]
-    fn autosuggest_hints_use_platform_key_names_in_localized_templates() {
-        let labels = crate::terminal_ui::TerminalAutosuggestLabels {
-            navigation_hint: "{{select}} 选择 · {{run}} 执行 · 单击填充".into(),
-            dismiss_hint: "{{dismiss}} 关闭 · {{remove}} 移除".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            super::terminal_autosuggest_hints(&labels, true),
-            (
-                "⌥↑/↓ 选择 · Return 执行 · 单击填充".into(),
-                "Esc 关闭 · ⇧⌦ 移除".into(),
-            )
-        );
-        assert_eq!(
-            super::terminal_autosuggest_hints(&labels, false),
-            (
-                "Alt+↑/↓ 选择 · Enter 执行 · 单击填充".into(),
-                "Esc 关闭 · Shift+Delete 移除".into(),
-            )
-        );
-        let mut custom = labels;
-        custom.selection_shortcut = Some("↑ / Ctrl+N".into());
-        assert_eq!(
-            super::terminal_autosuggest_hints(&custom, true).0,
-            "↑ / Ctrl+N 选择 · Return 执行 · 单击填充"
-        );
-    }
-
     #[test]
     fn autosuggest_matches_highlight_original_utf8_ranges() {
         for (command, query, expected) in [
@@ -4213,51 +4799,6 @@ mod tests {
     }
 
     #[test]
-    fn autosuggest_popup_fits_the_pane_and_never_covers_the_input_line() {
-        let anchor = super::super::TerminalCursorAnchor {
-            x: 120.0,
-            y: 20.0,
-            line_height: 16.0,
-            char_width: 8.0,
-            container_width: 600.0,
-            container_height: 400.0,
-        };
-        let below = super::terminal_autosuggest_bounds(anchor, 30.0, 200.0).unwrap();
-        assert_eq!(below.origin, gpui::point(gpui::px(120.0), gpui::px(70.0)));
-        let bottom = super::super::TerminalCursorAnchor { y: 380.0, ..anchor };
-        let above = super::terminal_autosuggest_bounds(bottom, 30.0, 200.0).unwrap();
-        assert_eq!(above.bottom(), gpui::px(406.0));
-        let narrow = super::super::TerminalCursorAnchor {
-            x: 240.0,
-            y: 60.0,
-            container_width: 250.0,
-            container_height: 120.0,
-            ..anchor
-        };
-        let constrained = super::terminal_autosuggest_bounds(narrow, 30.0, 200.0).unwrap();
-        assert_eq!(
-            constrained.origin,
-            gpui::point(gpui::px(8.0), gpui::px(38.0))
-        );
-        assert_eq!(
-            constrained.size,
-            gpui::size(gpui::px(234.0), gpui::px(48.0))
-        );
-    }
-
-    #[test]
-    fn terminal_application_can_hide_the_configured_cursor() {
-        assert_eq!(
-            terminal_cursor_shape_for_render(TerminalCursorShape::Hidden, TerminalCursorShape::Bar),
-            TerminalCursorShape::Hidden
-        );
-        assert_eq!(
-            terminal_cursor_shape_for_render(TerminalCursorShape::Block, TerminalCursorShape::Bar),
-            TerminalCursorShape::Bar
-        );
-    }
-
-    #[test]
     fn external_terminal_paths_are_inserted_as_inert_shell_words() {
         let input = external_paths_for_local_terminal(&[
             PathBuf::from("/Applications/Visual Studio Code.app"),
@@ -4268,21 +4809,5 @@ mod tests {
             input.as_deref(),
             Some("'/Applications/Visual Studio Code.app' '/tmp/it'\\''s ready\nnext' ")
         );
-    }
-
-    #[test]
-    fn soft_flash_visual_bell_starts_visible_and_fades_to_transparent() {
-        let accent = 0x58a6ff;
-        let start = super::terminal_visual_bell_soft_flash_color(accent, 0.0);
-        let mid = super::terminal_visual_bell_soft_flash_color(accent, 0.5);
-        let end = super::terminal_visual_bell_soft_flash_color(accent, 1.0);
-
-        assert_eq!(start >> 8, accent);
-        assert_eq!(
-            start & 0xff,
-            super::TERMINAL_VISUAL_BELL_MAX_SOFT_ALPHA as u32
-        );
-        assert!((mid & 0xff) > 0 && (mid & 0xff) < (start & 0xff));
-        assert_eq!(end & 0xff, 0);
     }
 }

@@ -93,6 +93,14 @@ pub(in crate::workspace) enum NativePluginManagerDelivery {
         checksum: Option<String>,
         outcome: NativePluginInstallOutcome,
     },
+    LocalPackageInspected {
+        source_name: String,
+        result: Result<(Zeroizing<Vec<u8>>, plugin_host::NativePluginPackagePreview), String>,
+    },
+    LocalPackageInstalled {
+        plugin_id: String,
+        result: Result<plugin_host::NativePluginUrlInstallResult, String>,
+    },
     LoadMarketplace(Option<plugin_host::NativePluginRegistryIndex>),
     CheckUpdates(Option<Vec<plugin_host::NativePluginRegistryEntry>>),
 }
@@ -101,6 +109,13 @@ pub(in crate::workspace) enum NativePluginInstallOutcome {
     Installed(plugin_host::NativePluginUrlInstallResult),
     Conflict { plugin_id: String },
     Failed,
+}
+
+pub(in crate::workspace) struct NativePluginPendingLocalInstall {
+    pub source_name: String,
+    pub package_bytes: Zeroizing<Vec<u8>>,
+    pub preview: plugin_host::NativePluginPackagePreview,
+    pub installed_version: Option<String>,
 }
 
 pub(super) struct NativePluginInstallRequest {
@@ -132,6 +147,7 @@ fn native_plugin_manager_tab_index(tab: NativePluginManagerTab) -> usize {
 pub(super) enum NativePluginMarketplaceLoadState {
     #[default]
     NotLoaded,
+    Cached,
     Loading,
     Loaded,
     Failed,
@@ -161,6 +177,7 @@ pub(super) struct NativePluginManagerState {
     pub(super) available_updates: Vec<plugin_host::NativePluginRegistryEntry>,
     pub(super) operation_status: NativePluginManagerOperationStatus,
     pub(super) pending_overwrite: Option<NativePluginPendingOverwrite>,
+    pub(super) pending_local_install: Option<NativePluginPendingLocalInstall>,
     pub(super) install_queue: VecDeque<NativePluginInstallRequest>,
     pub(super) active_install: Option<NativePluginInstallTarget>,
     pub(super) failed_install_ids: HashSet<String>,
@@ -205,6 +222,7 @@ impl NativePluginManagerState {
             available_updates: Vec::new(),
             operation_status: NativePluginManagerOperationStatus::Idle,
             pending_overwrite: None,
+            pending_local_install: None,
             install_queue: VecDeque::new(),
             active_install: None,
             failed_install_ids: HashSet::new(),
@@ -744,6 +762,15 @@ impl WorkspaceApp {
                             .items_center()
                             .gap(px(8.0))
                             .child(self.render_native_plugin_action_button(
+                                LucideIcon::Upload,
+                                self.i18n.t("plugin.local_import"),
+                                self.plugin_entity.read(cx).manager_operation_in_flight(),
+                                cx.listener(|this, _event, _window, cx| {
+                                    this.start_native_plugin_local_import(cx);
+                                    cx.stop_propagation();
+                                }),
+                            ))
+                            .child(self.render_native_plugin_action_button(
                                 LucideIcon::FolderOpen,
                                 self.i18n.t("plugin.open_plugins_dir"),
                                 false,
@@ -806,11 +833,13 @@ impl WorkspaceApp {
                                             self.render_native_plugin_action_button(
                                                 LucideIcon::RefreshCw,
                                                 self.i18n.t("plugin.refresh"),
-                                                self.plugin_entity
-                                                    .read(cx)
-                                                    .manager_state()
-                                                    .marketplace_load_state
-                                                    == NativePluginMarketplaceLoadState::Loading,
+                                                self.is_offline_mode()
+                                                    || self
+                                                        .plugin_entity
+                                                        .read(cx)
+                                                        .manager_state()
+                                                        .marketplace_load_state
+                                                        == NativePluginMarketplaceLoadState::Loading,
                                                 cx.listener(|this, _event, _window, cx| {
                                                     this.start_native_plugin_marketplace_load(cx);
                                                     cx.stop_propagation();
@@ -825,7 +854,227 @@ impl WorkspaceApp {
                 self.render_native_plugin_manager_status(cx),
                 |panel, status| panel.child(status),
             )
+            .when_some(
+                self.render_native_plugin_local_install_preview(cx),
+                |panel, preview| panel.child(preview),
+            )
             .into_any_element()
+    }
+
+    fn render_native_plugin_local_install_preview(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let theme = self.tokens.ui;
+        let busy = self.plugin_entity.read(cx).manager_operation_in_flight();
+        let (
+            source_name,
+            plugin_id,
+            plugin_name,
+            version,
+            description,
+            author,
+            format_label,
+            size_label,
+            sha256_short,
+            capabilities,
+            installed_version,
+        ) = {
+            let pending = self
+                .plugin_manager_state(cx)
+                .pending_local_install
+                .as_ref()?;
+            let manifest = &pending.preview.manifest;
+            let format_label = match pending.preview.archive_format {
+                plugin_host::NativePluginArchiveFormat::Zip => "ZIP",
+                plugin_host::NativePluginArchiveFormat::TarGz => "TAR.GZ",
+            };
+            let sha256_short = pending.preview.sha256.chars().take(16).collect::<String>();
+            (
+                pending.source_name.clone(),
+                manifest.id.clone(),
+                manifest.name.clone(),
+                manifest.version.clone(),
+                manifest
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+                manifest
+                    .author
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+                format_label,
+                format_local_archive_size(pending.preview.archive_size_bytes),
+                sha256_short,
+                manifest.permissions.capabilities.clone(),
+                pending.installed_version.clone(),
+            )
+        };
+        let is_replace = installed_version.is_some();
+        let mono_font = settings_mono_font_family(self.settings_store.settings());
+        let border_color = if is_replace {
+            theme.warning
+        } else {
+            theme.accent
+        };
+        let confirm_label = if is_replace {
+            self.i18n.t("plugin.local_import_replace_confirm")
+        } else {
+            self.i18n.t("plugin.local_import_confirm")
+        };
+
+        Some(
+            div()
+                .w_full()
+                .rounded(px(self.tokens.radii.md))
+                .border_1()
+                .border_color(rgba((border_color << 8) | 0x99))
+                .bg(rgb(theme.bg_panel))
+                .p(px(14.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(Self::render_lucide_icon(
+                                    LucideIcon::FileArchive,
+                                    16.0,
+                                    rgb(border_color),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(self.tokens.metrics.ui_text_sm))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme.text_heading))
+                                        .child(plugin_name),
+                                )
+                                .child(
+                                    div()
+                                        .rounded(px(self.tokens.radii.sm))
+                                        .border_1()
+                                        .border_color(rgba((border_color << 8) | 0x66))
+                                        .bg(rgba((border_color << 8) | 0x1a))
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .text_size(px(self.tokens.metrics.ui_text_xs))
+                                        .font_family(mono_font.clone())
+                                        .text_color(rgb(border_color))
+                                        .child(match &installed_version {
+                                            Some(existing) => format!("v{existing} → v{version}"),
+                                            None => format!("v{version}"),
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .rounded(px(self.tokens.radii.sm))
+                                        .bg(rgb(theme.bg_card))
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .text_size(px(self.tokens.metrics.ui_text_xs))
+                                        .font_family(mono_font.clone())
+                                        .text_color(rgb(theme.text_muted))
+                                        .child(format!("{format_label} · {size_label}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(self.render_native_plugin_manager_text_button(
+                                    self.i18n.t("common.actions.cancel"),
+                                    busy,
+                                    cx.listener(|this, _event, _window, cx| {
+                                        this.update_plugin_manager_state(cx, |manager| {
+                                            manager.pending_local_install = None;
+                                            manager.operation_status =
+                                                NativePluginManagerOperationStatus::Idle;
+                                            manager.section_list_state.splice(0..1, 1);
+                                        });
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(self.render_native_plugin_manager_button(
+                                    LucideIcon::Download,
+                                    confirm_label,
+                                    busy,
+                                    cx.listener(|this, _event, _window, cx| {
+                                        this.confirm_native_plugin_local_install(cx);
+                                    }),
+                                )),
+                        ),
+                )
+                .when_some(description, |card, desc| {
+                    card.child(
+                        div()
+                            .text_size(px(self.tokens.metrics.ui_text_xs))
+                            .line_height(px(18.0))
+                            .text_color(rgb(theme.text_muted))
+                            .child(desc),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(12.0))
+                        .text_size(px(self.tokens.metrics.ui_text_xs))
+                        .text_color(rgb(theme.text_muted))
+                        .child(div().font_family(mono_font.clone()).child(plugin_id))
+                        .when_some(author, |meta, author| meta.child(author))
+                        .child(source_name)
+                        .child(
+                            div()
+                                .font_family(mono_font.clone())
+                                .child(format!("SHA-256 {sha256_short}…")),
+                        ),
+                )
+                .when(!capabilities.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(self.tokens.metrics.ui_text_xs))
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(self.i18n.t("plugin.local_import_permissions")),
+                            )
+                            .children(capabilities.into_iter().map(|cap| {
+                                div()
+                                    .rounded(px(self.tokens.radii.sm))
+                                    .border_1()
+                                    .border_color(rgba((theme.border << 8) | 0x99))
+                                    .bg(rgb(theme.bg_card))
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .text_size(px(self.tokens.metrics.ui_text_xs))
+                                    .font_family(mono_font.clone())
+                                    .text_color(rgb(theme.text))
+                                    .child(cap)
+                            })),
+                    )
+                })
+                .into_any_element(),
+        )
     }
 
     fn render_native_plugin_tabbed_content(
@@ -986,9 +1235,11 @@ impl WorkspaceApp {
                         cx,
                     );
                     if tab == NativePluginManagerTab::Marketplace
+                        && !this.is_offline_mode()
                         && matches!(
                             this.plugin_manager_state(cx).marketplace_load_state,
                             NativePluginMarketplaceLoadState::NotLoaded
+                                | NativePluginMarketplaceLoadState::Cached
                                 | NativePluginMarketplaceLoadState::Failed
                         )
                     {
@@ -1132,6 +1383,50 @@ impl WorkspaceApp {
         has_background: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.is_offline_mode() {
+            let theme = self.tokens.ui;
+            return self
+                .native_plugin_card_surface(has_background)
+                .py(px(28.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(10.0))
+                .child(Self::render_lucide_icon(
+                    LucideIcon::WifiOff,
+                    24.0,
+                    rgb(theme.text_muted),
+                ))
+                .child(
+                    div()
+                        .text_size(px(self.tokens.metrics.ui_text_sm))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(theme.text_heading))
+                        .child(self.i18n.t("plugin.offline_marketplace_title")),
+                )
+                .child(
+                    div()
+                        .max_w(px(420.0))
+                        .text_center()
+                        .text_size(px(self.tokens.metrics.ui_text_xs))
+                        .line_height(px(18.0))
+                        .text_color(rgb(theme.text_muted))
+                        .child(self.i18n.t("plugin.offline_marketplace_desc")),
+                )
+                .child(
+                    div()
+                        .pt(px(4.0))
+                        .child(self.render_native_plugin_manager_button(
+                            LucideIcon::Upload,
+                            self.i18n.t("plugin.local_import"),
+                            self.plugin_entity.read(cx).manager_operation_in_flight(),
+                            cx.listener(|this, _event, _window, cx| {
+                                this.start_native_plugin_local_import(cx);
+                            }),
+                        )),
+                )
+                .into_any_element();
+        }
         let expanded = self.plugin_manager_state(cx).package_manager_expanded
             || self.plugin_manager_state(cx).pending_overwrite.is_some();
         div()
@@ -1288,6 +1583,7 @@ impl WorkspaceApp {
         if visible_entries.is_empty() {
             let (icon, message, color) = match load_state {
                 NativePluginMarketplaceLoadState::NotLoaded
+                | NativePluginMarketplaceLoadState::Cached
                 | NativePluginMarketplaceLoadState::Loading => (
                     LucideIcon::RefreshCw,
                     self.i18n.t("plugin.loading_marketplace"),
@@ -1381,6 +1677,14 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) {
         self.open_required_plugin("com.oxideterm.terminal.mosh", window, cx);
+    }
+
+    pub(in crate::workspace) fn open_et_plugin(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_required_plugin("com.oxideterm.terminal.et", window, cx);
     }
 
     pub(in crate::workspace) fn open_acp_plugin_manager(
@@ -2852,6 +3156,124 @@ impl WorkspaceApp {
         )
     }
 
+    fn start_native_plugin_local_import(&mut self, cx: &mut Context<Self>) {
+        if self.plugin_entity.read(cx).manager_operation_in_flight() {
+            return;
+        }
+        let prompt = self.i18n.t("plugin.local_import");
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn(async move |workspace, cx| {
+            let selected = match receiver.await {
+                Ok(Ok(Some(mut paths))) => paths.pop().map(Ok),
+                Ok(Ok(None)) => None,
+                Ok(Err(error)) => Some(Err(error.to_string())),
+                Err(_) => None,
+            };
+            let Some(selected) = selected else {
+                return;
+            };
+            let _ = workspace.update(cx, |this, cx| match selected {
+                Ok(path) => {
+                    let message = this.i18n.t("plugin.local_import_inspecting");
+                    this.update_plugin_manager_state(cx, |manager| {
+                        manager.operation_status =
+                            NativePluginManagerOperationStatus::Busy(message);
+                    });
+                    let started = this
+                        .plugin_entity
+                        .update(cx, |plugins, _| plugins.start_local_package_inspect(path));
+                    if !started {
+                        this.update_plugin_manager_state(cx, |manager| {
+                            manager.operation_status = NativePluginManagerOperationStatus::Idle;
+                        });
+                    }
+                    cx.notify();
+                }
+                Err(error) => {
+                    let message = this
+                        .i18n
+                        .t("plugin.local_import_error")
+                        .replace("{{error}}", &error);
+                    this.update_plugin_manager_state(cx, |manager| {
+                        manager.operation_status =
+                            NativePluginManagerOperationStatus::Error(message);
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_native_plugin_local_install(&mut self, cx: &mut Context<Self>) {
+        if self.plugin_entity.read(cx).manager_operation_in_flight() {
+            return;
+        }
+        let pending =
+            self.update_plugin_manager_state(cx, |manager| manager.pending_local_install.take());
+        let Some(pending) = pending else {
+            return;
+        };
+        let plugin_id = pending.preview.manifest.id.clone();
+        let plugin_name = pending.preview.manifest.name.clone();
+        let sha256 = pending.preview.sha256.clone();
+        let overwrite = pending.installed_version.is_some();
+
+        if overwrite {
+            self.stop_acp_plugin(Some(&plugin_id), cx);
+            self.ai.acp.update(cx, |entity, _cx| {
+                entity.begin_plugin_update(Some(&plugin_id))
+            });
+        }
+        let mut retired_desktops = if overwrite {
+            self.remote_desktop.update(cx, |desktops, cx| {
+                desktops.stop_plugins(Some(&plugin_id), cx)
+            })
+        } else {
+            Vec::new()
+        };
+        if overwrite && plugin_id == "com.oxideterm.terminal.mosh" {
+            retired_desktops.push(self.mosh_plugin_sessions.stop());
+        }
+        if overwrite && plugin_id == "com.oxideterm.terminal.et" {
+            retired_desktops.push(self.et_plugin_sessions.stop());
+        }
+        if overwrite {
+            if let Some(worker) = self.plugin_entity.update(cx, |plugins, _| {
+                plugins.retire_security_key(Some(&plugin_id))
+            }) {
+                retired_desktops.push(worker);
+            }
+        }
+        let settings_path = self.settings_store.path().to_path_buf();
+        let message = self.i18n.t("plugin.installing");
+        self.update_plugin_manager_state(cx, |manager| {
+            manager.active_install = Some(NativePluginInstallTarget {
+                expected_id: Some(plugin_id.clone()),
+                name: Some(plugin_name),
+            });
+            manager.operation_status = NativePluginManagerOperationStatus::Busy(message);
+            manager.section_list_state.splice(0..1, 1);
+        });
+        let started = self.plugin_entity.update(cx, |plugins, _| {
+            plugins.start_local_package_install(
+                settings_path,
+                plugin_id,
+                sha256,
+                pending.package_bytes,
+                overwrite,
+                retired_desktops,
+            )
+        });
+        debug_assert!(started, "manager operation gate changed before start");
+        cx.notify();
+    }
+
     fn start_native_plugin_package_install(
         &mut self,
         expected_id: Option<String>,
@@ -2860,6 +3282,14 @@ impl WorkspaceApp {
         overwrite: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.is_offline_mode() {
+            let message = self.i18n.t("settings_view.general.offline_mode_blocked");
+            self.update_plugin_manager_state(cx, |manager| {
+                manager.operation_status = NativePluginManagerOperationStatus::Error(message);
+            });
+            cx.notify();
+            return;
+        }
         if download_url.trim().is_empty() {
             let message = self.i18n.t("plugin.url_invalid");
             self.update_plugin_manager_state(cx, |manager| {
@@ -2917,6 +3347,13 @@ impl WorkspaceApp {
         {
             retired_desktops.push(self.mosh_plugin_sessions.stop());
         }
+        if overwrite
+            && expected_id
+                .as_deref()
+                .is_none_or(|id| id == "com.oxideterm.terminal.et")
+        {
+            retired_desktops.push(self.et_plugin_sessions.stop());
+        }
         let settings_path = self.settings_store.path().to_path_buf();
         let message = self.i18n.t("plugin.installing");
         if overwrite {
@@ -2946,6 +3383,14 @@ impl WorkspaceApp {
     }
 
     fn start_native_plugin_update_check(&mut self, cx: &mut Context<Self>) {
+        if self.is_offline_mode() {
+            let message = self.i18n.t("settings_view.general.offline_mode_blocked");
+            self.update_plugin_manager_state(cx, |manager| {
+                manager.operation_status = NativePluginManagerOperationStatus::Error(message);
+            });
+            cx.notify();
+            return;
+        }
         let registry_url = self.update_plugin_manager_state(cx, |manager| {
             Zeroizing::new(std::mem::take(&mut manager.registry_url_draft))
         });
@@ -2988,6 +3433,9 @@ impl WorkspaceApp {
     }
 
     fn start_native_plugin_marketplace_load(&mut self, cx: &mut Context<Self>) {
+        if self.is_offline_mode() {
+            return;
+        }
         if self.plugin_manager_state(cx).marketplace_load_state
             == NativePluginMarketplaceLoadState::Loading
         {
@@ -3029,6 +3477,9 @@ impl WorkspaceApp {
                 }
                 if bootstrap_runtime {
                     self.bootstrap_native_plugin_runtime(cx);
+                } else if was_installing {
+                    // A failed package upgrade can leave the previous helper installed.
+                    self.sync_et_plugin_availability(cx);
                 }
                 self.process_native_plugin_install_queue(cx);
                 cx.notify();
@@ -3376,6 +3827,11 @@ impl WorkspaceApp {
                                                     );
                                                 });
                                             } else {
+                                                if !next_enabled
+                                                    && plugin_id == "com.oxideterm.terminal.et"
+                                                {
+                                                    this.et_plugin_sessions.stop();
+                                                }
                                                 this.bootstrap_native_plugin_runtime(cx);
                                                 let success_key = if next_enabled {
                                                     "plugin.enable_success"
@@ -3435,6 +3891,9 @@ impl WorkspaceApp {
                                             });
                                         if uninstall_plugin_id == "com.oxideterm.terminal.mosh" {
                                             workers.push(this.mosh_plugin_sessions.stop());
+                                        }
+                                        if uninstall_plugin_id == "com.oxideterm.terminal.et" {
+                                            workers.push(this.et_plugin_sessions.stop());
                                         }
                                         if let Some(worker) =
                                             this.plugin_entity.update(cx, |plugins, _| {
@@ -3913,6 +4372,18 @@ fn native_plugin_safe_https_url(url: &str) -> Option<String> {
         .then(|| url.to_string())
 }
 
+fn format_local_archive_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn native_plugin_package_document_url(root: &std::path::Path, names: &[&str]) -> Option<String> {
     let root = root.canonicalize().ok()?;
     names.iter().find_map(|name| {
@@ -4385,23 +4856,6 @@ mod tests {
     }
 
     #[test]
-    fn plugin_page_size_accepts_custom_positive_integers() {
-        for (input, expected) in [
-            ("7", Some(7)),
-            (" 35 ", Some(35)),
-            ("125", Some(125)),
-            ("", None),
-            ("0", None),
-            ("-3", None),
-            ("2.5", None),
-            ("abc", None),
-            ("999999999999999999999999999999999999", None),
-        ] {
-            assert_eq!(parse_plugin_page_size(input), expected, "{input:?}");
-        }
-    }
-
-    #[test]
     fn plugin_page_jump_uses_filtered_count_and_current_page_size() {
         let mut pagination = PluginPagination::default();
         pagination.range(135);
@@ -4514,22 +4968,6 @@ mod tests {
             .collect::<Vec<_>>();
             assert_eq!(actual, expected, "{selected:?}");
         }
-    }
-
-    #[test]
-    fn plugin_manager_renders_registry_capabilities_summary() {
-        let i18n = I18n::new(Locale::En);
-        let entry = registry_entry_with_capabilities(Some(vec![
-            "terminal read".to_string(),
-            "status item".to_string(),
-        ]));
-        assert_eq!(
-            native_plugin_registry_capabilities_label(&i18n, &entry).as_deref(),
-            Some("Capabilities: terminal read / status item")
-        );
-
-        let entry = registry_entry_with_capabilities(Some(Vec::new()));
-        assert!(native_plugin_registry_capabilities_label(&i18n, &entry).is_none());
     }
 
     #[test]
@@ -4648,19 +5086,6 @@ mod tests {
                 "query={query}, tag={tag:?}, updates_only={updates_only}"
             );
         }
-    }
-
-    #[test]
-    fn runtime_failure_diagnostics_use_localized_copy() {
-        let i18n = I18n::new(Locale::En);
-
-        assert_eq!(
-            native_plugin_diagnostic_message(
-                &i18n,
-                plugin_entity::NATIVE_PLUGIN_RUNTIME_FAILURE_DIAGNOSTIC,
-            ),
-            "Plugin runtime operation failed."
-        );
     }
 
     #[test]

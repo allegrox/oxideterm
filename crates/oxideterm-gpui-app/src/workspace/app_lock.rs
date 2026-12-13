@@ -187,6 +187,10 @@ impl WorkspaceApp {
         self.terminal_command_sender
             .update(cx, |sender, cx| sender.stop_all(cx));
         self.suspend_public_mcp_runtime(cx);
+        self.sync_host_tools_lifecycle(false, cx);
+        self.workspace_runtime.update(cx, |runtime, cx| {
+            runtime.set_window_visible(false, cx);
+        });
         self.finish_split_drag(cx);
         self.close_terminal_command_overlays(cx);
         self.clear_workspace_tooltip("activity-app-lock", cx);
@@ -408,7 +412,13 @@ impl WorkspaceApp {
         cx.spawn(async move |weak, cx| {
             let task = runtime.spawn_blocking(move || {
                 let result = match dialog {
-                    AppLockDialog::Configure => store.set_password(new_password).map(|_| true),
+                    AppLockDialog::Configure => store.is_configured().and_then(|existing| {
+                        if existing {
+                            Ok(false)
+                        } else {
+                            store.set_password(new_password).map(|_| true)
+                        }
+                    }),
                     AppLockDialog::Change => store.change_password(current_password, new_password),
                     AppLockDialog::Remove => store.remove_password(current_password),
                 };
@@ -610,6 +620,11 @@ impl WorkspaceApp {
         self.app_lock.retry_at = None;
         self.app_lock.lock_anim_started = None;
         self.clear_app_lock_input_state();
+        self.sync_host_tools_lifecycle(false, cx);
+        let runtime_visible = self.window_registry.any_window_visible();
+        self.workspace_runtime.update(cx, |runtime, cx| {
+            runtime.set_window_visible(runtime_visible, cx);
+        });
         self.needs_active_pane_focus = true;
         if self.tokens.motion.enabled
             && let Some(generation) = self.app_lock.unlock_presence.begin_exit()
@@ -991,8 +1006,8 @@ impl WorkspaceApp {
                     height: Some(action_height),
                     padding_x: Some(14.0),
                     font_size: Some(self.tokens.metrics.ui_text_sm),
-                    text_color: Some(rgb(idle_color).into()),
-                    hover_text_color: (!self.app_lock.pending).then(|| rgb(hover_color).into()),
+                    text_color: Some(rgb(idle_color)),
+                    hover_text_color: (!self.app_lock.pending).then(|| rgb(hover_color)),
                     ..ToolbarButtonOptions::default()
                 },
                 cx.listener(|this, _event, window, cx| {
@@ -1283,81 +1298,78 @@ impl WorkspaceApp {
             (0.0, -104.0)
         };
 
-        div()
-            .id("app-lock-root")
-            .size_full()
-            .relative()
-            .flex()
-            .flex_col()
-            // The lock surface stays opaque even when a workspace image or vibrancy is active.
-            .bg(rgb(self.tokens.ui.bg))
-            .text_color(rgb(self.tokens.ui.text))
-            .font_family(settings_ui_font_family(
-                &self.settings_store.settings().appearance.ui_font_family,
-            ))
-            .track_focus(&self.focus_handle)
-            .key_context("Workspace")
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.tab_host.read(cx).close_confirm() == Some(&TabCloseConfirm::ApplicationQuit)
-                {
-                    this.handle_tab_close_confirm_key(event, window, cx);
-                    window.prevent_default();
-                    cx.stop_propagation();
-                } else {
-                    this.handle_app_lock_key(event, window, cx);
-                }
-            }))
-            .child(visual::render_lock_screen_backdrop(self.tokens.ui))
-            .when(titlebar_visible, |root| {
-                root.child(self.render_locked_title_bar(window, cx))
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .px(px(32.0))
-                    .py(px(28.0))
-                    .child(console)
-                    .when_some(
-                        enter_frame.filter(|enter| enter.ritual_visible),
-                        |stage, enter| {
-                            let glide_x = target_dx * enter.handoff_progress;
-                            let glide_y = target_dy * enter.handoff_progress;
-                            stage.child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .opacity(enter.ritual_opacity)
-                                    .child(
-                                        div().relative().left(px(glide_x)).top(px(glide_y)).child(
-                                            visual::render_padlock_mechanism(
-                                                self.tokens.ui,
-                                                visual::APP_LOCK_RITUAL_SIZE,
-                                                enter.ritual_visual,
-                                            ),
-                                        ),
+        oxideterm_gpui_ui::apply_ui_font(
+            div()
+                .id("app-lock-root")
+                .size_full()
+                .relative()
+                .flex()
+                .flex_col()
+                // The lock surface stays opaque even when a workspace image or vibrancy is active.
+                .bg(rgb(self.tokens.ui.bg))
+                .text_color(rgb(self.tokens.ui.text)),
+            &self.settings_store.settings().appearance.ui_font_family,
+        )
+        .track_focus(&self.focus_handle)
+        .key_context("Workspace")
+        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            if this.tab_host.read(cx).close_confirm() == Some(&TabCloseConfirm::ApplicationQuit) {
+                this.handle_tab_close_confirm_key(event, window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            } else {
+                this.handle_app_lock_key(event, window, cx);
+            }
+        }))
+        .child(visual::render_lock_screen_backdrop(self.tokens.ui))
+        .when(titlebar_visible, |root| {
+            root.child(self.render_locked_title_bar(window, cx))
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(32.0))
+                .py(px(28.0))
+                .child(console)
+                .when_some(
+                    enter_frame.filter(|enter| enter.ritual_visible),
+                    |stage, enter| {
+                        let glide_x = target_dx * enter.handoff_progress;
+                        let glide_y = target_dy * enter.handoff_progress;
+                        stage.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(enter.ritual_opacity)
+                                .child(div().relative().left(px(glide_x)).top(px(glide_y)).child(
+                                    visual::render_padlock_mechanism(
+                                        self.tokens.ui,
+                                        visual::APP_LOCK_RITUAL_SIZE,
+                                        enter.ritual_visual,
                                     ),
-                            )
-                        },
-                    ),
-            )
-            .when(
-                self.tab_host.read(cx).close_confirm() == Some(&TabCloseConfirm::ApplicationQuit),
-                |root| root.child(self.render_tab_close_confirm_dialog(cx)),
-            )
-            .child(WorkspaceImeElement::new(
-                cx.entity(),
-                self.focus_handle.clone(),
-                window.window_handle().window_id(),
-            ))
-            .into_any_element()
+                                )),
+                        )
+                    },
+                ),
+        )
+        .when(
+            self.tab_host.read(cx).close_confirm() == Some(&TabCloseConfirm::ApplicationQuit),
+            |root| root.child(self.render_tab_close_confirm_dialog(cx)),
+        )
+        .child(WorkspaceImeElement::new(
+            cx.entity(),
+            self.focus_handle.clone(),
+            window.window_handle().window_id(),
+        ))
+        .into_any_element()
     }
 
     pub(in crate::workspace) fn render_app_lock_exit_overlay(
@@ -1393,40 +1405,40 @@ impl WorkspaceApp {
             .inset_0()
             .opacity(exit.curtain_opacity)
             .child(
-                div()
-                    .size_full()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .bg(rgb(self.tokens.ui.bg))
-                    .text_color(rgb(self.tokens.ui.text))
-                    .font_family(settings_ui_font_family(
-                        &self.settings_store.settings().appearance.ui_font_family,
-                    ))
-                    .child(visual::render_lock_screen_backdrop(self.tokens.ui))
-                    .when(titlebar_visible, |root| {
-                        root.child(self.render_locked_title_bar(window, cx))
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .px(px(32.0))
-                            .py(px(28.0))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .justify_center()
-                                    .relative()
-                                    .top(px(exit.curtain_offset_y))
-                                    .child(lock_hero),
-                            ),
-                    ),
+                oxideterm_gpui_ui::apply_ui_font(
+                    div()
+                        .size_full()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .bg(rgb(self.tokens.ui.bg))
+                        .text_color(rgb(self.tokens.ui.text)),
+                    &self.settings_store.settings().appearance.ui_font_family,
+                )
+                .child(visual::render_lock_screen_backdrop(self.tokens.ui))
+                .when(titlebar_visible, |root| {
+                    root.child(self.render_locked_title_bar(window, cx))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px(px(32.0))
+                        .py(px(28.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .justify_center()
+                                .relative()
+                                .top(px(exit.curtain_offset_y))
+                                .child(lock_hero),
+                        ),
+                ),
             )
             .into_any_element()
     }

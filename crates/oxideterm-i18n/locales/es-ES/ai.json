@@ -186,7 +186,9 @@
       "copy": "Copiar respuesta",
       "copied": "¡Copiado!",
       "expand_message": "Mostrar más",
-      "collapse_message": "Mostrar menos"
+      "collapse_message": "Mostrar menos",
+      "from_conversation": "Desde {{title}}",
+      "cross_conversation_note": "Nota"
     },
     "thinking": {
       "thinking": "Pensando...",
@@ -226,7 +228,11 @@
       "last_actual_input": "Entrada real de la última solicitud",
       "cache_last_request": "Última solicitud",
       "cache_session_total": "Total de sesión",
-      "cache_write": "Escritura en caché"
+      "cache_write": "Escritura en caché",
+      "compaction_nothing_to_compact": "Aún no hay suficiente historial para compactar.",
+      "view_compaction_summary": "Ver resumen",
+      "in_turn_compacted": "Contexto compactado",
+      "pruned_tool_outputs": "{{count}} salidas antiguas de herramientas recortadas"
     },
     "model_selector": {
       "ok": "OK",
@@ -407,7 +413,10 @@
         "open_transport_profile": "Abrir perfil de transporte",
         "read_skill_resource": "Leer recurso de habilidad",
         "wait_terminal_output": "Esperar salida del terminal",
-        "ask_user": "Preguntar al usuario"
+        "ask_user": "Preguntar al usuario",
+        "read_conversation_transcript": "Leer historial de la conversación actual",
+        "read_other_conversation": "Leer otras conversaciones",
+        "send_conversation_message": "Enviar mensaje a otra conversación"
       },
       "risk_labels": {
         "read": "Lectura",
@@ -622,6 +631,22 @@
       "discard_quit": "Salir sin guardar",
       "older": "Mensajes anteriores",
       "newer": "Mensajes posteriores"
+    },
+    "knowledge": {
+      "runbook": {
+        "local_shell": "Shell local",
+        "connected": "Conectado",
+        "run": "Ejecutar",
+        "stop": "Detener",
+        "open_terminal": "Abrir en terminal",
+        "running": "Ejecutando comando...",
+        "exit_code": "Salida",
+        "truncated": "(salida truncada)",
+        "no_output": "(sin salida)",
+        "ready_hint": "Selecciona un host de destino y haz clic en Ejecutar.",
+        "connect_first": "Este host aún no está conectado. Conéctalo primero o haz clic en Abrir en terminal.",
+        "timed_out": "El comando agotó el tiempo de espera (30 s)."
+      }
     }
   }
 }

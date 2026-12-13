@@ -98,6 +98,7 @@ pub fn form_from_mosh_profile(profile: &MoshProfile, ungrouped_label: String) ->
     form.host = profile.host.clone();
     form.port = profile.ssh_port.to_string();
     form.username = profile.username.clone();
+    form.shared_credential_id = profile.auth.shared_credential_id().map(str::to_owned);
     form.auth_tab = ssh_auth_tab_from_saved_auth(&profile.auth);
     form.saved_password_keychain_id = match profile.auth.conventional_fallback() {
         SavedAuth::Password { keychain_id, .. } => keychain_id.clone(),
@@ -144,6 +145,10 @@ pub fn form_from_mosh_profile(profile: &MoshProfile, ungrouped_label: String) ->
         .collect();
     form.proxy_chain_expanded = !form.proxy_hops.is_empty();
     form.mosh_server_executable = profile.server_executable.clone();
+    form.default_project_directory = profile
+        .default_project_directory
+        .clone()
+        .unwrap_or_default();
     form.mosh_udp_host = profile.udp_host_override.clone().unwrap_or_default();
     form.mosh_udp_port = match profile.udp_port {
         MoshUdpPortSelection::Automatic => String::new(),
@@ -156,6 +161,236 @@ pub fn form_from_mosh_profile(profile: &MoshProfile, ungrouped_label: String) ->
     form.terminal = profile.terminal.clone();
     form.focused_field = NewConnectionField::Name;
     form
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn form_from_et_profile(
+    profile: &SavedEtProfile,
+    ungrouped_label: String,
+) -> NewConnectionForm {
+    // Editing retains only protected-store references and never loads the secret value.
+    let mut form = NewConnectionForm::default();
+    form.pre_connect_command = profile.pre_connect_command.clone().unwrap_or_default();
+    form.transport = NewConnectionTransport::Et;
+    form.et_profile_id = Some(profile.id.clone());
+    form.name = profile.name.clone();
+    form.host = profile.host.clone();
+    form.port = profile.ssh_port.to_string();
+    form.username = profile.username.clone();
+    form.auth_tab = ssh_auth_tab_from_saved_auth(&profile.auth);
+    form.empty_password = profile.auth.uses_empty_password();
+    form.saved_password_keychain_id = match profile.auth.conventional_fallback() {
+        SavedAuth::Password { keychain_id, .. } => keychain_id.clone(),
+        _ => None,
+    };
+    // Password-profile editors default to persisting a replacement credential.
+    form.save_password = matches!(
+        profile.auth.conventional_fallback(),
+        SavedAuth::Password { .. }
+    );
+    form.password_loaded = true;
+    form.key_path = profile.auth.key_path().unwrap_or_default().to_string();
+    form.managed_key_id = profile
+        .auth
+        .managed_key_id()
+        .unwrap_or_default()
+        .to_string();
+    form.cert_path = profile.auth.cert_path().unwrap_or_default().to_string();
+    form.gssapi_enabled = profile.auth.gssapi_options().is_some();
+    form.gssapi_server_identity = profile
+        .auth
+        .gssapi_options()
+        .and_then(|(identity, _)| identity.map(ToOwned::to_owned))
+        .unwrap_or_default();
+    form.gssapi_delegate_credentials = profile
+        .auth
+        .gssapi_options()
+        .is_some_and(|(_, delegate)| delegate);
+    form.group = profile.group.clone().unwrap_or(ungrouped_label);
+    form.notes = profile.notes.clone().unwrap_or_default();
+    form.icon = profile.icon.clone().unwrap_or_default();
+    form.color = profile.color.clone().unwrap_or_default();
+    form.icon_background_color = profile.icon_background_color.clone().unwrap_or_default();
+    form.identity_agent = profile.identity_agent.clone().unwrap_or_default();
+    form.agent_available =
+        oxideterm_ssh::ssh_agent_available(identity_agent_selector(&form.identity_agent));
+    form.legacy_ssh_compatibility = profile.legacy_ssh_compatibility;
+    form.ssh_algorithms = profile.ssh_algorithms.clone();
+    form.proxy_hops = profile
+        .proxy_chain
+        .iter()
+        .enumerate()
+        .map(|(index, hop)| NewConnectionProxyHop::from_saved(index, hop))
+        .collect();
+    form.proxy_chain_expanded = !form.proxy_hops.is_empty();
+    form.post_connect_command = profile.post_connect_command.clone().unwrap_or_default();
+    form.default_project_directory = profile
+        .default_project_directory
+        .clone()
+        .unwrap_or_default();
+    form.et_port = profile.et_port.to_string();
+    form.et_host_override = profile.et_host_override.clone().unwrap_or_default();
+    form.et_server_executable = profile.server_executable.clone();
+    form.et_server_fifo = profile.server_fifo.clone().unwrap_or_default();
+    form.et_ip_family = profile.ip_family;
+    form.et_disconnect_timeout_secs = profile
+        .disconnect_timeout_secs
+        .map(|secs| secs.to_string())
+        .unwrap_or_default();
+    form.et_tunnels = format_et_tunnels(&profile.tunnels);
+    form.et_reverse_tunnels = format_et_tunnels(&profile.reverse_tunnels);
+    if let Some(jump) = &profile.jumphost {
+        form.et_jumphost_enabled = true;
+        form.et_jumphost_host = jump.host.clone();
+        form.et_jumphost_ssh_port = jump.ssh_port.to_string();
+        form.et_jumphost_et_port = jump.et_port.to_string();
+        form.et_jumphost_username = jump.username.clone();
+        form.et_jumphost_auth_tab = ssh_auth_tab_from_saved_auth(&jump.auth);
+        form.et_jumphost_saved_password_keychain_id = match jump.auth.conventional_fallback() {
+            SavedAuth::Password { keychain_id, .. } => keychain_id.clone(),
+            _ => None,
+        };
+        form.et_jumphost_key_path = jump.auth.key_path().unwrap_or_default().to_string();
+        form.et_jumphost_server_executable = jump.server_executable.clone();
+        form.et_jumphost_server_fifo = jump.server_fifo.clone().unwrap_or_default();
+    }
+    form.terminal = profile.terminal.clone();
+    form.focused_field = NewConnectionField::Name;
+    form
+}
+
+pub(crate) fn et_form_port(value: &str) -> Option<u16> {
+    value.trim().parse().ok().filter(|port| *port != 0)
+}
+
+pub(crate) fn et_form_disconnect_timeout(value: &str) -> Result<Option<u32>, &'static str> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    value
+        .parse()
+        .ok()
+        .filter(|secs| *secs != 0 && i32::try_from(*secs).is_ok())
+        .map(Some)
+        .ok_or("et.form.invalid_disconnect_timeout")
+}
+
+pub(crate) fn et_form_jumphost_ports(
+    form: &NewConnectionForm,
+) -> Result<Option<(u16, u16)>, &'static str> {
+    if !form.et_jumphost_enabled {
+        return Ok(None);
+    }
+    let required = "et.form.jumphost_required";
+    if form.et_jumphost_host.trim().is_empty()
+        || form.et_jumphost_username.trim().is_empty()
+        || form.et_jumphost_server_executable.trim().is_empty()
+    {
+        return Err(required);
+    }
+    if form.et_jumphost_auth_tab == SshAuthTab::SshKey
+        && form.et_jumphost_key_path.trim().is_empty()
+    {
+        return Err("ssh.form.key_path_required");
+    }
+    let ssh_port = et_form_port(&form.et_jumphost_ssh_port).ok_or(required)?;
+    let et_port = et_form_port(&form.et_jumphost_et_port).ok_or("et.form.invalid_et_port")?;
+    Ok(Some((ssh_port, et_port)))
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn parse_et_tunnels(value: &str, reverse: bool) -> anyhow::Result<Vec<SavedEtTunnel>> {
+    et_tunnel_entries(value)
+        .map(|entry| {
+            let spec = parse_et_tunnel_entry(entry)?;
+            spec.validate(reverse)?;
+            let destination = saved_et_tunnel_endpoint(spec.destination);
+            Ok(SavedEtTunnel {
+                id: uuid::Uuid::new_v4().to_string(),
+                // The saved format requires a source. For an allocated reverse socket,
+                // the environment variable identifies the rule and the source is unused.
+                source: spec
+                    .source
+                    .map(saved_et_tunnel_endpoint)
+                    .unwrap_or_else(|| destination.clone()),
+                destination,
+                environment_variable: spec.environment_variable,
+            })
+        })
+        .collect()
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn parse_et_tunnel_entry(
+    entry: &str,
+) -> Result<oxideterm_et::EtTunnelSpec, oxideterm_et::EtTunnelError> {
+    entry.parse().or_else(|error| {
+        // Expand the shorthand forms shown in the UI before delegating to ET's parser.
+        if entry.starts_with('/')
+            && let Some((source, destination)) = entry.split_once(":/")
+        {
+            return format!("{source} -> /{destination}").parse();
+        }
+        if let Some((source, destination)) = entry.rsplit_once(':')
+            && let Some((_, port)) = source.rsplit_once(':')
+            && et_form_port(port).is_some()
+            && et_form_port(destination).is_some()
+        {
+            return format!("{source} -> {destination}").parse();
+        }
+        Err(error)
+    })
+}
+
+pub(crate) fn et_tunnel_entries(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split([',', '\n'])
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn format_et_tunnels(tunnels: &[SavedEtTunnel]) -> String {
+    tunnels
+        .iter()
+        .map(|tunnel| runtime_et_tunnel(tunnel).to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn runtime_et_tunnel(tunnel: &SavedEtTunnel) -> oxideterm_et::EtTunnelSpec {
+    fn endpoint(endpoint: &SavedEtTunnelEndpoint) -> oxideterm_et::EtTunnelEndpoint {
+        match endpoint {
+            SavedEtTunnelEndpoint::Tcp { host, port } => oxideterm_et::EtTunnelEndpoint::Tcp {
+                host: host.as_deref().unwrap_or("localhost").to_owned(),
+                port: *port,
+            },
+            SavedEtTunnelEndpoint::Unix { path } => {
+                oxideterm_et::EtTunnelEndpoint::Unix { path: path.clone() }
+            }
+        }
+    }
+    oxideterm_et::EtTunnelSpec {
+        source: tunnel
+            .environment_variable
+            .is_none()
+            .then(|| endpoint(&tunnel.source)),
+        destination: endpoint(&tunnel.destination),
+        environment_variable: tunnel.environment_variable.clone(),
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn saved_et_tunnel_endpoint(endpoint: oxideterm_et::EtTunnelEndpoint) -> SavedEtTunnelEndpoint {
+    match endpoint {
+        oxideterm_et::EtTunnelEndpoint::Tcp { host, port } => SavedEtTunnelEndpoint::Tcp {
+            host: (host != "localhost").then_some(host),
+            port,
+        },
+        oxideterm_et::EtTunnelEndpoint::Unix { path } => SavedEtTunnelEndpoint::Unix { path },
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -204,8 +439,13 @@ pub fn form_from_container_profile(
     form.terminal = profile.terminal.clone();
     form.container.profile_id = Some(profile.id.clone());
     form.container.pending_engine = Some(profile.engine.clone());
+    if let oxideterm_docker::EngineTarget::Kube { namespace, .. } = &profile.engine {
+        form.container.kube_namespace = namespace.clone();
+    }
     form.container.pending_container_name = Some(profile.container_name.clone());
     form.container.pending_pod_container = profile.pod_container.clone();
+    form.container.exec_user = profile.user.clone().unwrap_or_default();
+    form.container.exec_workdir = profile.working_dir.clone().unwrap_or_default();
     // The container branch renders the profile name via SerialProfileName,
     // the same field submit_container reads back.
     form.focused_field = NewConnectionField::SerialProfileName;
@@ -220,6 +460,16 @@ pub fn form_from_container_profile(
         }
         oxideterm_docker::ContainerLaunchMode::Attach => {
             form.container.launch_mode = ContainerFormLaunchMode::Attach;
+        }
+        oxideterm_docker::ContainerLaunchMode::Logs => {
+            form.container.launch_mode = ContainerFormLaunchMode::Logs;
+        }
+        oxideterm_docker::ContainerLaunchMode::Files => {
+            form.container.launch_mode = ContainerFormLaunchMode::Files;
+        }
+        oxideterm_docker::ContainerLaunchMode::Debug { image } => {
+            form.container.launch_mode = ContainerFormLaunchMode::Debug;
+            form.container.debug_image = image.clone().unwrap_or_default();
         }
     }
     form

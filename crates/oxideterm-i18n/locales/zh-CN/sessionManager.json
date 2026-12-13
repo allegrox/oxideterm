@@ -6,7 +6,8 @@
     "title": "会话管理器",
     "toolbar": {
       "search_placeholder": "搜索连接...",
-      "new_connection": "新建连接"
+      "new_connection": "新建连接",
+      "privacy_mode": "隐私模式"
     },
     "folder_tree": {
       "all_connections": "所有连接",
@@ -28,6 +29,7 @@
       "no_groups": "尚未创建任何分组。",
       "delete_group": "删除分组",
       "new_subgroup": "新建子分组",
+      "connect_group": "连接分组",
       "confirm_delete_group": "删除分组 \"{{name}}\"？此分组及其嵌套分组中的已保存会话将移至未分组。"
     },
     "table": {
@@ -55,6 +57,7 @@
     },
     "actions": {
       "connect": "连接",
+      "open_sftp_console": "打开 SFTP 控制台",
       "start_tunnel": "启动隧道",
       "stop_tunnel": "停止隧道",
       "edit": "编辑",
@@ -70,7 +73,10 @@
       "title": "批量操作",
       "delete": "删除选中",
       "move_to_group": "移动到分组",
-      "add_tags": "添加标签"
+      "add_tags": "添加标签",
+      "select": "多选",
+      "done": "完成",
+      "selected_of_total": "已选 {{selected}} / {{total}} 项"
     },
     "tags": {
       "add_tag": "添加标签...",
@@ -81,6 +87,8 @@
       "connections_deleted": "已删除 {{count}} 个连接",
       "connection_duplicated": "连接已复制",
       "connection_not_found": "未找到该已保存连接",
+      "connect_group_skipped": "{{count}} 个配置在连接前需要凭据或需要处理",
+      "connect_group_skipped_more": "等 {{count}} 个",
       "group_created": "分组已创建",
       "create_group_failed": "创建分组失败",
       "group_renamed": "分组已重命名",

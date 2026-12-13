@@ -54,6 +54,7 @@ pub struct TerminalSessionLogOptions {
     pub directory_template: String,
     pub include_control_sequences: bool,
     pub retention_days: u64,
+    pub allow_retention_cleanup: bool,
     pub max_file_bytes: Option<u64>,
     pub file_name_template: String,
     pub content_template: String,
@@ -95,7 +96,9 @@ pub fn prune_terminal_session_logs(directory: &Path, retention_days: u64) -> io:
 impl TerminalSessionLog {
     pub fn start(options: TerminalSessionLogOptions) -> io::Result<Self> {
         fs::create_dir_all(&options.directory)?;
-        remove_expired_logs(&options.directory, options.retention_days)?;
+        if options.allow_retention_cleanup {
+            remove_expired_logs(&options.directory, options.retention_days)?;
+        }
         let directory_template =
             parse_terminal_session_log_directory_template(&options.directory_template)
                 .map_err(|_| io::Error::other("invalid terminal session log directory template"))?;
@@ -845,6 +848,7 @@ mod tests {
             directory_template: String::new(),
             include_control_sequences: false,
             retention_days: 30,
+            allow_retention_cleanup: true,
             max_file_bytes: Some(1024),
             file_name_template: "{date}_{time}_{session}.log".to_string(),
             content_template: "{text}".to_string(),
@@ -887,32 +891,25 @@ mod tests {
     }
 
     #[test]
-    fn log_file_never_exceeds_configured_size_limit() {
+    fn log_size_limit_caps_bounded_files_and_allows_unlimited_writes() {
         let directory = tempfile::tempdir().unwrap();
         let mut bounded = options(directory.path());
         bounded.include_control_sequences = true;
         bounded.max_file_bytes = Some(4);
         let mut log = TerminalSessionLog::start(bounded).unwrap();
         let path = log.status().path.unwrap();
-
         log.write_output(b"abcdef".to_vec()).unwrap();
         assert!(log.finish().is_err());
-
         assert!(fs::metadata(path).unwrap().len() <= 4);
-    }
 
-    #[test]
-    fn unlimited_log_writes_past_the_default_test_boundary() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut unlimited = options(directory.path());
+        let unlimited_dir = tempfile::tempdir().unwrap();
+        let mut unlimited = options(unlimited_dir.path());
         unlimited.include_control_sequences = true;
         unlimited.max_file_bytes = None;
         let mut log = TerminalSessionLog::start(unlimited).unwrap();
         let content = vec![b'x'; 2048];
-
         log.write_output(content.clone()).unwrap();
         let path = log.finish().unwrap();
-
         assert_eq!(fs::read(path).unwrap(), content);
     }
 
@@ -949,6 +946,36 @@ mod tests {
         assert!(!expired.exists());
         assert!(!nested_expired.exists());
         assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn starting_log_without_cleanup_preserves_expired_logs() {
+        let directory = tempfile::tempdir().unwrap();
+        let nested_directory = directory.path().join("nested");
+        fs::create_dir(&nested_directory).unwrap();
+        let unrelated = directory.path().join("external.log");
+        let nested_unrelated = nested_directory.join("external.log");
+        let old_time = SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+        for path in [&unrelated, &nested_unrelated] {
+            fs::write(path, b"external log").unwrap();
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(old_time))
+                .unwrap();
+        }
+
+        let mut configured = options(directory.path());
+        configured.retention_days = 1;
+        configured.allow_retention_cleanup = false;
+        let mut log = TerminalSessionLog::start(configured).unwrap();
+        log.write_output(b"session output\n".to_vec()).unwrap();
+        let path = log.finish().unwrap();
+
+        assert_eq!(fs::read(&unrelated).unwrap(), b"external log");
+        assert_eq!(fs::read(&nested_unrelated).unwrap(), b"external log");
+        assert_eq!(fs::read(path).unwrap(), b"session output\n");
     }
 
     #[test]
@@ -1053,7 +1080,7 @@ mod tests {
     }
 
     #[test]
-    fn file_name_variables_cannot_escape_the_log_directory() {
+    fn file_name_sanitizes_traversal_and_rejects_windows_device_names() {
         let directory = tempfile::tempdir().unwrap();
         let mut configured = options(directory.path());
         configured.file_name_template = "{session}.log".to_string();
@@ -1068,15 +1095,10 @@ mod tests {
             path.file_name().and_then(|name| name.to_str()),
             Some("production_host.log")
         );
-    }
 
-    #[test]
-    fn file_name_rejects_windows_device_names_on_every_platform() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut configured = options(directory.path());
-        configured.file_name_template = "CON.extra".to_string();
-
-        assert!(TerminalSessionLog::start(configured).is_err());
+        let mut device_name = options(directory.path());
+        device_name.file_name_template = "CON.extra".to_string();
+        assert!(TerminalSessionLog::start(device_name).is_err());
     }
 
     #[cfg(unix)]

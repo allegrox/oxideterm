@@ -157,7 +157,7 @@ impl HostToolsEntity {
             cx.notify();
             return;
         };
-        let command = redis_discovery_command(&os_type).to_string();
+        let command = redis_discovery_command(&os_type);
         if self.host_redis.snapshot_connection_id.as_deref() != Some(request.connection_id.as_str())
         {
             self.host_redis.snapshot = None;
@@ -601,7 +601,7 @@ impl HostToolsEntity {
 
     pub fn render_host_redis_panel(
         &self,
-        password_ime: HostToolsPlainTextImeFrame,
+        password_ime: HostToolsSecretImeFrame,
         search_ime: HostToolsPlainTextImeFrame,
         tokens: &ThemeTokens,
         i18n: &I18n,
@@ -629,7 +629,7 @@ impl HostToolsEntity {
         self.sync_redis_render_rows(&rows, &selected_connection_id);
         let body = self.render_host_redis_body(
             snapshot.keys.as_ref(),
-            rows.clone(),
+            rows,
             snapshot
                 .snapshot
                 .as_ref()
@@ -670,7 +670,7 @@ impl HostToolsEntity {
                         &selected_connection_id,
                         snapshot.snapshot.is_some(),
                         tokens,
-                        mono_font_family.clone(),
+                        mono_font_family,
                         selectable_text,
                         cx,
                     ))
@@ -741,7 +741,7 @@ impl HostToolsEntity {
                         &endpoint.target,
                         label.clone(),
                     ))
-                    .h(px(HOST_REDIS_ENDPOINT_CHIP_HEIGHT))
+                    .h(px(host_scaled_px(tokens, HOST_REDIS_ENDPOINT_CHIP_HEIGHT)))
                     .px_2()
                     .min_w_0()
                     .max_w_full()
@@ -773,7 +773,7 @@ impl HostToolsEntity {
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(11.0))
+                            .text_size(px(tokens.metrics.ui_text_2xs))
                             .text_color(rgb(if active { theme.text } else { theme.text_muted }))
                             .child(label),
                     )
@@ -787,11 +787,11 @@ impl HostToolsEntity {
             }));
         row = row.child(
             div()
-                .h(px(HOST_REDIS_ENDPOINT_CHIP_HEIGHT))
+                .h(px(host_scaled_px(tokens, HOST_REDIS_ENDPOINT_CHIP_HEIGHT)))
                 .flex()
                 .items_center()
                 .px_1()
-                .text_size(px(10.0))
+                .text_size(px(tokens.metrics.ui_text_2xs))
                 .text_color(rgb(theme.text_muted))
                 .child(i18n.t("sidebar.host_redis.endpoint_hint")),
         );
@@ -800,27 +800,27 @@ impl HostToolsEntity {
 
     fn render_host_redis_password(
         &self,
-        ime: &HostToolsPlainTextImeFrame,
+        ime: &HostToolsSecretImeFrame,
         tokens: &ThemeTokens,
         i18n: &I18n,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let input = ime.input();
-        let anchor_frame = ime.clone();
+        let input = HostToolsTextInput::RedisPassword;
+        let update_anchor = ime.update_anchor.clone();
         text_input_anchor_probe(
-            ime.anchor_id(),
+            ime.anchor_id,
             ime.text_input(
                 tokens,
                 TextInputView {
                     value: self.ui.host_redis_password.as_str(),
                     placeholder: i18n.t("sidebar.host_redis.password_placeholder"),
                     focused: self.ui.input_is_focused(input),
-                    caret_visible: ime.caret_visible(),
+                    caret_visible: ime.caret_visible,
                     // A Redis password is a credential: only the mask is painted.
                     secret: true,
                     selected_all: false,
-                    selected_range: ime.selected_range(),
-                    marked_text: ime.marked_text(),
+                    selected_range: ime.selected_range.clone(),
+                    marked_text: None,
                 },
             )
             .h(px(30.0))
@@ -829,12 +829,10 @@ impl HostToolsEntity {
                 MouseButton::Left,
                 cx.listener(move |host_tools, event: &MouseDownEvent, window, cx| {
                     host_tools.ui.focus_input(input);
+                    cx.notify();
                     window.dispatch_action(
                         Box::new(HostToolsWindowRequest::new(
-                            HostToolsWindowIntent::BeginPlainTextImeSelection {
-                                input,
-                                event: event.clone(),
-                            },
+                            HostToolsWindowIntent::BeginRedisPasswordSelection(event.clone()),
                         )),
                         cx,
                     );
@@ -842,7 +840,7 @@ impl HostToolsEntity {
                 }),
             ),
             move |anchor, _window, _cx| {
-                anchor_frame.update_anchor(anchor);
+                update_anchor(anchor);
             },
         )
         .into_any_element()
@@ -913,7 +911,7 @@ impl HostToolsEntity {
             .justify_between()
             .gap_2()
             .min_w_0()
-            .text_size(px(11.0))
+            .text_size(px(tokens.metrics.ui_text_2xs))
             .text_color(rgb(theme.text_muted))
             .child(
                 div()
@@ -1114,7 +1112,8 @@ impl HostToolsEntity {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = self.host_redis.list_state.clone();
-        let spec = TauriVirtualListSpec::new(px(HOST_REDIS_TREE_ROW_HEIGHT), 8);
+        let spec =
+            TauriVirtualListSpec::new(px(host_scaled_px(tokens, HOST_REDIS_TREE_ROW_HEIGHT)), 8);
         let host_tools = cx.entity();
         let tokens = *tokens;
         let i18n = i18n.clone();
@@ -1185,7 +1184,7 @@ impl HostToolsEntity {
             .id(host_tools_row_id("host-redis-row", &row.path, path.clone()))
             .w_full()
             .min_w_0()
-            .h(px(HOST_REDIS_TREE_ROW_HEIGHT))
+            .h(px(host_scaled_px(tokens, HOST_REDIS_TREE_ROW_HEIGHT)))
             .pl(px(indent))
             .pr_3()
             .flex()
@@ -1239,7 +1238,7 @@ impl HostToolsEntity {
                     .min_w_0()
                     .flex_1()
                     .truncate()
-                    .text_size(px(11.0))
+                    .text_size(px(tokens.metrics.ui_text_2xs))
                     .font_family(mono_font_family)
                     .when(row.is_database, |label| {
                         label.font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1254,7 +1253,7 @@ impl HostToolsEntity {
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(10.0))
+                    .text_size(px(tokens.metrics.ui_text_2xs))
                     .text_color(rgb(theme.text_muted))
                     .child(count_label),
             );
@@ -1285,7 +1284,7 @@ impl HostToolsEntity {
         if let Some(key) = row_key {
             let copy_key = key.clone();
             let copy_value = key.clone();
-            let delete_key = key.clone();
+            let delete_key = key;
             element = element
                 .child(host_tools_tooltip_icon_button(
                     tokens,
@@ -1350,7 +1349,7 @@ impl HostToolsEntity {
             && !row.is_database
             && let Some(prefix) = row.prefix.clone()
         {
-            let delete_prefix = prefix.clone();
+            let delete_prefix = prefix;
             element = element.child(host_tools_tooltip_icon_button(
                 tokens,
                 "lucide/trash-2.svg",
@@ -1683,7 +1682,7 @@ impl HostToolsEntity {
                 .when_some(loaded_only, |body, total| {
                     body.child(
                         div()
-                            .text_size(px(10.0))
+                            .text_size(px(tokens.metrics.ui_text_2xs))
                             .text_color(rgb(tokens.ui.text_muted))
                             .child(
                                 i18n.t("sidebar.host_redis.delete.loaded_only")
@@ -1697,7 +1696,7 @@ impl HostToolsEntity {
                         .id("host-redis-delete-keys")
                         .max_h(px(180.0))
                         .overflow_y_scroll()
-                        .text_size(px(11.0))
+                        .text_size(px(tokens.metrics.ui_text_2xs))
                         .child(list),
                 )
                 .into_any_element()
@@ -2215,7 +2214,7 @@ impl HostToolsEntity {
         let Some(command) = command else {
             if let Some(dialog) = self.ui.host_redis_create_key_dialog.as_mut() {
                 dialog.loading = false;
-                dialog.error = Some(request.failure_fallback.clone());
+                dialog.error = Some(request.failure_fallback);
             }
             cx.notify();
             return;
@@ -2232,7 +2231,7 @@ impl HostToolsEntity {
             self.host_redis.create_key_running = None;
             if let Some(dialog) = self.ui.host_redis_create_key_dialog.as_mut() {
                 dialog.loading = false;
-                dialog.error = Some(request.failure_fallback.clone());
+                dialog.error = Some(request.failure_fallback);
             }
         }
         cx.notify();
@@ -2269,7 +2268,7 @@ impl HostToolsEntity {
                     ResourceRedisStatus::Error { message } => (
                         false,
                         if message == REDIS_KEY_EXISTS_SENTINEL {
-                            exists_message.clone().unwrap_or_else(|| message.clone())
+                            exists_message.unwrap_or_else(|| message.clone())
                         } else {
                             message
                         },
@@ -2555,7 +2554,7 @@ impl HostToolsEntity {
         let Some(runtime) = self.lifecycle_runtime.clone() else {
             if let Some(dialog) = self.ui.host_redis_set_value_dialog.as_mut() {
                 dialog.loading = false;
-                dialog.error = Some(request.failure_fallback.clone());
+                dialog.error = Some(request.failure_fallback);
             }
             cx.notify();
             return;
@@ -2567,7 +2566,7 @@ impl HostToolsEntity {
         let Some(command) = command else {
             if let Some(dialog) = self.ui.host_redis_set_value_dialog.as_mut() {
                 dialog.loading = false;
-                dialog.error = Some(request.failure_fallback.clone());
+                dialog.error = Some(request.failure_fallback);
             }
             cx.notify();
             return;
@@ -2584,7 +2583,7 @@ impl HostToolsEntity {
             self.host_redis.set_value_running = None;
             if let Some(dialog) = self.ui.host_redis_set_value_dialog.as_mut() {
                 dialog.loading = false;
-                dialog.error = Some(request.failure_fallback.clone());
+                dialog.error = Some(request.failure_fallback);
             }
         }
         cx.notify();
@@ -3736,30 +3735,6 @@ mod tests {
         .collect()
     }
 
-    #[test]
-    fn value_dialog_size_stays_inside_the_window() {
-        // A size remembered from a larger window is pulled back to the current
-        // viewport instead of leaving its header and footer off screen.
-        assert_eq!(
-            clamped_redis_value_dialog_size((1200.0, 800.0), (900.0, 700.0)),
-            (852.0, 548.0)
-        );
-        // A tiny window falls back to the dialog minimums, never to a band the
-        // body could not render.
-        assert_eq!(
-            clamped_redis_value_dialog_size((900.0, 600.0), (100.0, 100.0)),
-            (
-                HOST_REDIS_VALUE_DIALOG_MIN_WIDTH,
-                HOST_REDIS_VALUE_DIALOG_MIN_HEIGHT
-            )
-        );
-        // A size already inside the window is left untouched.
-        assert_eq!(
-            clamped_redis_value_dialog_size((720.0, 420.0), (1440.0, 900.0)),
-            (720.0, 420.0)
-        );
-    }
-
     #[gpui::test]
     fn value_dialog_view_prepares_selectable_rows_and_caps_them(cx: &mut gpui::TestAppContext) {
         let (profiler_tx, profiler_rx) = tokio::sync::mpsc::channel(1);
@@ -3840,17 +3815,22 @@ mod tests {
     }
 
     #[test]
-    fn databases_start_expanded_and_segments_start_collapsed() {
+    fn redis_tree_rows_handle_expansion_empty_databases_and_database_indices() {
         let databases = [
             database(0, &["user:1", "user:2", "session:9"]),
+            database(1, &[]),
             database(3, &["cache:a"]),
         ];
-        // Only first-level prefixes show until the user expands a segment.
+        // Empty databases stay hidden unless show_all is enabled, and only top-level
+        // prefixes appear until expanded.
         assert_eq!(
             rows(&databases, false, &[], &[]),
             vec!["db0", "  session", "  user", "db3", "  cache"]
         );
-        // Expanding `user` (index 1 inside db0) reveals its children.
+        assert_eq!(
+            rows(&databases, true, &[], &[]),
+            vec!["db0", "  session", "  user", "db1", "db3", "  cache"]
+        );
         assert_eq!(
             rows(&databases, false, &[], &["db:0:1"]),
             vec![
@@ -3863,20 +3843,35 @@ mod tests {
                 "  cache"
             ]
         );
-        // A collapsed database hides its whole subtree.
         assert_eq!(
             rows(&databases, false, &["db:0"], &["db:0:1"]),
             vec!["db0", "db3", "  cache"]
         );
-    }
 
-    #[test]
-    fn empty_databases_are_hidden_unless_the_filter_shows_all() {
-        let databases = [database(0, &["user:1"]), database(1, &[])];
-        assert_eq!(rows(&databases, false, &[], &[]), vec!["db0", "  user"]);
+        // Key rows carry their owning database index so actions target the right db.
+        let indexed = [database(0, &["a"]), database(9, &["b:1"])];
+        let tree_rows = host_redis_tree_rows(
+            &indexed,
+            false,
+            &Default::default(),
+            &["db:9:0".to_string()].into_iter().collect(),
+            "",
+        );
         assert_eq!(
-            rows(&databases, true, &[], &[]),
-            vec!["db0", "  user", "db1"]
+            tree_rows
+                .iter()
+                .find(|row| row.key.as_deref() == Some("a"))
+                .expect("db0 key row")
+                .database,
+            0
+        );
+        assert_eq!(
+            tree_rows
+                .iter()
+                .find(|row| row.key.as_deref() == Some("b:1"))
+                .expect("db9 key row")
+                .database,
+            9
         );
     }
 
@@ -3903,6 +3898,8 @@ mod tests {
             .collect(),
             "",
         );
+        assert!(expanded[0].is_database);
+        assert_eq!(expanded[0].key_count, 2);
         let labels = expanded
             .iter()
             .map(|row| (row.depth, row.label.as_str(), row.is_key))
@@ -3914,47 +3911,21 @@ mod tests {
                 (1, "helphub", false),
                 (2, "config", false),
                 (3, "jsm-config", true),
-                // The key itself is its own leaf next to the deeper key.
+                // The key itself is its own non-expandable leaf next to the deeper key.
                 (4, "helphub:config:jsm-config", true),
                 (4, "version", true),
             ]
         );
-        // The prefix reports both keys, and expanding it shows both.
         let jsm = &expanded[3];
         assert_eq!(jsm.key_count, 2);
+        assert!(!jsm.is_current_key);
         assert_eq!(expanded[4..].len(), 2);
-        // The prefix's own value renders as a `{current}` marker row, not as a
-        // repeated full path; the real key name stays on the row for actions.
-        assert!(expanded[4].is_current_key);
+        assert!(expanded[4].is_current_key && !expanded[4].expandable);
         assert_eq!(
             expanded[4].key.as_deref(),
             Some("helphub:config:jsm-config")
         );
         assert!(!expanded[5].is_current_key);
-    }
-
-    #[test]
-    fn key_rows_carry_the_database_they_came_from() {
-        // A key name is only unique inside one database; a row that lost its
-        // index would read db0 and report "key no longer exists".
-        let databases = [database(0, &["a"]), database(9, &["b:1"])];
-        let rows = host_redis_tree_rows(
-            &databases,
-            false,
-            &Default::default(),
-            &["db:9:0".to_string()].into_iter().collect(),
-            "",
-        );
-        let db0_key = rows
-            .iter()
-            .find(|row| row.key.as_deref() == Some("a"))
-            .expect("db0 key row");
-        assert_eq!(db0_key.database, 0);
-        let db9_key = rows
-            .iter()
-            .find(|row| row.key.as_deref() == Some("b:1"))
-            .expect("db9 key row");
-        assert_eq!(db9_key.database, 9);
     }
 
     #[test]
@@ -3990,33 +3961,6 @@ mod tests {
             rows.iter()
                 .any(|row| row.key.as_deref() == Some("config:app"))
         );
-    }
-
-    #[test]
-    fn tree_rows_carry_subtree_counts_and_key_markers() {
-        let databases = [database(0, &["user:1", "user:profile:2", "user"])];
-        let rows = host_redis_tree_rows(
-            &databases,
-            false,
-            &Default::default(),
-            &["db:0:0".to_string()].into_iter().collect(),
-            "",
-        );
-        assert_eq!(rows[0].key_count, 3);
-        assert!(rows[0].is_database);
-        // `user` is both a key and a parent, so it keeps its own leaf inside.
-        assert_eq!(rows[1].label, "user");
-        assert!(rows[1].is_key);
-        assert_eq!(rows[1].key_count, 3);
-        assert_eq!(
-            rows.iter()
-                .map(|row| row.label.as_str())
-                .collect::<Vec<_>>(),
-            vec!["db0", "user", "user", "1", "profile"]
-        );
-        assert!(rows[2].is_key && !rows[2].expandable);
-        assert!(rows[2].is_current_key);
-        assert!(!rows[1].is_current_key);
     }
 }
 

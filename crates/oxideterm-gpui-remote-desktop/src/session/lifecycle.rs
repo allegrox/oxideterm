@@ -149,6 +149,13 @@ impl RemoteDesktopSessionEntity {
         if self.automatic_reconnect_worker_generation == Some(failed_generation) {
             return;
         }
+        tracing::info!(
+            protocol = ?self.profile.protocol,
+            host = %self.profile.endpoint.host,
+            port = self.profile.endpoint.port,
+            failed_generation,
+            "starting remote desktop automatic reconnect"
+        );
         if let Some(worker_wake) = self.worker_wake.take() {
             worker_wake.stop();
         }
@@ -450,6 +457,12 @@ impl RemoteDesktopSessionEntity {
                                     transfer_id,
                                     kind,
                                 } => {
+                                    tracing::warn!(
+                                        protocol = ?self.profile.protocol,
+                                        transfer_id = %transfer_id,
+                                        kind = ?kind,
+                                        "VNC file transfer failed"
+                                    );
                                     if let Some(audit) = self.file_audits.remove(transfer_id) {
                                         let bytes = self
                                             .vnc_files
@@ -479,6 +492,14 @@ impl RemoteDesktopSessionEntity {
                             changed = true;
                         }
                         RemoteDesktopHelperEvent::ConnectionFailure { message, category } => {
+                            tracing::warn!(
+                                protocol = ?self.profile.protocol,
+                                host = %self.profile.endpoint.host,
+                                port = self.profile.endpoint.port,
+                                category = ?category,
+                                message = %message,
+                                "Remote desktop connection failed"
+                            );
                             self.audio_routing_lease.release();
                             self.finish_connection_audit(oxideterm_audit::AuditOutcome::Failed);
                             if self.has_connected
@@ -617,6 +638,13 @@ impl RemoteDesktopSessionEntity {
                     if self.worker_generation != generation {
                         continue;
                     }
+                    tracing::warn!(
+                        protocol = ?self.profile.protocol,
+                        host = %self.profile.endpoint.host,
+                        port = self.profile.endpoint.port,
+                        message = %message,
+                        "Remote desktop helper transport failed"
+                    );
                     self.finish_connection_audit(oxideterm_audit::AuditOutcome::Failed);
                     if self.has_connected
                         && self.automatic_reconnect_worker_generation != Some(generation)
@@ -1171,6 +1199,23 @@ impl RemoteDesktopSessionEntity {
             }
         })
         .detach();
+    }
+
+    /// Batch-opened tabs stay in the background until activation, but the
+    /// helper only launches once a viewport is measured. Seed the default
+    /// initial size so the layout probe can start the helper without a first
+    /// render; the first real canvas measurement overwrites the seed and the
+    /// session resizes to the actual viewport once connected.
+    pub fn seed_background_initial_viewport(&mut self, cx: &mut Context<Self>) {
+        if self.geometry.viewport_size().is_none()
+            && let Some(scale_factor) = self.last_viewport_scale_factor
+        {
+            self.geometry
+                .update(None, None, Some(default_remote_desktop_initial_size()), 1.0);
+            if self.schedule_viewport_resize(Some(scale_factor), cx) {
+                cx.notify();
+            }
+        }
     }
 
     pub(super) fn schedule_window_event(

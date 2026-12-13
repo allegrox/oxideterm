@@ -1,4 +1,5 @@
 use super::*;
+use oxideterm_gpui_settings_view::entity::ReleaseHistoryRequest;
 use oxideterm_gpui_settings_view::native_update::NativeUpdateAction;
 
 use oxideterm_gpui_settings_view::help_page::SettingsMarkdownDialog;
@@ -19,7 +20,11 @@ impl WorkspaceApp {
                 self.apply_native_update_action(NativeUpdateAction::Install, cx)
             }
             HelpRequest::Cancel => self.apply_native_update_action(NativeUpdateAction::Cancel, cx),
+            HelpRequest::SkipVersion => self.skip_native_update_version(cx),
             HelpRequest::ReleaseNotes => self.open_native_update_release_notes(cx),
+            HelpRequest::ReleaseHistory => {
+                self.handle_release_history_request(ReleaseHistoryRequest::Open, cx)
+            }
             HelpRequest::Legal => self.open_help_legal_notice(cx),
             HelpRequest::ThirdParty => {
                 self.settings_views.legal_notice_scroll = MarkdownVirtualListScrollHandle::new();
@@ -30,6 +35,41 @@ impl WorkspaceApp {
             HelpRequest::Logs => self.open_help_log_directory(cx),
             HelpRequest::Url(url) => self.open_help_url(url, cx),
         }
+    }
+
+    pub(in crate::workspace) fn handle_release_history_request(
+        &mut self,
+        request: ReleaseHistoryRequest,
+        cx: &mut Context<Self>,
+    ) {
+        if let ReleaseHistoryRequest::OpenExternal(url) = request {
+            if url.starts_with("https://") {
+                self.open_help_url(&url, cx);
+            }
+            return;
+        }
+
+        if self.is_offline_mode() && !matches!(request, ReleaseHistoryRequest::Close) {
+            self.notify_offline_mode_blocked(cx);
+            return;
+        }
+
+        if matches!(request, ReleaseHistoryRequest::Open) {
+            self.ime_marked_text = None;
+            self.clear_ime_selection();
+        }
+        let general = &self.settings_store.settings().general;
+        let source = general.update_source;
+        let proxy = general.update_proxy.clone();
+        let runtime = self.forwarding_runtime.clone();
+        let exit_delay = oxideterm_gpui_ui::motion::duration(
+            &self.tokens,
+            oxideterm_gpui_ui::motion::MotionDuration::Overlay,
+        );
+        self.settings_workspace.update(cx, |settings, cx| {
+            settings
+                .handle_release_history_request(request, source, proxy, runtime, exit_delay, cx);
+        });
     }
 
     pub(in crate::workspace) fn open_help_legal_notice(&mut self, cx: &mut Context<Self>) {
@@ -129,11 +169,7 @@ impl WorkspaceApp {
         )
     }
 
-    pub(in crate::workspace) fn open_help_url(
-        &mut self,
-        url: &'static str,
-        cx: &mut Context<Self>,
-    ) {
+    pub(in crate::workspace) fn open_help_url(&mut self, url: &str, cx: &mut Context<Self>) {
         if let Err(error) = open_external_url(url) {
             self.push_ai_settings_toast(error.to_string(), TerminalNoticeVariant::Error, cx);
             cx.notify();
@@ -141,6 +177,7 @@ impl WorkspaceApp {
     }
 
     pub(in crate::workspace) fn open_help_log_directory(&mut self, cx: &mut Context<Self>) {
+        crate::logging::dump_diagnostic_snapshot_on_open_logs(self.settings_store.settings());
         let log_dir = self.help_log_directory();
         let opened = std::fs::create_dir_all(&log_dir)
             .and_then(|()| open_path_external(&log_dir))

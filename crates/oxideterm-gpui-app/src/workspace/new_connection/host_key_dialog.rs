@@ -1,5 +1,6 @@
 use crate::workspace::WorkspaceApp;
 use gpui::{Context, Window};
+use oxideterm_gpui_connections::SshConnectionIntent;
 use oxideterm_gpui_connections::prompts::HostKeyApproval;
 
 impl WorkspaceApp {
@@ -9,10 +10,26 @@ impl WorkspaceApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let result = self
-            .connections
-            .flow
-            .update(cx, |flow, cx| flow.accept_host_key(persist, &self.i18n, cx));
+        let (result, failed_intent) = self.connections.flow.update(cx, |flow, cx| {
+            let intent = flow.host_key_challenge_intent();
+            let approval = flow.accept_host_key(persist, &self.i18n, cx);
+            let failed_intent = match (&approval, intent) {
+                (
+                    None | Some(HostKeyApproval::Report(_)),
+                    Some(intent @ SshConnectionIntent::Et(_)),
+                ) => Some(intent),
+                _ => None,
+            };
+            (approval, failed_intent)
+        });
+        if let Some(intent) = failed_intent {
+            let message = match &result {
+                Some(HostKeyApproval::Report(message)) => message.clone(),
+                _ => self.i18n.t("sftp.standalone.route_host_key_unavailable"),
+            };
+            self.fail_standalone_terminal_open(&intent, message);
+            cx.notify();
+        }
         match result {
             None => {}
             Some(HostKeyApproval::Tree {
@@ -36,7 +53,13 @@ impl WorkspaceApp {
                 title,
                 intent,
             }) => {
-                self.start_ssh_preflight(config, title, intent, cx);
+                if matches!(intent, SshConnectionIntent::Et(_)) {
+                    // The flow pins the target and jumphost separately. Keep those pins
+                    // with this preflight, not with future standalone reconnects.
+                    self.dispatch_ssh_preflight(config, title, intent, cx);
+                } else {
+                    self.start_ssh_preflight(config, title, intent, cx);
+                }
             }
             Some(HostKeyApproval::Continue {
                 config,
@@ -50,6 +73,15 @@ impl WorkspaceApp {
     }
 
     pub(in crate::workspace) fn cancel_host_key_challenge(&mut self, cx: &mut Context<Self>) {
+        if let Some(op) = self
+            .connections
+            .flow
+            .read(cx)
+            .host_key_discovery_instance()
+            .and_then(|id| self.public_mcp.discovery_open_for_instance(id))
+        {
+            op.cancel();
+        }
         let delay = oxideterm_gpui_ui::motion::duration(
             &self.tokens,
             oxideterm_gpui_ui::motion::MotionDuration::Overlay,
@@ -59,10 +91,7 @@ impl WorkspaceApp {
             .flow
             .update(cx, |flow, cx| flow.start_host_key_cancellation(delay, cx));
         if let Some(intent) = intent {
-            self.fail_public_mcp_mosh_open_for_intent(
-                &intent,
-                "The host-key confirmation was cancelled",
-            );
+            self.fail_standalone_terminal_open(&intent, "The host-key confirmation was cancelled");
         }
         if let Some(inline) = inline {
             self.cancel_active_proxy_connect_run(cx);

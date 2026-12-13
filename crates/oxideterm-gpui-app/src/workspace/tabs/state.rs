@@ -3,6 +3,7 @@ use super::*;
 impl WorkspaceApp {
     pub(in crate::workspace) fn insert_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         let tab_id = tab.id;
+        tracing::debug!(tab_id = ?tab_id, kind = ?tab.kind, "workspace tab opened");
         if tab.kind == TabKind::Sftp {
             self.ensure_sftp_page(tab_id, cx);
         }
@@ -79,6 +80,8 @@ impl WorkspaceApp {
         cx: &mut App,
     ) {
         if previous_active_tab_id != active_tab_id {
+            self.terminal
+                .update(cx, |state, _| state.sftp_focus_pane = None);
             self.sync_terminal_render_caches(cx);
             let mut previous_panes = Vec::new();
             if let Some(root) = previous_active_tab_id
@@ -284,6 +287,7 @@ impl WorkspaceApp {
             .map(|kind| match kind {
                 TerminalSessionKind::SshPty => TabKind::SshTerminal,
                 TerminalSessionKind::Mosh => TabKind::MoshTerminal,
+                TerminalSessionKind::Et => TabKind::EtTerminal,
                 _ => TabKind::LocalTerminal,
             })
     }

@@ -435,13 +435,14 @@ fn password_prompt_requires_opt_in_before_transferring_save_consent(cx: &mut Tes
 }
 
 #[gpui::test]
-fn competing_keyboard_interactive_flow_is_cancelled_without_replacing_owner(
+fn keyboard_interactive_challenge_handles_competition_abandonment_expiry_and_cancel(
     cx: &mut TestAppContext,
 ) {
     let entity = cx.new(ConnectionFlowEntity::new);
-    let (first_tx, _first_rx) = oneshot::channel();
-    let (second_tx, mut second_rx) = oneshot::channel();
 
+    // A competing challenge is rejected without replacing the current owner.
+    let (first_tx, first_rx) = oneshot::channel();
+    let (competing_tx, mut competing_rx) = oneshot::channel();
     entity.update(cx, |entity, cx| {
         assert!(entity.open_keyboard_interactive_challenge(
             keyboard_interactive_request("flow-a"),
@@ -450,33 +451,19 @@ fn competing_keyboard_interactive_flow_is_cancelled_without_replacing_owner(
         ));
         assert!(!entity.open_keyboard_interactive_challenge(
             keyboard_interactive_request("flow-b"),
-            second_tx,
+            competing_tx,
             cx,
         ));
         assert!(entity.has_keyboard_interactive_challenge());
     });
-
     assert!(matches!(
-        second_rx.try_recv(),
+        competing_rx.try_recv(),
         Ok(Err(SshPromptError::Cancelled))
     ));
-}
 
-#[gpui::test]
-fn abandoned_keyboard_interactive_request_does_not_block_next_prompt(cx: &mut TestAppContext) {
-    let entity = cx.new(ConnectionFlowEntity::new);
-    let (first_tx, first_rx) = oneshot::channel();
-    let (next_tx, mut next_rx) = oneshot::channel();
-
-    entity.update(cx, |entity, cx| {
-        assert!(entity.open_keyboard_interactive_challenge(
-            keyboard_interactive_request("expired-flow"),
-            first_tx,
-            cx,
-        ));
-    });
-    // The transport drops its waiter when authentication times out or is cancelled.
+    // Dropping the transport waiter abandons the previous challenge so the next prompt can open.
     drop(first_rx);
+    let (next_tx, mut next_rx) = oneshot::channel();
     entity.update(cx, |entity, cx| {
         assert!(entity.open_keyboard_interactive_challenge(
             keyboard_interactive_request("next-flow"),
@@ -490,16 +477,13 @@ fn abandoned_keyboard_interactive_request_does_not_block_next_prompt(cx: &mut Te
         ));
     });
     assert_eq!(next_rx.try_recv().unwrap().unwrap().as_slice(), ["123456"]);
-}
 
-#[gpui::test]
-fn expired_keyboard_interactive_prompt_rejects_waiter_and_releases_input(cx: &mut TestAppContext) {
-    let entity = cx.new(ConnectionFlowEntity::new);
-    let (response_tx, mut response_rx) = oneshot::channel();
+    // An expired prompt times out its waiter and releases input focus.
+    let (expired_tx, mut expired_rx) = oneshot::channel();
     entity.update(cx, |entity, cx| {
         assert!(entity.open_keyboard_interactive_challenge(
             keyboard_interactive_request("expired-flow"),
-            response_tx,
+            expired_tx,
             cx,
         ));
         assert!(entity.replace_keyboard_interactive_response(0, None, "123456", cx));
@@ -513,31 +497,24 @@ fn expired_keyboard_interactive_prompt_rejects_waiter_and_releases_input(cx: &mu
         assert!(entity.focused_keyboard_interactive_prompt().is_none());
     });
     assert!(matches!(
-        response_rx.try_recv(),
+        expired_rx.try_recv(),
         Ok(Err(SshPromptError::Timeout))
     ));
-}
 
-#[gpui::test]
-fn cancelling_keyboard_interactive_challenge_rejects_waiter_and_drops_answers(
-    cx: &mut TestAppContext,
-) {
-    let entity = cx.new(ConnectionFlowEntity::new);
-    let (response_tx, mut response_rx) = oneshot::channel();
-
+    // Explicit cancellation rejects the waiter and drops drafted answers.
+    let (cancel_tx, mut cancel_rx) = oneshot::channel();
     entity.update(cx, |entity, cx| {
         assert!(entity.open_keyboard_interactive_challenge(
-            keyboard_interactive_request("flow-a"),
-            response_tx,
+            keyboard_interactive_request("cancel-flow"),
+            cancel_tx,
             cx,
         ));
         assert!(entity.replace_keyboard_interactive_response(0, None, "secret", cx));
         assert!(entity.cancel_keyboard_interactive_challenge(Duration::ZERO, cx));
         assert!(!entity.has_keyboard_interactive_challenge());
     });
-
     assert!(matches!(
-        response_rx.try_recv(),
+        cancel_rx.try_recv(),
         Ok(Err(SshPromptError::Cancelled))
     ));
 }
@@ -545,7 +522,7 @@ fn cancelling_keyboard_interactive_challenge_rejects_waiter_and_drops_answers(
 #[gpui::test]
 fn closing_form_cancels_entity_owned_picker_task(cx: &mut TestAppContext) {
     let entity = cx.new(ConnectionFlowEntity::new);
-    let (_path_tx, path_rx) = oneshot::channel::<Option<String>>();
+    let (_path_tx, path_rx) = oneshot::channel::<Result<Option<String>, String>>();
 
     entity.update(cx, |entity, cx| {
         entity
@@ -553,7 +530,7 @@ fn closing_form_cancels_entity_owned_picker_task(cx: &mut TestAppContext) {
             .replace_with_new_form(NewConnectionForm::default());
         assert!(entity.start_path_picker(
             NewConnectionField::KeyPath,
-            async move { path_rx.await.ok().flatten() },
+            async move { path_rx.await.unwrap_or(Ok(None)) },
             cx,
         ));
         assert!(entity.path_picker_task.is_some());
@@ -565,42 +542,92 @@ fn closing_form_cancels_entity_owned_picker_task(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn jump_server_exit_commits_once_inside_the_connection_entity(cx: &mut TestAppContext) {
+fn path_picker_surfaces_errors_and_applies_secondary_sftp_key(cx: &mut TestAppContext) {
     let entity = cx.new(ConnectionFlowEntity::new);
 
     entity.update(cx, |entity, cx| {
-        let mut form = NewConnectionForm::default();
-        let mut jump_server = NewConnectionProxyHop::new();
-        jump_server.host = "jump.example.test".to_string();
-        jump_server.username = "alice".to_string();
-        form.jump_server_form = Some(jump_server);
-        entity.form.replace_with_new_form(form);
+        entity
+            .form
+            .replace_with_new_form(NewConnectionForm::default());
+        assert!(entity.start_path_picker(
+            NewConnectionField::KeyPath,
+            async { Err("No compatible file picker is available.".to_string()) },
+            cx,
+        ));
+    });
+    cx.run_until_parked();
 
-        assert!(entity.begin_jump_server_form_exit(true, Duration::ZERO, cx));
-        let form = entity.form.form.as_ref().expect("retained connection form");
-        assert!(form.jump_server_form.is_none());
-        assert_eq!(form.proxy_hops.len(), 1);
-        assert_eq!(form.proxy_hops[0].host, "jump.example.test");
+    entity.update(cx, |entity, cx| {
+        assert!(entity.path_picker_task.is_none());
+        let form = entity.form.form.as_ref().expect("open form");
+        assert_eq!(
+            form.error.as_deref(),
+            Some("No compatible file picker is available.")
+        );
+        assert!(entity.start_path_picker(
+            NewConnectionField::StandaloneSftpSecondaryKeyPath,
+            async { Ok(Some("/home/alice/.ssh/id_ed25519".to_string())) },
+            cx,
+        ));
+    });
+    cx.run_until_parked();
+
+    entity.read_with(cx, |entity, _| {
+        let form = entity.form.form.as_ref().expect("open form");
+        assert_eq!(
+            form.standalone_sftp_secondary.key_path,
+            "/home/alice/.ssh/id_ed25519"
+        );
+        assert_eq!(form.error, None);
     });
 }
 
 #[gpui::test]
-fn cancelling_jump_server_edit_restores_the_original_hop(cx: &mut TestAppContext) {
+fn shared_login_jump_edit_retains_added_hop_on_cancel_and_unbinds_on_retarget(
+    cx: &mut TestAppContext,
+) {
+    use crate::form_state::insert_text_into_current_connection_field;
     let entity = cx.new(ConnectionFlowEntity::new);
-
     entity.update(cx, |entity, cx| {
         let mut form = NewConnectionForm::default();
-        let mut jump_server = NewConnectionProxyHop::new();
-        jump_server.host = "jump.example.test".to_string();
-        jump_server.username = "alice".to_string();
-        form.jump_server_form = Some(jump_server);
-        form.jump_server_edit_index = Some(0);
+        let mut hop = NewConnectionProxyHop::new();
+        hop.username = "alice".into();
+        hop.select_login_credential(Some("gateway-login".into()));
+        form.jump_server_form = Some(hop);
+        form.focused_field = NewConnectionField::JumpHost;
+        insert_text_into_current_connection_field(&mut form, "jump.example.test");
         entity.form.replace_with_new_form(form);
+        assert!(entity.begin_jump_server_form_exit(true, Duration::ZERO, cx));
 
-        assert!(entity.begin_jump_server_form_exit(false, Duration::ZERO, cx));
-        let form = entity.form.form.as_ref().expect("retained connection form");
-        assert!(form.jump_server_form.is_none());
-        assert_eq!(form.proxy_hops.len(), 1);
-        assert_eq!(form.proxy_hops[0].host, "jump.example.test");
+        let form = entity.form.form.as_mut().unwrap();
+        form.focused_field = NewConnectionField::Name;
+        insert_text_into_current_connection_field(form, "Application");
+        let hop = &form.proxy_hops[0];
+        assert_eq!(
+            (hop.host.as_str(), hop.shared_credential_id.as_deref()),
+            ("jump.example.test", Some("gateway-login"))
+        );
+
+        for replacement in [Some("other.example.test"), None] {
+            let form = entity.form.form.as_mut().unwrap();
+            form.jump_server_form = Some(form.proxy_hops.remove(0));
+            form.jump_server_edit_index = Some(0);
+            entity.form.jump_server_presence.reopen();
+            if let Some(host) = replacement {
+                form.focused_field = NewConnectionField::JumpHost;
+                form.selected_field = Some(form.focused_field);
+                insert_text_into_current_connection_field(form, host);
+            }
+            assert!(entity.begin_jump_server_form_exit(replacement.is_some(), Duration::ZERO, cx));
+            let form = entity.form.form.as_ref().unwrap();
+            let [hop] = form.proxy_hops.as_slice() else {
+                panic!("the edited hop should remain in the route");
+            };
+            assert!(form.jump_server_form.is_none());
+            assert_eq!(
+                (hop.host.as_str(), hop.shared_credential_id.as_deref()),
+                ("other.example.test", None)
+            );
+        }
     });
 }

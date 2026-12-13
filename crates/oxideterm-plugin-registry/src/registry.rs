@@ -4,6 +4,7 @@
 //! Registry state, lifecycle transitions, and host-facing mutations.
 
 use super::*;
+use std::io::Read;
 
 /// Official catalog endpoint shipped with OxideTerm builds.
 pub const OFFICIAL_NATIVE_PLUGIN_REGISTRY_URL: &str = "https://raw.githubusercontent.com/AnalyseDeCircuit/oxideterm-plugins/main/registry/v1/index.json";
@@ -282,8 +283,16 @@ impl NativePluginRegistry {
 
     /// The terminal session owns this process and its private pipe.
     pub fn mosh_executable(&self) -> Option<PathBuf> {
+        self.terminal_transport_executable("com.oxideterm.terminal.mosh", "oxideterm-mosh")
+    }
+
+    pub fn et_executable(&self) -> Option<PathBuf> {
+        self.terminal_transport_executable("com.oxideterm.terminal.et", "oxideterm-et")
+    }
+
+    fn terminal_transport_executable(&self, id: &str, protocol: &str) -> Option<PathBuf> {
         self.plugins.iter().find_map(|plugin| {
-            if plugin.manifest.id != "com.oxideterm.terminal.mosh"
+            if plugin.manifest.id != id
                 || !native_plugin_state_is_active_like(plugin.state)
                 || native_plugin_requires_permission_review(
                     &plugin.manifest,
@@ -293,10 +302,9 @@ impl NativePluginRegistry {
             {
                 return None;
             }
-            let entry =
-                plugin
-                    .runtime_plan
-                    .helper_entry("terminal-transport", "oxideterm-mosh", 1)?;
+            let entry = plugin
+                .runtime_plan
+                .helper_entry("terminal-transport", protocol, 1)?;
             let root = plugin.install_dir.canonicalize().ok()?;
             let command = root.join(entry).canonicalize().ok()?;
             (command.starts_with(&root) && command.is_file()).then_some(command)
@@ -499,7 +507,45 @@ impl NativePluginRegistry {
         )
     }
 
-    #[allow(dead_code)]
+    /// Validates an archive without installing it or applying local catalog policy.
+    pub fn inspect_plugin_package_bytes(
+        package_bytes: &[u8],
+    ) -> Result<NativePluginPackagePreview, String> {
+        let archive_size_bytes = package_bytes.len() as u64;
+        validate_native_plugin_package_size(archive_size_bytes)?;
+        let archive_format = native_plugin_archive_format(package_bytes)?;
+        let staging_dir = tempfile::tempdir()
+            .map_err(|error| format!("Failed to create plugin inspection staging dir: {error}"))?;
+        extract_native_plugin_archive(package_bytes, staging_dir.path())?;
+        let (_, manifest) = validate_native_plugin_staged_package(staging_dir.path())?;
+        Ok(NativePluginPackagePreview {
+            manifest,
+            sha256: native_plugin_sha256_hex(package_bytes),
+            archive_size_bytes,
+            archive_format,
+        })
+    }
+
+    /// Reads a local package once so installation can use the exact bytes inspected.
+    pub fn read_and_inspect_plugin_package_file(
+        path: &Path,
+    ) -> Result<(Vec<u8>, NativePluginPackagePreview), String> {
+        let file = fs::File::open(path)
+            .map_err(|error| format!("Failed to open plugin package: {error}"))?;
+        let size = file
+            .metadata()
+            .map_err(|error| format!("Failed to inspect plugin package file: {error}"))?
+            .len();
+        validate_native_plugin_package_size(size)?;
+        let mut bytes = Vec::new();
+        file.take(PLUGIN_PACKAGE_MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("Failed to read plugin package: {error}"))?;
+        let preview = Self::inspect_plugin_package_bytes(&bytes)?;
+        Ok((bytes, preview))
+    }
+
+    /// Installs local package bytes, replacing an existing plugin only when requested.
     pub fn install_plugin_package_from_bytes(
         settings_path: &Path,
         package_bytes: &[u8],
@@ -525,6 +571,15 @@ impl NativePluginRegistry {
         // Frozen v1 cannot replace newer compatibility corrections when v2 is
         // unavailable. The workspace keeps its last valid cache on fetch failure.
         Self::fetch_plugin_registry(OFFICIAL_NATIVE_PLUGIN_REGISTRY_V2_URL).await
+    }
+
+    /// Reopen the validated summary and installed histories saved by startup discovery.
+    pub fn cached_official_catalog(
+        settings_path: &Path,
+        installed_ids: &[String],
+    ) -> Result<Option<NativePluginRegistryIndex>, String> {
+        let ids = installed_ids.iter().map(String::as_str).collect::<Vec<_>>();
+        load_catalog_cache(settings_path, &ids)
     }
 
     pub fn cache_official_catalog(
@@ -561,7 +616,7 @@ impl NativePluginRegistry {
     ) -> Option<NativePluginRegistryEntry> {
         select_registry_release_for(
             entry,
-            env!("CARGO_PKG_VERSION"),
+            oxideterm_environment::app_version(),
             native_plugin_host_target()?,
             true,
         )
@@ -573,7 +628,7 @@ impl NativePluginRegistry {
     ) -> Option<NativePluginRegistryEntry> {
         select_registry_release_for(
             entry,
-            env!("CARGO_PKG_VERSION"),
+            oxideterm_environment::app_version(),
             native_plugin_host_target()?,
             false,
         )
@@ -584,7 +639,7 @@ impl NativePluginRegistry {
     }
 
     pub fn registry_entry_supports_current_version(entry: &NativePluginRegistryEntry) -> bool {
-        semver::Version::parse(env!("CARGO_PKG_VERSION"))
+        semver::Version::parse(oxideterm_environment::app_version())
             .is_ok_and(|host| registry_entry_supports_version(entry, &host))
     }
 
@@ -630,7 +685,7 @@ impl NativePluginRegistry {
 
     #[allow(dead_code)]
     pub fn check_plugin_updates(
-        registry: NativePluginRegistryIndex,
+        registry: impl std::borrow::Borrow<NativePluginRegistryIndex>,
         installed: &[NativePluginInstalledInfo],
     ) -> Vec<NativePluginRegistryEntry> {
         let installed_versions = installed
@@ -638,8 +693,10 @@ impl NativePluginRegistry {
             .map(|plugin| (plugin.id.as_str(), plugin.version.as_str()))
             .collect::<HashMap<_, _>>();
         registry
+            .borrow()
             .plugins
             .iter()
+            .filter(|entry| installed_versions.contains_key(entry.id.as_str()))
             .filter_map(Self::select_registry_release)
             .filter(|entry| {
                 installed_versions
@@ -1382,6 +1439,8 @@ fn native_plugin_host_target() -> Option<&'static str> {
         ("macos", "aarch64") => Some("aarch64-apple-darwin"),
         ("macos", "x86_64") => Some("x86_64-apple-darwin"),
         ("linux", "aarch64") => Some("aarch64-unknown-linux-gnu"),
+        ("linux", "loongarch64") => Some("loongarch64-unknown-linux-gnu"),
+        ("linux", "riscv64") => Some("riscv64gc-unknown-linux-gnu"),
         ("linux", "x86_64") => Some("x86_64-unknown-linux-gnu"),
         ("windows", "aarch64") => Some("aarch64-pc-windows-msvc"),
         ("windows", "x86_64") => Some("x86_64-pc-windows-msvc"),
@@ -1469,7 +1528,7 @@ mod release_tests {
         ));
         let mut update_catalog = catalog.clone();
         for release in &mut update_catalog.plugins[0].releases {
-            release.engines.oxideterm = Some(format!("={}", env!("CARGO_PKG_VERSION")));
+            release.engines.oxideterm = Some(format!("={}", oxideterm_environment::app_version()));
         }
         let updates = NativePluginRegistry::check_plugin_updates(
             update_catalog,

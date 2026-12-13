@@ -60,17 +60,28 @@ fn sized_still(
             .and_then(|n| n.checked_add(target.0 as usize * 128 + 65536))
     }
     .ok_or(MediaError::ResourceExhausted)?;
-    let lease = budget.reserve(
+    let target_bytes = pixels::pixel_bytes(target.0, target.1)?;
+    let scratch_lease = budget.reserve(
         scratch
-            .checked_add(pixels::pixel_bytes(target.0, target.1)? * 3)
+            .checked_add(
+                target_bytes
+                    .checked_mul(2)
+                    .ok_or(MediaError::ResourceExhausted)?,
+            )
             .ok_or(MediaError::ResourceExhausted)?,
     )?;
+    let output_lease = budget.reserve(target_bytes)?;
     let Some(pixels) = info
         .decode(&bytes, target)
         .map_err(|error| MediaError::Decode(error.to_string()))?
     else {
         return Ok(None);
     };
+    // Release codec working buffers and file bytes now that only the downscaled
+    // RGBA frame remains, so post-processing blur does not stack on top of them.
+    drop(scratch_lease);
+    drop(bytes);
+    drop(_input);
     Ok(Some((
         MediaInfo {
             width: source.0,
@@ -80,7 +91,7 @@ fn sized_still(
             loops: crate::LoopCount::Finite(1),
         },
         image::DynamicImage::ImageRgba8(pixels),
-        lease,
+        output_lease,
     )))
 }
 
@@ -126,31 +137,33 @@ pub fn decode_poster(
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let budget = MemoryBudget::default();
-    if let Some((info, image, _lease)) = sized_still(path, output, &budget)? {
-        return finish_poster(info, image, output, &budget, false);
+    if let Some((info, image, lease)) = sized_still(path, output, &budget)? {
+        return finish_poster(info, image, lease, output, &budget, false);
     }
     let cancelled = std::sync::atomic::AtomicBool::new(false);
-    let mut decoder = Decoder::open(path, &budget, &cancelled)?;
-    let (image, _, _) = decoder
-        .next(&cancelled)?
-        .ok_or_else(|| MediaError::Decode("media contains no frame".into()))?;
-    finish_poster(
-        decoder.info.clone(),
-        image,
-        output,
-        &budget,
-        decoder.is_bgra(),
-    )
+    let (info, bgra, image) = {
+        let mut decoder = Decoder::open(path, &budget, &cancelled)?;
+        let (image, _, _) = decoder
+            .next(&cancelled)?
+            .ok_or_else(|| MediaError::Decode("media contains no frame".into()))?;
+        (decoder.info.clone(), decoder.is_bgra(), image)
+    };
+    // Decoder working buffers are already released; account only for the
+    // retained decoded frame while post-processing runs.
+    let frame_lease = budget.reserve(pixels::pixel_bytes(image.width(), image.height())?)?;
+    finish_poster(info, image, frame_lease, output, &budget, bgra)
 }
 
 fn finish_poster(
     info: MediaInfo,
     image: image::DynamicImage,
+    source_lease: crate::PixelLease,
     output: OutputParams,
     budget: &MemoryBudget,
     bgra: bool,
 ) -> Result<(MediaInfo, MediaFrame), MediaError> {
-    let (pixels, lease, (width, height)) = pixels::process(image, output, budget, bgra)?;
+    let (pixels, lease, (width, height)) =
+        pixels::process_poster(image, source_lease, output, budget, bgra)?;
     Ok((
         info,
         MediaFrame {
@@ -172,90 +185,6 @@ fn finish_poster(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    #[ignore = "manual background poster peak and latency comparison"]
-    fn poster_decode_memory() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-        };
-        #[repr(C)]
-        #[derive(Default)]
-        struct Stats {
-            blocks: u32,
-            live: usize,
-            peak: usize,
-            allocated: usize,
-        }
-        unsafe extern "C" {
-            fn malloc_zone_statistics(zone: *mut std::ffi::c_void, stats: *mut Stats);
-        }
-        fn live() -> usize {
-            let mut s = Stats::default();
-            unsafe { malloc_zone_statistics(std::ptr::null_mut(), &mut s) };
-            s.live
-        }
-        let directory = tempfile::tempdir().unwrap();
-        for extension in ["png", "jpg"] {
-            let path = directory.path().join(format!("source.{extension}"));
-            image::RgbImage::from_fn(3000, 2000, |x, y| {
-                image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8])
-            })
-            .save(&path)
-            .unwrap();
-            for sized in [false, true] {
-                let baseline = live();
-                let peak = Arc::new(AtomicUsize::new(baseline));
-                let stop = Arc::new(AtomicBool::new(false));
-                let sampler = std::thread::spawn({
-                    let peak = peak.clone();
-                    let stop = stop.clone();
-                    move || {
-                        while !stop.load(Ordering::Acquire) {
-                            peak.fetch_max(live(), Ordering::Relaxed);
-                            std::thread::sleep(std::time::Duration::from_micros(100));
-                        }
-                    }
-                });
-                let output = OutputParams {
-                    width: 960,
-                    height: 640,
-                    fit: crate::BackgroundFit::Contain,
-                    blur: 0.0,
-                    limits: Default::default(),
-                };
-                let start = std::time::Instant::now();
-                let (_, frame) = if sized {
-                    decode_poster(&path, output).unwrap()
-                } else {
-                    let budget = MemoryBudget::default();
-                    let cancelled = AtomicBool::new(false);
-                    let mut decoder = Decoder::open(&path, &budget, &cancelled).unwrap();
-                    let (image, _, _) = decoder.next(&cancelled).unwrap().unwrap();
-                    finish_poster(
-                        decoder.info.clone(),
-                        image,
-                        output,
-                        &budget,
-                        decoder.is_bgra(),
-                    )
-                    .unwrap()
-                };
-                let ms = start.elapsed().as_secs_f64() * 1000.0;
-                assert_eq!((frame.width, frame.height), (960, 640));
-                peak.fetch_max(live(), Ordering::Relaxed);
-                stop.store(true, Ordering::Release);
-                sampler.join().unwrap();
-                eprintln!(
-                    "POSTER_DECODE format={extension} sized={sized} peak_delta={} retained={} ms={ms:.3}",
-                    peak.load(Ordering::Relaxed).saturating_sub(baseline),
-                    frame.pixels.capacity()
-                );
-            }
-        }
-    }
 
     #[test]
     fn large_png_poster_keeps_fit_pixels_and_native_tile_size() {
@@ -285,5 +214,45 @@ mod tests {
             assert_eq!(&frame.pixels[..4], &[80, 50, 20, 128]);
             assert_eq!(&frame.pixels[frame.pixels.len() - 4..], &[80, 50, 20, 128]);
         }
+    }
+
+    #[test]
+    fn poster_decodes_4k_static_webp_and_blurred_4k_png_within_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let canvas = image::RgbaImage::from_pixel(3840, 2160, image::Rgba([20, 50, 80, 255]));
+
+        let webp_path = dir.path().join("4k.webp");
+        canvas.save(&webp_path).unwrap();
+        let (webp_info, webp_frame) = decode_poster(
+            &webp_path,
+            OutputParams {
+                width: 1920,
+                height: 1080,
+                fit: crate::BackgroundFit::Cover,
+                blur: 4.0,
+                limits: Default::default(),
+            },
+        )
+        .expect("4K static WebP should decode within the 192 MiB poster budget");
+        assert_eq!((webp_info.width, webp_info.height), (3840, 2160));
+        assert_eq!((webp_frame.width, webp_frame.height), (1920, 1080));
+        assert_eq!(&webp_frame.pixels[..4], &[80, 50, 20, 255]);
+
+        let png_path = dir.path().join("4k-blur.png");
+        canvas.save(&png_path).unwrap();
+        let (png_info, png_frame) = decode_poster(
+            &png_path,
+            OutputParams {
+                width: 3840,
+                height: 2160,
+                fit: crate::BackgroundFit::Cover,
+                blur: 6.0,
+                limits: Default::default(),
+            },
+        )
+        .expect("full-4K blurred PNG should decode within the 192 MiB poster budget");
+        assert_eq!((png_info.width, png_info.height), (3840, 2160));
+        assert_eq!((png_frame.width, png_frame.height), (3840, 2160));
+        assert_eq!(&png_frame.pixels[..4], &[80, 50, 20, 255]);
     }
 }

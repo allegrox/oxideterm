@@ -121,7 +121,14 @@ impl WorkspaceApp {
         let Some(page) = self.forwarding.read(cx).page_state(tab_id) else {
             return;
         };
-        if page.read(cx).pending() {
+        if page.read(cx).pending()
+            || (!self.node_allows_port_forwarding(&node_id)
+                && !matches!(
+                    &operation,
+                    ForwardingRuntimeOperation::Stop { .. }
+                        | ForwardingRuntimeOperation::Delete { .. }
+                ))
+        {
             return;
         }
         let needs_connection = matches!(
@@ -372,9 +379,11 @@ impl WorkspaceApp {
     }
 
     pub(in crate::workspace) fn node_is_ready_for_forwarding(&self, node_id: &NodeId) -> bool {
-        self.ssh_nodes
-            .get(node_id)
-            .is_some_and(|node| node.readiness == NodeReadiness::Ready)
+        self.node_allows_port_forwarding(node_id)
+            && self
+                .ssh_nodes
+                .get(node_id)
+                .is_some_and(|node| node.readiness == NodeReadiness::Ready)
             && self
                 .node_router
                 .connection_id_for_node(node_id)
@@ -460,6 +469,7 @@ impl WorkspaceApp {
                     if let Some(node) = self.forwarding.read(cx).node_for_tab(tab_id) {
                         self.resume_ssh_tunnel_starts(&node, &NodeReadiness::Ready, cx);
                     }
+                    changed |= self.host_tools_visibility(cx).is_visible();
                 }
                 ForwardingDeliveryIntent::PortScan { connection_id } => {
                     self.stop_hidden_port_profiler(&connection_id, cx);
@@ -486,27 +496,32 @@ impl WorkspaceApp {
                     status,
                     error,
                     ..
-                }) => match status {
-                    ForwardStatus::Suspended => {
-                        let description = self.i18n.t("forwards.toast.suspended_desc");
-                        self.push_forward_status_notice(
-                            self.i18n.t("forwards.toast.suspended_title"),
-                            Some(description),
-                            TerminalNoticeVariant::Warning,
-                            cx,
-                        );
+                }) => {
+                    changed |= self.host_tools_visibility(cx).is_visible();
+                    match status {
+                        ForwardStatus::Suspended => {
+                            let description = self.i18n.t("forwards.toast.suspended_desc");
+                            self.push_forward_status_notice(
+                                self.i18n.t("forwards.toast.suspended_title"),
+                                Some(description),
+                                TerminalNoticeVariant::Warning,
+                                cx,
+                            );
+                        }
+                        ForwardStatus::Error => {
+                            self.push_forward_status_notice(
+                                self.i18n.t("forwards.toast.error_title"),
+                                error,
+                                TerminalNoticeVariant::Error,
+                                cx,
+                            );
+                        }
+                        _ => {}
                     }
-                    ForwardStatus::Error => {
-                        self.push_forward_status_notice(
-                            self.i18n.t("forwards.toast.error_title"),
-                            error,
-                            TerminalNoticeVariant::Error,
-                            cx,
-                        );
-                    }
-                    _ => {}
-                },
-                ForwardingDeliveryIntent::Runtime(ForwardEvent::StatsUpdated { .. }) => {}
+                }
+                ForwardingDeliveryIntent::Runtime(ForwardEvent::StatsUpdated { .. }) => {
+                    changed |= self.host_tools_visibility(cx).is_visible();
+                }
                 ForwardingDeliveryIntent::Runtime(ForwardEvent::SessionSuspended {
                     forward_ids,
                     ..

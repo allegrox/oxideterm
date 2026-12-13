@@ -17,6 +17,7 @@ impl NodeAgentIdeFileSystem {
         &self,
         mut channel: ShellChannel,
         access: RemoteAccess,
+        fallback_cwd: Option<String>,
         progress: Option<watch::Sender<AgentInstallProgress>>,
     ) -> Result<(Self, String), IdeFileError> {
         channel
@@ -30,14 +31,29 @@ impl NodeAgentIdeFileSystem {
             .transport
             .call("sys/cwd", serde_json::json!({}))
             .await
-            .map_err(ide_error_from_agent_error)?;
-        let cwd = cwd
-            .as_str()
-            .filter(|path| path.starts_with('/'))
-            .ok_or_else(|| {
-                IdeFileError::new(IdeFileErrorKind::Other, "Invalid shell working directory")
-            })?
-            .to_owned();
+            .map_err(ide_error_from_agent_error)
+            .and_then(|value| {
+                value
+                    .as_str()
+                    .filter(|path| path.starts_with('/') && !path.chars().any(char::is_control))
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        IdeFileError::new(
+                            IdeFileErrorKind::Other,
+                            "Invalid shell working directory",
+                        )
+                    })
+            })
+            .or_else(|error| {
+                fallback_cwd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|path| {
+                        path.starts_with(['/', '~']) && !path.chars().any(char::is_control)
+                    })
+                    .map(str::to_owned)
+                    .ok_or(error)
+            })?;
         let mut fs = self.scoped_owner();
         fs.mode = NodeAgentMode::Enabled;
         fs.access = access;
@@ -106,8 +122,11 @@ impl NodeAgentIdeFileSystem {
                 )
             })?;
         if let Some(scope) = &self.scope {
+            let node_id = NodeId::new(id);
+            crate::node_sftp::check_node_ide_policy(&self.router, &node_id)
+                .map_err(crate::node_sftp::map_route_error)?;
             scope
-                .acquire(&NodeId::new(id))
+                .acquire(&node_id)
                 .await
                 .map_err(crate::node_sftp::map_route_error)?;
         }
@@ -235,7 +254,7 @@ impl NodeAgentIdeFileSystem {
 
 /// Fixed backends release their node consumer even when startup is cancelled before UI adoption.
 pub(super) struct BoundNodeOwner {
-    sessions: Arc<DashMap<IdeSessionKey, Arc<IdeRemoteSessionInner>>>,
+    sessions: SharedAgentMap<IdeSessionKey, Arc<IdeRemoteSessionInner>>,
     key: IdeSessionKey,
     session: Arc<IdeRemoteSessionInner>,
 }

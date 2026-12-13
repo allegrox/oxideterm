@@ -11,6 +11,8 @@ pub struct SettingsWindowChrome {
     pub command_specs: bool,
     pub ssh_import: Option<ExitPhase>,
     pub portable_password: Option<ExitPhase>,
+    pub vault_password: Option<ExitPhase>,
+    pub release_history: Option<ExitPhase>,
     pub managed_key: Option<ExitPhase>,
     pub keybinding_reset: Option<ExitPhase>,
     pub navigation_editor: bool,
@@ -38,6 +40,10 @@ impl SettingsWindowChrome {
             portable_password: settings
                 .portable_password_dialog_open()
                 .then(|| settings.portable_password_dialog_phase()),
+            vault_password: settings
+                .vault_dialog
+                .map(|_| settings.vault_dialog_presence.phase()),
+            release_history: settings.release_history_phase(),
             managed_key: settings
                 .managed_key_dialog_open()
                 .then(|| settings.managed_key_dialog_phase()),

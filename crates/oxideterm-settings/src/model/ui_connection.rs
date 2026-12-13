@@ -63,6 +63,68 @@ pub enum CornerStyle {
     Continuous,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum GpuBackendPreference {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "vulkan")]
+    Vulkan,
+    #[serde(rename = "opengl")]
+    OpenGl,
+    #[serde(rename = "software")]
+    Software,
+}
+
+impl GpuBackendPreference {
+    pub fn as_env_value(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Vulkan => "vulkan",
+            Self::OpenGl => "opengl",
+            Self::Software => "software",
+        }
+    }
+
+    pub fn parse_token(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "vulkan" => Some(Self::Vulkan),
+            "opengl" => Some(Self::OpenGl),
+            "software" => Some(Self::Software),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DisplayProtocolPreference {
+    #[default]
+    Auto,
+    Wayland,
+    X11,
+}
+
+impl DisplayProtocolPreference {
+    pub fn as_env_value(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Wayland => "wayland",
+            Self::X11 => "x11",
+        }
+    }
+
+    pub fn parse_token(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "wayland" => Some(Self::Wayland),
+            "x11" => Some(Self::X11),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppearanceSettings {
@@ -91,7 +153,15 @@ pub struct AppearanceSettings {
     pub window_opacity: f64,
     pub animation_speed: AnimationSpeed,
     pub frosted_glass: FrostedGlassMode,
+    #[serde(default)]
+    pub in_app_frosted_glass: bool,
+    #[serde(default = "default_in_app_frosted_glass_opacity")]
+    pub in_app_frosted_glass_opacity: f64,
     pub render_profile: RenderProfile,
+    #[serde(default)]
+    pub gpu_backend: GpuBackendPreference,
+    #[serde(default)]
+    pub display_protocol: DisplayProtocolPreference,
     #[serde(flatten)]
     pub extra: ExtraFields,
 }
@@ -115,7 +185,11 @@ impl Default for AppearanceSettings {
             window_opacity: DEFAULT_WINDOW_OPACITY,
             animation_speed: AnimationSpeed::Normal,
             frosted_glass: FrostedGlassMode::Off,
+            in_app_frosted_glass: false,
+            in_app_frosted_glass_opacity: DEFAULT_IN_APP_FROSTED_GLASS_OPACITY,
             render_profile: RenderProfile::Auto,
+            gpu_backend: GpuBackendPreference::Auto,
+            display_protocol: DisplayProtocolPreference::Auto,
             extra: ExtraFields::new(),
         }
     }
@@ -135,6 +209,9 @@ pub const DEFAULT_UI_FONT_SIZE: i64 = 14;
 pub const DEFAULT_WINDOW_OPACITY: f64 = 1.0;
 pub const MIN_WINDOW_OPACITY: f64 = 0.5;
 pub const MAX_WINDOW_OPACITY: f64 = 1.0;
+pub const DEFAULT_IN_APP_FROSTED_GLASS_OPACITY: f64 = 0.78;
+pub const MIN_IN_APP_FROSTED_GLASS_OPACITY: f64 = 0.0;
+pub const MAX_IN_APP_FROSTED_GLASS_OPACITY: f64 = 1.0;
 
 fn default_ui_font_size() -> i64 {
     DEFAULT_UI_FONT_SIZE
@@ -146,6 +223,10 @@ fn default_show_window_titlebar() -> bool {
 
 fn default_window_opacity() -> f64 {
     DEFAULT_WINDOW_OPACITY
+}
+
+fn default_in_app_frosted_glass_opacity() -> f64 {
+    DEFAULT_IN_APP_FROSTED_GLASS_OPACITY
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -198,6 +279,10 @@ fn default_show_app_lock_icon() -> bool {
     true
 }
 
+fn default_show_connection_type_badges() -> bool {
+    true
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionSortOrder {
@@ -238,6 +323,10 @@ pub struct SidebarUiState {
     pub zen_mode: bool,
     #[serde(default = "default_show_app_lock_icon")]
     pub show_app_lock_icon: bool,
+    #[serde(default)]
+    pub expand_groups_by_default: bool,
+    #[serde(default = "default_show_connection_type_badges")]
+    pub show_connection_type_badges: bool,
     #[serde(flatten)]
     pub extra: ExtraFields,
 }
@@ -257,6 +346,8 @@ impl Default for SidebarUiState {
             file_manager_sidebar_width: FILE_MANAGER_SIDEBAR_DEFAULT_WIDTH,
             zen_mode: false,
             show_app_lock_icon: true,
+            expand_groups_by_default: false,
+            show_connection_type_badges: true,
             extra: ExtraFields::new(),
         }
     }

@@ -23,6 +23,7 @@ impl WorkspaceApp {
                 .open_saved_connection_with_sftp(
                     &connection_id,
                     open_sftp_on_connect_override,
+                    TerminalLaunchOrigin::Manual,
                     window,
                     cx,
                 ),
@@ -49,6 +50,9 @@ impl WorkspaceApp {
             }
             SessionManagerOpenTarget::Mosh(profile_id) => {
                 self.open_saved_mosh_profile(&profile_id, window, cx)
+            }
+            SessionManagerOpenTarget::Et(profile_id) => {
+                self.open_saved_et_profile(&profile_id, window, cx)
             }
             SessionManagerOpenTarget::StandaloneSftp(profile_id) => {
                 self.open_saved_standalone_sftp_profile(&profile_id, window, cx)

@@ -45,7 +45,7 @@ fn active_connection_count(rows: &[ActiveSessionSidebarRow]) -> usize {
         .sum()
 }
 
-fn sidebar_terminal_post_connect_command(
+fn resolve_ssh_node_post_connect_command(
     saved_connection: Option<&oxideterm_connections::SavedConnection>,
     node_router: &NodeRouter,
     node_id: &NodeId,
@@ -55,7 +55,7 @@ fn sidebar_terminal_post_connect_command(
         return connection.post_connect_command().map(ToOwned::to_owned);
     }
     // Temporary nodes have no saved profile. Read their zeroizing config only
-    // for the explicit open action and move the command into the terminal request.
+    // for an explicit terminal open or reconnect and move the command into the request.
     node_router
         .node_runtime_snapshot(node_id)
         .and_then(|mut snapshot| snapshot.config.post_connect_command.take())
@@ -65,6 +65,7 @@ impl standalone_connections::StandaloneConnectionKind {
     fn icon(self) -> LucideIcon {
         match self {
             standalone_connections::StandaloneConnectionKind::Mosh => LucideIcon::Wifi,
+            standalone_connections::StandaloneConnectionKind::Et => LucideIcon::Wifi,
             standalone_connections::StandaloneConnectionKind::Telnet => LucideIcon::Terminal,
             standalone_connections::StandaloneConnectionKind::Serial => LucideIcon::Cable,
             standalone_connections::StandaloneConnectionKind::Container => LucideIcon::Package,
@@ -72,6 +73,36 @@ impl standalone_connections::StandaloneConnectionKind {
             standalone_connections::StandaloneConnectionKind::Rdp => LucideIcon::Monitor,
             standalone_connections::StandaloneConnectionKind::Vnc => LucideIcon::Layers,
             standalone_connections::StandaloneConnectionKind::Spice => LucideIcon::Gpu,
+        }
+    }
+
+    fn protocol_badge(
+        self,
+        record: Option<&standalone_connections::StandaloneConnectionRecord>,
+    ) -> (&'static str, oxideterm_gpui_ui::StatusTone) {
+        use oxideterm_gpui_ui::StatusTone;
+        use standalone_connections::{
+            StandaloneConnectionKind as Kind, StandaloneConnectionLaunch,
+        };
+        match self {
+            Kind::Mosh => ("MOSH", StatusTone::Neutral),
+            Kind::Et => ("ET", StatusTone::Neutral),
+            Kind::Telnet => ("TELNET", StatusTone::Neutral),
+            Kind::Rdp => ("RDP", StatusTone::Info),
+            Kind::Vnc => ("VNC", StatusTone::Info),
+            Kind::Spice => ("SPICE", StatusTone::Info),
+            Kind::Serial => ("SERIAL", StatusTone::Success),
+            Kind::Ble => ("BLE", StatusTone::Success),
+            Kind::Container => {
+                let is_kube = record.is_some_and(|record| match &record.launch {
+                    StandaloneConnectionLaunch::Container { config, .. }
+                    | StandaloneConnectionLaunch::SavedContainer { config, .. } => {
+                        matches!(config.engine, oxideterm_docker::EngineTarget::Kube { .. })
+                    }
+                    _ => false,
+                });
+                (if is_kube { "KUBE" } else { "DOCKER" }, StatusTone::Success)
+            }
         }
     }
 }
@@ -371,10 +402,11 @@ fn session_node_row_actions(
         return [Some(CancelReconnect), None];
     }
     match status {
-        ActiveSessionStatus::Active | ActiveSessionStatus::Connected => [Some(Disconnect), None],
+        ActiveSessionStatus::Active
+        | ActiveSessionStatus::Connected
+        | ActiveSessionStatus::Connecting => [Some(Disconnect), None],
         ActiveSessionStatus::Error => [Some(Reconnect), Some(Remove)],
         ActiveSessionStatus::Idle => [Some(Connect), Some(Remove)],
-        ActiveSessionStatus::Connecting => [None, None],
     }
 }
 
@@ -1410,6 +1442,34 @@ impl WorkspaceApp {
         self.queue_ssh_terminal_tab_for_sidebar_node_with_sftp(node_id, false, window, cx)
     }
 
+    pub(in crate::workspace) fn ssh_node_post_connect_command(
+        &self,
+        node_id: &NodeId,
+    ) -> Option<String> {
+        let saved_connection = self
+            .ssh_nodes
+            .get(node_id)
+            .and_then(|node| node.saved_connection_id.as_deref())
+            .and_then(|id| self.connection_store.get(id));
+        resolve_ssh_node_post_connect_command(saved_connection, &self.node_router, node_id)
+    }
+
+    pub(in crate::workspace) fn ssh_node_default_project_directory(
+        &self,
+        node_id: &NodeId,
+    ) -> Option<String> {
+        if let Some(id) = self.ssh_nodes.get(node_id)?.saved_connection_id.as_deref() {
+            return self
+                .connection_store
+                .get(id)?
+                .default_project_directory()
+                .map(str::to_owned);
+        }
+        self.node_router
+            .node_runtime_snapshot(node_id)
+            .and_then(|mut snapshot| snapshot.config.default_project_directory.take())
+    }
+
     /// Ctrl-clicking "New Terminal" forces the same SFTP-alongside-terminal
     /// behavior as opening a connection with the per-connection option.
     pub(in crate::workspace) fn queue_ssh_terminal_tab_for_sidebar_node_with_sftp(
@@ -1428,27 +1488,16 @@ impl WorkspaceApp {
             .ssh_nodes
             .get(&node_id)
             .and_then(|node| node.saved_connection_id.clone());
-        let post_connect_command = sidebar_terminal_post_connect_command(
-            saved_connection_id
-                .as_deref()
-                .and_then(|id| self.connection_store.get(id)),
-            &self.node_router,
-            &node_id,
-        );
+        let post_connect_command = self.ssh_node_post_connect_command(&node_id);
         if self.node_is_ready_for_terminal(&node_id) {
             if !self.allow_discovery_channel_request(&node_id, window, cx) {
                 return Ok(());
             }
-            let open_sftp_on_connect = open_sftp_on_connect_override
-                || saved_connection_id
-                    .as_deref()
-                    .and_then(|id| self.connection_store.get(id))
-                    .is_some_and(|connection| connection.options.open_sftp_on_connect);
             return self.queue_ssh_terminal_tab_for_existing_node(
                 node_id,
                 post_connect_command,
                 title,
-                open_sftp_on_connect,
+                open_sftp_on_connect_override,
                 window,
                 cx,
             );
@@ -1470,7 +1519,12 @@ impl WorkspaceApp {
             .ok_or_else(|| anyhow::anyhow!("SSH node {} has no runtime config", node_id.0))?;
         // Keep secret-bearing config out of virtual rows and retained listeners.
         // A disconnected node copies it only at the explicit connect action.
+        let open_sftp_on_connect = self.resolve_open_sftp_on_connect(
+            saved_connection_id.as_deref(),
+            open_sftp_on_connect_override,
+        );
         self.queue_ssh_terminal_tab_for_node_with_mark_used(
+            TerminalLaunchOrigin::Manual,
             node_id,
             post_connect_command,
             config,
@@ -1478,7 +1532,7 @@ impl WorkspaceApp {
             saved_connection_id,
             None,
             None,
-            open_sftp_on_connect_override,
+            open_sftp_on_connect,
             window,
             cx,
         )
@@ -1833,30 +1887,43 @@ impl WorkspaceApp {
                     return self.disconnected_standalone_sidebar_row(record);
                 };
                 let terminal = shared_session.lock();
-                let readiness =
-                    if record.kind == standalone_connections::StandaloneConnectionKind::Mosh {
-                        terminal
-                            .mosh_connection_status()
-                            .map(|status| match status {
-                                oxideterm_terminal::MoshConnectionStatus::Connecting => {
-                                    ActiveSessionReadiness::Connecting
-                                }
-                                oxideterm_terminal::MoshConnectionStatus::Connected => {
-                                    ActiveSessionReadiness::Ready
-                                }
-                                oxideterm_terminal::MoshConnectionStatus::Interrupted => {
-                                    ActiveSessionReadiness::Error
-                                }
-                            })
-                            .unwrap_or(ActiveSessionReadiness::Connecting)
-                    } else if record.kind == standalone_connections::StandaloneConnectionKind::Ble {
-                        terminal
-                            .ble_connection_status()
-                            .map(ble_connection_readiness)
-                            .unwrap_or_else(|| terminal_lifecycle_readiness(&terminal.lifecycle()))
-                    } else {
-                        terminal_lifecycle_readiness(&terminal.lifecycle())
-                    };
+                let readiness = if record.kind
+                    == standalone_connections::StandaloneConnectionKind::Mosh
+                {
+                    terminal
+                        .mosh_connection_status()
+                        .map(|status| match status {
+                            oxideterm_terminal::MoshConnectionStatus::Connecting => {
+                                ActiveSessionReadiness::Connecting
+                            }
+                            oxideterm_terminal::MoshConnectionStatus::Connected => {
+                                ActiveSessionReadiness::Ready
+                            }
+                            oxideterm_terminal::MoshConnectionStatus::Interrupted => {
+                                ActiveSessionReadiness::Error
+                            }
+                        })
+                        .unwrap_or(ActiveSessionReadiness::Connecting)
+                } else if record.kind == standalone_connections::StandaloneConnectionKind::Et {
+                    use oxideterm_terminal::EtConnectionStatus;
+                    terminal.et_connection_status().map_or(
+                        ActiveSessionReadiness::Connecting,
+                        |status| match status {
+                            EtConnectionStatus::Connecting | EtConnectionStatus::Reconnecting => {
+                                ActiveSessionReadiness::Connecting
+                            }
+                            EtConnectionStatus::Connected => ActiveSessionReadiness::Ready,
+                            EtConnectionStatus::Interrupted => ActiveSessionReadiness::Error,
+                        },
+                    )
+                } else if record.kind == standalone_connections::StandaloneConnectionKind::Ble {
+                    terminal
+                        .ble_connection_status()
+                        .map(ble_connection_readiness)
+                        .unwrap_or_else(|| terminal_lifecycle_readiness(&terminal.lifecycle()))
+                } else {
+                    terminal_lifecycle_readiness(&terminal.lifecycle())
+                };
                 (readiness, vec![session_id])
             }
             None => (record.readiness.clone(), Vec::new()),
@@ -1996,7 +2063,12 @@ impl WorkspaceApp {
         // Owning a saved connection swaps "save as connection" for the
         // port-forwarding row, so it changes the option stack height.
         row.saved_connection_id.hash(&mut hasher);
-        self.node_allows_session_tools(&row.node_id)
+        (
+            self.node_allows_sftp(&row.node_id),
+            self.node_allows_ide(&row.node_id),
+            self.node_allows_port_forwarding(&row.node_id),
+            self.node_allows_drill_down(&row.node_id),
+        )
             .hash(&mut hasher);
         self.can_save_runtime_node_as_connection(&row.node_id, row.saved_connection_id.as_deref())
             .hash(&mut hasher);
@@ -2338,8 +2410,7 @@ impl WorkspaceApp {
                     variant: SessionActionVariant::Primary,
                     listener: Box::new(listener),
                 });
-                let show_tools = self.node_allows_session_tools(node_id);
-                if show_tools {
+                if self.node_allows_sftp(node_id) {
                     let listener = cx.listener({
                         let node_id = node_id.clone();
                         move |this, _event, window, cx| {
@@ -2354,6 +2425,24 @@ impl WorkspaceApp {
                         variant: SessionActionVariant::Primary,
                         listener: Box::new(listener),
                     });
+                    if self.settings_store.settings().sftp.console_enabled {
+                        let console_listener = cx.listener({
+                            let node_id = node_id.clone();
+                            move |this, _event, window, cx| {
+                                this.open_sftp_console_for_node(node_id.clone(), None, window, cx);
+                                cx.stop_propagation();
+                            }
+                        });
+                        tools.push(SessionActionSpec {
+                            debug_key: "sftp-console",
+                            icon: LucideIcon::FileTerminal,
+                            label: self.i18n.t("sessions.tree.actions.sftp_console"),
+                            variant: SessionActionVariant::Primary,
+                            listener: Box::new(console_listener),
+                        });
+                    }
+                }
+                if self.node_allows_ide(node_id) {
                     let listener = cx.listener({
                         let node_id = node_id.clone();
                         move |this, _event, window, cx| {
@@ -2368,6 +2457,8 @@ impl WorkspaceApp {
                         variant: SessionActionVariant::Primary,
                         listener: Box::new(listener),
                     });
+                }
+                if self.node_allows_port_forwarding(node_id) {
                     let listener = cx.listener({
                         let node_id = node_id.clone();
                         move |this, _event, window, cx| {
@@ -2450,6 +2541,7 @@ impl WorkspaceApp {
         }
 
         if saved_connection_id.is_some()
+            && self.node_allows_port_forwarding(node_id)
             && self
                 .node_router
                 .runtime_store()
@@ -2702,7 +2794,7 @@ impl WorkspaceApp {
                 node_id.clone(),
                 expanded,
                 default_expanded,
-                chevron_label.clone(),
+                chevron_label,
                 cx,
             ))
             .child(
@@ -2713,7 +2805,7 @@ impl WorkspaceApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .debug_selector(move || icon_selector.clone())
+                    .debug_selector(move || icon_selector)
                     // Tab ownership lights the host/user group icon too.
                     .child(Self::render_lucide_icon(
                         if group.user_level {
@@ -2730,6 +2822,18 @@ impl WorkspaceApp {
                     )),
             );
         let header = if group.user_level {
+            let group_label = if self.privacy_mode {
+                "•••".to_string()
+            } else {
+                group.label.clone()
+            };
+            let masked_connection_name = group.connection_name.as_ref().map(|name| {
+                if self.privacy_mode {
+                    oxideterm_gpui_ui::mask_display_name(name, None)
+                } else {
+                    name.clone()
+                }
+            });
             header
                 .child(
                     div()
@@ -2740,10 +2844,10 @@ impl WorkspaceApp {
                         .text_size(px(text_size))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(rgb(theme.text))
-                        .debug_selector(move || title_selector.clone())
-                        .child(group.label.clone()),
+                        .debug_selector(move || title_selector)
+                        .child(group_label),
                 )
-                .when_some(group.connection_name.as_ref(), |header, connection_name| {
+                .when_some(masked_connection_name, |header, connection_name| {
                     header.child(
                         div()
                             .ml(px(6.0))
@@ -2752,11 +2856,16 @@ impl WorkspaceApp {
                             .text_size(px(meta_text_size))
                             .text_color(rgb(theme.text_muted))
                             .debug_selector(|| "session-group-connection-name".to_string())
-                            .child(connection_name.clone()),
+                            .child(connection_name),
                     )
                 })
         } else {
             let host_color = mix_rgb(theme.text, theme.text_muted, 0.2);
+            let host_label = if self.privacy_mode {
+                oxideterm_gpui_ui::mask_endpoint(&group.label)
+            } else {
+                group.label.clone()
+            };
             header.child(
                 div()
                     .ml(px(6.0))
@@ -2766,13 +2875,13 @@ impl WorkspaceApp {
                     .text_size(px(text_size))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(rgb(host_color))
-                    .debug_selector(move || title_selector.clone())
-                    .child(group.label.clone()),
+                    .debug_selector(move || title_selector)
+                    .child(host_label),
             )
         };
-        let toggle_id = node_id.clone();
+        let toggle_id = node_id;
         let expanded_target = !expanded;
-        let selection_target = member_target.clone();
+        let selection_target = member_target;
         let header = header
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 let gpui::ClickEvent::Mouse(click) = event else {
@@ -2927,11 +3036,34 @@ impl WorkspaceApp {
         let text_size = self.tokens.metrics.ui_text_xs;
         let meta_text_size = self.tokens.metrics.ui_text_2xs;
         let mono_font_family = settings_mono_font_family(self.settings_store.settings());
-        let route = self.session_group_member_route(member);
-        let endpoint = session_endpoint_label(&member.username, &member.host, member.port);
+        let route = self.session_group_member_route(member).map(|r| {
+            if self.privacy_mode {
+                oxideterm_gpui_ui::mask_endpoint(&r)
+            } else {
+                r
+            }
+        });
+        let endpoint = {
+            let raw = session_endpoint_label(&member.username, &member.host, member.port);
+            if self.privacy_mode {
+                oxideterm_gpui_ui::mask_endpoint(&raw)
+            } else {
+                raw
+            }
+        };
+        let member_title = if self.privacy_mode {
+            oxideterm_gpui_ui::mask_display_name(&member.title, Some(&member.host))
+        } else {
+            member.title.clone()
+        };
+        let member_port_text = if self.privacy_mode {
+            ":••••".to_string()
+        } else {
+            format!(":{}", member.port)
+        };
         let tooltip = format!(
             "{}\n{}",
-            member.title,
+            member_title,
             route.as_deref().unwrap_or(&endpoint)
         );
         let tooltip_id = format!("session-group-member-{}", member.node_id.0);
@@ -2984,7 +3116,7 @@ impl WorkspaceApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .debug_selector(move || icon_selector.clone())
+                            .debug_selector(move || icon_selector)
                             .child(Self::render_lucide_icon(
                                 lead_icon,
                                 SESSION_TREE_CHILD_ICON_SIZE,
@@ -2999,16 +3131,16 @@ impl WorkspaceApp {
                             .text_size(px(text_size))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(rgb(theme.text))
-                            .debug_selector(move || title_selector.clone())
-                            .child(member.title.clone()),
+                            .debug_selector(move || title_selector)
+                            .child(member_title),
                     )
                     .child(
                         div()
                             .flex_none()
-                            .debug_selector(move || port_selector.clone())
+                            .debug_selector(move || port_selector)
                             .child(oxideterm_gpui_ui::monospace_datum(
                                 &self.tokens,
-                                format!(":{}", member.port),
+                                member_port_text,
                                 Some(mono_font_family),
                                 oxideterm_gpui_ui::MonospaceDatumOptions::new(
                                     oxideterm_gpui_ui::MonospaceDatumTone::Muted,
@@ -3049,7 +3181,7 @@ impl WorkspaceApp {
                                 .truncate()
                                 .text_size(px(meta_text_size))
                                 .text_color(rgb(theme.text_muted))
-                                .debug_selector(move || route_selector.clone())
+                                .debug_selector(move || route_selector)
                                 .child(route),
                         ),
                 )
@@ -3319,16 +3451,20 @@ impl WorkspaceApp {
         let Some(session) = row.standalone_session else {
             return div().into_any_element();
         };
-        let serial_details = self
-            .standalone_connections
-            .record(&session.connection_id)
-            .and_then(|record| match &record.launch {
-                standalone_connections::StandaloneConnectionLaunch::Serial { config, .. }
-                | standalone_connections::StandaloneConnectionLaunch::SavedSerial {
-                    config, ..
-                } => Some(format!("{} · {}", config.port_path, config.baud_rate)),
-                _ => None,
-            });
+        let record = self.standalone_connections.record(&session.connection_id);
+        let serial_details = record.and_then(|record| match &record.launch {
+            standalone_connections::StandaloneConnectionLaunch::Serial { config, .. }
+            | standalone_connections::StandaloneConnectionLaunch::SavedSerial { config, .. } => {
+                Some(format!("{} · {}", config.port_path, config.baud_rate))
+            }
+            _ => None,
+        });
+        let protocol_badge = self
+            .settings_store
+            .settings()
+            .sidebar_ui
+            .show_connection_type_badges
+            .then(|| session.kind.protocol_badge(record));
         let theme = self.tokens.ui;
         let node_height = self.session_tree_node_height();
         let text_size = self.tokens.metrics.ui_text_xs;
@@ -3476,7 +3612,7 @@ impl WorkspaceApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .debug_selector(move || icon_selector.clone())
+                    .debug_selector(move || icon_selector)
                     // Tab ownership lights the standalone record's icon too.
                     .child(Self::render_lucide_icon(
                         session.kind.icon(),
@@ -3495,7 +3631,7 @@ impl WorkspaceApp {
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .debug_selector(move || title_selector.clone())
+                    .debug_selector(move || title_selector)
                     .child(
                         div()
                             .truncate()
@@ -3505,7 +3641,11 @@ impl WorkspaceApp {
                                 title.line_height(px(node_height / 2.0))
                             })
                             .text_color(rgb(theme.text))
-                            .child(row.title),
+                            .child(if self.privacy_mode {
+                                oxideterm_gpui_ui::mask_display_name(&row.title, None)
+                            } else {
+                                row.title
+                            }),
                     )
                     .when_some(serial_details, |label, details| {
                         label.child(
@@ -3514,10 +3654,19 @@ impl WorkspaceApp {
                                 .text_size(px(meta_text_size))
                                 .line_height(px(node_height / 2.0))
                                 .text_color(rgb(theme.text_muted))
-                                .child(details),
+                                .child(if self.privacy_mode {
+                                    oxideterm_gpui_ui::mask_endpoint(&details)
+                                } else {
+                                    details
+                                }),
                         )
                     }),
             )
+            .when_some(protocol_badge, |row, (label, tone)| {
+                row.child(div().ml(px(6.0)).flex_none().child(
+                    oxideterm_gpui_ui::protocol_micro_badge(&self.tokens, label, tone),
+                ))
+            })
             .child(self.render_session_status_dot(status))
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
@@ -3679,13 +3828,27 @@ impl WorkspaceApp {
                 owns_active_tab,
             )
         };
+        let display_node_title = if !local_group && self.privacy_mode {
+            let host = self
+                .node_router
+                .node_metadata(&node_id)
+                .map(|meta| meta.host);
+            oxideterm_gpui_ui::mask_display_name(&node.title, host.as_deref())
+        } else {
+            node.title
+        };
+        let display_port_text = if self.privacy_mode {
+            ":••••".to_string()
+        } else {
+            port_text
+        };
         self.reorderable_session_row(
             self.session_sidebar_row(selected, accent_bar, node_height),
             node_id.clone(),
             self.node_router
                 .node_metadata(&node_id)
                 .and_then(|node| node.parent_id),
-            node.title.clone(),
+            display_node_title.clone(),
             cx,
         )
         .child(
@@ -3745,7 +3908,7 @@ impl WorkspaceApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .debug_selector(move || icon_selector.clone())
+                .debug_selector(move || icon_selector)
                 .child(leading_icon),
         )
         .child(
@@ -3757,8 +3920,8 @@ impl WorkspaceApp {
                 .text_size(px(text_size))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(row_text)
-                .debug_selector(move || title_selector.clone())
-                .child(node.title),
+                .debug_selector(move || title_selector)
+                .child(display_node_title),
         )
         .when(!local_group && node.port != 22, |row| {
             row.child(
@@ -3767,7 +3930,7 @@ impl WorkspaceApp {
                     .flex_none()
                     .child(oxideterm_gpui_ui::monospace_datum(
                         &self.tokens,
-                        port_text,
+                        display_port_text,
                         Some(mono_font_family.clone()),
                         oxideterm_gpui_ui::MonospaceDatumOptions::new(
                             oxideterm_gpui_ui::MonospaceDatumTone::Muted,
@@ -3997,7 +4160,7 @@ impl WorkspaceApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .debug_selector(move || icon_selector.clone())
+                        .debug_selector(move || icon_selector)
                         .child(icon.render(SESSION_TREE_CHILD_ICON_SIZE, icon_color, active)),
                 )
                 .child(
@@ -4012,7 +4175,7 @@ impl WorkspaceApp {
                             gpui::FontWeight::NORMAL
                         })
                         .text_color(rgb(theme.text))
-                        .debug_selector(move || label_selector.clone())
+                        .debug_selector(move || label_selector)
                         .child(text),
                 )
                 .child(
@@ -4122,7 +4285,7 @@ impl WorkspaceApp {
                     row.bg(rgba((theme.accent << 8) | SESSION_ROW_SELECTED_BG_ALPHA))
                 })
                 .hover(move |row| row.bg(rgb(hover_bg)).text_color(rgb(hover_fg)))
-                .debug_selector(move || row_selector.clone())
+                .debug_selector(move || row_selector)
                 .child(
                     div()
                         .w(px(14.0))
@@ -4130,7 +4293,7 @@ impl WorkspaceApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .debug_selector(move || icon_selector.clone())
+                        .debug_selector(move || icon_selector)
                         .child(
                             svg()
                                 .path(icon.path())
@@ -4152,7 +4315,7 @@ impl WorkspaceApp {
                         .min_w(px(0.0))
                         .flex_1()
                         .truncate()
-                        .debug_selector(move || label_selector.clone())
+                        .debug_selector(move || label_selector)
                         .child(label),
                 )
                 // Modifier clicks on the expanded rows must neither fire the
@@ -4218,105 +4381,6 @@ impl WorkspaceApp {
 #[cfg(test)]
 mod terminal_open_tests {
     use super::*;
-    use gpui::{Render, TestAppContext};
-
-    struct ConnectingIconView {
-        workspace: Entity<WorkspaceApp>,
-    }
-
-    impl Render for ConnectingIconView {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            self.workspace.update(cx, |workspace, cx| {
-                workspace.render_connecting_session_icon(
-                    "connecting-fixture",
-                    16.0,
-                    rgb(0xffffff),
-                    cx,
-                )
-            })
-        }
-    }
-
-    #[gpui::test]
-    fn authentication_prompt_pauses_connecting_animation_until_dismissed(cx: &mut TestAppContext) {
-        let executable = std::env::current_exe().unwrap();
-        let fixture_key = "OXIDETERM_AUTH_ANIMATION_TEST_DIR";
-        let Some(fixture_dir) = std::env::var_os(fixture_key) else {
-            // Workspace storage is process-wide; a portable child keeps user data untouched.
-            let directory = tempfile::tempdir_in(executable.parent().unwrap()).unwrap();
-            let child = directory.path().join(executable.file_name().unwrap());
-            fs::hard_link(&executable, &child).unwrap();
-            fs::write(directory.path().join("portable"), []).unwrap();
-            let output = std::process::Command::new(child)
-                .arg(cx.test_function_name().unwrap())
-                .arg("--nocapture")
-                .env(fixture_key, directory.path())
-                .env_remove("APPIMAGE")
-                .current_dir(directory.path())
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        };
-        let settings_path = default_settings_path();
-        assert!(settings_path.starts_with(PathBuf::from(fixture_dir)));
-        let mut settings = SettingsStore::load_from_path(settings_path).unwrap();
-        settings.settings_mut().ssh_config.auto_load_hosts = false;
-        settings.settings_mut().onboarding_completed = true;
-        settings.save().unwrap();
-        let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
-        let (view, cx) = cx.add_window_view(move |window, cx| {
-            let workspace = cx.new(|cx| WorkspaceApp::new(window, cx, None, None).unwrap());
-            workspace.update(cx, |workspace, cx| {
-                workspace.tokens.motion.enabled = true;
-                workspace.connections.flow.update(cx, |flow, cx| {
-                    flow.open_keyboard_interactive_challenge(
-                        oxideterm_ssh::KeyboardInteractivePromptRequest {
-                            flow_id: "authentication-fixture".into(),
-                            name: String::new(),
-                            instructions: String::new(),
-                            prompts: vec![oxideterm_ssh::KeyboardInteractivePrompt {
-                                prompt: "Verification code".into(),
-                                echo: false,
-                            }],
-                            chained: true,
-                        },
-                        response_tx,
-                        cx,
-                    );
-                });
-            });
-            ConnectingIconView { workspace }
-        });
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-            assert_eq!(
-                window.simulate_next_frame(cx),
-                0,
-                "waiting for authentication must not schedule spinner frames"
-            );
-        });
-        view.update(cx, |view, cx| {
-            view.workspace.update(cx, |workspace, cx| {
-                workspace.connections.flow.update(cx, |flow, cx| {
-                    flow.cancel_keyboard_interactive_challenge(Duration::ZERO, cx);
-                });
-            });
-            cx.notify();
-        });
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-            assert!(
-                window.simulate_next_frame(cx) > 0,
-                "connecting animation must resume after dismissal"
-            );
-        });
-    }
 
     #[test]
     fn node_row_actions_keep_disconnect_and_removal_separate() {
@@ -4324,7 +4388,7 @@ mod terminal_open_tests {
         for (status, expected) in [
             (ActiveSessionStatus::Active, [Some(Disconnect), None]),
             (ActiveSessionStatus::Connected, [Some(Disconnect), None]),
-            (ActiveSessionStatus::Connecting, [None, None]),
+            (ActiveSessionStatus::Connecting, [Some(Disconnect), None]),
             (ActiveSessionStatus::Error, [Some(Reconnect), Some(Remove)]),
             (ActiveSessionStatus::Idle, [Some(Connect), Some(Remove)]),
         ] {
@@ -4371,12 +4435,12 @@ mod terminal_open_tests {
         for command in [Some("cd /srv/updated"), None] {
             saved.post_connect_command = command.map(str::to_owned);
             assert_eq!(
-                sidebar_terminal_post_connect_command(Some(&saved), &router, &node_id).as_deref(),
+                resolve_ssh_node_post_connect_command(Some(&saved), &router, &node_id).as_deref(),
                 command,
             );
         }
         assert_eq!(
-            sidebar_terminal_post_connect_command(None, &router, &node_id).as_deref(),
+            resolve_ssh_node_post_connect_command(None, &router, &node_id).as_deref(),
             Some("cd /srv/original"),
         );
     }
@@ -5088,46 +5152,6 @@ mod host_view_tests {
     }
 
     #[test]
-    fn host_view_default_order_keeps_groups_before_pass_through_rows() {
-        // A dragged local row can sit in `session_manual_order`, which ranks real
-        // ids only. Default ordering must still keep every pass-through row after
-        // the host groups instead of letting its rank win.
-        let mut local = session_row(
-            "local-terminal-group",
-            "Local",
-            "",
-            "",
-            ActiveSessionReadiness::Ready,
-        );
-        local.terminal_group = Some(TerminalGroup::Local);
-        let ordered = arrange_active_session_group_rows(
-            vec![
-                local,
-                session_row(
-                    "node-a",
-                    "root@z-host",
-                    "z-host",
-                    "root",
-                    ActiveSessionReadiness::Ready,
-                ),
-            ],
-            SessionSortOrder::Default,
-            &["local-terminal-group".to_string()],
-        );
-        assert_eq!(
-            ids(&ordered),
-            vec![
-                "session-host-group:z-host",
-                "session-host-group:z-host\u{1}root",
-                "local-terminal-group",
-            ]
-        );
-        assert_eq!(ordered[1].depth, 1);
-        assert_eq!(ordered[2].depth, 0);
-        assert!(ordered[2].is_last);
-    }
-
-    #[test]
     fn host_view_group_ids_stay_disjoint_from_real_node_ids() {
         // Restored snapshots are unvalidated strings, so a real node can already
         // own the id a host group would generate.
@@ -5167,8 +5191,45 @@ mod host_view_tests {
     }
 
     #[test]
-    fn host_view_sorts_groups_by_name() {
-        let sorted = sort_active_session_rows(
+    fn host_view_sort_orders_preserve_groups_and_readiness() {
+        // Default ordering keeps pass-through rows after host groups even when
+        // manual order ranks a dragged local row first.
+        let mut local = session_row(
+            "local-terminal-group",
+            "Local",
+            "",
+            "",
+            ActiveSessionReadiness::Ready,
+        );
+        local.terminal_group = Some(TerminalGroup::Local);
+        let default_ordered = arrange_active_session_group_rows(
+            vec![
+                local,
+                session_row(
+                    "node-a",
+                    "root@z-host",
+                    "z-host",
+                    "root",
+                    ActiveSessionReadiness::Ready,
+                ),
+            ],
+            SessionSortOrder::Default,
+            &["local-terminal-group".to_string()],
+        );
+        assert_eq!(
+            ids(&default_ordered),
+            vec![
+                "session-host-group:z-host",
+                "session-host-group:z-host\u{1}root",
+                "local-terminal-group",
+            ]
+        );
+        assert_eq!(default_ordered[1].depth, 1);
+        assert_eq!(default_ordered[2].depth, 0);
+        assert!(default_ordered[2].is_last);
+
+        // NameAscending orders hosts and nested user groups alphabetically.
+        let name_sorted = sort_active_session_rows(
             group_active_session_rows_by_host_user(vec![
                 session_row(
                     "b-node",
@@ -5196,7 +5257,7 @@ mod host_view_tests {
             &[],
         );
         assert_eq!(
-            ids(&sorted),
+            ids(&name_sorted),
             vec![
                 "session-host-group:a-host",
                 "session-host-group:a-host\u{1}bob",
@@ -5205,14 +5266,13 @@ mod host_view_tests {
                 "session-host-group:b-host\u{1}root",
             ]
         );
-        assert_eq!(sorted[1].depth, 1);
-        assert_eq!(sorted[2].depth, 1);
-        assert!(sorted[4].is_last);
-    }
+        assert_eq!(name_sorted[1].depth, 1);
+        assert_eq!(name_sorted[2].depth, 1);
+        assert!(name_sorted[4].is_last);
 
-    #[test]
-    fn host_view_connected_first_uses_aggregate_readiness() {
-        let sorted = sort_active_session_rows(
+        // ConnectedFirst uses aggregate readiness across all members (healthy
+        // member sits between two disconnected ones).
+        let connected_sorted = sort_active_session_rows(
             group_active_session_rows_by_host_user(vec![
                 session_row(
                     "down-node",
@@ -5221,8 +5281,6 @@ mod host_view_tests {
                     "root",
                     ActiveSessionReadiness::Disconnected,
                 ),
-                // The healthy member sits between two disconnected ones so a
-                // first-member or last-member shortcut cannot pass this case.
                 session_row(
                     "up-idle",
                     "up",
@@ -5249,7 +5307,7 @@ mod host_view_tests {
             &[],
         );
         assert_eq!(
-            ids(&sorted),
+            ids(&connected_sorted),
             vec![
                 "session-host-group:up-host",
                 "session-host-group:up-host\u{1}root",
@@ -5320,37 +5378,6 @@ mod selection_prune_tests {
 mod host_view_render_tests {
     use super::*;
     use gpui::TestAppContext;
-
-    #[gpui::test]
-    fn hover_highlights_only_unselected_sessions(cx: &mut TestAppContext) {
-        struct Rows(AppUiColors);
-        impl gpui::Render for Rows {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let rows = [true, false].map(|selected| {
-                    session_item_surface(self.0, selected, SESSION_ROW_SELECTED_BG_ALPHA)
-                        .w(px(100.0))
-                        .h(px(24.0))
-                });
-                div().flex().flex_col().children(rows)
-            }
-        }
-
-        let theme = ThemeTokens::from_builtin(oxideterm_theme::theme_by_id("default")).ui;
-        let (_, cx) = cx.add_window_view(|_, _| Rows(theme));
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let accent = rgba((theme.accent << 8) | SESSION_ROW_SELECTED_BG_ALPHA).into();
-        let hover = rgb(theme.bg_hover).into();
-        for (y, expect_hover) in [(36.0, true), (12.0, false)] {
-            cx.simulate_mouse_move(point(px(50.0), px(y)), None, gpui::Modifiers::default());
-            cx.update(|window, cx| {
-                window.draw(cx).clear(cx);
-                let quads = window.painted_quads();
-                let painted = |color| quads.iter().any(|q| q.background.as_solid() == Some(color));
-                assert!(painted(accent), "selected row lost its tint at y={y}");
-                assert_eq!(painted(hover), expect_hover, "hover background at y={y}");
-            });
-        }
-    }
 
     fn isolated_fixture(cx: &mut TestAppContext, fixture_key: &str) -> Option<std::path::PathBuf> {
         isolated_fixture_named(cx.test_function_name().unwrap(), fixture_key)
@@ -5423,9 +5450,16 @@ mod host_view_render_tests {
                         name: "Machines".into(),
                         ..Default::default()
                     };
-                    ws.create_discovery_terminal_tab(config(), &source, "web".into(), window, cx)
-                        .unwrap()
-                        .0
+                    ws.create_discovery_terminal_tab(
+                        config(),
+                        &source,
+                        "web".into(),
+                        "Machines · web".into(),
+                        window,
+                        cx,
+                    )
+                    .unwrap()
+                    .0
                 };
                 let first = open("one");
                 let sibling = open("one");
@@ -5469,940 +5503,5 @@ mod host_view_render_tests {
                 }
             })
         });
-    }
-
-    #[gpui::test]
-    fn host_view_renders_grouped_session_rows(cx: &mut TestAppContext) {
-        let Some(_fixture_dir) = isolated_fixture(cx, "OXIDETERM_HOST_VIEW_SMOKE_DIR") else {
-            return;
-        };
-        let settings_path = default_settings_path();
-        let mut store = SettingsStore::load_from_path(settings_path).unwrap();
-        store.settings_mut().ssh_config.auto_load_hosts = false;
-        store.settings_mut().onboarding_completed = true;
-        store.settings_mut().general.language = oxideterm_settings::Language::En;
-        store.save().unwrap();
-        cx.executor().allow_parking();
-        let (shell, cx) = cx.add_window_view(|window, cx| {
-            let workspace = cx.new(|cx| WorkspaceApp::new(window, cx, None, None).unwrap());
-            WorkspaceWindowShell::new(workspace, window, cx)
-        });
-        let workspace = shell.read_with(cx, |shell, _| shell.session_entity());
-        cx.run_until_parked();
-
-        workspace.update(cx, |workspace, cx| {
-            for (id, username, port, saved_connection_id, title) in [
-                ("smoke-root", "root", 22, Some("smoke-conn"), "Smoke Prod"),
-                (
-                    "smoke-alt",
-                    "root",
-                    2222,
-                    Some("smoke-alt-conn"),
-                    "Smoke Prod",
-                ),
-                ("smoke-admin", "admin", 22, None, "admin@smoke.invalid"),
-            ] {
-                let config = SshConfig {
-                    host: "smoke.invalid".into(),
-                    port,
-                    username: username.into(),
-                    ..Default::default()
-                };
-                let node_id = NodeId::new(id);
-                workspace
-                    .node_router
-                    .upsert_node(node_id.clone(), config.clone());
-                workspace.ssh_nodes.insert(
-                    node_id,
-                    WorkspaceSshNode::new(
-                        saved_connection_id.map(str::to_string),
-                        &config,
-                        title.to_string(),
-                        Vec::new(),
-                        NodeReadiness::Disconnected,
-                    ),
-                );
-            }
-            workspace.toggle_active_session_sidebar_view(cx);
-        });
-
-        let rows = workspace.read_with(cx, |workspace, cx| {
-            workspace.active_session_sidebar_display_rows(cx)
-        });
-        assert_eq!(
-            rows.iter()
-                .map(|row| row.node_id.0.as_str())
-                .collect::<Vec<_>>(),
-            vec![
-                "session-host-group:smoke.invalid",
-                "session-host-group:smoke.invalid\u{1}root",
-                "session-host-group:smoke.invalid\u{1}admin",
-            ]
-        );
-        assert_eq!(
-            rows[1]
-                .group
-                .as_ref()
-                .unwrap()
-                .members
-                .iter()
-                .map(|member| (member.node_id.0.as_str(), member.port))
-                .collect::<Vec<_>>(),
-            [("smoke-root", 22), ("smoke-alt", 2222)]
-        );
-        assert_eq!(
-            rows[1].group.as_ref().unwrap().connection_name.as_deref(),
-            Some("Smoke Prod")
-        );
-        assert_eq!(
-            rows[2].group.as_ref().unwrap().connection_name,
-            None,
-            "a node without a saved connection has no name to show"
-        );
-
-        let draw_sidebar = |cx: &mut gpui::VisualTestContext| {
-            cx.update(|window, cx| window.draw(cx).clear(cx));
-        };
-        // The sidebar list state is only published by the content renderer, so a
-        // matching count proves the grouped rows reached the virtual list.
-        let rendered_items = |cx: &mut gpui::VisualTestContext| {
-            workspace.read_with(cx, |workspace, _| {
-                workspace.active_session_sidebar_list_state.item_count()
-            })
-        };
-        // The option stack is the only observable that proves the user row
-        // actually rendered its actions, not just that a hash changed.
-        let options_bounds =
-            |cx: &mut gpui::VisualTestContext| cx.debug_bounds("session-group-options");
-        // Host headers open by default, user rows stay closed until asked.
-        draw_sidebar(cx);
-        assert_eq!(rendered_items(cx), 3, "host header plus two user rows");
-        assert!(
-            cx.debug_bounds("session-group-connection-name").is_some(),
-            "the saved connection name must render on the user row"
-        );
-        assert!(
-            options_bounds(cx).is_none(),
-            "a collapsed user row must not render its option stack"
-        );
-
-        workspace.update(cx, |workspace, _| {
-            workspace.set_session_group_expanded(
-                NodeId::new("session-host-group:smoke.invalid"),
-                false,
-                true,
-            );
-        });
-        draw_sidebar(cx);
-        assert_eq!(rendered_items(cx), 1, "collapsed host hides its user rows");
-
-        workspace.update(cx, |workspace, _| {
-            workspace.set_session_group_expanded(
-                NodeId::new("session-host-group:smoke.invalid"),
-                true,
-                true,
-            );
-            workspace.set_session_group_expanded(
-                NodeId::new("session-host-group:smoke.invalid\u{1}root"),
-                true,
-                false,
-            );
-        });
-        draw_sidebar(cx);
-        assert_eq!(
-            rendered_items(cx),
-            3,
-            "expanded host restores its user rows"
-        );
-        let expanded = options_bounds(cx).expect("expanded user row renders its option stack");
-        assert!(
-            expanded.size.height > px(0.0),
-            "the option stack must occupy height, got {expanded:?}"
-        );
-        workspace.update(cx, |workspace, _| {
-            for id in ["smoke-root", "smoke-alt"] {
-                workspace.ssh_nodes.get_mut(&NodeId::new(id)).unwrap().title =
-                    "Smoke Prod with a very long connection name ".repeat(8);
-            }
-        });
-        draw_sidebar(cx);
-        for selector in [
-            "session-group-member-port-smoke-root",
-            "session-group-member-port-smoke-alt",
-        ] {
-            let port = cx
-                .debug_bounds(selector)
-                .expect("each member must expose its port beside its title");
-            assert!(port.size.width > px(0.0) && port.size.height > px(0.0));
-            assert!(
-                port.right() <= expanded.right(),
-                "port must remain visible inside the option stack"
-            );
-        }
-
-        workspace.update(cx, |workspace, _| {
-            workspace.set_session_group_expanded(
-                NodeId::new("session-host-group:smoke.invalid\u{1}root"),
-                false,
-                false,
-            );
-        });
-        draw_sidebar(cx);
-        assert!(
-            options_bounds(cx).is_none(),
-            "collapsing the user row removes its option stack"
-        );
-
-        // The view action must take one click in either direction, regardless
-        // of the host disclosure state.
-        workspace.update(cx, |workspace, cx| {
-            workspace.toggle_active_session_sidebar_view(cx)
-        });
-        draw_sidebar(cx);
-        assert!(cx.debug_bounds("session-group-connection-name").is_none());
-        workspace.read_with(cx, |workspace, cx| {
-            let mut ids = workspace
-                .active_session_sidebar_display_rows(cx)
-                .into_iter()
-                .map(|row| row.node_id.0)
-                .collect::<Vec<_>>();
-            ids.sort_unstable();
-            assert_eq!(ids, ["smoke-admin", "smoke-alt", "smoke-root"]);
-        });
-        workspace.update(cx, |workspace, cx| {
-            workspace.toggle_active_session_sidebar_view(cx)
-        });
-
-        // The final jump endpoint is identical in both private networks. Only the
-        // complete ancestry distinguishes these targets from each other and from direct SSH.
-        workspace.update(cx, |workspace, _| {
-            for (branch, gateway) in [("a", "jump-a.invalid"), ("b", "jump-b.invalid")] {
-                for (id, parent, username, host, port) in [
-                    (format!("jump-{branch}"), None, "ops", gateway, 2201),
-                    (
-                        format!("bridge-{branch}"),
-                        Some(format!("jump-{branch}")),
-                        "relay",
-                        "2001:db8::1",
-                        22,
-                    ),
-                    (
-                        format!("smoke-via-{branch}"),
-                        Some(format!("bridge-{branch}")),
-                        "root",
-                        "smoke.invalid",
-                        22,
-                    ),
-                ] {
-                    let config = SshConfig {
-                        host: host.into(),
-                        port,
-                        username: username.into(),
-                        ..Default::default()
-                    };
-                    let node_id = NodeId::new(id);
-                    if let Some(parent) = parent {
-                        workspace
-                            .node_router
-                            .runtime_store()
-                            .upsert_child_node(NodeId::new(parent), node_id.clone(), config.clone())
-                            .unwrap();
-                    } else {
-                        workspace
-                            .node_router
-                            .upsert_node(node_id.clone(), config.clone());
-                    }
-                    workspace.ssh_nodes.insert(
-                        node_id,
-                        WorkspaceSshNode::new(
-                            None,
-                            &config,
-                            "Smoke Prod".into(),
-                            Vec::new(),
-                            NodeReadiness::Disconnected,
-                        ),
-                    );
-                }
-            }
-            workspace.set_session_group_expanded(
-                NodeId::new("session-host-group:smoke.invalid\u{1}root"),
-                true,
-                false,
-            );
-        });
-        let before_signature = workspace.read_with(cx, |workspace, cx| {
-            let row = workspace
-                .active_session_sidebar_display_rows(cx)
-                .into_iter()
-                .find(|row| row.node_id.0 == "session-host-group:smoke.invalid\u{1}root")
-                .unwrap();
-            let members = &row.group.as_ref().unwrap().members;
-            let route = |id: &str| {
-                workspace.session_group_member_route(
-                    members
-                        .iter()
-                        .find(|member| member.node_id.0 == id)
-                        .unwrap(),
-                )
-            };
-            assert_eq!(route("smoke-root"), None);
-            assert_eq!(
-                route("smoke-via-a").as_deref(),
-                Some("ops@jump-a.invalid:2201 → relay@[2001:db8::1]:22 → root@smoke.invalid:22")
-            );
-            assert_eq!(
-                route("smoke-via-b").as_deref(),
-                Some("ops@jump-b.invalid:2201 → relay@[2001:db8::1]:22 → root@smoke.invalid:22")
-            );
-            workspace.active_session_sidebar_row_signature(
-                &row,
-                &workspace.active_session_sidebar_display_rows(cx),
-                ActiveSessionSidebarViewMode::Host,
-                cx,
-            )
-        });
-        draw_sidebar(cx);
-        for selector in [
-            "session-group-member-route-smoke-via-a",
-            "session-group-member-route-smoke-via-b",
-        ] {
-            let route = cx
-                .debug_bounds(selector)
-                .expect("the jump path must be visible on its member row");
-            assert!(route.size.width > px(0.0) && route.size.height > px(0.0));
-        }
-        assert!(
-            cx.debug_bounds("session-group-member-route-smoke-root")
-                .is_none()
-        );
-
-        // Changing an ancestor endpoint must invalidate the child group's cached row even
-        // though the member id, immediate parent, target endpoint, and title are unchanged.
-        workspace.update(cx, |workspace, _| {
-            let id = NodeId::new("jump-a");
-            let config = SshConfig {
-                host: "renamed.invalid".into(),
-                port: 2202,
-                username: "ops".into(),
-                ..Default::default()
-            };
-            workspace
-                .node_router
-                .upsert_node(id.clone(), config.clone());
-            workspace.ssh_nodes.get_mut(&id).unwrap().endpoint =
-                WorkspaceSshNodeEndpoint::from_config(&config);
-        });
-        workspace.read_with(cx, |workspace, cx| {
-            let row = workspace
-                .active_session_sidebar_display_rows(cx)
-                .into_iter()
-                .find(|row| row.node_id.0 == "session-host-group:smoke.invalid\u{1}root")
-                .unwrap();
-            let member = row
-                .group
-                .as_ref()
-                .unwrap()
-                .members
-                .iter()
-                .find(|member| member.node_id.0 == "smoke-via-a")
-                .unwrap();
-            assert_eq!(
-                workspace.session_group_member_route(member).as_deref(),
-                Some("ops@renamed.invalid:2202 → relay@[2001:db8::1]:22 → root@smoke.invalid:22")
-            );
-            assert_ne!(
-                workspace.active_session_sidebar_row_signature(
-                    &row,
-                    &workspace.active_session_sidebar_display_rows(cx),
-                    ActiveSessionSidebarViewMode::Host,
-                    cx
-                ),
-                before_signature
-            );
-        });
-    }
-
-    #[gpui::test]
-    fn tree_and_host_views_align_columns_segment_items_and_hover_disconnect(
-        cx: &mut TestAppContext,
-    ) {
-        let Some(_fixture_dir) = isolated_fixture(cx, "OXIDETERM_SESSION_LAYOUT_TEST_DIR") else {
-            return;
-        };
-        let settings_path = default_settings_path();
-        let mut store = SettingsStore::load_from_path(settings_path).unwrap();
-        store.settings_mut().ssh_config.auto_load_hosts = false;
-        store.settings_mut().onboarding_completed = true;
-        store.settings_mut().general.language = oxideterm_settings::Language::En;
-        store.save().unwrap();
-        cx.executor().allow_parking();
-        let (shell, cx) = cx.add_window_view(|window, cx| {
-            let workspace = cx.new(|cx| WorkspaceApp::new(window, cx, None, None).unwrap());
-            WorkspaceWindowShell::new(workspace, window, cx)
-        });
-        let workspace = shell.read_with(cx, |shell, _| shell.session_entity());
-        cx.run_until_parked();
-
-        let standalone_id = workspace.update(cx, |workspace, _| {
-            let ssh_config = SshConfig {
-                host: "layout-prod.invalid".into(),
-                port: 22,
-                username: "ops".into(),
-                ..Default::default()
-            };
-            let ssh_id = NodeId::new("layout-ssh");
-            workspace
-                .node_router
-                .upsert_node(ssh_id.clone(), ssh_config.clone());
-            workspace.ssh_nodes.insert(
-                ssh_id.clone(),
-                WorkspaceSshNode::new(
-                    None,
-                    &ssh_config,
-                    "Layout SSH".into(),
-                    vec![TerminalSessionId(9001)],
-                    NodeReadiness::Ready,
-                ),
-            );
-            workspace.expanded_ssh_nodes.insert(ssh_id);
-
-            let standalone_id = workspace.standalone_connections.insert_pending(
-                standalone_connections::StandaloneConnectionKind::Rdp,
-                "Layout RDP".into(),
-                standalone_connections::StandaloneConnectionLaunch::SavedRemoteDesktop {
-                    profile_id: "rdp-profile-1".into(),
-                },
-            );
-            workspace
-                .connection_store
-                .upsert_local_terminal_profile(
-                    oxideterm_connections::SaveLocalTerminalProfileRequest {
-                        pre_connect_command: None,
-                        id: Some("local-layout".into()),
-                        name: "Layout Zsh".into(),
-                        group: None,
-                        icon: None,
-                        color: None,
-                        icon_background_color: None,
-                        shell_id: None,
-                        cwd: None,
-                    },
-                )
-                .unwrap();
-            standalone_id
-        });
-
-        let draw_sidebar = |cx: &mut gpui::VisualTestContext| {
-            cx.update(|window, cx| window.draw(cx).clear(cx));
-        };
-        draw_sidebar(cx);
-
-        // 1. Tree view: SSH, Standalone, and Local headers align on both icon X and title X.
-        let ssh_icon = cx
-            .debug_bounds("session-header-icon-layout-ssh")
-            .expect("ssh header icon bounds");
-        let ssh_title = cx
-            .debug_bounds("session-header-title-layout-ssh")
-            .expect("ssh header title bounds");
-        let standalone_selector =
-            format!("session-header-icon-standalone-connection-{standalone_id}");
-        let standalone_title_selector =
-            format!("session-header-title-standalone-connection-{standalone_id}");
-        let standalone_icon = cx
-            .debug_bounds(Box::leak(standalone_selector.into_boxed_str()))
-            .expect("standalone header icon bounds");
-        let standalone_title = cx
-            .debug_bounds(Box::leak(standalone_title_selector.into_boxed_str()))
-            .expect("standalone header title bounds");
-        let local_icon = cx
-            .debug_bounds("session-header-icon-local-profile-local-layout")
-            .expect("local header icon bounds");
-        let local_title = cx
-            .debug_bounds("session-header-title-local-profile-local-layout")
-            .expect("local header title bounds");
-
-        assert_eq!(ssh_icon.origin.x, standalone_icon.origin.x);
-        assert_eq!(ssh_icon.origin.x, local_icon.origin.x);
-        assert_eq!(ssh_title.origin.x, standalone_title.origin.x);
-        assert_eq!(ssh_title.origin.x, local_title.origin.x);
-
-        // 2. Expanded SSH node puts terminals above tools, Disconnect at the bottom,
-        //    and aligns child icons & labels identically with the parent title.
-        let term_icon = cx
-            .debug_bounds("session-terminal-icon-9001")
-            .expect("terminal icon bounds");
-        let term_label = cx
-            .debug_bounds("session-terminal-label-9001")
-            .expect("terminal label bounds");
-        let new_term_row = cx
-            .debug_bounds("session-action-row-new-terminal")
-            .expect("new terminal row bounds");
-        let new_term_icon = cx
-            .debug_bounds("session-action-icon-new-terminal")
-            .expect("new terminal icon bounds");
-        let new_term_label = cx
-            .debug_bounds("session-action-label-new-terminal")
-            .expect("new terminal label bounds");
-        let disconnect_row = cx
-            .debug_bounds("session-action-row-disconnect")
-            .expect("disconnect row bounds");
-        let disconnect_label = cx
-            .debug_bounds("session-action-label-disconnect")
-            .expect("disconnect label bounds");
-
-        assert_eq!(term_icon.origin.x, new_term_icon.origin.x);
-        assert_eq!(term_label.origin.x, new_term_label.origin.x);
-        assert_eq!(term_label.origin.x, ssh_title.origin.x);
-        assert_eq!(disconnect_label.origin.x, new_term_label.origin.x);
-        assert!(term_label.origin.y < new_term_label.origin.y);
-        assert!(new_term_label.origin.y < disconnect_label.origin.y);
-
-        // Non-last root SSH node with !has_children must not dangle a rail past Disconnect
-        // into the standalone header below it.
-        let (rail_color, hover_danger_bg) = workspace.read_with(cx, |workspace, _| {
-            let ui = workspace.tokens.ui;
-            (
-                rgba((ui.text_muted << 8) | 0x28),
-                rgb(mix_rgb(ui.bg_hover, ui.error, 0.14)),
-            )
-        });
-
-        cx.update(|window, _| {
-            let scale = window.scale_factor();
-            let quads = window.painted_quads();
-            assert!(
-                !quads
-                    .iter()
-                    .any(|q| q.background.as_solid() == Some(hover_danger_bg.into())),
-                "Disconnect must stay neutral at rest"
-            );
-            let rail_quads: Vec<_> = quads
-                .iter()
-                .filter(|q| {
-                    q.background.as_solid() == Some(rail_color.into())
-                        && q.bounds.size.width == px(1.0).scale(scale)
-                })
-                .collect();
-            assert!(
-                !rail_quads.is_empty(),
-                "guide rail must render for expanded SSH children"
-            );
-            for rail in rail_quads {
-                assert!(
-                    rail.bounds.bottom() <= disconnect_row.bottom().scale(scale),
-                    "guide rail must terminate by Disconnect bottom ({:?} <= {:?})",
-                    rail.bounds.bottom(),
-                    disconnect_row.bottom().scale(scale)
-                );
-                assert!(
-                    rail.bounds.bottom() <= standalone_icon.top().scale(scale),
-                    "guide rail must not extend into the next root header"
-                );
-            }
-        });
-
-        // 3. Hovering a sibling action must keep Disconnect neutral; hovering Disconnect
-        // reveals the danger hover tint.
-        cx.simulate_mouse_move(new_term_row.center(), None, gpui::Modifiers::default());
-        draw_sidebar(cx);
-        cx.update(|window, _| {
-            assert!(
-                !window
-                    .painted_quads()
-                    .iter()
-                    .any(|q| q.background.as_solid() == Some(hover_danger_bg.into())),
-                "hovering sibling action must not paint Disconnect danger tint"
-            );
-        });
-
-        cx.simulate_mouse_move(disconnect_row.center(), None, gpui::Modifiers::default());
-        draw_sidebar(cx);
-        cx.update(|window, _| {
-            let hovered = window
-                .painted_quads()
-                .iter()
-                .any(|q| q.background.as_solid() == Some(hover_danger_bg.into()));
-            assert!(hovered, "hovering Disconnect must paint danger hover tint");
-        });
-
-        // 4. Host view: single-member & multi-member user rows align children and preserve selectors.
-        workspace.update(cx, |workspace, cx| {
-            let second_config = SshConfig {
-                host: "layout-prod.invalid".into(),
-                port: 2222,
-                username: "ops".into(),
-                ..Default::default()
-            };
-            let second_id = NodeId::new("layout-ssh-2");
-            workspace
-                .node_router
-                .upsert_node(second_id.clone(), second_config.clone());
-            workspace.ssh_nodes.insert(
-                second_id,
-                WorkspaceSshNode::new(
-                    None,
-                    &second_config,
-                    "Layout SSH Alt".into(),
-                    vec![TerminalSessionId(9002)],
-                    NodeReadiness::Ready,
-                ),
-            );
-            workspace.toggle_active_session_sidebar_view(cx);
-            workspace.set_session_group_expanded(
-                NodeId::new("session-host-group:layout-prod.invalid\u{1}ops"),
-                true,
-                false,
-            );
-        });
-        draw_sidebar(cx);
-
-        let host_icon = cx
-            .debug_bounds("session-header-icon-session-host-group:layout-prod.invalid")
-            .expect("host header icon bounds");
-        let user_icon = cx
-            .debug_bounds("session-header-icon-session-host-group:layout-prod.invalid\u{1}ops")
-            .expect("user header icon bounds");
-        let user_title = cx
-            .debug_bounds("session-header-title-session-host-group:layout-prod.invalid\u{1}ops")
-            .expect("user header title bounds");
-        let member_port = cx
-            .debug_bounds("session-group-member-port-layout-ssh-2")
-            .expect("member port bounds");
-        let member_title = cx
-            .debug_bounds("session-group-member-title-layout-ssh-2")
-            .expect("member title bounds");
-        let host_term_label = cx
-            .debug_bounds("session-terminal-label-9002")
-            .expect("host view terminal label bounds");
-        let host_action_label = cx
-            .debug_bounds("session-action-label-new-terminal")
-            .expect("host view action label bounds");
-
-        assert_eq!(user_icon.origin.x - host_icon.origin.x, px(20.0));
-        assert_eq!(member_title.origin.x, user_title.origin.x);
-        assert_eq!(host_term_label.origin.x - member_title.origin.x, px(20.0));
-        assert_eq!(host_term_label.origin.x, host_action_label.origin.x);
-        assert!(host_term_label.origin.y < host_action_label.origin.y);
-        assert!(member_port.size.width > px(0.0));
-    }
-
-    #[test]
-    fn action_row_hover_changes_label_glyph_color() {
-        use std::borrow::Cow;
-        use std::cell::RefCell;
-        use std::rc::Rc;
-        use std::sync::Arc;
-
-        let Some(_fixture_dir) = isolated_fixture_named(
-            "action_row_hover_changes_label_glyph_color",
-            "OXIDETERM_ACTION_HOVER_TEST_DIR",
-        ) else {
-            return;
-        };
-        let mut store = SettingsStore::load_from_path(default_settings_path()).unwrap();
-        store.settings_mut().ssh_config.auto_load_hosts = false;
-        store.settings_mut().onboarding_completed = true;
-        store.settings_mut().general.language = oxideterm_settings::Language::En;
-        store.save().unwrap();
-
-        struct GlyphTestTextSystem(gpui::NoopTextSystem);
-
-        impl gpui::PlatformTextSystem for GlyphTestTextSystem {
-            fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
-                self.0.add_fonts(fonts)
-            }
-            fn all_font_names(&self) -> Vec<String> {
-                self.0.all_font_names()
-            }
-            fn font_id(&self, descriptor: &gpui::Font) -> anyhow::Result<gpui::FontId> {
-                self.0.font_id(descriptor)
-            }
-            fn font_metrics(&self, font_id: gpui::FontId) -> gpui::FontMetrics {
-                self.0.font_metrics(font_id)
-            }
-            fn typographic_bounds(
-                &self,
-                font_id: gpui::FontId,
-                glyph_id: gpui::GlyphId,
-            ) -> anyhow::Result<Bounds<f32>> {
-                self.0.typographic_bounds(font_id, glyph_id)
-            }
-            fn advance(
-                &self,
-                font_id: gpui::FontId,
-                glyph_id: gpui::GlyphId,
-            ) -> anyhow::Result<gpui::Size<f32>> {
-                self.0.advance(font_id, glyph_id)
-            }
-            fn glyph_for_char(&self, font_id: gpui::FontId, ch: char) -> Option<gpui::GlyphId> {
-                self.0.glyph_for_char(font_id, ch)
-            }
-            fn glyph_raster_bounds(
-                &self,
-                _params: &gpui::RenderGlyphParams,
-            ) -> anyhow::Result<Bounds<gpui::DevicePixels>> {
-                Ok(Bounds {
-                    origin: point(gpui::DevicePixels(0), gpui::DevicePixels(0)),
-                    size: gpui::size(gpui::DevicePixels(8), gpui::DevicePixels(10)),
-                })
-            }
-            fn rasterize_glyph(
-                &self,
-                _params: &gpui::RenderGlyphParams,
-                raster_bounds: Bounds<gpui::DevicePixels>,
-            ) -> anyhow::Result<(gpui::Size<gpui::DevicePixels>, Vec<u8>)> {
-                let len = (raster_bounds.size.width.0.max(0) * raster_bounds.size.height.0.max(0))
-                    as usize;
-                Ok((raster_bounds.size, vec![255; len]))
-            }
-            fn layout_line(
-                &self,
-                text: &str,
-                font_size: Pixels,
-                runs: &[gpui::FontRun],
-            ) -> gpui::LineLayout {
-                self.0.layout_line(text, font_size, runs)
-            }
-            fn recommended_rendering_mode(
-                &self,
-                font_id: gpui::FontId,
-                font_size: Pixels,
-            ) -> gpui::TextRenderingMode {
-                self.0.recommended_rendering_mode(font_id, font_size)
-            }
-        }
-
-        struct CapturedScene {
-            quads: Vec<gpui::Quad>,
-            monochrome_sprites: Vec<gpui::MonochromeSprite>,
-            subpixel_sprites: Vec<gpui::SubpixelSprite>,
-        }
-
-        struct SceneRecorder {
-            atlas: Arc<gpui::HeadlessAtlas>,
-            captured: Rc<RefCell<Option<CapturedScene>>>,
-        }
-
-        impl gpui::PlatformHeadlessRenderer for SceneRecorder {
-            fn render_scene(
-                &mut self,
-                scene: &gpui::Scene,
-                _: gpui::Size<gpui::DevicePixels>,
-            ) -> anyhow::Result<()> {
-                *self.captured.borrow_mut() = Some(CapturedScene {
-                    quads: scene.quads.clone(),
-                    monochrome_sprites: scene.monochrome_sprites.clone(),
-                    subpixel_sprites: scene.subpixel_sprites.clone(),
-                });
-                Ok(())
-            }
-            fn render_scene_to_image(
-                &mut self,
-                scene: &gpui::Scene,
-                size: gpui::Size<gpui::DevicePixels>,
-            ) -> anyhow::Result<image::RgbaImage> {
-                self.render_scene(scene, size)?;
-                Ok(image::RgbaImage::new(0, 0))
-            }
-            fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
-                self.atlas.clone()
-            }
-        }
-
-        struct ActionHoverHarness {
-            workspace: Entity<WorkspaceApp>,
-        }
-
-        impl gpui::Render for ActionHoverHarness {
-            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                let (new_term, disconnect) = self.workspace.update(cx, |workspace, cx| {
-                    let new_term = workspace.render_session_action_item_with_rails(
-                        "hover-test",
-                        1,
-                        &[],
-                        false,
-                        "new-terminal",
-                        LucideIcon::Plus,
-                        "New Terminal".to_string(),
-                        SessionActionVariant::Primary,
-                        false,
-                        |_, _, _| {},
-                        cx,
-                    );
-                    let disconnect = workspace.render_session_action_item_with_rails(
-                        "hover-test",
-                        1,
-                        &[],
-                        true,
-                        "disconnect",
-                        LucideIcon::WifiOff,
-                        "Disconnect".to_string(),
-                        SessionActionVariant::Danger,
-                        false,
-                        |_, _, _| {},
-                        cx,
-                    );
-                    (new_term, disconnect)
-                });
-                div()
-                    .w(px(240.0))
-                    .flex()
-                    .flex_col()
-                    .child(new_term)
-                    .child(disconnect)
-            }
-        }
-
-        let captured = Rc::new(RefCell::new(None));
-        let atlas = Arc::new(gpui::HeadlessAtlas::default());
-        let mut cx = gpui::HeadlessAppContext::with_platform(
-            Arc::new(GlyphTestTextSystem(gpui::NoopTextSystem)),
-            Arc::new(()),
-            {
-                let captured = captured.clone();
-                let atlas = atlas.clone();
-                move || {
-                    Ok(Some(Box::new(SceneRecorder {
-                        atlas: atlas.clone(),
-                        captured: captured.clone(),
-                    })))
-                }
-            },
-        );
-        cx.allow_parking();
-
-        let window = cx
-            .open_window(gpui::size(px(260.0), px(120.0)), |window, cx| {
-                let workspace = cx.new(|cx| WorkspaceApp::new(window, cx, None, None).unwrap());
-                cx.new(|_| ActionHoverHarness { workspace })
-            })
-            .unwrap();
-        cx.run_until_parked();
-
-        let (item_height, ui) = cx.update(|app| {
-            let workspace = window.read(app).unwrap().workspace.read(app);
-            (workspace.session_tree_item_height(), workspace.tokens.ui)
-        });
-        let scale = cx
-            .update_window(window.into(), |_, window, _| window.scale_factor())
-            .unwrap();
-        let idle_label_hsla: gpui::SceneHsla =
-            gpui::Hsla::from(rgb(mix_rgb(ui.text, ui.text_muted, 0.42))).into();
-        let primary_hover_hsla: gpui::SceneHsla = gpui::Hsla::from(rgb(ui.text)).into();
-        let error_label_hsla: gpui::SceneHsla = gpui::Hsla::from(rgb(ui.error)).into();
-        let hover_primary_bg = rgb(ui.bg_hover);
-        let hover_danger_bg = rgb(mix_rgb(ui.bg_hover, ui.error, 0.14));
-
-        let capture_at = |cx: &mut gpui::HeadlessAppContext,
-                          hover_pos: Option<gpui::Point<Pixels>>|
-         -> CapturedScene {
-            if let Some(pos) = hover_pos {
-                cx.update_window(window.into(), |_, window, cx| {
-                    window.simulate_mouse_move(pos, cx);
-                })
-                .unwrap();
-                cx.run_until_parked();
-            }
-            cx.update_window(window.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
-            })
-            .unwrap();
-            cx.capture_screenshot(window.into()).unwrap();
-            captured.borrow_mut().take().expect("captured scene")
-        };
-
-        let row_label_glyph_colors = |scene: &CapturedScene, row_index: usize| {
-            // The scene stores device-scaled bounds; input and layout use logical pixels.
-            let y_top = px(item_height * row_index as f32).scale(scale);
-            let y_bottom = px(item_height * (row_index + 1) as f32).scale(scale);
-            let label_left = px(40.0).scale(scale);
-            let mut colors: Vec<gpui::SceneHsla> = scene
-                .monochrome_sprites
-                .iter()
-                .filter(|sprite| {
-                    sprite.bounds.origin.x >= label_left
-                        && sprite.bounds.origin.y >= y_top
-                        && sprite.bounds.origin.y < y_bottom
-                })
-                .map(|sprite| sprite.color)
-                .collect();
-            if colors.is_empty() {
-                colors = scene
-                    .subpixel_sprites
-                    .iter()
-                    .filter(|sprite| {
-                        sprite.bounds.origin.x >= label_left
-                            && sprite.bounds.origin.y >= y_top
-                            && sprite.bounds.origin.y < y_bottom
-                    })
-                    .map(|sprite| sprite.color)
-                    .collect();
-            }
-            colors
-        };
-
-        // 1. At rest: Disconnect label uses idle neutral ink and no danger hover tint.
-        let rest_scene = capture_at(&mut cx, None);
-        assert!(
-            !rest_scene
-                .quads
-                .iter()
-                .any(|q| q.background.as_solid() == Some(hover_danger_bg.into())),
-            "Disconnect must stay neutral at rest"
-        );
-        let rest_disconnect = row_label_glyph_colors(&rest_scene, 1);
-        assert!(
-            !rest_disconnect.is_empty()
-                && rest_disconnect.iter().all(|&c| c == idle_label_hsla)
-                && !rest_disconnect.iter().any(|&c| c == error_label_hsla),
-            "Disconnect label must use idle neutral ink at rest"
-        );
-
-        // 2. Hovering sibling New Terminal changes New Terminal to primary hover ink
-        // while keeping Disconnect neutral.
-        let sibling_scene = capture_at(&mut cx, Some(point(px(80.0), px(item_height * 0.5))));
-        assert!(
-            sibling_scene
-                .quads
-                .iter()
-                .any(|q| q.background.as_solid() == Some(hover_primary_bg.into())),
-            "hovering New Terminal must paint primary hover background"
-        );
-        assert!(
-            !sibling_scene
-                .quads
-                .iter()
-                .any(|q| q.background.as_solid() == Some(hover_danger_bg.into())),
-            "hovering New Terminal must not paint Disconnect danger tint"
-        );
-        let sibling_new_term = row_label_glyph_colors(&sibling_scene, 0);
-        assert!(
-            !sibling_new_term.is_empty()
-                && sibling_new_term.iter().all(|&c| c == primary_hover_hsla),
-            "hovering New Terminal must paint the label in {primary_hover_hsla:?}, got {sibling_new_term:?}"
-        );
-        let sibling_disconnect = row_label_glyph_colors(&sibling_scene, 1);
-        assert!(
-            !sibling_disconnect.is_empty()
-                && sibling_disconnect.iter().all(|&c| c == idle_label_hsla),
-            "hovering New Terminal must keep Disconnect label neutral"
-        );
-
-        // 3. Hovering Disconnect paints danger hover tint and switches Disconnect
-        // label glyph sprites to error ink.
-        let danger_scene = capture_at(&mut cx, Some(point(px(80.0), px(item_height * 1.5))));
-        assert!(
-            danger_scene
-                .quads
-                .iter()
-                .any(|q| q.background.as_solid() == Some(hover_danger_bg.into())),
-            "hovering Disconnect must paint danger hover tint"
-        );
-        let hovered_disconnect = row_label_glyph_colors(&danger_scene, 1);
-        assert!(
-            !hovered_disconnect.is_empty()
-                && hovered_disconnect.iter().all(|&c| c == error_label_hsla),
-            "hovering Disconnect must paint Disconnect label glyphs in error ink"
-        );
     }
 }

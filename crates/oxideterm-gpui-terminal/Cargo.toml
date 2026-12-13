@@ -5,8 +5,7 @@ workspace = true
 name = "oxideterm-gpui-terminal"
 edition.workspace = true
 license.workspace = true
-version.workspace = true
-
+version = "0.1.0"
 [features]
 bench = ["oxideterm-gpui-terminal-view/bench"]
 
@@ -42,6 +41,8 @@ parking_lot.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde_json.workspace = true
 tempfile = "3.23"
+tokio-util.workspace = true
+tracing.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 vte.workspace = true
@@ -67,3 +68,4 @@ required-features = ["bench"]
 [[bench]]
 name = "image_cache"
 harness = false
+required-features = ["bench"]

@@ -241,6 +241,15 @@ impl WorkspaceApp {
             {
                 continue;
             }
+            if let Some(binding) = self
+                .node_router
+                .runtime_store()
+                .shared_login_credential(node_id)
+                && !binding.is_current_in(&self.connection_store)
+            {
+                // A directory click after rotation must start under the new authentication revision.
+                continue;
+            }
             let sessions = runtime.ssh_terminal_session_ids_for_node(node_id);
             let local_sessions: Vec<_> = sessions
                 .iter()
@@ -372,7 +381,14 @@ impl WorkspaceApp {
                     cx.notify();
                     return;
                 }
-                Some(OpenCandidate::Transport(node)) if self.node_allows_session_tools(&node) => {
+                Some(OpenCandidate::Transport(node))
+                    if self
+                        .node_router
+                        .runtime_store()
+                        .discovery_origin(&node)
+                        .is_none_or(|origin| origin.allows_asset_channels()) =>
+                {
+                    // Reusing a discovered transport for a shell depends on its grant, not on companion tools.
                     if let Err(error) =
                         self.queue_ssh_terminal_tab_for_sidebar_node(node, window, cx)
                     {
@@ -386,7 +402,7 @@ impl WorkspaceApp {
             self.pending_discovery_opens.insert(
                 key.clone(),
                 PendingDiscoveryOpen {
-                    target_generation: target_generation.clone(),
+                    target_generation: target_generation,
                     owner: Arc::downgrade(&request),
                     node: original.clone(),
                 },

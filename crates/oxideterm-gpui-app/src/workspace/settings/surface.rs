@@ -104,6 +104,7 @@ impl WorkspaceApp {
             settings.terminal_triggers.shell_confirmation_pending = false;
             settings.terminal_triggers.cancel_edit();
             settings.close_navigation_editor(cx);
+            settings.dismiss_ssh_login_editor(cx);
             settings.totp_draft = None;
             settings.totp_error = None;
             settings.close_settings_search(true, cx);
@@ -348,6 +349,7 @@ impl WorkspaceApp {
         }
         if let Some(next_connections) = next_connections {
             self.connection_store = next_connections;
+            self.sync_saved_ssh_tools(cx);
         }
         let settings = self.settings_store.settings().clone();
         if !change.connections && settings == previous_settings {

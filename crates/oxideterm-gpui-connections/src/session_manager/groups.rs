@@ -17,7 +17,51 @@ pub(super) fn connection_counts_by_group(
     store: &ConnectionStore,
     tunnels: &[PersistedForward],
 ) -> HashMap<String, usize> {
-    let paths = store
+    let paths = saved_member_group_paths(store).chain(tunnels.iter().filter_map(|forward| {
+        forward
+            .tunnel
+            .as_ref()
+            .and_then(|profile| profile.group.as_deref())
+    }));
+
+    // Count each saved entry toward its group and every ancestor, not just the
+    // rows that are currently visible in the catalog.
+    let mut counts = HashMap::new();
+    for mut path in paths {
+        while !path.is_empty() {
+            *counts.entry(path).or_insert(0) += 1;
+            let Some((parent, _)) = path.rsplit_once('/') else {
+                break;
+            };
+            path = parent;
+        }
+    }
+    counts
+        .into_iter()
+        .map(|(path, count)| (path.to_owned(), count))
+        .collect()
+}
+
+/// Group paths of every saved family a Connect Group can open, including each
+/// path's ancestors: a folder whose only members sit in subgroups still
+/// counts as connectable. Tunnels are excluded on purpose — they keep their
+/// own StartTunnels batch.
+pub(super) fn openable_group_paths(store: &ConnectionStore) -> HashSet<String> {
+    let mut paths = HashSet::new();
+    for mut path in saved_member_group_paths(store) {
+        while !path.is_empty() {
+            paths.insert(path.to_owned());
+            let Some((parent, _)) = path.rsplit_once('/') else {
+                break;
+            };
+            path = parent;
+        }
+    }
+    paths
+}
+
+fn saved_member_group_paths<'a>(store: &'a ConnectionStore) -> impl Iterator<Item = &'a str> {
+    store
         .connections()
         .iter()
         .filter_map(|connection| connection.group.as_deref())
@@ -59,6 +103,12 @@ pub(super) fn connection_counts_by_group(
         )
         .chain(
             store
+                .et_profiles()
+                .iter()
+                .filter_map(|p| p.group.as_deref()),
+        )
+        .chain(
+            store
                 .standalone_sftp_profiles()
                 .iter()
                 .filter_map(|p| p.group.as_deref()),
@@ -81,29 +131,6 @@ pub(super) fn connection_counts_by_group(
                 .iter()
                 .filter_map(|p| p.group.as_deref()),
         )
-        .chain(tunnels.iter().filter_map(|forward| {
-            forward
-                .tunnel
-                .as_ref()
-                .and_then(|profile| profile.group.as_deref())
-        }));
-
-    // Count each saved entry toward its group and every ancestor, not just the
-    // rows that are currently visible in the catalog.
-    let mut counts = HashMap::new();
-    for mut path in paths {
-        while !path.is_empty() {
-            *counts.entry(path).or_insert(0) += 1;
-            let Some((parent, _)) = path.rsplit_once('/') else {
-                break;
-            };
-            path = parent;
-        }
-    }
-    counts
-        .into_iter()
-        .map(|(path, count)| (path.to_owned(), count))
-        .collect()
 }
 
 pub fn session_group_tree(
@@ -153,6 +180,11 @@ pub fn session_group_tree(
             add_group_path_segments(group, &mut paths);
         }
     }
+    for profile in store.et_profiles() {
+        if let Some(group) = profile.group.as_deref() {
+            add_group_path_segments(group, &mut paths);
+        }
+    }
     for profile in store.standalone_sftp_profiles() {
         if let Some(group) = profile.group.as_deref() {
             add_group_path_segments(group, &mut paths);
@@ -170,6 +202,44 @@ pub fn session_group_tree(
     }
 
     super::catalog::group_tree_from_paths(paths)
+}
+
+/// Openable targets displayed under `group`, covering the group itself plus
+/// nested subgroups, in store order. Forwards live in the forward store, so
+/// tunnels never leak into a group connect.
+pub fn session_targets_in_group(
+    store: &ConnectionStore,
+    group: &str,
+) -> Vec<SessionManagerOpenTarget> {
+    // A group connect must open exactly the rows the catalog shows beneath the
+    // group, using the same nested-path rule as delete_group.
+    let mut targets = Vec::new();
+    macro_rules! push_members {
+        ($profiles:expr, $variant:ident) => {
+            for profile in $profiles {
+                if profile
+                    .group
+                    .as_deref()
+                    .is_some_and(|path| session_group_path_is_within(path, group))
+                {
+                    targets.push(SessionManagerOpenTarget::$variant(profile.id.clone()));
+                }
+            }
+        };
+    }
+    push_members!(store.connections(), Connection);
+    push_members!(store.serial_profiles(), Serial);
+    push_members!(store.ble_profiles(), Ble);
+    push_members!(store.local_terminal_profiles(), LocalTerminal);
+    push_members!(store.telnet_profiles(), Telnet);
+    push_members!(store.ftp_profiles(), Ftp);
+    push_members!(store.mosh_profiles(), Mosh);
+    push_members!(store.et_profiles(), Et);
+    push_members!(store.standalone_sftp_profiles(), StandaloneSftp);
+    push_members!(store.remote_desktop_profiles(), RemoteDesktop);
+    push_members!(store.plugin_profiles(), Plugin);
+    push_members!(store.container_profiles(), Container);
+    targets
 }
 
 pub struct CatalogGroups<'a> {
@@ -228,14 +298,8 @@ impl CatalogGroups<'_> {
         match self.store.create_group(name.clone()) {
             Ok(()) => {
                 self.manager.update(cx, |session_manager, cx| {
+                    session_manager.expand_group_path_in_state(&name);
                     session_manager.selected_group = Some(name);
-                    expand_group_path(
-                        session_manager
-                            .selected_group
-                            .as_deref()
-                            .unwrap_or_default(),
-                        &mut session_manager.expanded_groups,
-                    );
                     session_manager.group_editor = None;
                     session_manager.group_name_draft.clear();
                     session_manager.group_editor_error = None;
@@ -284,7 +348,15 @@ impl CatalogGroups<'_> {
                                 .unwrap_or_else(|| group.clone())
                         })
                         .collect();
-                    expand_group_path(&new_name, &mut session_manager.expanded_groups);
+                    session_manager.collapsed_groups = session_manager
+                        .collapsed_groups
+                        .iter()
+                        .map(|group| {
+                            renamed_session_group_path(group, old_name, &new_name)
+                                .unwrap_or_else(|| group.clone())
+                        })
+                        .collect();
+                    session_manager.expand_group_path_in_state(&new_name);
                     session_manager.group_editor = None;
                     session_manager.group_name_draft.clear();
                     session_manager.group_editor_error = None;
@@ -334,6 +406,9 @@ impl CatalogGroups<'_> {
                     session_manager
                         .expanded_groups
                         .retain(|expanded| !session_group_path_is_within(expanded, group));
+                    session_manager
+                        .collapsed_groups
+                        .retain(|collapsed| !session_group_path_is_within(collapsed, group));
                     session_manager.show_group_manager =
                         session_manager.reopen_group_manager_after_delete;
                     session_manager.reopen_group_manager_after_delete = false;
@@ -411,6 +486,7 @@ impl CatalogGroups<'_> {
         let mut telnet_profile_ids = Vec::new();
         let mut ftp_profile_ids = Vec::new();
         let mut mosh_profile_ids = Vec::new();
+        let mut et_profile_ids = Vec::new();
         let mut standalone_sftp_profile_ids = Vec::new();
         let mut remote_desktop_ids = Vec::new();
         let mut plugin_ids = Vec::new();
@@ -436,6 +512,7 @@ impl CatalogGroups<'_> {
                 SessionManagerSelectionTarget::Telnet(id) => telnet_profile_ids.push(id.clone()),
                 SessionManagerSelectionTarget::Ftp(id) => ftp_profile_ids.push(id.clone()),
                 SessionManagerSelectionTarget::Mosh(id) => mosh_profile_ids.push(id.clone()),
+                SessionManagerSelectionTarget::Et(id) => et_profile_ids.push(id.clone()),
                 SessionManagerSelectionTarget::StandaloneSftp(id) => {
                     standalone_sftp_profile_ids.push(id.clone())
                 }
@@ -454,6 +531,7 @@ impl CatalogGroups<'_> {
             || !local_terminal_profile_ids.is_empty()
             || !telnet_profile_ids.is_empty()
             || !mosh_profile_ids.is_empty()
+            || !et_profile_ids.is_empty()
             || !standalone_sftp_profile_ids.is_empty()
             || !remote_desktop_ids.is_empty();
         if !has_group_changes {
@@ -475,13 +553,14 @@ impl CatalogGroups<'_> {
                 return;
             }
         };
-        match self.store.move_session_assets_to_group(
+        match self.store.move_session_assets_to_group_with_et(
             &connection_ids,
             &serial_profile_ids,
             &ble_profile_ids,
             &local_terminal_profile_ids,
             &telnet_profile_ids,
             &mosh_profile_ids,
+            &et_profile_ids,
             &standalone_sftp_profile_ids,
             &remote_desktop_ids,
             &ftp_profile_ids,
@@ -518,7 +597,7 @@ impl CatalogGroups<'_> {
                         SessionManagerMoveInteraction::DragDrop => {
                             // Keep moved rows selected and reveal their destination as direct feedback.
                             if let Some(group) = group {
-                                expand_group_path(group, &mut session_manager.expanded_groups);
+                                session_manager.expand_group_path_in_state(group);
                             }
                         }
                     }
@@ -604,6 +683,10 @@ impl CatalogGroups<'_> {
             SessionManagerSelectionTarget::Mosh(id) => self
                 .store
                 .get_mosh_profile(id)
+                .map(|profile| profile.group.as_deref()),
+            SessionManagerSelectionTarget::Et(id) => self
+                .store
+                .get_et_profile(id)
                 .map(|profile| profile.group.as_deref()),
             SessionManagerSelectionTarget::StandaloneSftp(id) => self
                 .store

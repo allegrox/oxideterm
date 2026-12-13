@@ -11,6 +11,7 @@
 
 mod channel;
 mod download;
+mod history;
 mod install;
 mod integrity;
 mod manifest;
@@ -21,16 +22,22 @@ mod version;
 mod windows_update_helper;
 
 pub use channel::{
-    BETA_UPDATE_ENDPOINT, STABLE_UPDATE_ENDPOINT, UpdateEndpoint, endpoint_for_channel,
+    ATOMGIT_BETA_UPDATE_ENDPOINT, ATOMGIT_LATEST_RELEASE_API_URL, ATOMGIT_RELEASE_DOWNLOAD_PREFIX,
+    BETA_UPDATE_ENDPOINT, GITHUB_RELEASE_DOWNLOAD_PREFIX, STABLE_UPDATE_ENDPOINT, UpdateEndpoint,
+    endpoint_for_channel, rewrite_download_url_for_source,
 };
 pub use download::{
     DownloadProgress, NativeUpdateClient, NativeUpdateDownload, NativeUpdateError,
     NativeUpdateRequest, NativeUpdateStatus, prune_resumable_update_cache,
 };
+pub use history::{
+    ATOMGIT_RELEASE_TAG_PREFIX, ATOMGIT_RELEASES_API_URL, DEFAULT_RELEASE_HISTORY_PAGE_SIZE,
+    GITHUB_RELEASE_TAG_PREFIX, GITHUB_RELEASES_API_URL, ReleaseHistoryEntry, ReleaseHistoryPage,
+};
 pub use install::{
     InstallActionKind, InstallPackageKind, InstallStrategy, NativeInstallContext,
-    NativeInstallOutcome, NativeInstallPlan, NativeInstallStatus, execute_install_plan,
-    plan_native_install,
+    NativeInstallDetail, NativeInstallOutcome, NativeInstallPlan, NativeInstallStatus,
+    execute_install_plan, plan_native_install,
 };
 pub use manifest::{NativeUpdateAsset, NativeUpdateManifest, NativeUpdatePackage};
 pub use platform::{InstallFlavor, PlatformTarget, current_platform_target};

@@ -48,6 +48,13 @@ impl LocalTerminalSettings {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SftpSettings {
+    #[serde(default)]
+    pub auto_open_on_connect: bool,
+    #[serde(default)]
+    pub follow_terminal_directory: bool,
+    // Keep the interactive SFTP console opt-in so connection trees stay compact by default.
+    #[serde(default)]
+    pub console_enabled: bool,
     // The default keeps existing installations neutral until the user chooses a surface.
     #[serde(default)]
     pub presentation: SftpPresentationPreference,
@@ -73,6 +80,9 @@ pub struct SftpSettings {
 impl Default for SftpSettings {
     fn default() -> Self {
         Self {
+            auto_open_on_connect: false,
+            follow_terminal_directory: false,
+            console_enabled: false,
             presentation: SftpPresentationPreference::Ask,
             sidebar_view_mode: SftpSidebarViewMode::Flat,
             sidebar_session_fraction: default_sftp_sidebar_session_fraction(),
@@ -369,7 +379,10 @@ pub enum DiscoverySshAuth {
     Password,
     DefaultKey,
     KeyFile(String),
-    Certificate { key_path: String, cert_path: String },
+    Certificate {
+        key_path: String,
+        cert_path: String,
+    },
     ManagedKey(String),
     Agent,
     TwoFactor,
@@ -379,6 +392,8 @@ pub enum DiscoverySshAuth {
 #[serde(default, rename_all = "camelCase")]
 pub struct DiscoverySshPreferences {
     pub auth: DiscoverySshAuth,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_credential_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub passphrase_revision: Option<uuid::Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -391,7 +406,10 @@ pub const DISCOVERY_SSH_PASSPHRASE_FIELD: &str = "ssh-passphrase";
 
 impl DiscoverySshPreferences {
     pub fn passphrase_account(&self, source: &str) -> Option<String> {
-        Some(Self::revision_account(source, self.active_passphrase_revision()?))
+        Some(Self::revision_account(
+            source,
+            self.active_passphrase_revision()?,
+        ))
     }
 
     pub(crate) fn revision_account(source: &str, revision: uuid::Uuid) -> String {
@@ -399,11 +417,14 @@ impl DiscoverySshPreferences {
     }
 
     pub(crate) fn active_passphrase_revision(&self) -> Option<uuid::Uuid> {
+        if self.shared_credential_id.is_some() {
+            return None;
+        }
         match self.auth {
-            DiscoverySshAuth::DefaultKey | DiscoverySshAuth::KeyFile(_)
-            | DiscoverySshAuth::ManagedKey(_) | DiscoverySshAuth::Certificate { .. } => {
-                self.passphrase_revision
-            }
+            DiscoverySshAuth::DefaultKey
+            | DiscoverySshAuth::KeyFile(_)
+            | DiscoverySshAuth::ManagedKey(_)
+            | DiscoverySshAuth::Certificate { .. } => self.passphrase_revision,
             _ => None,
         }
     }
@@ -430,6 +451,9 @@ pub struct DiscoverySource {
     // Manual refresh can retain the user's interval without arming a timer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_refresh_minutes: Option<std::num::NonZeroU32>,
+    // Device-local copy of the last complete catalog; it never enters cloud sync or .oxide exports.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub persist_catalog: bool,
     pub config: Value,
     #[serde(skip_serializing_if = "DiscoverySshPreferences::is_default")]
     pub ssh_preferences: DiscoverySshPreferences,
@@ -459,6 +483,7 @@ impl Default for DiscoverySource {
             retired_secret_revisions: Vec::new(),
             refresh_minutes: None,
             last_refresh_minutes: None,
+            persist_catalog: false,
             config: Value::Object(Map::new()),
             ssh_preferences: Default::default(),
         }
@@ -488,6 +513,13 @@ pub struct HostToolsSettings {
     pub tmux_enabled: bool,
     #[serde(default = "default_host_tool_enabled")]
     pub docker_enabled: bool,
+    /// Cadence of the unified container inventory sampler. The panel offers
+    /// 5/15/30/60 seconds; loading snaps any other persisted value.
+    #[serde(
+        default = "default_container_sampling_interval_secs",
+        deserialize_with = "deserialize_container_sampling_interval_secs"
+    )]
+    pub container_sampling_interval_secs: u64,
     #[serde(default = "default_host_tool_enabled")]
     pub redis_enabled: bool,
     #[serde(default = "default_host_tool_enabled")]
@@ -513,6 +545,7 @@ impl Default for HostToolsSettings {
             logs_enabled: true,
             tmux_enabled: true,
             docker_enabled: true,
+            container_sampling_interval_secs: default_container_sampling_interval_secs(),
             redis_enabled: true,
             ports_enabled: true,
             schedules_enabled: true,
@@ -525,6 +558,26 @@ impl Default for HostToolsSettings {
 
 fn default_host_tool_enabled() -> bool {
     true
+}
+
+fn default_container_sampling_interval_secs() -> u64 {
+    15
+}
+
+const CONTAINER_SAMPLING_INTERVALS: [u64; 4] = [5, 15, 30, 60];
+
+/// Loading snaps hand-edited or legacy values to the cadences the panel and
+/// sampler expose; writing through the UI already snaps.
+fn deserialize_container_sampling_interval_secs<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let secs = u64::deserialize(deserializer)?;
+    Ok(CONTAINER_SAMPLING_INTERVALS
+        .iter()
+        .copied()
+        .min_by_key(|value| value.abs_diff(secs))
+        .unwrap_or_else(default_container_sampling_interval_secs))
 }
 
 /// Device-local placement for the main application window.
@@ -716,54 +769,44 @@ mod misc_tests {
     }
 
     #[test]
-    fn settings_navigation_groups_round_trip_with_camel_case_key() {
+    fn persisted_settings_round_trip_and_missing_field_defaults() {
         let mut settings = PersistedSettings::default();
         settings.settings_navigation.groups = vec![
             vec!["terminal".to_string(), "general".to_string()],
             vec!["appearance".to_string()],
         ];
-
-        let serialized = settings.to_value();
-        let restored: PersistedSettings =
-            serde_json::from_value(serialized.clone()).expect("settings should deserialize");
-
-        assert_eq!(serialized["settingsNavigation"]["groups"][0][0], "terminal");
-        assert_eq!(restored.settings_navigation, settings.settings_navigation);
-    }
-
-    #[test]
-    fn onboarding_disclaimer_acceptance_round_trips_independently() {
-        let mut settings = PersistedSettings::default();
         settings.onboarding_disclaimer_accepted = true;
 
         let serialized = settings.to_value();
         let restored: PersistedSettings =
             serde_json::from_value(serialized.clone()).expect("settings should deserialize");
-
+        assert_eq!(serialized["settingsNavigation"]["groups"][0][0], "terminal");
+        assert_eq!(restored.settings_navigation, settings.settings_navigation);
         assert_eq!(serialized["onboardingDisclaimerAccepted"], true);
         assert!(restored.onboarding_disclaimer_accepted);
         assert!(!restored.onboarding_completed);
-    }
 
-    #[test]
-    fn missing_settings_fields_preserve_onboarding_appearance_and_ssh_defaults() {
-        let mut serialized = PersistedSettings::default().to_value();
-        let root = serialized.as_object_mut().unwrap();
+        let mut sparse = PersistedSettings::default().to_value();
+        let root = sparse.as_object_mut().unwrap();
         root.remove("onboardingDisclaimerAccepted");
         root.remove("sshConfig");
-        serialized["appearance"]
+        sparse["appearance"]
             .as_object_mut()
             .unwrap()
             .remove("showWindowTitlebar");
+        sparse["general"]
+            .as_object_mut()
+            .unwrap()
+            .remove("wrapTabSwitching");
 
-        let restored: PersistedSettings = serde_json::from_value(serialized).unwrap();
-
-        assert!(!restored.onboarding_disclaimer_accepted);
-        assert!(restored.appearance.show_window_titlebar);
-        assert_eq!(restored.appearance.window_opacity, DEFAULT_WINDOW_OPACITY);
-        assert!(restored.ssh_config.auto_load_hosts);
-        assert!(!restored.ssh_config.auto_sync_hosts);
-        assert!(!restored.ssh_config.allow_proxy_command);
+        let defaulted: PersistedSettings = serde_json::from_value(sparse).unwrap();
+        assert!(!defaulted.onboarding_disclaimer_accepted);
+        assert!(defaulted.general.wrap_tab_switching);
+        assert!(defaulted.appearance.show_window_titlebar);
+        assert_eq!(defaulted.appearance.window_opacity, DEFAULT_WINDOW_OPACITY);
+        assert!(defaulted.ssh_config.auto_load_hosts);
+        assert!(!defaulted.ssh_config.auto_sync_hosts);
+        assert!(!defaulted.ssh_config.allow_proxy_command);
     }
 
     #[test]
@@ -796,30 +839,24 @@ mod misc_tests {
     }
 
     #[test]
-    fn legacy_application_proxy_flag_migrates_to_explicit_routing_mode() {
-        let mut serialized = PersistedSettings::default().to_value();
-        let network = serialized["network"]
+    fn application_proxy_mode_migrates_legacy_flag_and_omits_it_on_save() {
+        let mut legacy = PersistedSettings::default().to_value();
+        let network = legacy["network"]
             .as_object_mut()
             .expect("network settings should be an object");
         network.remove("applicationProxyMode");
         network.insert("applicationProxyEnabled".to_string(), true.into());
 
         let restored: PersistedSettings =
-            serde_json::from_value(serialized).expect("legacy settings should deserialize");
-
+            serde_json::from_value(legacy).expect("legacy settings should deserialize");
         assert_eq!(
             restored.network.application_proxy_mode,
             SettingsApplicationProxyMode::Shared
         );
-    }
 
-    #[test]
-    fn application_proxy_mode_serializes_without_the_legacy_flag() {
         let mut settings = PersistedSettings::default();
         settings.network.application_proxy_mode = SettingsApplicationProxyMode::Direct;
-
         let serialized = settings.to_value();
-
         assert_eq!(serialized["network"]["applicationProxyMode"], "direct");
         assert!(
             serialized["network"]

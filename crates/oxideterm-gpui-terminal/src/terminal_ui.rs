@@ -4,7 +4,9 @@ use oxideterm_settings::{
     TerminalBackspaceSequence, TerminalDeleteSequence, TerminalRightClickAction,
     TerminalSemanticScheme,
 };
-use oxideterm_terminal::{TerminalCursorShape, TerminalEncoding, TrzszTransferPolicy};
+use oxideterm_terminal::{
+    TerminalCursorShape, TerminalEncoding, TrzszTransferPolicy, UnicodeWidthPolicy,
+};
 use oxideterm_terminal_semantic::{CompiledSemanticScheme, SemanticShellDialect};
 use std::{sync::Arc, time::Duration};
 
@@ -68,6 +70,10 @@ pub enum TerminalBellPolicy {
     Inherit,
     Silent,
     TabHighlight,
+    SoftFlash,
+    EdgeGlow,
+    CursorPulse,
+    HeaderStrip,
 }
 
 #[derive(Clone)]
@@ -83,6 +89,7 @@ pub struct TerminalUiPreferences {
     pub padding_vertical: f32,
     pub cursor_shape: TerminalCursorShape,
     pub cursor_blink: bool,
+    pub cursor_trail: oxideterm_settings::CursorTrailSettings,
     pub scrollback_lines: usize,
     pub smooth_scroll: bool,
     pub optical_bloom: bool,
@@ -106,9 +113,11 @@ pub struct TerminalUiPreferences {
     pub selection_requires_shift: bool,
     pub free_type_mode: bool,
     pub autosuggest_enabled: bool,
+    pub ssh_client_side_history_fallback: bool,
     pub backspace_sequence: TerminalBackspaceSequence,
     pub delete_sequence: TerminalDeleteSequence,
     pub bidi_enabled: bool,
+    pub unicode_width_policy: UnicodeWidthPolicy,
     pub current_directory_awareness_enabled: bool,
     pub command_marks_enabled: bool,
     pub command_folding_enabled: bool,
@@ -118,6 +127,7 @@ pub struct TerminalUiPreferences {
     pub command_history: SharedTerminalCommandHistory,
     pub terminal_encoding: TerminalEncoding,
     pub show_performance_overlay: bool,
+    pub performance_overlay_labels: TerminalPerformanceOverlayLabels,
     pub theme: TerminalUiTheme,
     pub render_policy: EffectiveRenderPolicy,
     pub background: Option<TerminalBackgroundPreferences>,
@@ -145,6 +155,7 @@ pub struct TerminalUiPreferences {
     pub highlight_rules: Arc<[TerminalHighlightRule]>,
     pub trzsz_policy: Option<TrzszTransferPolicy>,
     pub xmodem_block_size: oxideterm_settings::XmodemBlockSize,
+    pub drop_fallback_labels: TerminalDropFallbackLabels,
 }
 
 #[derive(Clone, Default)]
@@ -205,6 +216,21 @@ impl TerminalUiPreferenceOverrides {
     }
 }
 
+impl TerminalUiPreferences {
+    /// Resolves the effective visual bell style by applying any per-connection
+    /// bell policy override on top of the global terminal bell style.
+    pub fn effective_bell_style(&self) -> TerminalBellStyle {
+        match self.bell_policy {
+            TerminalBellPolicy::Inherit | TerminalBellPolicy::TabHighlight => self.bell_style,
+            TerminalBellPolicy::Silent => TerminalBellStyle::Off,
+            TerminalBellPolicy::SoftFlash => TerminalBellStyle::SoftFlash,
+            TerminalBellPolicy::EdgeGlow => TerminalBellStyle::EdgeGlow,
+            TerminalBellPolicy::CursorPulse => TerminalBellStyle::CursorPulse,
+            TerminalBellPolicy::HeaderStrip => TerminalBellStyle::HeaderStrip,
+        }
+    }
+}
+
 impl Default for TerminalUiPreferences {
     fn default() -> Self {
         Self {
@@ -219,6 +245,7 @@ impl Default for TerminalUiPreferences {
             padding_vertical: oxideterm_settings::DEFAULT_TERMINAL_PADDING_VERTICAL as f32,
             cursor_shape: TerminalCursorShape::Block,
             cursor_blink: true,
+            cursor_trail: oxideterm_settings::CursorTrailSettings::default(),
             scrollback_lines: DEFAULT_SCROLLBACK_LINES,
             smooth_scroll: true,
             optical_bloom: false,
@@ -246,9 +273,11 @@ impl Default for TerminalUiPreferences {
             selection_requires_shift: TERMINAL_SELECTION_REQUIRES_SHIFT,
             free_type_mode: TERMINAL_FREE_TYPE_MODE,
             autosuggest_enabled: true,
+            ssh_client_side_history_fallback: false,
             backspace_sequence: TERMINAL_BACKSPACE_SEQUENCE,
             delete_sequence: TERMINAL_DELETE_SEQUENCE,
             bidi_enabled: TERMINAL_BIDI_ENABLED,
+            unicode_width_policy: UnicodeWidthPolicy::default(),
             current_directory_awareness_enabled: false,
             command_marks_enabled: TERMINAL_COMMAND_MARKS_ENABLED,
             command_folding_enabled: false,
@@ -258,6 +287,7 @@ impl Default for TerminalUiPreferences {
             command_history: SharedTerminalCommandHistory::default(),
             terminal_encoding: TerminalEncoding::Utf8,
             show_performance_overlay: false,
+            performance_overlay_labels: TerminalPerformanceOverlayLabels::default(),
             theme: TerminalUiTheme::default(),
             render_policy: EffectiveRenderPolicy::quality(),
             background: None,
@@ -286,6 +316,7 @@ impl Default for TerminalUiPreferences {
             highlight_rules: Arc::from(Vec::<TerminalHighlightRule>::new()),
             trzsz_policy: None,
             xmodem_block_size: oxideterm_settings::XmodemBlockSize::default(),
+            drop_fallback_labels: TerminalDropFallbackLabels::default(),
         }
     }
 }
@@ -298,19 +329,111 @@ pub(crate) enum TerminalRenderTier {
 }
 
 impl TerminalRenderTier {
-    pub(crate) fn label(self) -> &'static str {
+    pub(crate) fn localized_label<'a>(
+        self,
+        labels: &'a TerminalPerformanceOverlayLabels,
+    ) -> &'a str {
         match self {
-            Self::Boost => "B",
-            Self::Normal => "N",
-            Self::Idle => "I",
+            Self::Boost => &labels.tier_boost,
+            Self::Normal => &labels.tier_normal,
+            Self::Idle => &labels.tier_idle,
         }
     }
 
-    pub(crate) fn color(self) -> u32 {
+    pub(crate) fn semantic_color(self, tokens: &oxideterm_theme::ThemeTokens) -> u32 {
         match self {
-            Self::Boost => 0x22c55e,
-            Self::Normal => 0xfacc15,
-            Self::Idle => 0x94a3b8,
+            Self::Boost => tokens.ui.success,
+            Self::Normal => tokens.ui.warning,
+            Self::Idle => tokens.ui.text_muted,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TerminalPerformanceOverlayLabels {
+    pub tier_boost: String,
+    pub tier_normal: String,
+    pub tier_idle: String,
+    pub backend_local: String,
+    pub backend_ssh: String,
+    pub backend_telnet: String,
+    pub backend_mosh: String,
+    pub backend_et: String,
+    pub backend_serial: String,
+    pub backend_ble: String,
+    pub backend_container: String,
+    pub backend_sftp_console: String,
+    pub expand: String,
+    pub collapse: String,
+    pub copy: String,
+    pub copied: String,
+    pub section_render: String,
+    pub section_input: String,
+    pub section_io: String,
+    pub section_activity: String,
+    pub frame: String,
+    pub snapshot: String,
+    pub layout: String,
+    pub paint: String,
+    pub cache_hit: String,
+    pub scrollback: String,
+    pub memory: String,
+    pub writes_per_sec: String,
+    pub pending: String,
+    pub drained: String,
+    pub max_chunk: String,
+    pub drain: String,
+    pub drain_p95: String,
+    pub processing: String,
+    pub lock_wait: String,
+    pub scroll_snapshot: String,
+    pub search: String,
+    pub image_prepare: String,
+    pub lines_unit: String,
+}
+
+impl Default for TerminalPerformanceOverlayLabels {
+    fn default() -> Self {
+        Self {
+            tier_boost: "Boost".to_string(),
+            tier_normal: "Normal".to_string(),
+            tier_idle: "Idle".to_string(),
+            backend_local: "Local".to_string(),
+            backend_ssh: "SSH".to_string(),
+            backend_telnet: "Telnet".to_string(),
+            backend_mosh: "Mosh".to_string(),
+            backend_et: "ET".to_string(),
+            backend_serial: "Serial".to_string(),
+            backend_ble: "BLE".to_string(),
+            backend_container: "Container".to_string(),
+            backend_sftp_console: "SFTP Console".to_string(),
+            expand: "Expand diagnostics".to_string(),
+            collapse: "Collapse diagnostics".to_string(),
+            copy: "Copy snapshot".to_string(),
+            copied: "Diagnostics snapshot copied".to_string(),
+            section_render: "Render".to_string(),
+            section_input: "Input Latency".to_string(),
+            section_io: "I/O & Drain".to_string(),
+            section_activity: "Activity".to_string(),
+            frame: "Frame".to_string(),
+            snapshot: "Snapshot".to_string(),
+            layout: "Layout".to_string(),
+            paint: "Paint".to_string(),
+            cache_hit: "Cache".to_string(),
+            scrollback: "History".to_string(),
+            memory: "Terminal Mem".to_string(),
+            writes_per_sec: "Writes/s".to_string(),
+            pending: "Queued".to_string(),
+            drained: "Drained".to_string(),
+            max_chunk: "Max Chunk".to_string(),
+            drain: "Drain".to_string(),
+            drain_p95: "Drain P95".to_string(),
+            processing: "Parse".to_string(),
+            lock_wait: "Lock Wait".to_string(),
+            scroll_snapshot: "Scroll".to_string(),
+            search: "Search".to_string(),
+            image_prepare: "Image".to_string(),
+            lines_unit: "lines".to_string(),
         }
     }
 }
@@ -337,6 +460,7 @@ pub(crate) struct TerminalRenderStats {
     pub input_latency_p50_micros: u64,
     pub input_latency_p95_micros: u64,
     pub input_latency_p99_micros: u64,
+    pub memory_bytes: usize,
 }
 
 impl Default for TerminalRenderStats {
@@ -362,6 +486,7 @@ impl Default for TerminalRenderStats {
             input_latency_p50_micros: 0,
             input_latency_p95_micros: 0,
             input_latency_p99_micros: 0,
+            memory_bytes: 0,
         }
     }
 }
@@ -473,6 +598,7 @@ pub struct TerminalModemLabels {
     pub file_error: String,
     pub file_too_large: String,
     pub buffer_overflow: String,
+    pub remote_skipped: String,
     pub worker_stopped: String,
 }
 
@@ -495,7 +621,48 @@ impl Default for TerminalModemLabels {
             file_too_large: "The file exceeds this protocol's size limit.".to_string(),
             buffer_overflow: "The peer sent more data than the transfer buffer can hold."
                 .to_string(),
+            remote_skipped: "The remote peer skipped the file (for example, it already exists)."
+                .to_string(),
             worker_stopped: "The transfer worker stopped unexpectedly. Please retry.".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalDropFallbackLabels {
+    pub confirm_title: String,
+    pub confirm_description: String,
+    pub confirm_action: String,
+    pub cancel: String,
+    pub directory_unsupported: String,
+    pub single_file_only: String,
+    pub terminal_busy: String,
+    pub trzsz_disabled: String,
+    pub handshake_timeout: String,
+    pub write_failed: String,
+}
+
+impl Default for TerminalDropFallbackLabels {
+    fn default() -> Self {
+        Self {
+            confirm_title: "Upload {{file}} via {{command}}?".to_string(),
+            confirm_description:
+                "Make sure this terminal is at an idle shell prompt with no unfinished command."
+                    .to_string(),
+            confirm_action: "Run {{command}} & upload".to_string(),
+            cancel: "Cancel".to_string(),
+            directory_unsupported:
+                "Terminal drop fallback supports files only, not directories.".to_string(),
+            single_file_only: "Terminal drop fallback uploads one regular file at a time."
+                .to_string(),
+            terminal_busy: "Cannot run {{command}} right now. Wait until full-screen apps, password prompts, active input, or ongoing transfers finish.".to_string(),
+            trzsz_disabled:
+                "Enable trzsz transfer in Terminal settings before using the trzsz drop fallback."
+                    .to_string(),
+            handshake_timeout:
+                "Did not receive a transfer request from {{command}}. Check that the remote tool is installed."
+                    .to_string(),
+            write_failed: "Could not send {{command}} to the terminal.".to_string(),
         }
     }
 }

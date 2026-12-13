@@ -25,10 +25,12 @@ pub(super) struct SidebarFrame {
     pub(super) pinned: bool,
     pub(super) active_tab: bool,
     pub(super) tree: bool,
+    pub(super) follow_terminal_directory: bool,
 }
 
 pub struct Browser {
     pub target: SftpTarget,
+    ssh_tool_policy: Option<crate::host::SshToolPolicy>,
     surface: SftpSurfaceId,
     sidebar: Option<SidebarFrame>,
     directory_session: Option<oxideterm_workspace::TerminalSessionId>,
@@ -71,9 +73,18 @@ impl Browser {
         }
     }
 
+    pub(super) fn follow_terminal_directory(&mut self, path: &str, cx: &mut Context<Self>) {
+        let node = NodeId::new(&self.target.id);
+        let enabled = self.sidebar.is_some_and(|s| s.follow_terminal_directory);
+        if let Some(path) = self.state.read(cx).auto_follow_path(enabled, &node, path) {
+            self.navigate(SftpPane::Remote, path.to_owned(), cx);
+        }
+    }
+
     pub fn new(
         drives: &DemoDrives,
         target: SftpTarget,
+        ssh_tool_policy: Option<crate::host::SshToolPolicy>,
         surface: SftpSurfaceId,
         title: String,
         tokens: ThemeTokens,
@@ -166,7 +177,7 @@ impl Browser {
                             view_generation,
                             tree_generation,
                             path,
-                        } if remote_id == browser.remote_id => {
+                        } if remote_id == browser.remote_id && browser.policy_allows_sftp() => {
                             let result = browser.right.sftp_list(&path).map(|files| {
                                 oxideterm_sftp::RemoteSftpListing {
                                     cwd: path.clone(),
@@ -207,7 +218,8 @@ impl Browser {
                 return;
             };
             let s = state.read(cx);
-            if *generation != s.preview_generation
+            if !browser.policy_allows_sftp()
+                || *generation != s.preview_generation
                 || s.preview_path.as_deref() != Some(path.as_str())
             {
                 return;
@@ -263,6 +275,7 @@ impl Browser {
             preview_revision: None,
             state,
             target,
+            ssh_tool_policy,
             surface,
             sidebar: None,
             directory_session: None,
@@ -287,6 +300,26 @@ impl Browser {
         browser.reload(SftpPane::Remote, cx);
         browser
     }
+    fn policy_allows_sftp(&self) -> bool {
+        self.ssh_tool_policy
+            .as_ref()
+            .is_none_or(|policy| policy.get().sftp)
+    }
+
+    pub(super) fn update_policy(&mut self, cx: &mut Context<Self>) {
+        if self.policy_allows_sftp() {
+            self.reload(SftpPane::Remote, cx);
+            return;
+        }
+        // Preserve transfer jobs and dirty previews when browsing is parked.
+        self.state.update(cx, |state, cx| {
+            state.remote_files.clear();
+            state.remote_selected.clear();
+            state.clear_sftp_tree_state();
+            cx.notify();
+        });
+    }
+
     fn fs(&self, pane: SftpPane) -> &MemoryFs {
         match pane {
             SftpPane::Local => &self.left,
@@ -294,6 +327,9 @@ impl Browser {
         }
     }
     fn reload(&mut self, pane: SftpPane, cx: &mut Context<Self>) {
+        if pane == SftpPane::Remote && !self.policy_allows_sftp() {
+            return;
+        }
         if pane == SftpPane::Local && self.device.folder.is_some() {
             self.reload_device(cx);
             return;
@@ -310,6 +346,7 @@ impl Browser {
                 }
                 Err(error) => {
                     rows.clear();
+                    s.sync_browsing = false;
                     s.init_error = Some(SftpViewError::Directory(format!("{path}: {error}")));
                 }
             }
@@ -357,27 +394,20 @@ impl Browser {
         });
     }
     pub(super) fn navigate(&mut self, pane: SftpPane, path: String, cx: &mut Context<Self>) {
-        self.state.update(cx, |s, _| {
+        if !self.policy_allows_sftp() {
+            return;
+        }
+        let load = self.state.update(cx, |s, cx| {
             s.init_error = None;
-            match pane {
-                SftpPane::Remote => {
-                    if s.remote_path != path {
-                        s.clear_sftp_tree_state();
-                    }
-                    s.apply_remote_path(path);
-                    s.remote_loading = false;
-                    s.remote_load_pending = false;
-                }
-                SftpPane::Local if s.pair_primary_remote_id.is_some() => {
-                    s.apply_pair_primary_path(path);
-                    s.pair_primary_loading = false;
-                }
-                SftpPane::Local => {
-                    let _ = s.apply_local_path(path);
-                }
+            if pane == SftpPane::Remote && s.remote_path != path {
+                s.clear_sftp_tree_state();
             }
+            s.set_path(pane, path, cx)
         });
-        self.reload(pane, cx);
+        match load {
+            SftpPathLoad::Local | SftpPathLoad::PairPrimary => self.reload(SftpPane::Local, cx),
+            SftpPathLoad::Remote => self.reload(SftpPane::Remote, cx),
+        }
     }
     pub(crate) fn dirty_preview(&self, cx: &App) -> Option<String> {
         let s = self.state.read(cx);
@@ -386,6 +416,9 @@ impl Browser {
             .flatten()
     }
     fn open(&mut self, p: SftpPane, f: &SftpFileEntry, cx: &mut Context<Self>) {
+        if !self.policy_allows_sftp() {
+            return;
+        }
         if f.file_type == SftpFileType::Directory {
             return self.navigate(p, f.path.clone(), cx);
         }
@@ -523,6 +556,9 @@ impl Browser {
     }
     fn req(&mut self, r: SftpBrowserRequest, w: Option<&mut Window>, cx: &mut Context<Self>) {
         use SftpBrowserRequest::*;
+        if !self.policy_allows_sftp() && !matches!(&r, CloseSidebar(_) | Focus) {
+            return;
+        }
         match r {
             BrowseUploads => self.choose_uploads(cx),
             BrowseFolder => self.pick_local_directory(cx),
@@ -554,6 +590,15 @@ impl Browser {
                             } else {
                                 Tree
                             };
+                        })
+                    })
+                });
+            }
+            ToggleFollowTerminalDirectory => {
+                let _ = self.host.update(cx, |h, cx| {
+                    h.settings.update(cx, |s, cx| {
+                        s.edit_preferences(cx, |p| {
+                            p.sftp.follow_terminal_directory = !p.sftp.follow_terminal_directory;
                         })
                     })
                 });
@@ -620,11 +665,13 @@ impl Browser {
             SaveBookmark => {
                 let s = self.state.read(cx);
                 let paths = (s.local_path.clone(), s.remote_path.clone());
+                let sync_browsing = s.sync_browsing;
                 let result = self.bookmarks.update(cx, |b, cx| {
                     b.save_paths(
                         self.bookmark_key(),
                         paths.0,
                         paths.1,
+                        sync_browsing,
                         &self.i18n.t("sftp.bookmarks.default_name"),
                         cx,
                     )
@@ -637,22 +684,20 @@ impl Browser {
                         cx,
                     ),
                     Ok(false) => (),
-                    Err(e) => self.notice(
-                        self.i18n.t("sftp.bookmarks.save_failed"),
-                        Some(e.to_string()),
-                        TerminalNoticeVariant::Error,
-                        cx,
-                    ),
+                    Err(e) => self.bookmark_write_error(e, cx),
+                }
+            }
+            ToggleBookmarkSyncBrowsing(id) => {
+                if let Err(error) = self
+                    .bookmarks
+                    .update(cx, |b, cx| b.toggle_sync_browsing(&id, cx))
+                {
+                    self.bookmark_write_error(error, cx);
                 }
             }
             RemoveBookmark(id) => {
                 if let Err(error) = self.bookmarks.update(cx, |b, cx| b.remove(&id, cx)) {
-                    self.notice(
-                        self.i18n.t("sftp.bookmarks.save_failed"),
-                        Some(error.to_string()),
-                        TerminalNoticeVariant::Error,
-                        cx,
-                    );
+                    self.bookmark_write_error(error, cx);
                 }
             }
             Extract(file) => {
@@ -716,6 +761,9 @@ impl Browser {
     }
 
     fn dialog(&mut self, r: SftpDialogRequest, cx: &mut Context<Self>) {
+        if !self.policy_allows_sftp() {
+            return;
+        }
         match r {
             SftpDialogRequest::Accept
                 if matches!(self.state.read(cx).dialog(), Some(SftpDialog::Conflict)) =>
@@ -893,6 +941,9 @@ impl Browser {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !self.policy_allows_sftp() {
+            return false;
+        }
         let tree = self.is_tree(cx);
         match self
             .state
@@ -926,6 +977,15 @@ impl Browser {
             _ => {}
         }
         true
+    }
+
+    fn bookmark_write_error(&mut self, error: std::io::Error, cx: &mut Context<Self>) {
+        self.notice(
+            self.i18n.t("sftp.bookmarks.save_failed"),
+            Some(error.to_string()),
+            TerminalNoticeVariant::Error,
+            cx,
+        );
     }
 
     fn load_path(&mut self, load: SftpPathLoad, cx: &mut Context<Self>) {
@@ -1039,8 +1099,10 @@ impl Render for Browser {
                 .map(|f| f.name.clone())
                 .or_else(|| self.primary_title.clone()),
             terminal_directory: terminal.as_ref().and_then(|t| t.1.clone()),
+            follow_terminal_directory: self.sidebar.is_some_and(|s| s.follow_terminal_directory),
             reveal_terminal_key: terminal.as_ref().and_then(|t| t.2.clone()),
             can_sync_terminal: terminal.is_some(),
+            sftp_console_enabled: false,
             tree_enabled: self.sidebar.is_some_and(|s| s.tree),
             bookmarks: self.bookmarks.clone(),
             bookmark_remote_key: Some(self.bookmark_key()),

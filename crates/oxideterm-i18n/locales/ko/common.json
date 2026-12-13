@@ -3,6 +3,10 @@
     "required": "연결하기 전에 Mosh 플러그인을 설치하거나 활성화하세요.",
     "ready": "Mosh 플러그인이 설치되어 활성화되어 있습니다."
   },
+  "et_plugin": {
+    "required": "연결하기 전에 Eternal Terminal 플러그인을 설치하거나 활성화하세요.",
+    "ready": "Eternal Terminal 플러그인이 설치되고 활성화되었습니다."
+  },
   "file_preview": {
     "entry_file_offset": "진입점 파일 오프셋",
     "subject": "주체",
@@ -120,6 +124,7 @@
     "placeholder": "검색 또는 user@host 입력...",
     "no_results": "결과 없음",
     "section_commands": "명령",
+    "section_quick_commands": "빠른 명령",
     "section_connections": "저장된 연결",
     "section_sessions": "활성 세션",
     "quick_connect": "빠른 연결",
@@ -142,9 +147,10 @@
     "placeholder_commands": "명령 검색...",
     "placeholder_sessions": "열린 탭 검색...",
     "placeholder_connections": "저장된 연결 검색...",
+    "placeholder_quick_commands": "빠른 명령 검색...",
     "section_recent": "최근 사용",
     "section_plugins": "플러그인 명령",
-    "mode_hint": "> 명령, @ 탭, # 연결 입력",
+    "mode_hint": "> 명령, ! 빠른 명령, @ 탭, # 연결 입력",
     "cmd_next_tab": "다음 탭",
     "cmd_prev_tab": "이전 탭",
     "cmd_close_other_tabs": "다른 탭 닫기",
@@ -163,6 +169,7 @@
     "cmd_sidebar_sessions": "표시: 세션",
     "cmd_sidebar_saved": "표시: 저장된 연결",
     "cmd_sidebar_sftp": "표시: SFTP",
+    "cmd_open_sftp_console": "SFTP 콘솔 열기",
     "cmd_sidebar_forwards": "표시: 포트 포워딩",
     "cmd_sidebar_connections": "표시: 연결",
     "cmd_sidebar_ai": "표시: OxideSens AI",
@@ -198,7 +205,8 @@
     "cmd_open_serial_terminal": "시리얼 터미널 열기",
     "cmd_open_telnet_terminal": "Telnet 터미널 열기",
     "cmd_open_rdp_preview": "RDP 미리보기 열기",
-    "cmd_open_vnc_preview": "VNC 미리보기 열기"
+    "cmd_open_vnc_preview": "VNC 미리보기 열기",
+    "cmd_privacy_mode": "프라이버시 모드 전환"
   },
   "common": {
     "enabled": "활성화됨",
@@ -253,10 +261,28 @@
       "navigate_session": "활성 세션으로 이동",
       "new_terminal": "새 터미널",
       "open_sftp": "SFTP 열기",
-      "close_hint": "외부를 클릭하여 닫기"
+      "close_hint": "외부를 클릭하여 닫기",
+      "open_forwards": "포트 포워딩 열기",
+      "open_ide": "원격 IDE 열기",
+      "disconnect": "연결 끊기"
     },
     "controls": {
       "instructions": "스크롤로 확대/축소 · 드래그로 이동 · 노드 더블클릭으로 메뉴 열기"
+    },
+    "canvas": {
+      "local_machine": "로컬",
+      "no_forwards_session": "활성 세션 · 포트 포워딩 없음",
+      "jump_hop_prefix": "점프 #",
+      "forwards_running": "{{active}}개 포워딩 실행 중 · {{nodes}}개 활성 노드",
+      "filter_all": "전체",
+      "filter_forwards": "포워딩",
+      "filter_attention": "주의",
+      "fit_view": "화면 맞춤",
+      "reset_layout": "레이아웃 초기화",
+      "zoom_in": "확대",
+      "zoom_out": "축소",
+      "new_connection": "새 연결",
+      "attention_title": "확인이 필요한 연결"
     }
   },
   "shortcuts_modal": {
@@ -323,6 +349,7 @@
     "cloud_sync": {
       "causal": {
         "password_mismatch": "현재 비밀번호가 이 동기화 공간에서 사용한 비밀번호와 다릅니다. 기존 비밀번호를 입력하고 저장한 후 변경하세요. 기존 비밀번호를 잊었다면 새 네임스페이스를 지정하고 이 기기의 설정을 업로드하세요.",
+        "ssh_login_material_pending": "새 SSH 비밀번호 또는 키 암호가 없어 이 기기의 자격 증명을 유지했습니다. 두 기기에서 민감한 자격 증명 동기화를 켠 후 원본 기기를 먼저 동기화하고 여기에서 다시 시도하세요.",
         "protocol_upgrade_required": "동기화 서버를 새 클라우드 동기화 프로토콜을 지원하는 버전으로 업데이트한 후 다시 동기화하세요.",
         "password_change_pending": "비밀번호 변경이 완료되지 않았습니다. 이전에 입력한 새 비밀번호로 다시 시도해 주세요.",
         "change_password": "동기화 비밀번호 변경",
@@ -351,7 +378,11 @@
         "configuration": "설정",
         "protected": "보호된 값",
         "current": "현재 기기",
-        "conflict_hint": "충돌하는 항목의 버전을 선택하세요. 선택하지 않은 항목은 이 기기의 현재 값을 유지합니다."
+        "conflict_hint": "충돌하는 항목의 버전을 선택하세요. 선택하지 않은 항목은 이 기기의 현재 값을 유지합니다.",
+        "keep_all_current": "모두 현재 값 유지",
+        "use_all_remote": "모두 원격 값 사용",
+        "field_presence": "존재 여부",
+        "unresolved_remaining": "미해결 충돌 {{count}}건 남음"
       },
       "panel_title": "Oxide 클라우드 동기화",
       "backend": {
@@ -371,7 +402,8 @@
         "checking": "원격 확인 중",
         "remote_update": "원격 업데이트 있음",
         "conflict": "동기화 충돌",
-        "error": "동기화 오류"
+        "error": "동기화 오류",
+        "unsaved_changes": "저장되지 않은 변경"
       },
       "actions": {
         "open_tab": "클라우드 동기화 열기",
@@ -396,7 +428,8 @@
         "microsoft_oauth_login": "Microsoft 로그인",
         "google_oauth_login": "Google 로그인",
         "import_local": "로컬 파일에서 가져오기",
-        "export_local": "로컬 파일로 내보내기"
+        "export_local": "로컬 파일로 내보내기",
+        "open_configure": "설정으로 이동"
       },
       "fields": {
         "backend": "백엔드",
@@ -439,7 +472,9 @@
         "local_backup": "로컬 백업 및 복원",
         "local_backup_description": "클라우드 동기화를 구성하지 않고 암호화된 .oxide 파일을 백업하거나 복원합니다.",
         "notes": "참고 사항",
-        "version_info": "버전 정보"
+        "version_info": "버전 정보",
+        "encryption": "종단간 암호화",
+        "diagnostics": "진단 및 동기화 범위"
       },
       "guide": {
         "webdav_title": "권장 WebDAV 설정",
@@ -517,6 +552,7 @@
         "sync_ble_profiles": "BLE 프로필 동기화",
         "sync_telnet_profiles": "Telnet 프로필 동기화",
         "sync_mosh_profiles": "Mosh 프로필 동기화",
+        "sync_et_profiles": "Eternal Terminal 프로필 동기화",
         "sync_remote_desktop_profiles": "원격 데스크톱 연결 동기화",
         "sync_app_settings": "앱 설정 동기화",
         "include_local_terminal_env_vars": "로컬 터미널 환경 변수 포함",
@@ -562,6 +598,7 @@
         "ble_profiles_detail": "BLE 장치 프로필이 포함됩니다.",
         "telnet_profiles_detail": "Telnet 연결 프로필이 포함됩니다.",
         "mosh_profiles_detail": "기기 로컬 자격 증명을 제외한 Mosh 연결 프로필이 포함됩니다.",
+        "et_profiles_detail": "기기 로컬 자격 증명을 제외한 Eternal Terminal 연결 프로필이 포함됩니다.",
         "app_settings_sections_detail": "선택한 섹션: {{sections}}",
         "app_settings_disabled_detail": "현재 동기화 범위에서 애플리케이션 설정이 제외됩니다.",
         "plugin_settings_all_detail": "동기화 가능한 모든 플러그인 설정이 포함됩니다.",
@@ -738,6 +775,7 @@
         "ble_profiles_label": "BLE 프로필",
         "telnet_profiles_label": "Telnet 프로필",
         "mosh_profiles_label": "Mosh 프로필",
+        "et_profiles_label": "Eternal Terminal 프로필",
         "will_import": "가져올 항목",
         "will_merge": "병합 대상",
         "will_replace": "대체 대상",
@@ -759,6 +797,7 @@
         "toggle_ble_profiles": "BLE 프로필 가져오기 ({{count}})",
         "toggle_telnet_profiles": "Telnet 프로필 가져오기 ({{count}})",
         "toggle_mosh_profiles": "Mosh 프로필 가져오기 ({{count}})",
+        "toggle_et_profiles": "Eternal Terminal 프로필 가져오기 ({{count}})",
         "toggle_remote_desktop_profiles": "원격 데스크톱 연결 가져오기 ({{count}})",
         "section_field_count": "{{count}}개 필드",
         "section_general": "일반",
@@ -933,6 +972,7 @@
         "protocols": "프로토콜",
         "parameters": "매개변수",
         "confirmation": "확인 정책",
+        "send_enter": "Enter 전송",
         "port_path": "시리얼 포트 경로",
         "baud_rate": "보드레이트",
         "data_bits": "데이터 비트",
@@ -963,11 +1003,21 @@
       },
       "overview": {
         "recent_history": "최근 활동",
-        "view_all_history": "모든 기록 보기"
+        "view_all_history": "모든 기록 보기",
+        "setup_title": "클라우드 동기화가 아직 설정되지 않았습니다",
+        "setup_description": "스토리지 백엔드를 선택하고 암호화 비밀번호를 설정하여 기기 간 연결 및 설정을 동기화하세요."
       }
     },
     "refresh": "새로고침",
     "open_plugins_dir": "디렉토리 열기",
+    "local_import": "패키지 가져오기",
+    "local_import_inspecting": "플러그인 아카이브 검사 중...",
+    "local_import_confirm": "설치",
+    "local_import_replace_confirm": "교체 및 설치",
+    "local_import_permissions": "요청 권한:",
+    "local_import_error": "플러그인 패키지 가져오기 실패: {{error}}",
+    "offline_marketplace_title": "오프라인 모드에서는 마켓플레이스를 사용할 수 없습니다",
+    "offline_marketplace_desc": "온라인 카탈로그 요청이 비활성화되었습니다. 로컬 .zip 또는 .tar.gz 플러그인 패키지를 가져와 설치하세요.",
     "wasm_runtime_unavailable": "이 OxideTerm 빌드에는 Wasm 플러그인 지원이 포함되어 있지 않습니다.",
     "empty_title": "설치된 플러그인",
     "empty_description": "~/.oxideterm/plugins/에 플러그인 폴더를 넣어 시작하세요.",
@@ -1171,7 +1221,7 @@
     "internal_ownership_title": "노드 단위 소유권",
     "internal_ownership_description": "이제 터미널 하나를 닫아도 관련 없는 SFTP, 포워딩, 편집, Host Tools 작업이 함께 종료되지 않습니다.",
     "internal_security_title": "순수 Rust SSH와 더 안전한 비밀 정보 관리",
-    "internal_security_description": "russh와 ring, 엄격한 호스트 키 검증, OS 키체인 저장소, 명확한 비밀 정보 경계가 기존 전송 계층을 대체합니다.",
+    "internal_security_description": "russh와 aws-lc-rs, 엄격한 호스트 키 검증, OS 키체인 저장소, 명확한 비밀 정보 경계가 기존 전송 계층을 대체합니다.",
     "internal_plugins_title": "네이티브 플러그인 아키텍처",
     "internal_plugins_description": "네이티브 매니페스트, Wasm, 프로세스 런타임이 기존 WebView 기반 플러그인 실행 경로를 대체합니다.",
     "internal_sync_title": "내장 클라우드 동기화",
@@ -1554,6 +1604,20 @@
     "setup_pending": "포터블 키 저장소를 만드는 중...",
     "unlock_submit": "잠금 해제하고 계속",
     "unlock_pending": "포터블 데이터를 잠금 해제하는 중..."
+  },
+  "vault_bootstrap": {
+    "title": "로컬 자격 증명 보관함",
+    "setup_description": "시스템 키체인을 사용할 수 없습니다. 저장된 자격 증명을 보호할 마스터 비밀번호를 6자 이상으로 설정하세요.",
+    "unlock_description": "마스터 비밀번호를 입력해 저장된 자격 증명의 잠금을 해제하세요.",
+    "retry_description": "이 보관함은 시스템 키체인으로 보호됩니다. 키체인의 잠금을 해제하거나 접근 권한을 복구한 후 다시 시도하세요.",
+    "password_label": "마스터 비밀번호",
+    "confirm_password_label": "마스터 비밀번호 확인",
+    "setup_pending": "보관함을 만드는 중...",
+    "unlock_pending": "보관함 잠금을 해제하는 중...",
+    "retry_submit": "시스템 키체인으로 다시 시도",
+    "retry_pending": "키체인 접근을 다시 시도하는 중...",
+    "retry_failed": "시스템 키체인을 여전히 사용할 수 없습니다.",
+    "restart_required": "작업 공간을 열려면 OxideTerm을 다시 시작하세요."
   },
   "local_session": {
     "directory": "시작 디렉터리",

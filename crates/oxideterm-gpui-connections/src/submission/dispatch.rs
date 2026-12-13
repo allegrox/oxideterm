@@ -19,6 +19,7 @@ pub enum ConnectionSubmissionEffect {
     Ble(BleOpenRequest),
     Container(crate::submission::ContainerOpenRequest),
     Mosh(Box<PreparedMoshConnect>, Option<String>),
+    Et(Box<PreparedEtConnect>, Option<String>),
     Desktop(DesktopFormOpen),
     WslGraphics,
     SavedAuthentication(SavedPromptLaunch),
@@ -230,6 +231,9 @@ impl ConnectionFlowEntity {
             FormSubmission::Mosh => self
                 .submit_mosh(store, i18n, action, cx)?
                 .into_effect(|open| Mosh(Box::new(open), self.reconnect_id().map(str::to_owned))),
+            FormSubmission::Et => self
+                .submit_et(store, i18n, action, cx)?
+                .into_effect(|open| Et(Box::new(open), self.reconnect_id().map(str::to_owned))),
             FormSubmission::RemoteDesktop => {
                 let restored = self.reconnect_id().and_then(reconnect_profile);
                 self.submit_desktop(store, settings, i18n, action, restored, cx)?
@@ -270,7 +274,9 @@ impl ConnectionFlowEntity {
                                 node,
                                 config,
                                 title: connection.name.clone(),
-                                open_sftp: connection.options.open_sftp_on_connect,
+                                open_sftp: connection.options.resolves_open_sftp_on_connect(
+                                    settings.sftp.auto_open_on_connect,
+                                ),
                             })
                         })
                         .unwrap_or_else(|| AfterSshEdit::Prompt {
@@ -340,7 +346,8 @@ impl ConnectionFlowEntity {
 
     pub fn enable_prompt_sftp(&mut self, cx: &mut Context<Self>) {
         if let Some(form) = self.form.form.as_mut() {
-            form.open_sftp_on_connect = true;
+            form.sftp_on_connect_policy =
+                oxideterm_connections::ConnectionSftpOnConnectPolicy::Enabled;
             cx.notify();
         }
     }

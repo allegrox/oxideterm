@@ -3,12 +3,13 @@ pub(crate) mod storage;
 pub(crate) use import::ConnectionImports;
 
 use crate::{
-    ble::{BleProfile, BleSessionConfig, is_ble_node, known_service_label},
+    ble::{BleProfile, BleSessionConfig, PairedWebBle, is_ble_node, known_service_label},
     demo::{Endpoint, SftpProfile, SftpTarget},
     host::{Action, Workspace},
 };
 use gpui::{prelude::*, *};
 use oxideterm_gpui_connections::form_model::StandaloneSftpTransferMode;
+use oxideterm_gpui_connections::form_model::{ConnectionSftpOnConnectPolicy, ConnectionSshTools};
 use oxideterm_gpui_connections::form_state::NewConnectionTransport;
 use oxideterm_gpui_connections::views::portable_form::{
     PortableConnectionDraft, PortableProtocolDraft, PortableSshEndpoint,
@@ -55,9 +56,21 @@ pub fn catalog(demo: bool) -> PortableCatalogData {
 
 #[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ProfileDetails {
+    #[serde(default, skip_serializing_if = "ConnectionSshTools::is_default")]
+    pub(crate) ssh_tools: ConnectionSshTools,
     notes: String,
     icon: String,
-    pub(crate) open_sftp: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_project_directory: Option<String>,
+    open_sftp: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    disable_sftp: bool,
+}
+
+impl ProfileDetails {
+    pub(crate) fn sftp_on_connect_policy(&self) -> ConnectionSftpOnConnectPolicy {
+        ConnectionSftpOnConnectPolicy::from_flags(self.open_sftp, self.disable_sftp)
+    }
 }
 
 impl Workspace {
@@ -90,10 +103,26 @@ impl Workspace {
             row.last_used = previous.last_used.clone();
             row.active = previous.active;
         }
-        self.profile_details.insert(row.id().to_owned(), ProfileDetails {
-            notes: draft.notes.clone(), icon: draft.icon.clone(),
-            open_sftp: matches!(&draft.protocol, PortableProtocolDraft::Ssh(_, opts) if opts.open_sftp_on_connect),
-        });
+        let (policy, ssh_tools) = match &draft.protocol {
+            PortableProtocolDraft::Ssh(_, options) => {
+                (options.sftp_on_connect_policy, options.ssh_tools)
+            }
+            _ => Default::default(),
+        };
+        if matches!(&draft.protocol, PortableProtocolDraft::Ssh(..)) {
+            self.set_node_ssh_tools(row.id(), ssh_tools, cx);
+        }
+        self.profile_details.insert(
+            row.id().to_owned(),
+            ProfileDetails {
+                ssh_tools,
+                notes: draft.notes.clone(),
+                icon: draft.icon.clone(),
+                default_project_directory: draft.default_project_directory.clone(),
+                open_sftp: policy == ConnectionSftpOnConnectPolicy::Enabled,
+                disable_sftp: policy == ConnectionSftpOnConnectPolicy::Disabled,
+            },
+        );
         self.catalog_data.upsert_row(row);
         self.refresh_catalog(cx);
     }
@@ -106,7 +135,12 @@ impl Workspace {
         if let Some(details) = self.profile_details.get(row.id()) {
             form.icon = details.icon.clone();
             form.notes = details.notes.clone();
-            form.open_sftp_on_connect = details.open_sftp;
+            form.default_project_directory = details
+                .default_project_directory
+                .clone()
+                .unwrap_or_default();
+            form.sftp_on_connect_policy = details.sftp_on_connect_policy();
+            form.ssh_tools = details.ssh_tools;
         }
     }
 
@@ -118,6 +152,17 @@ impl Workspace {
         form.username = row.username.clone();
         self.restore_profile(&mut form, row);
         form
+    }
+
+    /// The one device the browser paired this session, when `id` points at it.
+    /// Only such a member can batch-connect: a second requestDevice() call
+    /// would dismiss the chooser the first call opened.
+    fn paired_ble_for_profile(&self, id: &str) -> Option<&PairedWebBle> {
+        self.paired_ble.as_ref().filter(|paired| {
+            self.ble_profiles
+                .get(id)
+                .is_some_and(|profile| profile.device_id.as_deref() == Some(paired.id.as_str()))
+        })
     }
 }
 
@@ -162,6 +207,35 @@ impl Workspace {
                 target: SessionManagerOpenTarget::Ble(id),
                 ..
             } => self.new_terminal(id.clone(), None, w, cx),
+            ConnectGroup(targets) => {
+                // Batch policy: saved SSH connections open directly; BLE only
+                // connects an already paired device, because a second
+                // requestDevice() call dismisses the browser chooser of the
+                // first. Everything else is skipped and reported by count.
+                let mut skipped = 0_usize;
+                for target in targets {
+                    match target {
+                        SessionManagerOpenTarget::Connection(id) => {
+                            self.new_terminal_with_sftp(id.clone(), None, None, w, cx);
+                        }
+                        SessionManagerOpenTarget::Ble(id)
+                            if self.paired_ble_for_profile(id).is_some() =>
+                        {
+                            self.new_terminal(id.clone(), None, w, cx);
+                        }
+                        _ => skipped += 1,
+                    }
+                }
+                if skipped > 0 {
+                    self.notifications_notice(
+                        self.i18n.t_with(
+                            "sessionManager.toast.connect_group_skipped",
+                            &[("count", skipped.to_string().as_str())],
+                        ),
+                        cx,
+                    );
+                }
+            }
             Edit(
                 SessionManagerOpenTarget::Connection(id)
                 | SessionManagerOpenTarget::Ble(id)
@@ -394,9 +468,7 @@ impl Workspace {
                 if let Some(mtu) = ble.config.mtu {
                     ble_draft.ble.mtu = mtu.to_string();
                 }
-                if let Some(paired) = &self.paired_ble
-                    && ble.device_id.as_deref() == Some(paired.id.as_str())
-                {
+                if let Some(paired) = self.paired_ble_for_profile(id) {
                     ble_draft.ble.web_services = paired.services.clone();
                 }
                 cx.new(|cx| PortableConnectionFormView::from_form(ble_draft, env, cx))
@@ -541,7 +613,14 @@ impl Workspace {
                         return;
                     }
                     let (endpoint, sftp, profile) = match &d.protocol {
-                        PortableProtocolDraft::Ssh(e, o) => (e, o.open_sftp_on_connect, None),
+                        PortableProtocolDraft::Ssh(e, o) => (
+                            e,
+                            o.ssh_tools.sftp
+                                && o.sftp_on_connect_policy.resolve(
+                                    h.settings.read(cx).settings(cx).sftp.auto_open_on_connect,
+                                ),
+                            None,
+                        ),
                         PortableProtocolDraft::StandaloneSftp { primary, secondary } => (
                             primary,
                             true,
@@ -595,7 +674,17 @@ impl Workspace {
                         if profile.is_some() {
                             h.open_sftp_target(SftpTarget { id, profile }, cx)
                         } else {
-                            h.new_terminal_with_sftp(id, None, Some(sftp), w, cx)
+                            let PortableProtocolDraft::Ssh(_, options) = &d.protocol else {
+                                return;
+                            };
+                            h.open_ssh_terminal(
+                                id,
+                                None,
+                                Some(sftp),
+                                Some(options.ssh_tools),
+                                w,
+                                cx,
+                            )
                         }
                     } else {
                         h.open_page(TabKind::SessionManager, Action::Catalog.key(), cx);

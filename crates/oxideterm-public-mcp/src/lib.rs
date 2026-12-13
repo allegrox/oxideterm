@@ -34,12 +34,14 @@ pub use calls::{
     DesktopClipboardPayload, DesktopFrameArgs, DesktopHandleArgs, DesktopInputArgs,
     DesktopInputEvent, ForgetCredentialArgs, ForwardKind, HostToolLogPreset, HostToolOperation,
     HostToolResource, OpenDesktopArgs, PreparedQuickCommandRunArgs, PublicConnectionAuth,
-    PublicCredentialSlot, PublicDesktopMouseButton, PublicMoshIpFamily, PublicMoshPredictionMode,
-    PublicMoshUdpPortSelection, PublicQuickCommandConfirmationPolicy, PublicQuickCommandParameter,
+    PublicCredentialSlot, PublicDesktopMouseButton, PublicEtIpFamily, PublicEtJumphost,
+    PublicEtProfile, PublicEtTunnel, PublicEtTunnelEndpoint, PublicMoshIpFamily,
+    PublicMoshPredictionMode, PublicMoshUdpPortSelection, PublicProxyHopProfile,
+    PublicQuickCommandConfirmationPolicy, PublicQuickCommandParameter,
     PublicQuickCommandParameterKind, PublicQuickCommandTargetProtocol, PublicRdpNetworkProfile,
     PublicRemoteDesktopOptions, PublicRemoteDesktopProfile, PublicSavedConnectionProfile,
-    PublicSerialFlowControl, PublicSerialParity, PublicSshChannelStrategy,
-    PublicSyncConflictStrategy, PublicSyncSection, PublicTelnetControl,
+    PublicSerialFlowControl, PublicSerialParity, PublicSshChannelStrategy, PublicSshProfile,
+    PublicSshTools, PublicSyncConflictStrategy, PublicSyncSection, PublicTelnetControl,
     PublicTerminalBackspaceSequence, PublicTerminalDeleteSequence, PublicTerminalEncoding,
     PublicTerminalOptions, PublicTerminalSessionLogPolicy, PublicToolCall, PublicUpstreamProxy,
     PublicUpstreamProxyProtocol, PublicVncCompression, PublicVncImageQuality,
@@ -53,8 +55,9 @@ pub use calls::{
 };
 pub use handles::{
     AddonRef, ApprovalRef, ArtifactRef, AuditRef, ClientRef, CommandRef, ConnectionRef, DesktopRef,
-    FileSessionRef, ForwardRef, HandleParseError, NodeRef, OperationRef, QuickCommandRef,
-    RecordingRef, SyncPlanRef, TerminalRef, TransferRef, UndoRef, WorkspaceRef,
+    DirectoryCursor, DiscoveryTargetRef, FileSessionRef, ForwardRef, HandleParseError, NodeRef,
+    OperationRef, QuickCommandRef, RecordingRef, SyncPlanRef, TerminalInputState, TerminalRef,
+    TransferRef, UndoRef, WorkspaceRef,
 };
 pub use runtime::{PublicMcpHttpServer, start_http_server};
 pub use service::{PublicMcpService, PublicMcpState};

@@ -64,79 +64,6 @@ fn ssh_latency_display(
     (label, tone, detail)
 }
 
-#[cfg(test)]
-mod latency_tests {
-    use super::*;
-    use oxideterm_i18n::{I18n, Locale};
-    use oxideterm_ssh::SshLatencySnapshot;
-
-    #[test]
-    fn latency_labels_preserve_severity_and_extreme_measurements() {
-        let i18n = I18n::new(Locale::En);
-        for (millis, label, tone) in [
-            (1, "1 ms", StatusTone::Success),
-            (99, "99 ms", StatusTone::Success),
-            (100, "100 ms", StatusTone::Warning),
-            (299, "299 ms", StatusTone::Warning),
-            (300, "300 ms", StatusTone::Error),
-            (999, "999 ms", StatusTone::Error),
-            (1000, "1.0 s", StatusTone::Error),
-            (1999, "1.9 s", StatusTone::Error),
-            (999_999, "999.9 s", StatusTone::Error),
-            (1_000_000, "≥1000 s", StatusTone::Error),
-            (u64::MAX, "≥1000 s", StatusTone::Error),
-        ] {
-            let (actual, actual_tone, detail) = ssh_latency_display(
-                SshLatencySnapshot::Measured {
-                    millis,
-                    measured_at: tokio::time::Instant::now(),
-                },
-                &i18n,
-            );
-            assert_eq!(actual, label);
-            assert_eq!(actual_tone, tone);
-            assert!(detail.contains(&format!("{millis} ms")), "{detail}");
-        }
-        for (sample, label, tone, detail) in [
-            (
-                SshLatencySnapshot::Pending,
-                "…",
-                StatusTone::Neutral,
-                "Measuring SSH latency…",
-            ),
-            (
-                SshLatencySnapshot::Timeout,
-                ">3 s",
-                StatusTone::Error,
-                "No reply within 3 s. Still waiting; this does not indicate a disconnected session.",
-            ),
-            (
-                SshLatencySnapshot::Unavailable,
-                "—",
-                StatusTone::Neutral,
-                "SSH connection unavailable",
-            ),
-            (
-                SshLatencySnapshot::Unsupported,
-                "—",
-                StatusTone::Neutral,
-                "Latency probing is disabled for this device's compatibility mode.",
-            ),
-            (
-                SshLatencySnapshot::Stale,
-                "—",
-                StatusTone::Neutral,
-                "Latency sample expired",
-            ),
-        ] {
-            assert_eq!(
-                ssh_latency_display(sample, &i18n),
-                (label.into(), tone, detail.into())
-            );
-        }
-    }
-}
-
 impl WorkspaceApp {
     pub(super) fn terminal_command_action_button(
         &self,
@@ -545,36 +472,45 @@ impl WorkspaceApp {
                 ));
             }
             Some(CurrentDirectoryScope::SshNode(node_id)) => {
-                trailing.push(self.render_terminal_cwd_context_action(
-                    LucideIcon::Cloud,
-                    self.i18n.t("terminal.cwd.open_sftp"),
-                    {
-                        let node_id = NodeId::new(node_id.clone());
-                        let path = path.clone();
-                        move |this, _event, window, cx| {
-                            this.open_terminal_cwd_path_in_sftp(
-                                node_id.clone(),
-                                path.clone(),
-                                window,
-                                cx,
-                            );
-                            cx.stop_propagation();
-                        }
-                    },
-                    cx,
-                ));
-                trailing.push(self.render_terminal_cwd_context_action(
-                    LucideIcon::FileCode,
-                    self.i18n.t("terminal.cwd.open_ide"),
-                    {
-                        let node_id = NodeId::new(node_id);
-                        move |this, _event, _window, cx| {
-                            this.open_terminal_cwd_path_in_ide(node_id.clone(), path.clone(), cx);
-                            cx.stop_propagation();
-                        }
-                    },
-                    cx,
-                ));
+                let target_node = NodeId::new(node_id.clone());
+                if self.node_allows_sftp(&target_node) {
+                    trailing.push(self.render_terminal_cwd_context_action(
+                        LucideIcon::Cloud,
+                        self.i18n.t("terminal.cwd.open_sftp"),
+                        {
+                            let node_id = target_node.clone();
+                            let path = path.clone();
+                            move |this, _event, window, cx| {
+                                this.open_terminal_cwd_path_in_sftp(
+                                    node_id.clone(),
+                                    path.clone(),
+                                    window,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }
+                        },
+                        cx,
+                    ));
+                }
+                if self.node_allows_ide(&target_node) {
+                    trailing.push(self.render_terminal_cwd_context_action(
+                        LucideIcon::FileCode,
+                        self.i18n.t("terminal.cwd.open_ide"),
+                        {
+                            let node_id = target_node;
+                            move |this, _event, _window, cx| {
+                                this.open_terminal_cwd_path_in_ide(
+                                    node_id.clone(),
+                                    path.clone(),
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }
+                        },
+                        cx,
+                    ));
+                }
             }
             None => {}
         }

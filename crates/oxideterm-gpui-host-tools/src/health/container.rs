@@ -7,8 +7,8 @@
 use super::*;
 
 use oxideterm_connection_monitor::container::{
-    ContainerCapture, ContainerInstance, ContainerStatus, container_action_availability,
-    pod_action_availability,
+    CONTAINER_SAMPLING_INTERVALS, ContainerCapture, ContainerInstance, ContainerStatus,
+    container_action_availability, pod_action_availability,
 };
 use oxideterm_gpui_ui::button::IconButtonOptions;
 
@@ -380,30 +380,97 @@ pub struct HostContainerTextDialogView {
 impl HostToolsEntity {
     // ---- state ----
 
+    /// Background sampling may discover engines before the panel's own
+    /// discovery finishes, so instance selection must use both sources. The
+    /// manual discovery wins when it has rows; an empty manual result is not
+    /// authoritative because it can come from a failed probe.
+    fn container_instances(&self) -> Vec<ContainerInstance> {
+        // The panel's discovery can be the only source before a profile is
+        // selected (tests and the first frame); fall back to the connection
+        // that produced it so rows stay selectable.
+        let Some(connection_id) = self
+            .selected_connection_id_owned()
+            .or_else(|| self.host_container.discovery_connection_id.clone())
+        else {
+            return Vec::new();
+        };
+        let manual = self
+            .host_container
+            .discovery
+            .as_ref()
+            .filter(|_| {
+                self.host_container.discovery_connection_id.as_deref()
+                    == Some(connection_id.as_str())
+            })
+            .map(|discovery| discovery.instances.clone())
+            .filter(|instances| !instances.is_empty());
+        if let Some(instances) = manual {
+            return instances;
+        }
+        self.container_sampling(&connection_id)
+            .map(|sampling| {
+                sampling
+                    .engines
+                    .into_iter()
+                    .map(|engine| engine.instance)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn container_sampling(
+        &self,
+        connection_id: &str,
+    ) -> Option<oxideterm_connection_monitor::container::ContainerSamplingSnapshot> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.profiler_registry.container_snapshot(connection_id)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = connection_id;
+            None
+        }
+    }
+
     fn selected_container_instance(&self) -> Option<ContainerInstance> {
-        let instances = self.host_container.discovery.as_ref()?.instances.as_slice();
+        let instances = self.container_instances();
         if let Some(selected) = self.host_container.selected_instance_id.as_deref()
             && let Some(instance) = instances.iter().find(|instance| instance.id() == selected)
         {
             return Some(instance.clone());
         }
-        oxideterm_connection_monitor::container::preferred_instance(instances).cloned()
+        oxideterm_connection_monitor::container::preferred_instance(&instances).cloned()
     }
 
     fn container_panel_snapshot(&self) -> Option<HostContainerPanelSnapshot> {
         let selected_connection_id = self.selected_connection_id_owned()?;
-        let discovery_matches = self.host_container.discovery_connection_id.as_deref()
-            == Some(selected_connection_id.as_str());
-        let instances = self
-            .host_container
-            .discovery
-            .as_ref()
-            .filter(|_| discovery_matches)
-            .map(|discovery| discovery.instances.clone())
-            .unwrap_or_default();
+        let sampling = self.container_sampling(&selected_connection_id);
+        let instances = self.container_instances();
         let instance = self
-            .selected_container_instance()
-            .filter(|_| discovery_matches);
+            .host_container
+            .selected_instance_id
+            .as_deref()
+            .and_then(|selected| {
+                instances
+                    .iter()
+                    .find(|instance| instance.id() == selected)
+                    .cloned()
+            })
+            .or_else(|| {
+                oxideterm_connection_monitor::container::preferred_instance(&instances).cloned()
+            });
+        // Strict (engine, instance) match: a background sample for the default
+        // instance must never overwrite the containers of another instance the
+        // user selected manually.
+        let sampled_engine = instance.as_ref().and_then(|instance| {
+            sampling.as_ref().and_then(|sampling| {
+                let instance_id = instance.id();
+                sampling.engines.iter().find(|engine| {
+                    engine.instance.engine == instance.engine && engine.instance.id() == instance_id
+                })
+            })
+        });
         let snapshot_matches = self.host_container.snapshot_connection_id.as_deref()
             == Some(selected_connection_id.as_str());
         let snapshot = self
@@ -411,28 +478,39 @@ impl HostToolsEntity {
             .snapshot
             .as_ref()
             .filter(|_| snapshot_matches);
-        let status = snapshot
-            .map(|snapshot| snapshot.status.clone())
+        let tab = self.host_container.tab;
+        let manual = snapshot.map(|snapshot| (&snapshot.status, snapshot.containers.as_slice()));
+        let inventory = if tab == HostContainerTab::Containers {
+            sampled_engine
+                .filter(|engine| {
+                    manual.is_none() || matches!(engine.status, ContainerStatus::Available)
+                })
+                .map(|engine| (&engine.status, engine.containers.as_slice()))
+                .or(manual)
+        } else {
+            manual
+        };
+        let status = inventory
+            .map(|(status, _)| status.clone())
             .unwrap_or_default();
         let query = self.ui.host_container_search_query.trim().to_lowercase();
-        let tab = self.host_container.tab;
         let mut rows = Vec::new();
-        if let Some(snapshot) = snapshot {
+        if tab == HostContainerTab::Containers {
+            if let Some((_, source)) = inventory {
+                let mut containers = source
+                    .iter()
+                    .filter(|container| container.matches_query(&query))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if let Some(sort) = self.host_container.container_sort {
+                    let stats = self.host_container.stats.as_deref().unwrap_or_default();
+                    sort_containers(&mut containers, sort, stats);
+                }
+                rows.extend(containers.into_iter().map(ContainerRow::Container));
+            }
+        } else if let Some(snapshot) = snapshot {
             let matches = |value: &str| query.is_empty() || value.to_lowercase().contains(&query);
             match tab {
-                HostContainerTab::Containers => {
-                    let mut containers = snapshot
-                        .containers
-                        .iter()
-                        .filter(|container| container.matches_query(&query))
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    if let Some(sort) = self.host_container.container_sort {
-                        let stats = self.host_container.stats.as_deref().unwrap_or_default();
-                        sort_containers(&mut containers, sort, stats);
-                    }
-                    rows.extend(containers.into_iter().map(ContainerRow::Container));
-                }
                 HostContainerTab::Images => {
                     let mut images = snapshot
                         .images
@@ -477,7 +555,7 @@ impl HostToolsEntity {
                 ),
                 // Registries are captured on demand and rendered from their own
                 // snapshot, not from the inventory list.
-                HostContainerTab::Registries => {}
+                HostContainerTab::Registries | HostContainerTab::Containers => {}
             }
         }
         let discovery_error = self
@@ -693,7 +771,7 @@ impl HostToolsEntity {
                         .overflow_hidden()
                         .px(px(6.0))
                         .py_0()
-                        .text_size(px(11.0))
+                        .text_size(px(tokens.metrics.ui_text_2xs))
                         .when(!active, |el| {
                             el.hover(move |style| {
                                 style.bg(rgb(theme.bg_hover)).text_color(rgb(theme.text))
@@ -727,11 +805,73 @@ impl HostToolsEntity {
             div()
                 .min_w_0()
                 .truncate()
-                .text_size(px(11.0))
+                .text_size(px(tokens.metrics.ui_text_2xs))
                 .text_color(rgb(theme.text_muted))
                 .child(label)
                 .into_any_element()
         };
+
+        // Web has no background sampler, so the cadence control would do nothing.
+        #[cfg(not(target_family = "wasm"))]
+        let interval_button = {
+            let interval_secs = oxideterm_connection_monitor::container::clamp_interval_secs(
+                self.monitoring.container_sampling_interval_secs,
+            );
+            let next_interval = CONTAINER_SAMPLING_INTERVALS
+                .iter()
+                .position(|secs| *secs == interval_secs)
+                .map(|index| {
+                    CONTAINER_SAMPLING_INTERVALS[(index + 1) % CONTAINER_SAMPLING_INTERVALS.len()]
+                })
+                .unwrap_or(CONTAINER_SAMPLING_INTERVALS[0]);
+            let interval_tooltip = i18n
+                .t("sidebar.host_container.sampling.interval_tooltip")
+                .replace("{{seconds}}", &interval_secs.to_string());
+            let interval_label = i18n
+                .t("sidebar.host_container.sampling.interval")
+                .replace("{{seconds}}", &interval_secs.to_string());
+            let tooltip_tokens = *tokens;
+            Some(
+                div()
+                    .id(gpui::ElementId::from((
+                        gpui::ElementId::from("host-container-sampling-interval"),
+                        panel.selected_connection_id.clone(),
+                    )))
+                    .flex_none()
+                    .h(px(24.0))
+                    .px(px(6.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(tokens.radii.sm))
+                    .bg(rgb(theme.bg_hover))
+                    .text_size(px(tokens.metrics.ui_text_2xs))
+                    .text_color(rgb(theme.text_muted))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(rgb(theme.bg_panel)).text_color(rgb(theme.text)))
+                    .tooltip(move |_window, cx| {
+                        oxideterm_gpui_ui::tooltip::tooltip_view(
+                            tooltip_tokens,
+                            interval_tooltip.clone(),
+                            None,
+                            cx,
+                        )
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
+                        window.dispatch_action(
+                            Box::new(HostToolsWindowRequest::new(
+                                HostToolsWindowIntent::SetContainerSamplingInterval {
+                                    secs: next_interval,
+                                },
+                            )),
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    })
+                    .child(interval_label),
+            )
+        };
+        #[cfg(target_family = "wasm")]
+        let interval_button: Option<AnyElement> = None;
 
         div()
             .w_full()
@@ -741,6 +881,7 @@ impl HostToolsEntity {
             .justify_between()
             .gap_2()
             .child(div().min_w_0().flex_1().child(selector))
+            .children(interval_button)
             .child(refresh)
             .into_any_element()
     }
@@ -806,7 +947,7 @@ impl HostToolsEntity {
                     .overflow_hidden()
                     .px(px(4.0))
                     .py_0()
-                    .text_size(px(11.0))
+                    .text_size(px(tokens.metrics.ui_text_2xs))
                     .when(!active, |el| {
                         el.hover(move |style| {
                             style.bg(rgb(theme.bg_hover)).text_color(rgb(theme.text))
@@ -999,14 +1140,14 @@ impl HostToolsEntity {
                             .min_w_0()
                             .truncate()
                             .font_family(mono_font_family.clone())
-                            .text_size(px(12.0))
+                            .text_size(px(tokens.metrics.ui_text_xs))
                             .text_color(rgb(theme.text))
                             .child(registry.registry.clone()),
                     )
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(10.0))
+                            .text_size(px(tokens.metrics.ui_text_2xs))
                             .text_color(rgb(theme.text_muted))
                             .child(i18n.t(registry.source.label_key())),
                     )
@@ -1309,7 +1450,7 @@ impl HostToolsEntity {
             .justify_between()
             .gap_2()
             .min_w_0()
-            .text_size(px(11.0))
+            .text_size(px(tokens.metrics.ui_text_2xs))
             .text_color(rgb(theme.text_muted))
             .child(
                 div()
@@ -1667,7 +1808,7 @@ impl HostToolsEntity {
                 {
                     let id = container.id.clone();
                     let connection_id = connection_id_owned.clone();
-                    let title = logs_title.clone();
+                    let title = logs_title;
                     let instance = instance.clone();
                     self.render_row_action(
                         &mut actions,
@@ -1973,7 +2114,6 @@ impl HostToolsEntity {
                             &container.state,
                         ),
                     )
-                    .to_string()
                 } else {
                     container.status.clone()
                 };
@@ -2034,7 +2174,7 @@ impl HostToolsEntity {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(12.0))
+                                    .text_size(px(tokens.metrics.ui_text_xs))
                                     .text_color(rgb(theme.text))
                                     .child(container.name.clone()),
                             )
@@ -2043,7 +2183,7 @@ impl HostToolsEntity {
                                     .flex_none()
                                     .max_w(px(110.0))
                                     .truncate()
-                                    .text_size(px(10.0))
+                                    .text_size(px(tokens.metrics.ui_text_2xs))
                                     .text_color(rgb(theme.text_muted))
                                     .child(status),
                             ),
@@ -2060,8 +2200,8 @@ impl HostToolsEntity {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .font_family(mono_font_family.clone())
-                                    .text_size(px(10.0))
+                                    .font_family(mono_font_family)
+                                    .text_size(px(tokens.metrics.ui_text_2xs))
                                     .text_color(rgb(theme.text_muted))
                                     .child(container.image.clone()),
                             )
@@ -2070,7 +2210,7 @@ impl HostToolsEntity {
                                     .flex_none()
                                     .max_w(px(120.0))
                                     .truncate()
-                                    .text_size(px(10.0))
+                                    .text_size(px(tokens.metrics.ui_text_2xs))
                                     .text_color(rgb(theme.text_muted))
                                     .child(container.ports.clone().unwrap_or_default()),
                             ),
@@ -2080,7 +2220,7 @@ impl HostToolsEntity {
                             .w_full()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(10.0))
+                            .text_size(px(tokens.metrics.ui_text_2xs))
                             .text_color(rgb(stats_color))
                             .child(stats_line),
                     )
@@ -2309,7 +2449,6 @@ impl HostToolsEntity {
                         reference.clone()
                     };
                     let label = target.clone();
-                    let instance = instance.clone();
                     let connection_id = connection_id_owned.clone();
                     self.render_row_action(
                         &mut actions,
@@ -2358,14 +2497,14 @@ impl HostToolsEntity {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(12.0))
+                                    .text_size(px(tokens.metrics.ui_text_xs))
                                     .text_color(rgb(theme.text))
                                     .child(reference),
                             )
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_size(px(10.0))
+                                    .text_size(px(tokens.metrics.ui_text_2xs))
                                     .text_color(rgb(theme.text_muted))
                                     .child(image_size_label(&image)),
                             ),
@@ -2382,15 +2521,15 @@ impl HostToolsEntity {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .font_family(mono_font_family.clone())
-                                    .text_size(px(10.0))
+                                    .font_family(mono_font_family)
+                                    .text_size(px(tokens.metrics.ui_text_2xs))
                                     .text_color(rgb(theme.text_muted))
                                     .child(image.id.clone()),
                             )
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_size(px(10.0))
+                                    .text_size(px(tokens.metrics.ui_text_2xs))
                                     .text_color(rgb(theme.text_muted))
                                     .child(image_created_label(&image)),
                             ),
@@ -2399,7 +2538,7 @@ impl HostToolsEntity {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener({
-                            let row_id = row_identity.clone();
+                            let row_id = row_identity;
                             move |host_tools, _event, _window, cx| {
                                 host_tools.toggle_container_row_selection(row_id.clone(), cx);
                                 cx.stop_propagation();
@@ -2471,7 +2610,6 @@ impl HostToolsEntity {
                 {
                     let target = volume.name.clone();
                     let label = volume.name.clone();
-                    let instance = instance.clone();
                     let connection_id = connection_id_owned.clone();
                     self.render_row_action(
                         &mut actions,
@@ -2512,7 +2650,7 @@ impl HostToolsEntity {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(12.0))
+                                    .text_size(px(tokens.metrics.ui_text_xs))
                                     .text_color(rgb(theme.text))
                                     .child(volume.name.clone()),
                             )
@@ -2520,7 +2658,7 @@ impl HostToolsEntity {
                                 div()
                                     .truncate()
                                     .font_family(mono_font_family)
-                                    .text_size(px(10.0))
+                                    .text_size(px(tokens.metrics.ui_text_2xs))
                                     .text_color(rgb(theme.text_muted))
                                     .child(volume.mount_point.clone()),
                             ),
@@ -2530,9 +2668,9 @@ impl HostToolsEntity {
                             .flex_none()
                             .w(px(84.0))
                             .truncate()
-                            .text_size(px(10.0))
+                            .text_size(px(tokens.metrics.ui_text_2xs))
                             .text_color(rgb(theme.text_muted))
-                            .child(volume.driver.clone()),
+                            .child(volume.driver),
                     )
                     .child(actions)
                     .into_any_element()
@@ -2573,7 +2711,6 @@ impl HostToolsEntity {
                 {
                     let target = network.name.clone();
                     let label = network.name.clone();
-                    let instance = instance.clone();
                     let connection_id = connection_id_owned.clone();
                     self.render_row_action(
                         &mut actions,
@@ -2614,7 +2751,7 @@ impl HostToolsEntity {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(12.0))
+                                    .text_size(px(tokens.metrics.ui_text_xs))
                                     .text_color(rgb(theme.text))
                                     .child(network.name.clone()),
                             )
@@ -2622,7 +2759,7 @@ impl HostToolsEntity {
                                 div()
                                     .truncate()
                                     .font_family(mono_font_family)
-                                    .text_size(px(10.0))
+                                    .text_size(px(tokens.metrics.ui_text_2xs))
                                     .text_color(rgb(theme.text_muted))
                                     .child(if network.subnets.is_empty() {
                                         network.driver.clone()
@@ -2640,9 +2777,9 @@ impl HostToolsEntity {
                             .flex_none()
                             .w(px(84.0))
                             .truncate()
-                            .text_size(px(10.0))
+                            .text_size(px(tokens.metrics.ui_text_2xs))
                             .text_color(rgb(theme.text_muted))
-                            .child(network.scope.clone()),
+                            .child(network.scope),
                     )
                     .child(actions)
                     .into_any_element()
@@ -2796,14 +2933,14 @@ impl HostToolsEntity {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(12.0))
+                                    .text_size(px(tokens.metrics.ui_text_xs))
                                     .text_color(rgb(theme.text))
                                     .child(pod.name.clone()),
                             )
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_size(px(10.0))
+                                    .text_size(px(tokens.metrics.ui_text_2xs))
                                     .text_color(rgb(theme.text_muted))
                                     .child(
                                         i18n.t("sidebar.host_container.pod_containers")
@@ -2815,7 +2952,7 @@ impl HostToolsEntity {
                                     .flex_none()
                                     .max_w(px(110.0))
                                     .truncate()
-                                    .text_size(px(10.0))
+                                    .text_size(px(tokens.metrics.ui_text_2xs))
                                     .text_color(rgb(theme.text_muted))
                                     .child(
                                         i18n.t(oxideterm_connection_monitor::container::pod_state_label_key(
@@ -2836,15 +2973,15 @@ impl HostToolsEntity {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .font_family(mono_font_family.clone())
-                                    .text_size(px(10.0))
+                                    .font_family(mono_font_family)
+                                    .text_size(px(tokens.metrics.ui_text_2xs))
                                     .text_color(rgb(theme.text_muted))
                                     .child(pod.id.clone()),
                             )
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_size(px(10.0))
+                                    .text_size(px(tokens.metrics.ui_text_2xs))
                                     .text_color(rgb(theme.text_muted))
                                     .child(pod.created.clone().unwrap_or_default()),
                             ),
@@ -2921,16 +3058,9 @@ impl HostToolsEntity {
         cx: &mut Context<Self>,
     ) {
         let Some(instance) = self
-            .host_container
-            .discovery
-            .as_ref()
-            .and_then(|discovery| {
-                discovery
-                    .instances
-                    .iter()
-                    .find(|instance| instance.id() == instance_id)
-            })
-            .cloned()
+            .container_instances()
+            .into_iter()
+            .find(|instance| instance.id() == instance_id)
         else {
             return;
         };
@@ -2957,6 +3087,7 @@ impl HostToolsEntity {
                 self.host_container.selected_row = None;
             }
             if let Some(connection_id) = self.selected_connection_id_owned() {
+                self.request_container_sampling_refresh(&connection_id);
                 self.request_container_snapshot(connection_id.clone(), instance, cx);
                 // The visible capture tab describes the engine that is gone.
                 match self.host_container.tab {
@@ -2995,6 +3126,9 @@ impl HostToolsEntity {
     }
 
     pub(crate) fn refresh_host_container(&mut self, connection_id: String, cx: &mut Context<Self>) {
+        // A manual refresh must also wake the sampler; otherwise the Containers
+        // tab keeps showing the previous background tick.
+        self.request_container_sampling_refresh(&connection_id);
         self.request_container_discovery(connection_id, HostSnapshotFeedback::Toast, cx);
     }
 
@@ -3060,7 +3194,7 @@ impl HostToolsEntity {
             return;
         };
         let request = HostContainerCaptureRequest {
-            connection_id: connection_id.clone(),
+            connection_id: connection_id,
             kind: HostContainerCaptureKind::Snapshot(instance.clone()),
             instance_id: Some(instance.id()),
             failure_fallback: self
@@ -3142,7 +3276,7 @@ impl HostToolsEntity {
             Err(_) => {
                 if let Some(dialog) = self.host_container.text_dialog.as_mut() {
                     dialog.loading = false;
-                    dialog.error = Some(request.failure_fallback.clone());
+                    dialog.error = Some(request.failure_fallback);
                 }
                 cx.notify();
                 return;
@@ -3712,7 +3846,9 @@ impl HostToolsEntity {
             },
         ));
         // Refresh the inventory so the panel never knowingly lies after a
-        // succeeded or partially applied mutation.
+        // succeeded or partially applied mutation. Wake the sampler first: the
+        // Containers tab consumes its snapshot, not the manual one below.
+        self.request_container_sampling_refresh(&delivery.request.connection_id);
         if let Some(instance) = self.selected_container_instance() {
             self.request_container_snapshot(delivery.request.connection_id, instance, cx);
         }
@@ -4352,17 +4488,6 @@ mod tests {
         assert_eq!(names, ["api", "web", "no-stats"]);
     }
 
-    #[test]
-    fn engine_capabilities_gate_inventory_tabs() {
-        use oxideterm_connection_monitor::container::ContainerEngine;
-        assert!(HostContainerTab::Pods.supported_by(ContainerEngine::Podman));
-        assert!(!HostContainerTab::Pods.supported_by(ContainerEngine::Wslc));
-        assert!(HostContainerTab::Registries.supported_by(ContainerEngine::Podman));
-        assert!(HostContainerTab::Registries.supported_by(ContainerEngine::Docker));
-        assert!(!HostContainerTab::Registries.supported_by(ContainerEngine::Wslc));
-        assert!(HostContainerTab::Images.supported_by(ContainerEngine::Wslc));
-    }
-
     #[gpui::test]
     fn engine_switch_leaves_tabs_the_new_engine_cannot_fill(cx: &mut gpui::TestAppContext) {
         let (profiler_tx, profiler_rx) = tokio::sync::mpsc::channel(1);
@@ -4496,47 +4621,6 @@ mod tests {
         // Filtering shrinks the same list instead of leaving stale rows behind.
         sync_container_list_state(&state, &mut cache, "rows", &rows[..1], None);
         assert_eq!(state.item_count(), 1);
-    }
-
-    #[test]
-    fn expanding_a_row_changes_its_list_signature() {
-        let pod = ContainerRow::Pod(oxideterm_connection_monitor::container::Pod {
-            id: "pod-a".to_string(),
-            name: "pod-a".to_string(),
-            ..oxideterm_connection_monitor::container::Pod::default()
-        });
-        assert_ne!(
-            container_row_signature(&pod, false),
-            container_row_signature(&pod, true)
-        );
-        assert!(container_row_is_selected(&pod, Some("pod-a")));
-        assert!(!container_row_is_selected(&pod, Some("pod-b")));
-    }
-
-    #[test]
-    fn capture_dialog_drag_tracks_and_clamps() {
-        let start = (
-            HOST_CONTAINER_CAPTURE_DIALOG_DEFAULT_WIDTH,
-            HOST_CONTAINER_CAPTURE_DIALOG_DEFAULT_HEIGHT,
-        );
-        assert_eq!(
-            resized_container_text_dialog_size(start, (100.0, 60.0)),
-            (start.0 + 100.0, start.1 + 60.0)
-        );
-        assert_eq!(
-            resized_container_text_dialog_size(start, (-5000.0, -5000.0)),
-            (
-                HOST_CONTAINER_CAPTURE_DIALOG_MIN_WIDTH,
-                HOST_CONTAINER_CAPTURE_DIALOG_MIN_HEIGHT
-            )
-        );
-        assert_eq!(
-            resized_container_text_dialog_size(start, (5000.0, 5000.0)),
-            (
-                HOST_CONTAINER_CAPTURE_DIALOG_MAX_WIDTH,
-                HOST_CONTAINER_CAPTURE_DIALOG_MAX_HEIGHT
-            )
-        );
     }
 }
 

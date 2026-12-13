@@ -5,8 +5,7 @@ workspace = true
 name = "oxideterm-gpui-connections"
 edition.workspace = true
 license.workspace = true
-version.workspace = true
-
+version = "0.1.0"
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
@@ -33,6 +32,7 @@ oxideterm-audit = { path = "../oxideterm-audit" }
 oxideterm-ble = { path = "../oxideterm-ble" }
 oxideterm-connections = { path = "../oxideterm-connections" }
 oxideterm-discovery = { path = "../oxideterm-discovery" }
+oxideterm-et = { path = "../oxideterm-et" }
 oxideterm-docker = { path = "../oxideterm-docker" }
 oxideterm-forwarding = { path = "../oxideterm-forwarding" }
 oxideterm-ftp = { path = "../oxideterm-ftp" }

@@ -167,6 +167,7 @@ fn remote_desktop_edit_form_restores_options_without_loading_secret() {
             session_mode: RemoteDesktopVncSessionMode::Exclusive,
             image_quality: RemoteDesktopVncImageQuality::BestQuality,
             compression: RemoteDesktopVncCompression::High,
+            disable_extended_clipboard: true,
             ..Default::default()
         },
         spice: Default::default(),
@@ -432,7 +433,7 @@ fn selected_text_is_replaced_by_committed_input() {
 
 #[test]
 fn remote_desktop_form_uses_privacy_preserving_session_defaults() {
-    let form = NewConnectionForm::default();
+    let mut form = NewConnectionForm::default();
 
     assert!(form.remote_desktop_session_options.clipboard.text);
     assert!(form.remote_desktop_session_options.clipboard.images);
@@ -456,6 +457,20 @@ fn remote_desktop_form_uses_privacy_preserving_session_defaults() {
         form.remote_desktop_session_options.vnc.compression,
         RemoteDesktopVncCompression::Balanced
     );
+    assert!(
+        !form
+            .remote_desktop_session_options
+            .vnc
+            .disable_extended_clipboard
+    );
+    super::toggle_remote_desktop_feature(
+        &mut form.remote_desktop_session_options,
+        super::RemoteDesktopSessionFeature::DisableVncExtendedClipboard,
+    );
+    assert!(super::remote_desktop_feature_selected(
+        &form.remote_desktop_session_options,
+        super::RemoteDesktopSessionFeature::DisableVncExtendedClipboard,
+    ));
 }
 
 #[test]
@@ -489,6 +504,7 @@ fn backspace_handles_selection_and_empty_fields() {
 #[test]
 fn jump_hop_uses_saved_connection_metadata_without_secrets() {
     let connection = ConnectionInfo {
+        shared_credential_id: None,
         totp_credential_id: None,
         empty_password: false,
         id: "conn-1".to_string(),
@@ -520,6 +536,7 @@ fn jump_hop_uses_saved_connection_metadata_without_secrets() {
         legacy_ssh_compatibility: true,
         ssh_algorithms: oxideterm_connections::SshAlgorithmPreferences::default(),
         post_connect_command: None,
+        default_project_directory: None,
         pre_connect_command: None,
     };
     let mut hop = NewConnectionProxyHop::new();

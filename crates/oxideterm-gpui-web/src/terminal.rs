@@ -154,6 +154,18 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_ssh_terminal(node, split, open_sftp, None, w, cx);
+    }
+
+    pub(crate) fn open_ssh_terminal(
+        &mut self,
+        node: String,
+        split: Option<SplitDirection>,
+        open_sftp: Option<bool>,
+        tools: Option<oxideterm_gpui_connections::form_model::ConnectionSshTools>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if is_ble_node(&node) {
             if split.is_some() {
                 self.notice("remote_desktop.capability_unsupported", cx);
@@ -168,6 +180,12 @@ impl Workspace {
             return;
         }
         let is_local = node == "local";
+        // Saved profiles retain their live policy until edits are actually persisted.
+        if !is_local && !self.profile_details.contains_key(&node) {
+            if let Some(tools) = tools {
+                self.set_node_ssh_tools(&node, tools, cx);
+            }
+        }
         let kind = if is_local {
             TabKind::LocalTerminal
         } else {
@@ -282,8 +300,20 @@ impl Workspace {
         );
         self.sync_active_scope(cx);
         let sftp_node = (self.demo
-            && open_sftp
-                .unwrap_or_else(|| self.profile_details.get(&node).is_some_and(|p| p.open_sftp)))
+            && self.node_allows_sftp(&node)
+            && open_sftp.unwrap_or_else(|| {
+                self.profile_details
+                    .get(&node)
+                    .map(|profile| profile.sftp_on_connect_policy())
+                    .unwrap_or_default()
+                    .resolve(
+                        self.settings
+                            .read(cx)
+                            .settings(cx)
+                            .sftp
+                            .auto_open_on_connect,
+                    )
+            }))
         .then(|| node.clone());
         self.send(
             GatewayRequest::Open {
@@ -658,6 +688,7 @@ impl Workspace {
                 }
             }
             GatewayEvent::DemoDirectoryChanged { session } => {
+                self.follow_reported_file_directory(TerminalSessionId(session), cx);
                 if let Some(s) = self.sessions.get(&TerminalSessionId(session))
                     && let Some(f) = &self.files
                 {

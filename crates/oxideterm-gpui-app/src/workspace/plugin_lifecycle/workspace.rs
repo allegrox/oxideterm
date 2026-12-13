@@ -20,7 +20,8 @@ impl WorkspaceApp {
                     TabKind::Workspace
                     | TabKind::LocalTerminal
                     | TabKind::SshTerminal
-                    | TabKind::MoshTerminal => "terminal",
+                    | TabKind::MoshTerminal
+                    | TabKind::EtTerminal => "terminal",
                     TabKind::Ide => "project",
                     TabKind::Sftp | TabKind::FileManager => "files",
                     TabKind::RemoteDesktop => "desktop",
@@ -60,8 +61,12 @@ impl WorkspaceApp {
                     "idle" | "link-down" => "disconnected",
                     state => state,
                 };
+                let allows_forwards = node["id"].as_str().is_some_and(|id| {
+                    self.node_allows_port_forwarding(&oxideterm_ssh::NodeId::new(id))
+                });
                 let forwards = node["connectionId"]
                     .as_str()
+                    .filter(|_| allows_forwards)
                     .and_then(|id| self.forwarding_service.registry().get(id))
                     .map(|manager| {
                         manager
@@ -136,7 +141,7 @@ impl WorkspaceApp {
                 WorkspacePage::CloudSync => self.open_cloud_sync_tab(window, cx),
                 WorkspacePage::Notifications => self.open_notification_center_tab(window, cx),
                 WorkspacePage::LocalTerminal => {
-                    if let Err(error) = self.create_local_terminal_tab(window, cx) {
+                    if let Err(error) = self.create_agent_local_terminal_tab(window, cx) {
                         self.plugin_entity.update(cx, |plugins, _cx| {
                             plugins.registry_mut().record_manager_error(
                                 plugin_id.to_string(),
@@ -148,13 +153,13 @@ impl WorkspaceApp {
             },
             WorkspaceDestination::Sftp { node_id } => {
                 let node_id = oxideterm_ssh::NodeId::new(node_id);
-                if self.node_router.contains_node(&node_id) {
+                if self.node_allows_sftp(&node_id) {
                     self.open_sftp_tab(node_id, window, cx);
                 }
             }
             WorkspaceDestination::Forwards { node_id } => {
                 let node_id = oxideterm_ssh::NodeId::new(node_id);
-                if self.node_router.contains_node(&node_id) {
+                if self.node_allows_port_forwarding(&node_id) {
                     self.open_forwards_tab(node_id, window, cx);
                 }
             }

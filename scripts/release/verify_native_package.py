@@ -16,6 +16,8 @@ from pathlib import Path
 
 from conpty_runtime import runtime_files as conpty_runtime_files, verify_digest
 from package_native import (
+    host_triple,
+    linux_gnu_multiarch_triplet,
     macos_binary_paths,
     macos_bundle_version_fields,
     macos_signing_identity,
@@ -33,14 +35,39 @@ REQUIRED_DOCUMENTS = {
     "CC-BY-SA-3.0.txt",
     "CC-BY-SA-4.0.txt",
     "CC-BY-SA-2.5.txt",
+    "CC-BY-3.0.txt",
     "CC-BY-4.0.txt",
     "MATERIAL-ICON-THEME-LICENSE-MIT",
     "THIRD_PARTY_NOTICES.md",
-    "AGENT_THIRD_PARTY_NOTICES.md",
 }
 LINUX_DEB_GRAPHICS_RECOMMENDS = {"libegl1", "libvulkan1"}
 LINUX_RPM_GRAPHICS_RECOMMENDS = {"libglvnd-egl", "vulkan-loader"}
-LINUX_GLIBC_MAX_VERSION = (2, 35)
+LINUX_DEB_MEDIA_RECOMMENDS = {
+    "gstreamer1.0-plugins-base",
+    "gstreamer1.0-plugins-good",
+    "gstreamer1.0-plugins-bad",
+    "gstreamer1.0-libav",
+    "gstreamer1.0-x",
+    "gstreamer1.0-pulseaudio",
+}
+LINUX_RPM_MEDIA_RECOMMENDS = {
+    "gstreamer1-plugins-base",
+    "gstreamer1-plugins-good",
+    "gstreamer1-plugins-bad-free",
+    "gstreamer1-plugin-openh264",
+    "openh264",
+}
+LINUX_GLIBC_MAX_VERSION = (2, 31)
+LINUX_GLIBC_MAX_VERSIONS = {
+    "x86_64-unknown-linux-gnu": (2, 31),
+    "aarch64-unknown-linux-gnu": (2, 31),
+    # Upstream glibc introduced LoongArch64 New World in 2.36; Deepin 25
+    # (crimson) cross-builds target glibc 2.38 so both Deepin 25 and newer
+    # Debian/Ubuntu/New World distributions are supported.
+    "loongarch64-unknown-linux-gnu": (2, 38),
+    # Debian 13 (trixie) cross-builds target official riscv64 releases.
+    "riscv64gc-unknown-linux-gnu": (2, 41),
+}
 MACOS_MIN_SDK_VERSION = (26, 0, 0)
 MACOS_MAX_DEPLOYMENT_TARGET = (13, 0, 0)
 PACKAGE_VERSION_FILENAME = "VERSION"
@@ -65,6 +92,8 @@ def target_label(target: str) -> str:
         "aarch64-pc-windows-msvc": "windows_arm64",
         "x86_64-unknown-linux-gnu": "linux_x64",
         "aarch64-unknown-linux-gnu": "linux_arm64",
+        "loongarch64-unknown-linux-gnu": "linux_loong64",
+        "riscv64gc-unknown-linux-gnu": "linux_riscv64",
     }
     if target not in labels:
         raise ValueError(f"unsupported release target: {target}")
@@ -92,11 +121,12 @@ def expected_artifact_names(target: str, version: str) -> set[str]:
     if "linux" in target:
         names.update(
             {
-                f"OxideTerm_{version}_{label}.AppImage",
                 f"OxideTerm_{version}_{label}.deb",
                 f"OxideTerm_{version}_{label}.rpm",
             }
         )
+        if target in {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"}:
+            names.add(f"OxideTerm_{version}_{label}.AppImage")
     return names
 
 
@@ -257,7 +287,16 @@ def verify_binary_architecture(path: Path, target: str) -> None:
     if not file_tool:
         raise RuntimeError("file is required for release architecture verification")
     description = run_checked([file_tool, str(path)]).lower()
-    expected = ("x86-64", "x86_64") if target.startswith("x86_64") else ("arm64", "aarch64")
+    if target.startswith("x86_64"):
+        expected = ("x86-64", "x86_64")
+    elif target.startswith("aarch64"):
+        expected = ("arm64", "aarch64")
+    elif target.startswith("loongarch64"):
+        expected = ("loongarch",)
+    elif target.startswith("riscv64"):
+        expected = ("risc-v", "riscv")
+    else:
+        raise RuntimeError(f"unsupported architecture verification target: {target}")
     if not any(marker in description for marker in expected):
         raise RuntimeError(f"{path.name} does not match {target}: {description.strip()}")
 
@@ -299,7 +338,56 @@ def extract_portable_binary(path: Path, target: str, destination: Path) -> Path:
     return matches[0]
 
 
-def verify_linux_dynamic_libraries(binary: Path) -> None:
+def parse_elf_needed_libraries(dynamic_section: str) -> list[str]:
+    """Extract DT_NEEDED shared library filenames from `readelf -d` output."""
+    return re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", dynamic_section)
+
+
+def linux_portable_binary_paths(package_root: Path, target: str) -> list[Path]:
+    """Collect every shipped Linux ELF executable under a portable package root."""
+    binaries = [package_root / "oxideterm-native"]
+    for candidate in (
+        package_root / "resources" / "cli-bin" / target / "oxideterm",
+        package_root / "tools" / "oxideterm-update-helper",
+    ):
+        if candidate.is_file():
+            binaries.append(candidate)
+    return binaries
+
+
+def verify_linux_dynamic_libraries(binary: Path, target: str | None = None) -> None:
+    if target and target != host_triple():
+        readelf = shutil.which("readelf")
+        if not readelf:
+            raise RuntimeError("readelf is required for cross-target Linux library verification")
+        needed = parse_elf_needed_libraries(run_checked([readelf, "-d", str(binary)]))
+        if not needed:
+            raise RuntimeError(f"{binary.name} does not declare any DT_NEEDED shared libraries")
+        triplet = linux_gnu_multiarch_triplet(target)
+        target_dirs = [
+            Path("/usr/lib") / triplet,
+            Path("/lib") / triplet,
+            Path("/usr") / triplet / "lib",
+        ]
+        # Architecture-qualified dynamic loaders (for example
+        # ld-linux-loongarch-lp64d.so.1) live under /lib64 even on multiarch
+        # hosts; keep regular shared libraries scoped strictly to target dirs
+        # so host /lib64 libraries cannot mask missing cross libraries.
+        loader_dirs = [*target_dirs, Path("/lib64"), Path("/usr/lib64")]
+        missing = [
+            library
+            for library in needed
+            if not any(
+                (directory / library).exists()
+                for directory in (loader_dirs if library.startswith("ld-linux-") else target_dirs)
+            )
+        ]
+        if missing:
+            raise RuntimeError(
+                f"Cross-compiled Linux binary has unresolved libraries in {triplet}: {', '.join(missing)}"
+            )
+        return
+
     ldd = shutil.which("ldd")
     if not ldd:
         raise RuntimeError("ldd is required for Linux release verification")
@@ -319,7 +407,7 @@ def parse_glibc_versions(version_info: str) -> set[tuple[int, int]]:
     }
 
 
-def verify_linux_glibc_compatibility(binary: Path) -> None:
+def verify_linux_glibc_compatibility(binary: Path, target: str | None = None) -> None:
     """Reject release binaries that exceed the supported glibc baseline."""
     readelf = shutil.which("readelf")
     if not readelf:
@@ -332,9 +420,14 @@ def verify_linux_glibc_compatibility(binary: Path) -> None:
     if not versions:
         raise RuntimeError(f"{binary.name} does not declare any glibc symbol versions")
     required_version = max(versions)
-    if required_version > LINUX_GLIBC_MAX_VERSION:
+    max_version = (
+        LINUX_GLIBC_MAX_VERSIONS.get(target, LINUX_GLIBC_MAX_VERSION)
+        if target
+        else LINUX_GLIBC_MAX_VERSION
+    )
+    if required_version > max_version:
         required = ".".join(str(component) for component in required_version)
-        supported = ".".join(str(component) for component in LINUX_GLIBC_MAX_VERSION)
+        supported = ".".join(str(component) for component in max_version)
         raise RuntimeError(
             f"{binary.name} requires glibc {required}, "
             f"exceeding the supported {supported} baseline"
@@ -367,10 +460,15 @@ def verify_deb(path: Path, expected_version: str) -> None:
     info = run_checked([dpkg_deb, "--field", str(path), "Depends"])
     if not info.strip():
         raise RuntimeError(f"{path.name} has an empty Depends field")
+    for forbidden in sorted(LINUX_DEB_MEDIA_RECOMMENDS):
+        if forbidden in re.findall(r"[A-Za-z0-9][A-Za-z0-9+.-]*", info):
+            raise RuntimeError(
+                f"{path.name} Depends field must not hard-require optional media plugin {forbidden}"
+            )
     recommendations = run_checked([dpkg_deb, "--field", str(path), "Recommends"])
     require_metadata_values(
         recommendations,
-        LINUX_DEB_GRAPHICS_RECOMMENDS,
+        LINUX_DEB_GRAPHICS_RECOMMENDS | LINUX_DEB_MEDIA_RECOMMENDS,
         path,
         "Recommends field",
     )
@@ -391,12 +489,18 @@ def verify_rpm(path: Path, target: str, expected_version: str) -> None:
         if name not in listing:
             raise RuntimeError(f"{path.name} does not contain {name}")
     requirements = run_checked([rpm, "-qpR", str(path)])
-    if not any(".so" in requirement for requirement in requirements.splitlines()):
+    requirement_lines = requirements.splitlines()
+    if not any(".so" in requirement for requirement in requirement_lines):
         raise RuntimeError(f"{path.name} has no shared-library runtime requirements")
+    for forbidden in sorted(LINUX_RPM_MEDIA_RECOMMENDS):
+        if forbidden in requirement_lines:
+            raise RuntimeError(
+                f"{path.name} Requires must not hard-require optional media package {forbidden}"
+            )
     recommendations = run_checked([rpm, "-qp", "--recommends", str(path)])
     require_metadata_values(
         recommendations,
-        LINUX_RPM_GRAPHICS_RECOMMENDS,
+        LINUX_RPM_GRAPHICS_RECOMMENDS | LINUX_RPM_MEDIA_RECOMMENDS,
         path,
         "recommended packages",
     )
@@ -411,7 +515,13 @@ def verify_rpm(path: Path, target: str, expected_version: str) -> None:
         raise RuntimeError(
             f"{path.name} contains RPM version {actual_version!r}, expected {expected_rpm_version!r}"
         )
-    expected_arch = "x86_64" if target.startswith("x86_64") else "aarch64"
+    rpm_arch_map = {
+        "x86_64-unknown-linux-gnu": "x86_64",
+        "aarch64-unknown-linux-gnu": "aarch64",
+        "loongarch64-unknown-linux-gnu": "loongarch64",
+        "riscv64gc-unknown-linux-gnu": "riscv64",
+    }
+    expected_arch = rpm_arch_map[target]
     actual_arch = run_checked([rpm, "-qp", "--qf", "%{ARCH}", str(path)]).strip()
     if actual_arch != expected_arch:
         raise RuntimeError(f"{path.name} contains RPM arch {actual_arch!r}, expected {expected_arch!r}")
@@ -428,6 +538,12 @@ def verify_appimage(path: Path, expected_version: str) -> None:
                 raise RuntimeError(f"{path.name} does not contain {name}")
         if not list((extracted / "usr" / "lib").glob("libgssapi*.so*")):
             raise RuntimeError(f"{path.name} does not contain the Kerberos GSSAPI runtime")
+        for forbidden in ("libstdc++.so*", "libgcc_s.so*", "libvulkan.so*", "libGL*.so*", "libEGL.so*", "libdrm*.so*"):
+            bundled = list((extracted / "usr" / "lib").glob(forbidden))
+            if bundled:
+                raise RuntimeError(
+                    f"{path.name} must not bundle host runtime/GPU library {bundled[0].name}"
+                )
         versions = list(extracted.rglob(PACKAGE_VERSION_FILENAME))
         if not versions or all(item.read_text(encoding="utf-8").strip() != expected_version for item in versions):
             raise RuntimeError(f"{path.name} does not contain version {expected_version}")
@@ -485,15 +601,18 @@ def verify_release(
     verify_portable_archive(portable_path, target, version)
     with tempfile.TemporaryDirectory() as directory:
         binary = extract_portable_binary(portable_path, target, Path(directory))
-        verify_binary_architecture(binary, target)
         if "linux" in target:
-            verify_linux_dynamic_libraries(binary)
-            verify_linux_glibc_compatibility(binary)
-        elif macos:
-            verify_macos_build_version(binary)
-            if macos_signed:
-                for path in macos_binary_paths(binary.parent):
-                    verify_macos_signature(path)
+            for linux_binary in linux_portable_binary_paths(binary.parent, target):
+                verify_binary_architecture(linux_binary, target)
+                verify_linux_dynamic_libraries(linux_binary, target)
+                verify_linux_glibc_compatibility(linux_binary, target)
+        else:
+            verify_binary_architecture(binary, target)
+            if macos:
+                verify_macos_build_version(binary)
+                if macos_signed:
+                    for path in macos_binary_paths(binary.parent):
+                        verify_macos_signature(path)
 
     if "windows" in target:
         verify_windows_installer(dist / f"OxideTerm_{version}_{label}-setup.exe", version, target)
@@ -513,7 +632,8 @@ def verify_release(
                 legacy_archive, version, signed=macos_signed, notarized=macos_notarized
             )
     elif "linux" in target:
-        verify_appimage(dist / f"OxideTerm_{version}_{label}.AppImage", version)
+        if target in {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"}:
+            verify_appimage(dist / f"OxideTerm_{version}_{label}.AppImage", version)
         verify_deb(dist / f"OxideTerm_{version}_{label}.deb", version)
         verify_rpm(dist / f"OxideTerm_{version}_{label}.rpm", target, version)
 

@@ -40,6 +40,7 @@ pub struct AuditHealth {
 use crate::model::PendingRecord;
 
 enum Request {
+    RecordingSinkOpened,
     Record(PendingRecord),
     Query(AuditQuery, Sender<Result<AuditPage, AuditError>>),
     Sessions(
@@ -85,7 +86,7 @@ enum Request {
 pub struct AuditClient {
     source: crate::AuditSource,
     instance_id: String,
-    sender: Sender<Request>,
+    sender: Sender<Box<Request>>,
     health: Arc<Mutex<HealthState>>,
     recording: Arc<RecordingRuntime>,
 }
@@ -152,7 +153,7 @@ impl AuditClient {
             return Err(AuditError::TooLarge);
         }
         self.sender
-            .try_send(Request::Record(record))
+            .try_send(Box::new(Request::Record(record)))
             .map_err(|error| {
                 let error = match error {
                     TrySendError::Full(_) => AuditError::QueueFull,
@@ -175,7 +176,7 @@ impl AuditClient {
     ) -> Result<crate::RecordingListPage, AuditError> {
         let (tx, rx) = async_channel::bounded(1);
         self.sender
-            .send(Request::RecordingList(None, before, limit, tx))
+            .send(Box::new(Request::RecordingList(None, before, limit, tx)))
             .await
             .map_err(|_| AuditError::Closed)?;
         rx.recv().await.map_err(|_| AuditError::Closed)?
@@ -189,7 +190,12 @@ impl AuditClient {
     ) -> Result<crate::RecordingListPage, AuditError> {
         let (tx, rx) = async_channel::bounded(1);
         self.sender
-            .send(Request::RecordingList(Some(session_id), before, limit, tx))
+            .send(Box::new(Request::RecordingList(
+                Some(session_id),
+                before,
+                limit,
+                tx,
+            )))
             .await
             .map_err(|_| AuditError::Closed)?;
         rx.recv().await.map_err(|_| AuditError::Closed)?
@@ -204,13 +210,13 @@ impl AuditClient {
     ) -> Result<crate::RecordingPage, AuditError> {
         let (tx, rx) = async_channel::bounded(1);
         self.sender
-            .send(Request::RecordingPage(
+            .send(Box::new(Request::RecordingPage(
                 id,
                 after_sequence,
                 after_ms,
                 limit,
                 tx,
-            ))
+            )))
             .await
             .map_err(|_| AuditError::Closed)?;
         rx.recv().await.map_err(|_| AuditError::Closed)?
@@ -219,7 +225,7 @@ impl AuditClient {
     pub async fn query(&self, query: AuditQuery) -> Result<AuditPage, AuditError> {
         let (sender, receiver) = async_channel::bounded(1);
         self.sender
-            .send(Request::Query(query, sender))
+            .send(Box::new(Request::Query(query, sender)))
             .await
             .map_err(|_| AuditError::Closed)?;
         receiver.recv().await.map_err(|_| AuditError::Closed)?
@@ -230,7 +236,7 @@ impl AuditClient {
     ) -> Result<AuditSessionPage, AuditError> {
         let (sender, receiver) = async_channel::bounded(1);
         self.sender
-            .send(Request::Sessions(query, sender))
+            .send(Box::new(Request::Sessions(query, sender)))
             .await
             .map_err(|_| AuditError::Closed)?;
         receiver.recv().await.map_err(|_| AuditError::Closed)?
@@ -238,7 +244,7 @@ impl AuditClient {
     pub async fn policy(&self) -> Result<crate::AuditPolicy, AuditError> {
         let (tx, rx) = async_channel::bounded(1);
         self.sender
-            .send(Request::Policy(tx))
+            .send(Box::new(Request::Policy(tx)))
             .await
             .map_err(|_| AuditError::Closed)?;
         rx.recv().await.map_err(|_| AuditError::Closed)?
@@ -247,11 +253,11 @@ impl AuditClient {
     pub async fn set_policy(&self, policy: crate::AuditPolicy) -> Result<(), AuditError> {
         let (tx, rx) = async_channel::bounded(1);
         self.sender
-            .send(Request::SetPolicy(
+            .send(Box::new(Request::SetPolicy(
                 policy,
                 ManagementOperation::new(self, "audit_policy", None, None),
                 tx,
-            ))
+            )))
             .await
             .map_err(|_| AuditError::Closed)?;
         rx.recv().await.map_err(|_| AuditError::Closed)?
@@ -260,7 +266,7 @@ impl AuditClient {
     pub async fn clear_before(&self, before: i64) -> Result<usize, AuditError> {
         let (tx, rx) = async_channel::bounded(1);
         self.sender
-            .send(Request::Clear(
+            .send(Box::new(Request::Clear(
                 before,
                 ManagementOperation::new(
                     self,
@@ -269,7 +275,7 @@ impl AuditClient {
                     Some(&format!("before_ms={before}")),
                 ),
                 tx,
-            ))
+            )))
             .await
             .map_err(|_| AuditError::Closed)?;
         rx.recv().await.map_err(|_| AuditError::Closed)?
@@ -290,7 +296,9 @@ impl AuditClient {
             Some(&management::export_scope(&query, format, details)),
         );
         self.sender
-            .send(Request::Export(query, path, format, details, operation, tx))
+            .send(Box::new(Request::Export(
+                query, path, format, details, operation, tx,
+            )))
             .await
             .map_err(|_| AuditError::Closed)?;
         rx.recv().await.map_err(|_| AuditError::Closed)?
@@ -302,8 +310,6 @@ pub struct AuditService {
     stop_at: Arc<Mutex<Option<Instant>>>,
     done: std::sync::mpsc::Receiver<()>,
     worker: Option<JoinHandle<()>>,
-    ticker: Option<JoinHandle<()>>,
-    tick_stop: Arc<AtomicBool>,
 }
 
 impl AuditService {
@@ -342,8 +348,6 @@ impl AuditService {
         let instance_id = client.instance_id.clone();
         let context = crate::AuditContext::new(client.clone(), crate::AuditSource::System);
         let writer_recording = recording;
-        let tick_pending = Arc::new(AtomicBool::new(false));
-        let writer_tick_pending = tick_pending.clone();
         let worker = std::thread::Builder::new()
             .name("audit-writer".into())
             .spawn(move || {
@@ -356,31 +360,10 @@ impl AuditService {
                     instance_id,
                     context,
                     writer_recording,
-                    writer_tick_pending,
                     recording_receiver,
                     files,
                 );
                 let _ = done_tx.send(());
-            })
-            .map_err(|_| AuditError::Storage)?;
-        let tick_stop = Arc::new(AtomicBool::new(false));
-        let stop_tick = tick_stop.clone();
-        let ticker_sender = client.recording.sender.clone();
-        let ticker_pending = tick_pending;
-        let ticker = std::thread::Builder::new()
-            .name("audit-recording-tick".into())
-            .spawn(move || {
-                while !stop_tick.load(Ordering::Acquire) {
-                    std::thread::sleep(recording::FLUSH_INTERVAL);
-                    if !ticker_pending.swap(true, Ordering::AcqRel) {
-                        if ticker_sender.try_send(RecordingRequest::Tick).is_err() {
-                            ticker_pending.store(false, Ordering::Release);
-                            if ticker_sender.is_closed() {
-                                break;
-                            }
-                        }
-                    }
-                }
             })
             .map_err(|_| AuditError::Storage)?;
         Ok(Self {
@@ -388,8 +371,6 @@ impl AuditService {
             stop_at,
             done,
             worker: Some(worker),
-            ticker: Some(ticker),
-            tick_stop,
         })
     }
 
@@ -403,13 +384,10 @@ impl Drop for AuditService {
         // Closing the sender also wakes an idle writer; clones cannot extend its owner lifetime.
         *self.stop_at.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(Instant::now() + SHUTDOWN_GRACE);
-        self.tick_stop.store(true, Ordering::Release);
         self.client.sender.close();
         self.client.recording.sender.close();
+        self.client.recording.stop_ticker();
         self.client.recording.wake_waiters();
-        if let Some(ticker) = self.ticker.take() {
-            let _ = ticker.join();
-        }
         if self
             .done
             .recv_timeout(SHUTDOWN_GRACE + Duration::from_millis(600))
@@ -424,16 +402,57 @@ impl Drop for AuditService {
     }
 }
 
+// Keep recovery and retention independent of whether this instance ever records.
+fn prepare_recordings(
+    store: &mut AuditStore,
+    path: &std::path::Path,
+    health: &Mutex<HealthState>,
+    start: impl FnOnce(&AuditStore) -> Result<RecordingWorker, AuditError>,
+) -> Option<RecordingWorker> {
+    let result = store
+        .recover_abandoned_recordings(path)
+        .and_then(|_| store.recover_orphan_recording_files(path))
+        .and_then(|_| store.prune_recordings(crate::model::now_ms()));
+    let policy = store.policy();
+    let release = store.release_idle_pages();
+    {
+        let mut status = health.lock().unwrap_or_else(|e| e.into_inner());
+        match result {
+            Ok(count) => status.status.expired += count as u64,
+            Err(error) => status.status.error = Some(error),
+        }
+        if let Err(error) = release {
+            status.status.error.get_or_insert(error);
+        }
+    }
+    match policy.and_then(|policy| {
+        if policy.enabled && policy.record_output {
+            start(store).map(Some)
+        } else {
+            Ok(None)
+        }
+    }) {
+        Ok(worker) => worker,
+        Err(error) => {
+            health
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .status
+                .error = Some(error);
+            None
+        }
+    }
+}
+
 fn run(
     path: PathBuf,
-    receiver: Receiver<Request>,
+    receiver: Receiver<Box<Request>>,
     health: Arc<Mutex<HealthState>>,
     stop_at: Arc<Mutex<Option<Instant>>>,
     keys: impl AuditKeyProvider,
     instance_id: String,
     context: crate::AuditContext,
     recording: Arc<RecordingRuntime>,
-    tick_pending: Arc<AtomicBool>,
     recording_receiver: Receiver<RecordingRequest>,
     files: Arc<dyn crate::store::RecordingFiles>,
 ) {
@@ -455,30 +474,24 @@ fn run(
         }
     }
     let mut reader = None;
-    let recorder = RecordingWorker::start(
-        recording,
-        recording_receiver,
-        health.clone(),
-        stop_at.clone(),
-        tick_pending,
-        path.clone(),
-    );
-    let attach = recorder
-        .as_ref()
-        .map_err(|error| *error)
-        .and_then(|recorder| {
-            store
-                .as_ref()
-                .map_err(|error| *error)
-                .and_then(|store| recorder.attach(store, &path))
-        });
-    if let Err(error) = attach {
-        health
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .status
-            .error = Some(error);
-    }
+    let mut pending_receiver = Some(recording_receiver);
+    let mut start_recorder = |store: &AuditStore| {
+        let writer = store.recording_writer(&path)?;
+        let receiver = pending_receiver.as_ref().ok_or(AuditError::Closed)?;
+        let worker = RecordingWorker::start(
+            recording.clone(),
+            receiver.clone(),
+            health.clone(),
+            stop_at.clone(),
+            writer,
+        )?;
+        pending_receiver = None;
+        Ok(worker)
+    };
+    let mut recorder = store
+        .as_mut()
+        .ok()
+        .and_then(|store| prepare_recordings(store, &path, &health, &mut start_recorder));
     let mut writes = 0u32;
     let mut retry_after = Instant::now() + Duration::from_secs(1);
     let mut retry_delay = Duration::from_secs(1);
@@ -492,9 +505,9 @@ fn run(
             .unwrap_or_else(|e| e.into_inner())
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
-            let mut lost = discard_at_shutdown(request);
+            let mut lost = discard_at_shutdown(*request);
             while let Ok(pending) = receiver.try_recv() {
-                lost += discard_at_shutdown(pending);
+                lost += discard_at_shutdown(*pending);
             }
             let mut status = health.lock().unwrap_or_else(|e| e.into_inner());
             status.status.error = Some(AuditError::Closed);
@@ -502,7 +515,7 @@ fn run(
             break;
         }
         if store.is_err()
-            && (matches!(&request, Request::Query(..) | Request::Sessions(..))
+            && (matches!(&*request, Request::Query(..) | Request::Sessions(..))
                 || Instant::now() >= retry_after)
         {
             store = AuditStore::open_owned(&path, &keys, &instance_id);
@@ -516,18 +529,30 @@ fn run(
             }
             retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
             retry_after = Instant::now() + retry_delay;
-            if let (Ok(store), Ok(recorder)) = (&store, &recorder) {
-                if let Err(error) = recorder.attach(store, &path) {
+            if let Ok(store) = &mut store {
+                recorder = prepare_recordings(store, &path, &health, &mut start_recorder);
+            }
+        }
+        // A full control queue already wakes this loop. Check for the first sink
+        // here too so a missed wake cannot strand cross-instance policy polling.
+        if recorder.is_none()
+            && recording.should_tick()
+            && let Ok(store) = &store
+        {
+            match start_recorder(store) {
+                Ok(worker) => recorder = Some(worker),
+                Err(error) => {
                     health
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .status
-                        .error = Some(error);
+                        .error = Some(error)
                 }
             }
         }
         flush_gap(&mut store, &health, &context);
-        match request {
+        match *request {
+            Request::RecordingSinkOpened => {}
             Request::RecordingList(session_id, before, limit, sender) => {
                 let recovery = store
                     .as_mut()
@@ -557,11 +582,13 @@ fn run(
                 let mut batch = vec![pending];
                 while batch.len() < 256 {
                     match receiver.try_recv() {
-                        Ok(Request::Record(pending)) => batch.push(pending),
-                        Ok(request) => {
-                            next_request = Some(request);
-                            break;
-                        }
+                        Ok(boxed) => match *boxed {
+                            Request::Record(pending) => batch.push(pending),
+                            other => {
+                                next_request = Some(Box::new(other));
+                                break;
+                            }
+                        },
                         Err(_) => break,
                     }
                 }
@@ -603,7 +630,7 @@ fn run(
             }
             Request::SetPolicy(policy, mut operation, sender) => {
                 if !policy.record_output || !policy.enabled {
-                    if let Ok(recorder) = &recorder {
+                    if let Some(recorder) = &recorder {
                         if let Err(error) = recorder.flush() {
                             operation.start(&mut store, &health);
                             operation.finish(
@@ -636,11 +663,18 @@ fn run(
                     Ok(())
                 });
                 if saved || !policy.enabled || !policy.record_output {
-                    if let Err(error) = recorder
-                        .as_ref()
-                        .map_err(|error| *error)
-                        .and_then(RecordingWorker::refresh_policy)
-                    {
+                    let refresh = if let Some(worker) = &recorder {
+                        worker.refresh_policy()
+                    } else if saved && policy.enabled && policy.record_output {
+                        store
+                            .as_ref()
+                            .map_err(|error| *error)
+                            .and_then(&mut start_recorder)
+                            .map(|worker| recorder = Some(worker))
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(error) = refresh {
                         health
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())

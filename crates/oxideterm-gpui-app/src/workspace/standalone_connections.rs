@@ -3,7 +3,7 @@ use oxideterm_connections::SavedUpstreamProxyPolicy;
 use oxideterm_gpui_connections::ble::BleConnectionClues;
 mod persistence;
 use crate::workspace::new_connection::{
-    BleOpenRequest, BleStandaloneTarget, BleTraceTarget, MoshConnectionOptions,
+    BleOpenRequest, BleStandaloneTarget, BleTraceTarget, EtConnectionOptions, MoshConnectionOptions,
 };
 use oxideterm_remote_desktop::{
     RemoteDesktopConnectionProfile, RemoteDesktopProviderManifest, RemoteDesktopSecret,
@@ -14,6 +14,7 @@ pub(super) type StandaloneConnectionId = String;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) enum StandaloneConnectionKind {
     Mosh,
+    Et,
     Telnet,
     Serial,
     Container,
@@ -78,6 +79,14 @@ pub(super) enum StandaloneConnectionLaunch {
     SavedMosh {
         profile_id: String,
     },
+    EtPreflight {
+        // The pending record owns zeroizing SSH authentication until retry or removal.
+        config: SshConfig,
+        options: EtConnectionOptions,
+    },
+    SavedEt {
+        profile_id: String,
+    },
     RemoteDesktop {
         profile: RemoteDesktopConnectionProfile,
         provider: RemoteDesktopProviderManifest,
@@ -90,6 +99,9 @@ pub(super) enum StandaloneConnectionLaunch {
     },
     RestoredMosh {
         profile: oxideterm_connections::MoshProfile,
+    },
+    RestoredEt {
+        profile: oxideterm_connections::SavedEtProfile,
     },
     RestoredRemoteDesktop {
         profile: oxideterm_connections::RemoteDesktopProfile,
@@ -136,6 +148,13 @@ enum StandaloneReconnectPlan {
     SavedMosh {
         profile_id: String,
     },
+    EtPreflight {
+        config: SshConfig,
+        options: EtConnectionOptions,
+    },
+    SavedEt {
+        profile_id: String,
+    },
     RemoteDesktop {
         profile: RemoteDesktopConnectionProfile,
         provider: RemoteDesktopProviderManifest,
@@ -160,6 +179,8 @@ pub(super) fn container_launch_config_from_profile(
         label: profile.name.clone(),
         namespace: profile.namespace.clone(),
         pod_container: profile.pod_container.clone(),
+        user: profile.user.clone(),
+        working_dir: profile.working_dir.clone(),
         launch: profile.launch.clone(),
     }
 }
@@ -225,6 +246,8 @@ pub(super) async fn resolve_saved_container_launch(
         label: profile.name,
         namespace: profile.namespace,
         pod_container,
+        user: profile.user,
+        working_dir: profile.working_dir,
         launch: profile.launch,
     })
 }
@@ -272,6 +295,11 @@ impl WorkspaceApp {
         let Some(connection_attempt_id) = self.begin_standalone_reconnect(connection_id, cx) else {
             return;
         };
+        tracing::debug!(
+            connection_id,
+            attempt_id = %connection_attempt_id,
+            "reconnecting standalone connection"
+        );
         if let Some(surface) = surface {
             // A reconnect always receives a new pane or desktop tab identity.
             self.close_standalone_connection_surface(surface, window, cx);
@@ -328,6 +356,7 @@ impl WorkspaceApp {
                             cx,
                         );
                     }
+                    self.mark_manual_terminal_created(session_id, cx);
                 }),
             StandaloneReconnectPlan::Container {
                 config,
@@ -493,6 +522,23 @@ impl WorkspaceApp {
                 );
                 Ok(())
             }
+            StandaloneReconnectPlan::EtPreflight {
+                config,
+                mut options,
+            } => {
+                options.runtime_connection_attempt_id = Some(connection_attempt_id.clone());
+                self.start_ssh_preflight(config, title, SshConnectionIntent::Et(options), cx);
+                Ok(())
+            }
+            StandaloneReconnectPlan::SavedEt { profile_id } => {
+                self.open_saved_et_profile_for_connection(
+                    &profile_id,
+                    Some(connection_attempt_id.clone()),
+                    window,
+                    cx,
+                );
+                Ok(())
+            }
             StandaloneReconnectPlan::RemoteDesktop {
                 profile,
                 provider,
@@ -586,6 +632,7 @@ impl WorkspaceApp {
         let record = self.standalone_connections.record(connection_id)?;
         let plan = match &record.launch {
             StandaloneConnectionLaunch::RestoredMosh { .. }
+            | StandaloneConnectionLaunch::RestoredEt { .. }
             | StandaloneConnectionLaunch::RestoredRemoteDesktop { .. } => return None,
             StandaloneConnectionLaunch::Serial {
                 config,
@@ -754,6 +801,17 @@ impl WorkspaceApp {
             }
             StandaloneConnectionLaunch::SavedMosh { profile_id } => {
                 StandaloneReconnectPlan::SavedMosh {
+                    profile_id: profile_id.clone(),
+                }
+            }
+            StandaloneConnectionLaunch::EtPreflight { config, options } => {
+                StandaloneReconnectPlan::EtPreflight {
+                    config: config.clone(),
+                    options: options.clone(),
+                }
+            }
+            StandaloneConnectionLaunch::SavedEt { profile_id } => {
+                StandaloneReconnectPlan::SavedEt {
                     profile_id: profile_id.clone(),
                 }
             }
@@ -926,6 +984,8 @@ mod tests {
             label: format!("Docker {container_id}"),
             namespace: None,
             pod_container: None,
+            user: None,
+            working_dir: None,
             launch: oxideterm_docker::ContainerLaunchMode::Shell { shell: None },
         }
     }
@@ -1543,6 +1603,10 @@ impl StandaloneConnectionRegistry {
             StandaloneConnectionKind::Mosh => {
                 // Reacquire protected authentication data for each future connection attempt.
                 record.launch = StandaloneConnectionLaunch::SavedMosh { profile_id };
+            }
+            StandaloneConnectionKind::Et => {
+                // Reacquire protected authentication data for each future connection attempt.
+                record.launch = StandaloneConnectionLaunch::SavedEt { profile_id };
             }
             StandaloneConnectionKind::Rdp
             | StandaloneConnectionKind::Vnc

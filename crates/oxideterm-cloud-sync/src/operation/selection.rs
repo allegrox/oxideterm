@@ -50,8 +50,16 @@ pub(super) fn filter_saved_connection_snapshot(
             .records
             .retain(|record| selected_ids.contains(&record.id));
         let mut credential_ids = BTreeSet::new();
+        let mut ssh_login_ids = BTreeSet::new();
         for record in &snapshot.records {
             if let Some(payload) = &record.payload {
+                ssh_login_ids.extend(payload.shared_credential_id.iter().cloned());
+                ssh_login_ids.extend(
+                    payload
+                        .proxy_chain
+                        .iter()
+                        .filter_map(|p| p.shared_credential_id.clone()),
+                );
                 credential_ids.extend(payload.totp_credential_id.iter().cloned());
                 credential_ids.extend(
                     payload
@@ -64,6 +72,9 @@ pub(super) fn filter_saved_connection_snapshot(
                 credential_ids.extend(options.totp_credential_id.iter().cloned());
             }
         }
+        snapshot
+            .ssh_login_credentials
+            .retain(|p| ssh_login_ids.contains(&p.id));
         snapshot
             .totp_credentials
             .retain(|p| credential_ids.contains(&p.id));
@@ -150,6 +161,20 @@ pub(super) fn filter_telnet_profiles_snapshot(
 
 pub(super) fn filter_mosh_profiles_snapshot(
     snapshot: &mut MoshProfilesSyncSnapshot,
+    selected_ids: Option<&BTreeSet<String>>,
+) {
+    if let Some(selected_ids) = selected_ids {
+        snapshot
+            .records
+            .retain(|profile| selected_ids.contains(&profile.id));
+        snapshot
+            .tombstones
+            .retain(|tombstone| selected_ids.contains(&tombstone.id));
+    }
+}
+
+pub(super) fn filter_et_profiles_snapshot(
+    snapshot: &mut EtProfilesSyncSnapshot,
     selected_ids: Option<&BTreeSet<String>>,
 ) {
     if let Some(selected_ids) = selected_ids {
@@ -306,6 +331,7 @@ pub(super) fn has_structured_conflict(
             || dirty_sections.ble_profiles
             || dirty_sections.telnet_profiles
             || dirty_sections.mosh_profiles
+            || dirty_sections.et_profiles
             || dirty_sections.remote_desktop_profiles
             || dirty_sections.sensitive_credentials
             || dirty_sections.app_settings.values().any(|dirty| *dirty)
@@ -331,6 +357,9 @@ pub(super) fn has_structured_conflict(
         return true;
     }
     if dirty_sections.mosh_profiles && remote.mosh_profiles != previous.mosh_profiles {
+        return true;
+    }
+    if dirty_sections.et_profiles && remote.et_profiles != previous.et_profiles {
         return true;
     }
     if dirty_sections.remote_desktop_profiles

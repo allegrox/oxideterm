@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
+    net::SocketAddr,
     ops::Range,
     time::Duration,
 };
@@ -14,7 +15,7 @@ use super::{
 };
 use crate::launch::PendingStandaloneSftpPairLaunch;
 use gpui::{Context, EventEmitter, Task};
-use oxideterm_connections::{SaveConnectionRequest, SecretString};
+use oxideterm_connections::{SaveConnectionWithSftpPolicy, SecretString};
 use oxideterm_editor_core::utf16::replace_utf16;
 use oxideterm_ssh::{
     HostKeyStatus, KeyboardInteractivePromptRequest, NativeSessionTreeConnectAction,
@@ -29,7 +30,7 @@ pub struct NativeProxyConnectRun {
     pub plan: NativeSessionTreeConnectPlan,
     pub title: String,
     pub intent: SshConnectionIntent,
-    pub save_after_open: Option<SaveConnectionRequest>,
+    pub save_after_open: Option<SaveConnectionWithSftpPolicy>,
     pub upstream_proxy: Option<UpstreamProxyConfig>,
 }
 
@@ -50,6 +51,15 @@ pub struct HostKeyDialogSnapshot {
 }
 
 pub use crate::form_entity::ConnectionSelectAnchorStore;
+
+/// Uniquely identifies a native Kubernetes pod port forward owned by the window flow.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct KubePortForwardKey {
+    pub context: Option<String>,
+    pub namespace: String,
+    pub pod_name: String,
+    pub remote_port: u16,
+}
 
 /// Owns connection-flow state that must survive independently of root rendering.
 pub struct ConnectionFlowEntity {
@@ -76,6 +86,9 @@ pub struct ConnectionFlowEntity {
     keyboard_interactive_timer_generation: u64,
     keyboard_interactive_timer_task: Option<Task<()>>,
     keyboard_interactive_exit_task: Option<Task<()>>,
+    /// Window-scoped native Kubernetes pod port forwards; dropping the entity stops every listener.
+    kube_port_forwards: HashMap<KubePortForwardKey, oxideterm_docker::KubePortForwardHandle>,
+    kube_port_forwards_pending: HashSet<KubePortForwardKey>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -167,6 +180,8 @@ impl ConnectionFlowEntity {
             keyboard_interactive_timer_generation: 0,
             keyboard_interactive_timer_task: None,
             keyboard_interactive_exit_task: None,
+            kube_port_forwards: HashMap::new(),
+            kube_port_forwards_pending: HashSet::new(),
         }
     }
 
@@ -181,6 +196,81 @@ impl ConnectionFlowEntity {
 
     pub fn select_anchor_store(&self) -> ConnectionSelectAnchorStore {
         self.select_anchors.clone()
+    }
+
+    pub fn kube_port_forward_addr(&self, key: &KubePortForwardKey) -> Option<SocketAddr> {
+        self.kube_port_forwards
+            .get(key)
+            .filter(|handle| handle.is_running())
+            .map(|handle| handle.local_addr())
+    }
+
+    pub fn is_kube_port_forward_pending(&self, key: &KubePortForwardKey) -> bool {
+        self.kube_port_forwards_pending.contains(key)
+    }
+
+    pub fn active_kube_port_forwards(&self) -> Vec<(KubePortForwardKey, SocketAddr)> {
+        let mut items: Vec<_> = self
+            .kube_port_forwards
+            .iter()
+            .filter(|(_, handle)| handle.is_running())
+            .map(|(key, handle)| (key.clone(), handle.local_addr()))
+            .collect();
+        items.sort_by(|(a, _), (b, _)| {
+            (
+                a.namespace.as_str(),
+                a.pod_name.as_str(),
+                a.remote_port,
+                a.context.as_deref(),
+            )
+                .cmp(&(
+                    b.namespace.as_str(),
+                    b.pod_name.as_str(),
+                    b.remote_port,
+                    b.context.as_deref(),
+                ))
+        });
+        items
+    }
+
+    pub fn stop_kube_port_forward(&mut self, key: &KubePortForwardKey) -> bool {
+        if let Some(handle) = self.kube_port_forwards.remove(key) {
+            handle.stop();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn begin_kube_port_forward(&mut self, key: KubePortForwardKey) -> bool {
+        // Drop any listener that already exited so the user can restart it cleanly.
+        if self
+            .kube_port_forwards
+            .get(&key)
+            .is_some_and(|handle| !handle.is_running())
+        {
+            self.kube_port_forwards.remove(&key);
+        }
+        if self.kube_port_forwards.contains_key(&key)
+            || self.kube_port_forwards_pending.contains(&key)
+        {
+            return false;
+        }
+        self.kube_port_forwards_pending.insert(key);
+        true
+    }
+
+    pub fn finish_kube_port_forward(
+        &mut self,
+        key: &KubePortForwardKey,
+        handle: Option<oxideterm_docker::KubePortForwardHandle>,
+    ) {
+        self.kube_port_forwards_pending.remove(key);
+        if let Some(handle) = handle {
+            if let Some(previous) = self.kube_port_forwards.insert(key.clone(), handle) {
+                previous.stop();
+            }
+        }
     }
 
     pub fn take_worker_results(&mut self) -> VecDeque<SshConnectionWorkerResult> {
@@ -377,7 +467,24 @@ impl ConnectionFlowEntity {
         cx: &mut Context<Self>,
     ) -> Option<NativeProxyConnectRun> {
         let run = self.active_proxy_connect_run.take();
-        if run.is_some() {
+        if let Some(run) = &run {
+            if run
+                .plan
+                .steps
+                .get(run.plan.current_index)
+                .is_some_and(|step| !step.can_connect_without_preflight())
+            {
+                // A cancelled preflight's stale reply will no longer reset the form.
+                self.set_form_feedback(Some(false), None, cx);
+                if self
+                    .host_key_challenge
+                    .as_ref()
+                    .is_some_and(|challenge| challenge.session_tree_challenge)
+                    && self.host_key_exit_task.is_none()
+                {
+                    self.clear_host_key_challenge(cx);
+                }
+            }
             cx.notify();
         }
         run
@@ -420,6 +527,51 @@ impl ConnectionFlowEntity {
                 {
                     form.gssapi_credentials_check_pending = false;
                     form.gssapi_credentials_available = Some(available);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn ensure_macos_xquartz_status(
+        &mut self,
+        runtime: tokio::runtime::Handle,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let Some(form) = self.form.form.as_mut() else {
+            return;
+        };
+        if !form.x11_forwarding.enabled || form.macos_xquartz_check_pending {
+            return;
+        }
+        if !force && form.macos_xquartz_status.is_some() {
+            return;
+        }
+        if force {
+            form.macos_xquartz_status = None;
+            form.macos_xquartz_brew_copied = false;
+            cx.notify();
+        }
+        form.macos_xquartz_check_pending = true;
+        let instance_id = form.ble.instance_id;
+        cx.spawn(async move |flow, cx| {
+            let status = runtime
+                .spawn_blocking(oxideterm_ssh::probe_macos_xquartz_status)
+                .await
+                .ok();
+            let _ = flow.update(cx, |flow, cx| {
+                if let Some(form) = flow.form.form.as_mut()
+                    && form.ble.instance_id == instance_id
+                {
+                    form.macos_xquartz_check_pending = false;
+                    if let Some(status) = status {
+                        form.macos_xquartz_status = Some(status);
+                    }
                     cx.notify();
                 }
             });
@@ -480,6 +632,33 @@ impl ConnectionFlowEntity {
         token: &str,
     ) -> Option<PendingStandaloneSftpPairLaunch> {
         self.pending_sftp_pair_launches.remove(token)
+    }
+
+    pub fn dismiss_discovery_form(
+        &mut self,
+        discovery_instance: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self
+            .form
+            .form
+            .as_ref()
+            .and_then(|form| form.discovery_origin.as_ref())
+            .is_some_and(|origin| origin.instance_id == discovery_instance)
+        {
+            return false;
+        }
+        self.form.close_select();
+        self.password_load_task = None;
+        self.connection_form_exit_task = None;
+        self.jump_server_exit_task = None;
+        self.path_picker_task = None;
+        // Dropping this draft zeroizes its secrets; unrelated challenges keep their owners.
+        self.form.clear();
+        self.form.presence.reopen();
+        cx.emit(ConnectionFlowEvent::ConnectionFormClosed);
+        cx.notify();
+        true
     }
 
     pub fn begin_connection_form_exit(&mut self, delay: Duration, cx: &mut Context<Self>) -> bool {
@@ -574,7 +753,7 @@ impl ConnectionFlowEntity {
     pub fn start_path_picker(
         &mut self,
         field: NewConnectionField,
-        selection: impl std::future::Future<Output = Option<String>> + 'static,
+        selection: impl std::future::Future<Output = Result<Option<String>, String>> + 'static,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.path_picker_task.is_some() {
@@ -582,18 +761,30 @@ impl ConnectionFlowEntity {
         }
         // Retain picker completion with the form owner so it cannot update a released root.
         self.path_picker_task = Some(cx.spawn(async move |connection_flow, cx| {
-            let selected_path = selection.await;
+            let outcome = selection.await;
             let _ = connection_flow.update(cx, |connection_flow, cx| {
                 connection_flow.path_picker_task = None;
-                let Some(path) = selected_path else {
-                    return;
-                };
                 let Some(form) = connection_flow.form.form.as_mut() else {
                     return;
+                };
+                let path = match outcome {
+                    Ok(Some(path)) => path,
+                    Ok(None) => return,
+                    Err(message) => {
+                        form.error = Some(message);
+                        cx.notify();
+                        return;
+                    }
                 };
                 match field {
                     NewConnectionField::KeyPath => form.key_path = path,
                     NewConnectionField::CertPath => form.cert_path = path,
+                    NewConnectionField::StandaloneSftpSecondaryKeyPath => {
+                        form.standalone_sftp_secondary.key_path = path;
+                    }
+                    NewConnectionField::StandaloneSftpSecondaryCertPath => {
+                        form.standalone_sftp_secondary.cert_path = path;
+                    }
                     NewConnectionField::JumpKeyPath => {
                         let Some(jump_form) = form.jump_server_form.as_mut() else {
                             return;
@@ -753,6 +944,15 @@ impl ConnectionFlowEntity {
         self.host_key_challenge.is_some()
     }
 
+    pub fn host_key_discovery_instance(&self) -> Option<&str> {
+        self.host_key_challenge
+            .as_ref()?
+            .config
+            .discovery_origin
+            .as_ref()
+            .map(|origin| origin.instance_id.as_str())
+    }
+
     pub fn host_key_challenge_intent(&self) -> Option<SshConnectionIntent> {
         self.host_key_challenge
             .as_ref()
@@ -843,6 +1043,12 @@ impl ConnectionFlowEntity {
 
     pub fn keyboard_interactive_challenge(&self) -> Option<&KeyboardInteractiveChallenge> {
         self.keyboard_interactive_challenge.as_ref()
+    }
+
+    pub fn set_keyboard_interactive_discovery_instance(&mut self, id: String) {
+        if let Some(challenge) = &mut self.keyboard_interactive_challenge {
+            challenge.discovery_instance = Some(id);
+        }
     }
 
     pub fn focused_keyboard_interactive_prompt(&self) -> Option<usize> {

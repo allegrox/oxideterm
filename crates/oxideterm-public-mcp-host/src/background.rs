@@ -181,6 +181,10 @@ impl PublicMcpBackground {
             return Ok(());
         }
         if *suspended {
+            tracing::warn!(
+                tool = request.call.tool_name(),
+                "rejected Public MCP tool call because workspace is locked"
+            );
             request.finish(ToolEnvelope::failed("The OxideTerm workspace is locked"));
             return Ok(());
         }
@@ -198,6 +202,10 @@ impl PublicMcpBackground {
                     package,
                 }),
                 Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "Public MCP addon package preparation failed"
+                    );
                     request.finish(ToolEnvelope::failed(error));
                     Ok(())
                 }
@@ -313,7 +321,7 @@ impl PublicMcpBackground {
                     if let RecordingStatusTarget::Recording { recording_ref } = &args.target {
                         let recording_ref = recording_ref.clone();
                         self.stopped_recording_status(request, recording_ref)
-                            .map_err(|request| PublicMcpWindowRequest::Call(Box::new(request)))?;
+                            .map_err(PublicMcpWindowRequest::Call)?;
                     } else {
                         return Err(PublicMcpWindowRequest::Call(Box::new(request)));
                     }
@@ -531,6 +539,9 @@ impl PublicMcpBackground {
             return;
         }
         let projection = match operation.target {
+            PublicMcpOperationTarget::Discovery(open) => {
+                open.projection(&operation_ref, &self.state)
+            }
             PublicMcpOperationTarget::Command(command_ref) => {
                 handles.commands.get(&command_ref).map(|record| {
                     let stage = match record.state {
@@ -614,6 +625,19 @@ impl PublicMcpBackground {
             return;
         }
         match operation.target {
+            PublicMcpOperationTarget::Discovery(open) => {
+                if !open.permitted(&self.state) {
+                    request.finish(ToolEnvelope::failed(
+                        "The discovery operation is unavailable",
+                    ));
+                } else {
+                    let cancelled = open.cancel();
+                    finish_serialized(
+                        request,
+                        json!({"operation_ref": operation_ref, "cancel_requested":cancelled, "undo_ref":null}),
+                    );
+                }
+            }
             PublicMcpOperationTarget::Command(command_ref) => {
                 let Some(record) = handles.commands.get_mut(&command_ref) else {
                     handles.operations.remove(&operation_ref);

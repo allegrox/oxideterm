@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     env,
     ops::Range,
@@ -430,9 +431,11 @@ fn populate_default_session_log_context(
         TerminalSessionKind::SshPty => "ssh",
         TerminalSessionKind::Telnet => "telnet",
         TerminalSessionKind::Mosh => "mosh",
+        TerminalSessionKind::Et => "et",
         TerminalSessionKind::Serial => "serial",
         TerminalSessionKind::Ble => "ble",
         TerminalSessionKind::ContainerExec => "container",
+        TerminalSessionKind::SftpConsole => "sftp_console",
     };
     if context.protocol.is_empty() {
         context.protocol = protocol.to_string();
@@ -505,6 +508,7 @@ pub struct TerminalPane {
     theme: TerminalUiTheme,
     theme_transition: Option<TerminalThemeTransition>,
     theme_dilation_settle_row: Option<usize>,
+    cursor_trail: Rc<RefCell<crate::cursor_trail::CursorTrailState>>,
     snapshot: TerminalSnapshot,
     render_mode: TermMode,
     snapshot_dirty: bool,
@@ -515,7 +519,7 @@ pub struct TerminalPane {
     terminal_timestamps_enabled: bool,
     // Visual-only metadata keyed by stable snapshot line identity; never write this
     // into the PTY buffer, copied text, or search/indexed terminal content.
-    row_timestamps: Arc<TerminalRowTimestampStore>,
+    row_timestamps: TerminalRowTimestampStore,
     metrics: TerminalMetrics,
     metrics_dirty: bool,
     metrics_scale_factor_bits: u32,
@@ -613,6 +617,7 @@ pub struct TerminalPane {
     ai_command_prompt: Option<AiCommandPrompt>,
     recorder: Option<TerminalRecorder>,
     session_log: Option<TerminalSessionLog>,
+    session_log_selection_pending: bool,
     last_session_log_path: Option<std::path::PathBuf>,
     bell_flash_started_at: Option<Instant>,
     bell_flash_generation: u64,
@@ -642,6 +647,8 @@ pub struct TerminalPane {
     selection_autoscroll_scheduled: bool,
     copy_on_select_generation: u64,
     focused: bool,
+    window_active: bool,
+    window_visible: bool,
     cursor_visible: bool,
     cursor_blink_terminal_enabled: bool,
     last_cursor_blink: Instant,
@@ -659,6 +666,9 @@ pub struct TerminalPane {
     process_info_refresh_in_flight: bool,
     last_process_info_refresh_requested: Instant,
     render_stats: TerminalRenderStats,
+    performance_overlay_expanded: bool,
+    memory_stats_dirty: bool,
+    last_memory_sample_at: Option<Instant>,
     #[cfg(feature = "bench")]
     benchmark_performance_metrics_enabled: bool,
     #[cfg(feature = "bench")]
@@ -693,6 +703,10 @@ pub struct TerminalPane {
     modem_progress: Option<ModemProgressState>,
     modem_transfer: Option<oxideterm_modem_transfer::ModemTransfer>,
     modem_worker: Option<std::thread::JoinHandle<()>>,
+    drop_fallback_prompt: Option<DropFallbackPrompt>,
+    pending_drop_upload: Option<PendingDropUpload>,
+    drop_upload_generation: u64,
+    drop_upload_timeout_task: Option<gpui::Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -852,6 +866,63 @@ fn shell_history_input_mode(mode: TermMode) -> bool {
     !mode.intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE | TermMode::FOCUS_IN_OUT)
 }
 
+fn ssh_history_secret_prompt(prompt: &str) -> bool {
+    let prompt = Zeroizing::new(prompt.trim_end().to_ascii_lowercase());
+    oxideterm_terminal::detect_terminal_privilege_prompt(&prompt).is_some()
+        || prompt
+            .split(|ch: char| !ch.is_alphanumeric())
+            .any(|word| matches!(word, "password" | "passphrase" | "pin" | "otp" | "totp"))
+        || prompt.contains("verification code")
+        || prompt.contains("one-time code")
+}
+
+fn ssh_history_input_echoed(snapshot: &TerminalSnapshot, input: &str) -> bool {
+    if snapshot.display_offset != 0 || input.is_empty() || input.starts_with([' ', '\t']) {
+        return false;
+    }
+    let Some(row) = snapshot.lines.get(snapshot.cursor_row) else {
+        return false;
+    };
+    if !row.active_input {
+        return false;
+    }
+    let mut first = snapshot.cursor_row;
+    while first > 0 && snapshot.lines[first - 1].wrapped {
+        first -= 1;
+    }
+    let mut line = Zeroizing::new(String::new());
+    for (index, row) in snapshot.lines[first..=snapshot.cursor_row]
+        .iter()
+        .enumerate()
+    {
+        let mut end = row.cells.len();
+        if first + index == snapshot.cursor_row {
+            end = snapshot.cursor_col.min(end);
+            // With a pending wrap the cursor stays on the last printed cell.
+            if end + 1 == row.cells.len() && row.cells[end].ch != ' ' {
+                end += 1;
+            }
+        }
+        let mut column = 0;
+        while column < end {
+            let cell = &row.cells[column];
+            line.push(cell.ch);
+            line.push_str(cell.zerowidth());
+            column += if cell.wide { 2 } else { 1 };
+        }
+    }
+    let Some(prompt) = line.strip_suffix(input) else {
+        return false;
+    };
+    if ssh_history_secret_prompt(prompt) {
+        return false;
+    }
+    // Some challenges place the answer on a line of its own.
+    !prompt.trim().is_empty()
+        || first == 0
+        || !ssh_history_secret_prompt(&Zeroizing::new(snapshot.lines[first - 1].text()))
+}
+
 fn take_snapshot_line_id(next_line_id: &mut u64) -> u64 {
     let line_id = (*next_line_id).max(1);
     *next_line_id = line_id.wrapping_add(1).max(1);
@@ -929,6 +1000,7 @@ include!("app_session_log.rs");
 include!("app_command_marks.rs");
 include!("app_modem.rs");
 include!("app_trzsz.rs");
+include!("app_drop_fallback.rs");
 
 impl TerminalPane {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Result<Self> {
@@ -942,6 +1014,7 @@ impl TerminalPane {
     ) -> Result<Self> {
         let config = LocalPtyConfig {
             current_directory_shell_integration: preferences.current_directory_awareness_enabled,
+            unicode_width_policy: preferences.unicode_width_policy,
             ..LocalPtyConfig::default()
         };
         let terminal = Arc::new(Mutex::new(
@@ -981,6 +1054,7 @@ impl TerminalPane {
     ) -> Result<SharedTerminalSession> {
         config.current_directory_shell_integration =
             preferences.current_directory_awareness_enabled;
+        config.unicode_width_policy = preferences.unicode_width_policy;
         Ok(Arc::new(Mutex::new(
             TerminalSession::local_with_previous_pty(
                 DEFAULT_COLS,
@@ -1024,6 +1098,7 @@ impl TerminalPane {
             preferences.terminal_encoding,
             preferences.scrollback_lines,
             preferences.theme.palette(),
+            preferences.unicode_width_policy,
         )))
     }
 
@@ -1092,6 +1167,28 @@ impl TerminalPane {
             preferences.scrollback_lines,
         )));
         Self::from_session(terminal, preferences, window, cx)
+    }
+
+    pub fn new_et_with_preferences(
+        config: oxideterm_terminal::EtTerminalConfig,
+        mut preferences: TerminalUiPreferences,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Self> {
+        // Eternal Terminal carries a UTF-8 remote PTY stream.
+        preferences.terminal_encoding = oxideterm_terminal::TerminalEncoding::Utf8;
+        let terminal = Arc::new(Mutex::new(TerminalSession::et(
+            config,
+            DEFAULT_COLS,
+            DEFAULT_ROWS,
+            graphics_options_from_preferences(&preferences),
+            preferences.scrollback_lines,
+        )));
+        Self::from_session(terminal, preferences, window, cx)
+    }
+
+    pub fn et_status(&self) -> Option<oxideterm_terminal::EtTerminalStatus> {
+        self.terminal.lock().et_status()
     }
 
     pub fn new_serial_with_preferences(
@@ -1191,6 +1288,7 @@ impl TerminalPane {
             let mut terminal = terminal.lock();
             // The pane owns the visible theme; apply it before the first snapshot is taken.
             terminal.set_palette(preferences.theme.palette());
+            terminal.set_unicode_width_policy(preferences.unicode_width_policy);
             (
                 terminal.snapshot().with_generation(1),
                 terminal.kind(),
@@ -1227,16 +1325,17 @@ impl TerminalPane {
             this.handle_focus_change(false, cx);
         });
 
-        // End the drag selection when the window loses activation. Releasing the
-        // left button outside the window never delivers `mouse_up`, so the drag
-        // autoscroll keeps running and only stops once the user comes back.
+        // Stop drag selection and pause cursor blink / active process polling
+        // whenever the host window loses focus, minimizes, or is occluded.
         let window_activation = cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() && this.selecting {
-                this.selecting = false;
-                this.selection_autoscroll_position = None;
-                cx.notify();
-            }
+            this.sync_window_state(window.is_window_active(), window.is_visible(), cx);
         });
+        let window_visibility =
+            cx.observe_window_visibility(window, |this, visibility, window, cx| {
+                this.sync_window_state(window.is_window_active(), visibility.is_visible(), cx);
+            });
+        let initial_window_active = window.is_window_active();
+        let initial_window_visible = window.is_visible();
 
         // GPUI unit tests use a deterministic single-thread scheduler, so real PTY threads must
         // not wake its local executor directly. Production builds keep the activity-driven path.
@@ -1368,6 +1467,7 @@ impl TerminalPane {
             theme: preferences.theme.clone(),
             theme_transition: None,
             theme_dilation_settle_row: None,
+            cursor_trail: Rc::default(),
             snapshot,
             render_mode,
             snapshot_dirty: false,
@@ -1376,7 +1476,7 @@ impl TerminalPane {
             snapshot_generation: 1,
             next_snapshot_line_id,
             terminal_timestamps_enabled: false,
-            row_timestamps: Arc::new(TerminalRowTimestampStore::default()),
+            row_timestamps: TerminalRowTimestampStore::default(),
             metrics,
             metrics_dirty: false,
             metrics_scale_factor_bits,
@@ -1469,6 +1569,7 @@ impl TerminalPane {
             ai_command_prompt: None,
             recorder: None,
             session_log,
+            session_log_selection_pending: false,
             last_session_log_path: None,
             bell_flash_started_at: None,
             bell_flash_generation: 0,
@@ -1496,6 +1597,8 @@ impl TerminalPane {
             selection_autoscroll_scheduled: false,
             copy_on_select_generation: 0,
             focused: true,
+            window_active: initial_window_active,
+            window_visible: initial_window_visible,
             cursor_visible: true,
             cursor_blink_terminal_enabled: false,
             last_cursor_blink: Instant::now(),
@@ -1511,6 +1614,9 @@ impl TerminalPane {
                 .checked_sub(ACTIVE_PROCESS_INFO_REFRESH_INTERVAL)
                 .unwrap_or_else(Instant::now),
             render_stats: TerminalRenderStats::default(),
+            performance_overlay_expanded: false,
+            memory_stats_dirty: true,
+            last_memory_sample_at: None,
             #[cfg(feature = "bench")]
             benchmark_performance_metrics_enabled: false,
             #[cfg(feature = "bench")]
@@ -1557,9 +1663,26 @@ impl TerminalPane {
             modem_progress: None,
             modem_transfer: None,
             modem_worker: None,
-            _subscriptions: vec![focus_in, focus_out, window_activation],
+            drop_fallback_prompt: None,
+            pending_drop_upload: None,
+            drop_upload_generation: 0,
+            drop_upload_timeout_task: None,
+            _subscriptions: vec![focus_in, focus_out, window_activation, window_visibility],
         };
         pane.sync_terminal_output_events_enabled();
+        cx.on_release(|pane, cx| {
+            // Drop any remaining atlas textures if the pane entity is released
+            // without first transitioning through hidden-tab suspension.
+            let images = pane.suspend_render_caches();
+            if !images.is_empty() {
+                cx.defer(move |cx| {
+                    for image in images {
+                        cx.drop_image(image, None);
+                    }
+                });
+            }
+        })
+        .detach();
         Ok(pane)
     }
 
@@ -1637,6 +1760,17 @@ impl TerminalPane {
         self.render_cache_visible
     }
 
+    fn suspend_render_caches(&mut self) -> Vec<Arc<gpui::RenderImage>> {
+        // Protocol pixels and animation clocks survive; display resources can be rebuilt.
+        self.layout_cache.borrow_mut().clear();
+        let mut images = self.image_cache.suspend();
+        images.extend(self.background_image_cache.suspend());
+        if !images.is_empty() {
+            self.memory_stats_dirty = true;
+        }
+        images
+    }
+
     pub fn set_render_cache_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.render_cache_visible == visible {
             return;
@@ -1645,15 +1779,15 @@ impl TerminalPane {
         if visible {
             cx.notify();
         } else {
-            // Protocol pixels and animation clocks survive; display resources can be rebuilt.
-            self.layout_cache.borrow_mut().clear();
-            let images = self.image_cache.suspend();
-            // Defer until the current window is back in App.windows too.
-            cx.defer(move |cx| {
-                for image in images {
-                    cx.drop_image(image, None);
-                }
-            });
+            let images = self.suspend_render_caches();
+            if !images.is_empty() {
+                // Defer until the current window is back in App.windows too.
+                cx.defer(move |cx| {
+                    for image in images {
+                        cx.drop_image(image, None);
+                    }
+                });
+            }
         }
     }
 
@@ -1705,14 +1839,14 @@ impl TerminalPane {
     fn record_snapshot_row_timestamps(&mut self, snapshot: &TerminalSnapshot) {
         // Match iTerm-style semantics: a row label is the time that row was
         // last modified, not the time it first became visible in the viewport.
-        let label = current_terminal_timestamp_label();
-        let store = Arc::make_mut(&mut self.row_timestamps);
-        record_timestampable_snapshot_rows(store, snapshot, &label);
+        let now = chrono::Local::now();
+        let millis = now.num_seconds_from_midnight() * 1_000 + now.timestamp_subsec_millis();
+        record_timestampable_snapshot_rows(&mut self.row_timestamps, snapshot, millis);
         self.trim_row_timestamps(snapshot);
     }
 
     fn trim_row_timestamps(&mut self, snapshot: &TerminalSnapshot) {
-        let store = Arc::make_mut(&mut self.row_timestamps);
+        let store = &mut self.row_timestamps;
         if snapshot.lines.is_empty() {
             store.entries.clear();
             return;
@@ -1955,6 +2089,12 @@ impl TerminalPane {
         cx.notify();
     }
 
+    fn ssh_client_side_history_fallback_active(&self) -> bool {
+        self.session_kind == TerminalSessionKind::SshPty
+            && self.preferences.ssh_client_side_history_fallback
+            && !self.shell_integration_status.detected
+    }
+
     fn history_input_available(&self, mode: TermMode) -> bool {
         // Serial and BLE consoles share runtime options; an opaque send or
         // display mode cannot be reconstructed as history text input.
@@ -1977,18 +2117,21 @@ impl TerminalPane {
             }
             None if matches!(
                 self.session_kind,
-                TerminalSessionKind::Telnet | TerminalSessionKind::Mosh
+                TerminalSessionKind::Telnet | TerminalSessionKind::Mosh | TerminalSessionKind::Et
             ) =>
             {
                 !self.shell_integration_status.detected || self.autosuggest_prompt_active
             }
-            None => self.autosuggest_prompt_active,
+            None => {
+                self.autosuggest_prompt_active || self.ssh_client_side_history_fallback_active()
+            }
         };
         prompt_available
             && shell_history_input_mode(mode)
             && !self.modem_prompt_active
             && self.modem_transfer.is_none()
             && !self.trzsz_prompt_active
+            && self.privilege_prompt_inline_hint.is_none()
             && !self.ai_waiting_for_secret()
     }
 
@@ -2002,10 +2145,12 @@ impl TerminalPane {
             || (self.input_tracker.recovered_from_screen && self.autosuggest_input_start.is_none())
             || (!self.autosuggest_prompt_active
                 && !self.is_serial_transport()
+                && !self.ssh_client_side_history_fallback_active()
                 && !matches!(
                     self.session_kind,
                     TerminalSessionKind::Telnet
                         | TerminalSessionKind::Mosh
+                        | TerminalSessionKind::Et
                         | TerminalSessionKind::Ble
                 ))
             || self.marked_text.is_some()
@@ -2026,6 +2171,11 @@ impl TerminalPane {
         };
         if !self.history_input_available(mode)
             || !self.terminal_accepts_input_with_interactive_state(terminal_interactive)
+        {
+            return Vec::new();
+        }
+        if self.ssh_client_side_history_fallback_active()
+            && !ssh_history_input_echoed(&self.snapshot, &self.input_tracker.value)
         {
             return Vec::new();
         }
@@ -2084,6 +2234,15 @@ impl TerminalPane {
     ) -> bool {
         if self.input_tracker.untracked {
             return false;
+        }
+        if self.ssh_client_side_history_fallback_active() {
+            let terminal = self.terminal.lock();
+            if command.chars().any(char::is_control)
+                || !self.history_input_available(terminal.mode())
+                || !ssh_history_input_echoed(&terminal.snapshot(), &self.input_tracker.value)
+            {
+                return false;
+            }
         }
         let state = self.input_tracker.state();
         if self.input_tracker.recovered_from_screen {
@@ -2261,7 +2420,16 @@ impl TerminalPane {
         self.clear_terminal_hover(cx);
         let mut preferences = preferences;
         self.preference_overrides.apply_to(&mut preferences);
-        if self.preferences.autosuggest_enabled != preferences.autosuggest_enabled {
+        let fallback_changed = self.session_kind == TerminalSessionKind::SshPty
+            && !self.shell_integration_status.detected
+            && self.preferences.ssh_client_side_history_fallback
+                != preferences.ssh_client_side_history_fallback;
+        if fallback_changed {
+            self.input_tracker.reset();
+        }
+        if fallback_changed
+            || self.preferences.autosuggest_enabled != preferences.autosuggest_enabled
+        {
             self.autosuggest_selected_index = None;
             self.autosuggest_dismissed_query = None;
         }
@@ -2283,7 +2451,24 @@ impl TerminalPane {
                 .lock()
                 .set_encoding(preferences.terminal_encoding);
         }
+        if self.preferences.unicode_width_policy != preferences.unicode_width_policy {
+            self.terminal
+                .lock()
+                .set_unicode_width_policy(preferences.unicode_width_policy);
+        }
         if self.preferences.trzsz_policy != preferences.trzsz_policy {
+            if preferences.trzsz_policy.is_none()
+                && (self
+                    .drop_fallback_prompt
+                    .as_ref()
+                    .is_some_and(|prompt| prompt.protocol == DropUploadProtocol::Trzsz)
+                    || self
+                        .pending_drop_upload
+                        .as_ref()
+                        .is_some_and(|pending| pending.protocol == DropUploadProtocol::Trzsz))
+            {
+                self.invalidate_drop_fallback_state();
+            }
             self.terminal
                 .lock()
                 .set_trzsz_policy(preferences.trzsz_policy.clone());
@@ -2331,18 +2516,23 @@ impl TerminalPane {
         if !preferences.crt_effect {
             self.crt_power_off_started_at = None;
         }
-        if preferences.bell_style == TerminalBellStyle::Off
-            || preferences.bell_policy == TerminalBellPolicy::Silent
-        {
+        if preferences.effective_bell_style() == TerminalBellStyle::Off {
             self.bell_flash_started_at = None;
         }
         self.settings = next_settings;
         self.apply_theme_transition(preferences.theme.clone(), cx);
         self.command_history = preferences.command_history.clone();
+        let image_budget_changed = self.preferences.render_policy.image_cache_bytes
+            != preferences.render_policy.image_cache_bytes;
+        let overlay_enabled_now =
+            !self.preferences.show_performance_overlay && preferences.show_performance_overlay;
         self.image_cache
             .set_byte_limit(preferences.render_policy.image_cache_bytes);
         self.background_image_cache
             .set_byte_limit(preferences.render_policy.image_cache_bytes);
+        if image_budget_changed || overlay_enabled_now {
+            self.memory_stats_dirty = true;
+        }
         self.preferences = preferences;
         self.refresh_paste_editor(cx);
         // Font resolution is stable across output frames and changes only with typography
@@ -2592,6 +2782,9 @@ impl TerminalPane {
     }
 
     pub fn set_ssh_reconnect_pending(&mut self, pending: bool, cx: &mut Context<Self>) {
+        if pending {
+            self.invalidate_drop_fallback_state();
+        }
         self.ssh_reconnect_state = if pending {
             SshReconnectState::WaitingForConnection
         } else {
@@ -2627,6 +2820,7 @@ impl TerminalPane {
         {
             let mut terminal = next.lock();
             terminal.set_palette(self.preferences.theme.palette());
+            terminal.set_unicode_width_policy(self.preferences.unicode_width_policy);
             terminal.set_focused(self.focused)?;
             self.kitty_file_transmission = terminal.kitty_file_transmission_control();
         }
@@ -2645,9 +2839,23 @@ impl TerminalPane {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         self.stop_line_paste();
-        self.terminal.lock().reconnect_ssh(config)?;
+        self.invalidate_drop_fallback_state();
+        if let Err(error) = self.terminal.lock().reconnect_ssh(config) {
+            tracing::warn!(
+                session_kind = ?self.session_kind,
+                reconnect_generation = self.ssh_reconnect_generation,
+                error = %format!("{error:#}"),
+                "failed to reconnect SSH terminal pane"
+            );
+            return Err(error);
+        }
         self.ssh_reconnect_generation = self.ssh_reconnect_generation.wrapping_add(1);
         self.ssh_reconnect_state = SshReconnectState::StartingShell;
+        tracing::info!(
+            session_kind = ?self.session_kind,
+            reconnect_generation = self.ssh_reconnect_generation,
+            "reconnecting SSH terminal pane"
+        );
         let _ = self.scheduler_wake_sender.try_send(());
         cx.notify();
         Ok(())
@@ -3084,6 +3292,7 @@ impl TerminalPane {
     fn mark_terminal_content_changed(&mut self, cx: &mut Context<Self>) {
         self.clear_terminal_interactions(cx);
         self.selection_highlight_cache = None;
+        self.memory_stats_dirty = true;
         self.terminal_content_revision = self.terminal_content_revision.wrapping_add(1).max(1);
         self.search_cache = None;
         self.schedule_search_refresh(cx);
@@ -3668,11 +3877,17 @@ impl TerminalPane {
         let snapshot = {
             let mut terminal = self.terminal.lock();
             terminal.feed_local_display(bytes);
-            terminal.scroll_to_bottom();
-            // Consume term damage under the same lock: the stamped snapshot
-            // becomes the pane baseline, so pending scroll damage must not
-            // survive and re-shift it on the next incremental render.
-            terminal.snapshot_consuming_damage()
+            // Prune selection against the published baseline before scrolling
+            // to bottom (which replaces pending damage with Full) and consume
+            // damage under the same lock so the stamped snapshot is exact.
+            if self.snapshot.display_offset == 0 {
+                terminal.scroll_to_bottom();
+                terminal.snapshot_incremental(&self.snapshot)
+            } else {
+                let _ = terminal.snapshot_incremental(&self.snapshot);
+                terminal.scroll_to_bottom();
+                terminal.snapshot_consuming_damage()
+            }
         };
         self.clear_smooth_scroll_remainder();
         self.snapshot = self.stamp_snapshot(snapshot);
@@ -4027,6 +4242,8 @@ impl TerminalPane {
             || (self.settings.current_directory_awareness_enabled
                 && self.cwd_shell_integration_status != TerminalCwdShellIntegrationStatus::Active);
         let process_refresh_remaining = (self.focused
+            && self.window_active
+            && self.window_visible
             && needs_process_refresh
             && process_refresh_supported
             && !self.process_info_refresh_in_flight)
@@ -4042,7 +4259,7 @@ impl TerminalPane {
             EDITOR_INTEGRATION_HEARTBEAT_TIMEOUT
                 .saturating_sub(now.saturating_duration_since(integration.last_seen))
         });
-        terminal_maintenance_interval(
+        let base_interval = terminal_maintenance_interval(
             !self.terminal_exited && (self.last_pty_resize.is_none() || ssh_still_connecting),
             self.last_drain_budget_exhausted,
             if self.session_kind == TerminalSessionKind::SshPty {
@@ -4056,7 +4273,25 @@ impl TerminalPane {
             pending_cwd_remaining,
             editor_expiry_remaining,
             pending_output_flush_delay,
-        )
+        );
+        // When a visible diagnostics HUD has a pending memory sample inside the 500 ms
+        // throttle window or after a contended lock, schedule one bounded wakeup so idle
+        // bursts never leave stale memory numbers behind.
+        let memory_refresh_remaining = (self.preferences.show_performance_overlay
+            && self.render_cache_visible
+            && self.memory_stats_dirty)
+            .then(|| {
+                self.last_memory_sample_at
+                    .map_or(Duration::from_millis(50), |last| {
+                        Duration::from_millis(500)
+                            .saturating_sub(now.saturating_duration_since(last))
+                            .max(Duration::from_millis(50))
+                    })
+            });
+        match (base_interval, memory_refresh_remaining) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     pub(super) fn wake_terminal_scheduler(&self) {
@@ -4065,7 +4300,7 @@ impl TerminalPane {
     }
 
     fn request_active_process_info_refresh(&mut self, cx: &mut Context<Self>) {
-        if !self.focused {
+        if !self.focused || !self.window_active || !self.window_visible {
             return;
         }
         let mode = self.terminal.lock().mode();
@@ -4251,7 +4486,11 @@ impl TerminalPane {
         } else {
             self.render_stats.drain_p95_micros
         };
+        if report.changed || report.drained_bytes > 0 {
+            self.memory_stats_dirty = true;
+        }
         let latency_percentiles = terminal_latency_percentiles(&self.input_latency_samples_micros);
+        let sampled_memory_bytes = self.try_sample_memory_if_due(now, false);
         Self::apply_render_stats_sample(
             &mut self.render_stats,
             tier,
@@ -4259,6 +4498,88 @@ impl TerminalPane {
             drain_p95_micros,
             latency_percentiles,
             published_writes_per_sec,
+            sampled_memory_bytes,
+        )
+    }
+
+    /// Samples terminal memory when dirty and outside the 500 ms throttle window.
+    /// Contended locks keep the dirty flag set so the next tick or paint retries
+    /// immediately without scheduling a self-triggered redraw loop.
+    fn try_sample_memory_if_due(&mut self, now: Instant, force: bool) -> Option<usize> {
+        if !self.preferences.show_performance_overlay {
+            return None;
+        }
+        if !force && !self.memory_stats_dirty && self.render_stats.memory_bytes > 0 {
+            return None;
+        }
+        if !force
+            && self.last_memory_sample_at.is_some_and(|last| {
+                now.saturating_duration_since(last) < Duration::from_millis(500)
+            })
+        {
+            return None;
+        }
+        let sampled = self.sample_terminal_memory_bytes()?;
+        self.memory_stats_dirty = false;
+        self.last_memory_sample_at = Some(now);
+        Some(sampled)
+    }
+
+    pub(super) fn refresh_terminal_memory_stats_if_due(&mut self, now: Instant, force: bool) {
+        if let Some(sampled) = self.try_sample_memory_if_due(now, force) {
+            self.render_stats.memory_bytes = sampled;
+        }
+    }
+
+    pub(super) fn sample_terminal_memory_bytes(&self) -> Option<usize> {
+        let mut seen_image_buffers = std::collections::HashSet::new();
+        let backend_bytes = self
+            .terminal
+            .try_lock()
+            .and_then(|t| t.try_memory_bytes_into(&mut seen_image_buffers))?;
+        let mut seen_cell_buffers = std::collections::HashSet::new();
+        let mut snapshot_bytes = 0usize;
+        let mut retained_image_bytes = 0usize;
+        let snapshots = [
+            Some(&self.snapshot),
+            self.command_folding.snapshot(),
+            self.smooth_scroll_snapshot_cache
+                .as_ref()
+                .map(|cache| &cache.snapshot),
+        ];
+        for snapshot in snapshots.into_iter().flatten() {
+            snapshot_bytes = snapshot_bytes.saturating_add(
+                snapshot.lines.capacity() * std::mem::size_of::<oxideterm_terminal::TerminalRow>(),
+            );
+            for row in &snapshot.lines {
+                // Share-deduplicate Arc<Vec<TerminalCell>> across primary, folded, and smooth-scroll snapshots.
+                let ptr = Arc::as_ptr(&row.cells) as usize;
+                if seen_cell_buffers.insert(ptr) {
+                    snapshot_bytes = snapshot_bytes.saturating_add(row.cell_storage_bytes());
+                }
+            }
+            for image in &snapshot.images {
+                if let Some(data) = &image.data {
+                    retained_image_bytes = retained_image_bytes.saturating_add(
+                        oxideterm_terminal::terminal_image_data_bytes(
+                            data,
+                            &mut seen_image_buffers,
+                        ),
+                    );
+                }
+            }
+        }
+        // Include source image payloads still retained by the render cache after
+        // backend deletion, without double-counting shared RGBA buffers.
+        for source in self.image_cache.retained_source_images() {
+            retained_image_bytes = retained_image_bytes.saturating_add(
+                oxideterm_terminal::terminal_image_data_bytes(source, &mut seen_image_buffers),
+            );
+        }
+        Some(
+            backend_bytes
+                .saturating_add(snapshot_bytes)
+                .saturating_add(retained_image_bytes),
         )
     }
 
@@ -4269,6 +4590,7 @@ impl TerminalPane {
         drain_p95_micros: u64,
         latency_percentiles: (u64, u64, u64),
         published_writes_per_sec: Option<u32>,
+        sampled_memory_bytes: Option<usize>,
     ) -> bool {
         let previous_stats = *stats;
         stats.tier = tier;
@@ -4291,6 +4613,9 @@ impl TerminalPane {
         if let Some(writes_per_sec) = published_writes_per_sec {
             stats.writes_per_sec = writes_per_sec;
         }
+        if let Some(memory_bytes) = sampled_memory_bytes {
+            stats.memory_bytes = memory_bytes;
+        }
         // The diagnostics overlay must never create a redraw loop merely to observe itself.
         *stats != previous_stats
     }
@@ -4310,6 +4635,10 @@ impl TerminalPane {
                     .as_mut()
                     .is_some_and(|log| log.write_output(bytes).is_err());
                 if session_log_failed {
+                    tracing::warn!(
+                        session_kind = ?self.session_kind,
+                        "terminal session log write failed; detaching file sink"
+                    );
                     // Failure drops only this pane's file sink and leaves the terminal session alive.
                     self.last_session_log_path =
                         self.session_log.as_ref().and_then(|log| log.status().path);
@@ -4363,7 +4692,7 @@ impl TerminalPane {
                 if self.preferences.bell_policy == TerminalBellPolicy::TabHighlight {
                     cx.emit(TerminalPaneEvent::BellActivity);
                 }
-                let style = self.preferences.bell_style;
+                let style = self.preferences.effective_bell_style();
                 if style == TerminalBellStyle::Off {
                     return TerminalEventEffect::default();
                 }
@@ -4409,7 +4738,13 @@ impl TerminalPane {
                 TerminalEventEffect::notify()
             }
             TerminalEvent::SessionRestarted => {
+                tracing::info!(
+                    session_kind = ?self.session_kind,
+                    reconnect_generation = self.ssh_reconnect_generation,
+                    "terminal session restarted"
+                );
                 self.kitty_file_transmission_prompt = None;
+                self.invalidate_drop_fallback_state();
                 self.terminal_exited = false;
                 self.ssh_reconnect_state = SshReconnectState::Idle;
                 self.win32_pressed_keys.clear();
@@ -4433,7 +4768,13 @@ impl TerminalPane {
                 TerminalEventEffect::notify()
             }
             TerminalEvent::ProcessingFailed => {
+                tracing::error!(
+                    session_kind = ?self.session_kind,
+                    reconnect_generation = self.ssh_reconnect_generation,
+                    "terminal output processing failed"
+                );
                 self.kitty_file_transmission_prompt = None;
+                self.invalidate_drop_fallback_state();
                 self.ssh_reconnect_state = SshReconnectState::Idle;
                 self.cancel_pending_tmux_mouse();
                 self.notify_trzsz_connection_lost_if_active();
@@ -4452,7 +4793,13 @@ impl TerminalPane {
                 TerminalEventEffect::notify()
             }
             TerminalEvent::StartupFailed => {
+                tracing::warn!(
+                    session_kind = ?self.session_kind,
+                    reconnect_generation = self.ssh_reconnect_generation,
+                    "terminal session startup failed"
+                );
                 self.kitty_file_transmission_prompt = None;
+                self.invalidate_drop_fallback_state();
                 self.ssh_reconnect_state = SshReconnectState::Idle;
                 self.command_fact_ledger.interrupt_audit_commands();
                 self.cancel_pending_tmux_mouse();
@@ -4463,7 +4810,14 @@ impl TerminalPane {
                 TerminalEventEffect::notify()
             }
             TerminalEvent::ChildExited(code) => {
+                tracing::info!(
+                    session_kind = ?self.session_kind,
+                    exit_code = ?code,
+                    already_exited = self.terminal_exited,
+                    "terminal child process exited"
+                );
                 self.kitty_file_transmission_prompt = None;
+                self.invalidate_drop_fallback_state();
                 self.ssh_reconnect_state = SshReconnectState::Idle;
                 self.command_fact_ledger.interrupt_audit_commands();
                 self.cancel_pending_tmux_mouse();
@@ -4570,7 +4924,9 @@ impl TerminalPane {
                     }
                     _ => None,
                 };
-                if event.kind == oxideterm_terminal::ShellIntegrationEventKind::PromptStart {
+                if self.ssh_client_side_history_fallback_active()
+                    || event.kind == oxideterm_terminal::ShellIntegrationEventKind::PromptStart
+                {
                     self.input_tracker.reset();
                     self.autosuggest_selected_index = None;
                     self.autosuggest_dismissed_query = None;
@@ -4703,6 +5059,11 @@ impl TerminalPane {
                 TerminalEventEffect::notify()
             }
             TerminalEvent::CwdChanged { cwd, host } => {
+                // Shells can repeat OSC 7 at every prompt without changing directories.
+                let changed = self.cwd.as_deref() != Some(cwd.as_str())
+                    || self.cwd_host != host
+                    || self.cwd_source != Some(TerminalWorkingDirectorySource::ShellIntegration)
+                    || self.pending_cwd.is_some();
                 self.cwd = Some(cwd);
                 self.cwd_source = Some(TerminalWorkingDirectorySource::ShellIntegration);
                 // OSC 7 is also emitted by inline TUIs. It must not override a known
@@ -4722,7 +5083,9 @@ impl TerminalPane {
                 self.cwd_shell_integration_status = TerminalCwdShellIntegrationStatus::Active;
                 self.pending_cwd = None;
                 self.cwd_host = host;
-                cx.emit(TerminalPaneEvent::CurrentDirectoryChanged);
+                if changed {
+                    cx.emit(TerminalPaneEvent::CurrentDirectoryChanged);
+                }
                 TerminalEventEffect::notify()
             }
             TerminalEvent::ClipboardStore(text) => {
@@ -4923,10 +5286,17 @@ impl TerminalPane {
                     let snapshot = {
                         let mut terminal = self.terminal.lock();
                         terminal.feed_local_display(&echo);
-                        terminal.scroll_to_bottom();
-                        // Consume term damage under the same lock so the
-                        // stamped snapshot is an exact pane baseline.
-                        terminal.snapshot_consuming_damage()
+                        // Prune selection against the published baseline before
+                        // scrolling to bottom and consume damage under the same
+                        // lock so the stamped snapshot is an exact pane baseline.
+                        if self.snapshot.display_offset == 0 {
+                            terminal.scroll_to_bottom();
+                            terminal.snapshot_incremental(&self.snapshot)
+                        } else {
+                            let _ = terminal.snapshot_incremental(&self.snapshot);
+                            terminal.scroll_to_bottom();
+                            terminal.snapshot_consuming_damage()
+                        }
                     };
                     self.clear_smooth_scroll_remainder();
                     self.snapshot = self.stamp_snapshot(snapshot);
@@ -4938,6 +5308,9 @@ impl TerminalPane {
     }
 
     fn observe_user_input(&mut self, source: &'static str, bytes: &[u8], cx: &mut Context<Self>) {
+        // Any interactive input after arming a drop upload invalidates the pending
+        // handshake so unrelated commands cannot consume stale dropped files.
+        self.invalidate_drop_fallback_state();
         // Only activity crosses into background rendering; input contents stay pane-owned.
         cx.emit(TerminalPaneEvent::InputActivity);
         let now = Instant::now();
@@ -5012,7 +5385,7 @@ impl TerminalPane {
         &mut self,
         bytes: &[u8],
         _cx: &mut Context<Self>,
-    ) -> Option<String> {
+    ) -> Option<Zeroizing<String>> {
         if !self.history_input_available(self.terminal.lock().mode()) {
             self.input_tracker.reset();
             self.autosuggest_prompt_active = false;
@@ -5020,25 +5393,32 @@ impl TerminalPane {
             self.autosuggest_dismissed_query = None;
             return None;
         }
-        let previous_state = self.input_tracker.state();
+        let previous_value = Zeroizing::new(self.input_tracker.value.clone());
+        let previous_cursor = self.input_tracker.cursor_index;
         let command = self.input_tracker.apply_bytes(bytes);
         // History navigation and completion invalidate the reconstructed command,
         // but Enter still transfers input ownership away from the shell prompt.
         if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
             self.autosuggest_prompt_active = false;
         }
-        let next_state = self.input_tracker.state();
-        if next_state != previous_state {
+        if self.input_tracker.value != *previous_value
+            || self.input_tracker.cursor_index != previous_cursor
+        {
             self.autosuggest_scroll.scroll_to_top_of_item(0);
             self.autosuggest_selected_index = None;
             self.autosuggest_dismissed_query = None;
         }
-        let command = command?;
+        let command = Zeroizing::new(command?);
         self.autosuggest_prompt_active = false;
+        let fallback = self.ssh_client_side_history_fallback_active();
+        if fallback && !ssh_history_input_echoed(&self.terminal.lock().snapshot(), &command) {
+            return None;
+        }
         self.command_fact_ledger
             .record_runtime_autosuggest_command(&command);
         self.command_history.record(&command);
-        Some(command)
+        // A fallback entry belongs only to history, not directory tracking, marks, audit or AI.
+        (!fallback).then_some(command)
     }
 
     fn observe_current_directory_submitted_command(
@@ -5133,6 +5513,9 @@ impl TerminalPane {
         cx: &mut Context<Self>,
     ) {
         self.marked_text = (!text.is_empty()).then(|| text.to_string());
+        if self.marked_text.is_some() {
+            self.invalidate_drop_fallback_state();
+        }
         cx.emit(TerminalPaneEvent::InputActivity);
         self.marked_text_caret_utf16 = selected_range_utf16.map(|range| range.end);
         // Composition edits are typing; keep the caret solid like other key input.
@@ -5158,7 +5541,30 @@ impl TerminalPane {
             .map(|text| 0..text.encode_utf16().count())
     }
 
+    fn sync_window_state(&mut self, active: bool, visible: bool, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if !active && self.selecting {
+            self.selecting = false;
+            self.selection_autoscroll_position = None;
+            changed = true;
+        }
+        if self.window_active == active && self.window_visible == visible {
+            if changed {
+                cx.notify();
+            }
+            return;
+        }
+        self.window_active = active;
+        self.window_visible = visible;
+        self.reset_cursor_blink();
+        self.wake_terminal_scheduler();
+        cx.notify();
+    }
+
     fn should_blink_cursor(&self) -> bool {
+        if !self.window_active || !self.window_visible {
+            return false;
+        }
         let alt_screen = self.terminal.lock().mode().contains(TermMode::ALT_SCREEN);
         should_blink_cursor_for_mode(
             self.settings.blink_mode,
@@ -5449,22 +5855,6 @@ fn graphics_options_from_preferences(preferences: &TerminalUiPreferences) -> Gra
     }
 }
 
-fn current_terminal_timestamp_label() -> String {
-    let now = chrono::Local::now();
-    terminal_timestamp_label(
-        now.hour(),
-        now.minute(),
-        now.second(),
-        now.timestamp_subsec_millis(),
-    )
-}
-
-fn terminal_timestamp_label(hour: u32, minute: u32, second: u32, millis: u32) -> String {
-    // Bracketed fixed-width labels separate timestamp metadata from terminal
-    // output while keeping the paint-only gutter stable.
-    format!("[{hour:02}:{minute:02}:{second:02}.{millis:03}]")
-}
-
 fn hex_color(color: u32) -> String {
     format!("#{:06x}", color & 0x00ff_ffff)
 }
@@ -5508,7 +5898,7 @@ fn terminal_grid_span_for_viewport(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, collections::HashMap, sync::Arc};
+    use std::{cell::Cell, sync::Arc};
 
     use gpui::{AppContext, IntoElement, Render, TestAppContext, div};
     use oxideterm_terminal::{
@@ -5673,32 +6063,6 @@ mod tests {
                 assert!(pane.ai_buffer_snapshot().ends_with("late"));
             })
         });
-    }
-
-    #[gpui::test]
-    fn modem_failure_notice_includes_localized_reason(cx: &mut TestAppContext) {
-        let notices = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let captured = notices.clone();
-        let mut preferences = TerminalUiPreferences::default();
-        preferences.modem_labels.timeout = "等待对端响应超时".into();
-        preferences.modem_labels.file_error = "无法读写传输文件".into();
-        preferences.notice_sink = Some(Arc::new(move |notice| {
-            captured.lock().unwrap().push(notice.description);
-        }));
-        let (pane, cx) = cx.add_window_view(|window, cx| {
-            TerminalPane::new_recording_playback(80, 24, preferences, window, cx).unwrap()
-        });
-        pane.update(cx, |pane, cx| {
-            pane.handle_modem_worker_event(ModemWorkerEvent::Failed(ModemFailure::Timeout), cx);
-            pane.handle_modem_worker_event(ModemWorkerEvent::Failed(ModemFailure::FileIo), cx);
-        });
-        assert_eq!(
-            *notices.lock().unwrap(),
-            vec![
-                Some("等待对端响应超时".to_string()),
-                Some("无法读写传输文件".to_string())
-            ]
-        );
     }
 
     #[gpui::test]
@@ -6622,68 +6986,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn theme_change_animates_visual_colors_across_vsync_frames_and_settles(
-        cx: &mut TestAppContext,
-    ) {
-        let (_, cx) = cx.add_window_view(|_window, _cx| TerminalTestRoot);
-        let dark = TerminalUiTheme::from_tokens(oxideterm_theme::ThemeTokens::from_builtin(
-            oxideterm_theme::theme_by_id("default"),
-        ));
-        let light = TerminalUiTheme::from_tokens(oxideterm_theme::ThemeTokens::from_builtin(
-            oxideterm_theme::theme_by_id("solarized-light"),
-        ));
-        let mut initial_preferences = TerminalUiPreferences::default();
-        initial_preferences.theme = dark.clone();
-        let pane = cx.update(|window, cx| {
-            cx.new(|cx| {
-                TerminalPane::new_recording_playback(
-                    DEFAULT_COLS,
-                    DEFAULT_ROWS,
-                    initial_preferences,
-                    window,
-                    cx,
-                )
-                .unwrap()
-            })
-        });
-
-        pane.update(cx, |pane, cx| {
-            let resize_state = Some((DEFAULT_COLS, DEFAULT_ROWS, 8, 16));
-            pane.last_pty_resize = resize_state;
-            pane.viewport_scale_factor_bits = Some(2.0_f32.to_bits());
-            let mut next_preferences = pane.preferences.clone();
-            next_preferences.theme = light.clone();
-            pane.set_preferences(next_preferences, cx);
-            assert_eq!(pane.last_pty_resize, resize_state);
-            assert_eq!(pane.viewport_scale_factor_bits, Some(2.0_f32.to_bits()));
-            assert_eq!(pane.theme.background, dark.background);
-            assert_eq!(pane.preferences.theme.background, light.background);
-            let transition = pane.theme_transition.as_ref().expect("theme transition");
-            let started = transition.started_at;
-            let duration = transition.duration;
-
-            let mid_colors = pane
-                .advance_theme_transition(started + duration / 2)
-                .expect("mid-transition colors");
-            assert_ne!(pane.theme.background, dark.background);
-            assert_ne!(pane.theme.background, light.background);
-            assert_ne!(pane.theme.tokens.terminal.red, dark.tokens.terminal.red);
-            assert_ne!(pane.theme.tokens.terminal.red, light.tokens.terminal.red);
-            assert_ne!(
-                mid_colors
-                    .map_ansi_color(terminal_color_from_hex(light.tokens.terminal.red))
-                    .unwrap(),
-                terminal_color_to_hsla(terminal_color_from_hex(light.tokens.terminal.red))
-            );
-
-            assert!(pane.advance_theme_transition(started + duration).is_none());
-            assert!(pane.theme_transition.is_none());
-            assert_eq!(pane.theme.background, light.background);
-            assert_eq!(pane.theme.tokens.terminal.red, light.tokens.terminal.red);
-        });
-    }
-
-    #[gpui::test]
     fn redraw_only_reports_do_not_emit_unread_output_activity(cx: &mut TestAppContext) {
         let (_, cx) = cx.add_window_view(|_window, _cx| TerminalTestRoot);
         let pane = cx.update(|window, cx| {
@@ -7453,16 +7755,13 @@ mod tests {
     }
 
     fn timestamp_test_cell(ch: char) -> TerminalCell {
-        TerminalCell {
+        TerminalCell::new(
             ch,
-            wide: false,
-            fg: TerminalColor::rgb(0xe6, 0xe8, 0xeb),
-            bg: TerminalColor::rgb(0x0d, 0x0f, 0x12),
-            style_origin: Default::default(),
-            attrs: TerminalAttrs::default(),
-            extra: None,
-            cursor: false,
-        }
+            TerminalColor::rgb(0xe6, 0xe8, 0xeb),
+            TerminalColor::rgb(0x0d, 0x0f, 0x12),
+            TerminalAttrs::default(),
+            Default::default(),
+        )
     }
 
     fn timestamp_test_row(absolute_line: i64, text: &str) -> TerminalRow {
@@ -7563,43 +7862,44 @@ mod tests {
     fn row_timestamps_track_last_modified_nonblank_content() {
         let mut store = TerminalRowTimestampStore::default();
         let blank_snapshot = timestamp_test_snapshot(timestamp_test_row(42, "   "));
-        record_timestampable_snapshot_rows(&mut store, &blank_snapshot, "10:00:00");
+        record_timestampable_snapshot_rows(&mut store, &blank_snapshot, 36_000_000);
 
         // This fixture uses emulator source identity 42.
         assert!(!store.entries.contains_key(&42));
 
         let content_snapshot = timestamp_test_snapshot(timestamp_test_row(42, "ls"));
-        record_timestampable_snapshot_rows(&mut store, &content_snapshot, "10:00:01");
+        record_timestampable_snapshot_rows(&mut store, &content_snapshot, 36_001_000);
 
         assert_eq!(
-            store.get(42).map(|timestamp| timestamp.label.as_str()),
-            Some("10:00:01")
+            store.get(42).map(|timestamp| timestamp.millis),
+            Some(36_001_000)
         );
 
         let unchanged_snapshot =
             timestamp_test_snapshot(timestamp_test_row_with_cursor(42, "ls", Some(1), true));
-        record_timestampable_snapshot_rows(&mut store, &unchanged_snapshot, "10:00:02");
+        record_timestampable_snapshot_rows(&mut store, &unchanged_snapshot, 36_002_000);
         let unchanged_timestamp = store.get(42).expect("timestamped row");
-        assert_eq!(unchanged_timestamp.label, "10:00:01");
+        assert_eq!(unchanged_timestamp.millis, 36_001_000);
         assert_eq!(
             unchanged_timestamp.source_signature,
             unchanged_snapshot.lines[0].signature
         );
 
         let changed_snapshot = timestamp_test_snapshot(timestamp_test_row(42, "pwd"));
-        record_timestampable_snapshot_rows(&mut store, &changed_snapshot, "10:00:03");
+        let previous_frame = store.for_rows(&content_snapshot.lines);
+        record_timestampable_snapshot_rows(&mut store, &changed_snapshot, 36_003_000);
+        assert_eq!(previous_frame.get(42).unwrap().label(), "[10:00:01.000]");
         assert_eq!(
-            store.get(42).map(|timestamp| timestamp.label.as_str()),
-            Some("10:00:03")
+            store.get(42).map(|timestamp| timestamp.millis),
+            Some(36_003_000)
         );
 
-        // Showing or hiding the timestamp gutter reserves columns and resizes
-        // the grid; the wider row must keep the label of the unchanged content.
+        // Resizing must not restamp an unchanged row.
         let wider_snapshot = timestamp_test_snapshot(timestamp_test_row(42, "pwd        "));
-        record_timestampable_snapshot_rows(&mut store, &wider_snapshot, "10:00:04");
+        record_timestampable_snapshot_rows(&mut store, &wider_snapshot, 36_004_000);
         assert_eq!(
-            store.get(42).map(|timestamp| timestamp.label.as_str()),
-            Some("10:00:03"),
+            store.get(42).map(|timestamp| timestamp.millis),
+            Some(36_003_000),
             "a width-only change must not re-stamp an unchanged row"
         );
         assert_eq!(
@@ -7608,12 +7908,13 @@ mod tests {
             "the cheap invalidation key still follows the snapshot"
         );
 
-        let label = terminal_timestamp_label(1, 2, 3, 4);
+        record_timestampable_snapshot_rows(&mut store, &content_snapshot, 3_723_004);
+        let label = store.get(42).unwrap().label();
         assert_eq!(label, "[01:02:03.004]");
         assert_eq!(label.chars().count(), TERMINAL_TIMESTAMP_LABEL_CELLS);
 
         let cleared_snapshot = timestamp_test_snapshot(timestamp_test_row(42, ""));
-        record_timestampable_snapshot_rows(&mut store, &cleared_snapshot, "10:00:05");
+        record_timestampable_snapshot_rows(&mut store, &cleared_snapshot, 36_005_000);
 
         assert!(!store.entries.contains_key(&42));
     }
@@ -7627,17 +7928,17 @@ mod tests {
             let initial = terminal.snapshot();
             let key = terminal_row_timestamp_identity(&initial.lines[0]);
             let mut store = TerminalRowTimestampStore::default();
-            record_timestampable_snapshot_rows(&mut store, &initial, "old");
+            record_timestampable_snapshot_rows(&mut store, &initial, 1_000);
 
             terminal.feed_recording_output(b"\x1b[1;4H");
             terminal.feed_recording_output(style.as_bytes());
             terminal.feed_recording_output(b" \x1b[0m\x1b]8;;\x07");
-            record_timestampable_snapshot_rows(&mut store, &terminal.snapshot(), "styled");
-            assert_eq!(store.get(key).unwrap().label, "styled", "{style:?}");
+            record_timestampable_snapshot_rows(&mut store, &terminal.snapshot(), 3_000);
+            assert_eq!(store.get(key).unwrap().millis, 3_000, "{style:?}");
 
             terminal.feed_recording_output(b"\x1b[1;4H ");
-            record_timestampable_snapshot_rows(&mut store, &terminal.snapshot(), "cleared");
-            assert_eq!(store.get(key).unwrap().label, "cleared", "{style:?}");
+            record_timestampable_snapshot_rows(&mut store, &terminal.snapshot(), 4_000);
+            assert_eq!(store.get(key).unwrap().millis, 4_000, "{style:?}");
         }
     }
 
@@ -7654,22 +7955,22 @@ mod tests {
             .unwrap();
         let original_key = terminal_row_timestamp_identity(kept);
         let mut store = TerminalRowTimestampStore::default();
-        record_timestampable_snapshot_rows(&mut store, &before, "old");
+        record_timestampable_snapshot_rows(&mut store, &before, 1_000);
         terminal.feed_recording_output(b"\r\nsame\r\nsame\r\nsame\r\nsame");
         let after = terminal.snapshot();
-        record_timestampable_snapshot_rows(&mut store, &after, "new");
+        record_timestampable_snapshot_rows(&mut store, &after, 2_000);
         for row in after.lines.iter().filter(|row| row.text().trim() == "same") {
             assert_eq!(
                 store
                     .get(terminal_row_timestamp_identity(row))
                     .unwrap()
-                    .label,
-                "new"
+                    .millis,
+                2_000
             );
         }
         terminal.scroll_to_top();
         let top = terminal.snapshot();
-        record_timestampable_snapshot_rows(&mut store, &top, "scroll");
+        record_timestampable_snapshot_rows(&mut store, &top, 5_000);
         terminal.scroll_to_display_offset(4);
         let historical = terminal.snapshot();
         let kept = historical
@@ -7677,9 +7978,9 @@ mod tests {
             .iter()
             .find(|row| row.text().trim() == "kept")
             .unwrap();
-        record_timestampable_snapshot_rows(&mut store, &historical, "scroll");
+        record_timestampable_snapshot_rows(&mut store, &historical, 5_000);
         assert_eq!(terminal_row_timestamp_identity(kept), original_key);
-        assert_eq!(store.get(original_key).unwrap().label, "old");
+        assert_eq!(store.get(original_key).unwrap().millis, 1_000);
     }
 
     #[test]
@@ -7689,11 +7990,11 @@ mod tests {
         terminal.feed_recording_output(b"fixed\r\nremoved\r\nkept\r\nlast");
         let before = terminal.snapshot();
         let mut store = TerminalRowTimestampStore::default();
-        record_timestampable_snapshot_rows(&mut store, &before, "old");
+        record_timestampable_snapshot_rows(&mut store, &before, 1_000);
         terminal.feed_recording_output(b"\x1b[2;1H\x1b[M");
         let after = terminal.snapshot();
         assert_eq!(after.scrollback_lines, before.scrollback_lines);
-        record_timestampable_snapshot_rows(&mut store, &after, "new");
+        record_timestampable_snapshot_rows(&mut store, &after, 2_000);
         for text in ["fixed", "kept", "last"] {
             let row = after
                 .lines
@@ -7704,8 +8005,8 @@ mod tests {
                 store
                     .get(terminal_row_timestamp_identity(row))
                     .unwrap()
-                    .label,
-                "old",
+                    .millis,
+                1_000,
                 "{text}"
             );
         }
@@ -7714,13 +8015,13 @@ mod tests {
     #[test]
     fn timestamp_cache_bounds_sparse_identities_and_revisited_history() {
         let timestamp = |id: u64| TerminalRowTimestamp {
-            label: id.to_string(),
+            millis: u32::try_from(id).unwrap(),
             signature: id,
             source_signature: id,
         };
         let mut entries = (0..1100)
             .map(|id| (id * 1000, timestamp(id)))
-            .collect::<HashMap<_, _>>();
+            .collect::<std::collections::BTreeMap<_, _>>();
         trim_row_timestamp_history(&mut entries, 50);
         assert_eq!(entries.len(), 50);
         assert!(entries.contains_key(&1_099_000));
@@ -7806,6 +8107,199 @@ mod tests {
                     "{name}: stale confirmation must close"
                 );
             }
+        });
+    }
+
+    #[gpui::test]
+    fn in_band_drop_fallback_requires_confirmation_enforces_guards_and_consumes_once(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let file_a = dir.path().join("nginx.conf");
+        let file_b = dir.path().join("extra.conf");
+        let subdir = dir.path().join("conf.d");
+        std::fs::write(&file_a, b"events {}\n").unwrap();
+        std::fs::write(&file_b, b"http {}\n").unwrap();
+        std::fs::create_dir(&subdir).unwrap();
+
+        let (_, cx) = cx.add_window_view(|_window, _cx| TerminalTestRoot);
+        let pane = cx.update(|window, cx| {
+            cx.new(|cx| {
+                TerminalPane::new_recording_playback(
+                    DEFAULT_COLS,
+                    DEFAULT_ROWS,
+                    TerminalUiPreferences::default(),
+                    window,
+                    cx,
+                )
+                .expect("test terminal pane")
+            })
+        });
+        let recorded_input = |pane: &mut TerminalPane| -> String {
+            pane.recorder
+                .take()
+                .map(|recorder| {
+                    recorder
+                        .stop()
+                        .lines()
+                        .skip(1)
+                        .filter_map(|line| {
+                            let event = serde_json::from_str::<serde_json::Value>(line).ok()?;
+                            (event[1].as_str() == Some("i"))
+                                .then(|| event[2].as_str().unwrap_or_default().to_owned())
+                        })
+                        .collect::<String>()
+                })
+                .unwrap_or_default()
+        };
+        let reset_recorder = |pane: &mut TerminalPane| {
+            pane.recorder = Some(TerminalRecorder::start(
+                DEFAULT_COLS,
+                DEFAULT_ROWS,
+                TerminalRecordingOptions {
+                    capture_input: true,
+                    title: None,
+                    theme: None,
+                },
+            ));
+        };
+
+        pane.update(cx, |pane, cx| {
+            pane.session_kind = TerminalSessionKind::SshPty;
+            pane.test_accepts_input = true;
+            reset_recorder(pane);
+
+            // Reject directories, multi-file drops, and trzsz when trzsz policy is disabled.
+            pane.request_in_band_drop_upload(
+                oxideterm_settings::TerminalDropFallback::Zmodem,
+                vec![subdir.clone()],
+                cx,
+            );
+            assert!(pane.drop_fallback_prompt.is_none());
+            pane.request_in_band_drop_upload(
+                oxideterm_settings::TerminalDropFallback::Zmodem,
+                vec![file_a.clone(), file_b.clone()],
+                cx,
+            );
+            assert!(pane.drop_fallback_prompt.is_none());
+            pane.request_in_band_drop_upload(
+                oxideterm_settings::TerminalDropFallback::Trzsz,
+                vec![file_a.clone()],
+                cx,
+            );
+            assert!(pane.drop_fallback_prompt.is_none());
+
+            // Reject alternate screen and unfinished partial user input.
+            pane.terminal.lock().feed_recording_output(b"\x1b[?1049h");
+            pane.request_in_band_drop_upload(
+                oxideterm_settings::TerminalDropFallback::Zmodem,
+                vec![file_a.clone()],
+                cx,
+            );
+            assert!(pane.drop_fallback_prompt.is_none());
+            pane.terminal.lock().feed_recording_output(b"\x1b[?1049l");
+
+            pane.input_tracker.value = "rm -rf ".to_string();
+            pane.request_in_band_drop_upload(
+                oxideterm_settings::TerminalDropFallback::Zmodem,
+                vec![file_a.clone()],
+                cx,
+            );
+            assert!(pane.drop_fallback_prompt.is_none());
+            pane.input_tracker.value.clear();
+            assert_eq!(
+                recorded_input(pane),
+                "",
+                "rejected drops must not write PTY"
+            );
+
+            // Valid single file opens pane confirmation without writing rz yet.
+            reset_recorder(pane);
+            pane.request_in_band_drop_upload(
+                oxideterm_settings::TerminalDropFallback::Zmodem,
+                vec![file_a.clone()],
+                cx,
+            );
+            let prompt = pane
+                .drop_fallback_prompt
+                .clone()
+                .expect("confirmation prompt should open");
+            assert_eq!(prompt.file_name, "nginx.conf");
+            assert_eq!(
+                recorded_input(pane),
+                "",
+                "unconfirmed drop must not write PTY"
+            );
+
+            // Confirming writes exact rz\r and arms one-shot ZMODEM upload intent.
+            reset_recorder(pane);
+            pane.resolve_drop_fallback_prompt(&prompt, true, cx);
+            assert!(pane.drop_fallback_prompt.is_none());
+            assert_eq!(recorded_input(pane), "rz\r");
+
+            // Wrong direction discards pending intent and returns None.
+            assert_eq!(
+                pane.consume_pending_drop_upload_for_modem(
+                    &oxideterm_terminal::TerminalModemTransferRequest {
+                        protocol: oxideterm_modem_transfer::DetectedModemProtocol::Zmodem,
+                        direction: oxideterm_modem_transfer::ModemTransferDirection::Download,
+                    },
+                    oxideterm_audit::AuditSource::System,
+                ),
+                None
+            );
+            assert!(
+                pane.pending_drop_upload.is_none(),
+                "mismatched handshake must clear pending intent"
+            );
+
+            // Re-arm and verify matching handshake consumes the file exactly once.
+            pane.request_in_band_drop_upload(
+                oxideterm_settings::TerminalDropFallback::Zmodem,
+                vec![file_a.clone()],
+                cx,
+            );
+            let prompt = pane.drop_fallback_prompt.clone().unwrap();
+            pane.resolve_drop_fallback_prompt(&prompt, true, cx);
+            let matched = pane.consume_pending_drop_upload_for_modem(
+                &oxideterm_terminal::TerminalModemTransferRequest {
+                    protocol: oxideterm_modem_transfer::DetectedModemProtocol::Zmodem,
+                    direction: oxideterm_modem_transfer::ModemTransferDirection::Upload,
+                },
+                oxideterm_audit::AuditSource::System,
+            );
+            assert_eq!(matched, Some(file_a.clone()));
+            assert_eq!(
+                pane.consume_pending_drop_upload_for_modem(
+                    &oxideterm_terminal::TerminalModemTransferRequest {
+                        protocol: oxideterm_modem_transfer::DetectedModemProtocol::Zmodem,
+                        direction: oxideterm_modem_transfer::ModemTransferDirection::Upload,
+                    },
+                    oxideterm_audit::AuditSource::System,
+                ),
+                None
+            );
+
+            // Subsequent user input or session restart invalidates pending upload.
+            pane.request_in_band_drop_upload(
+                oxideterm_settings::TerminalDropFallback::Zmodem,
+                vec![file_a.clone()],
+                cx,
+            );
+            let prompt = pane.drop_fallback_prompt.clone().unwrap();
+            pane.resolve_drop_fallback_prompt(&prompt, true, cx);
+            pane.observe_user_input("text", b"ls\r", cx);
+            assert!(pane.pending_drop_upload.is_none());
+
+            pane.request_in_band_drop_upload(
+                oxideterm_settings::TerminalDropFallback::Zmodem,
+                vec![file_a],
+                cx,
+            );
+            let prompt = pane.drop_fallback_prompt.clone().unwrap();
+            pane.resolve_drop_fallback_prompt(&prompt, true, cx);
+            pane.handle_terminal_event(TerminalEvent::SessionRestarted, cx);
+            assert!(pane.pending_drop_upload.is_none());
         });
     }
 
