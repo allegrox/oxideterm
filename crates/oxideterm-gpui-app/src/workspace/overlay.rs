@@ -282,6 +282,14 @@ impl WorkspaceApp {
                 } else {
                     None
                 };
+                // A row being squeezed out carries no interaction: hovering it
+                // would freeze the queue's removal deadline over the gliding
+                // pile, and its dock callbacks describe arrivals, not exits.
+                let (close, on_dock_complete, on_reach_pile, on_hover) = if dock_evicted {
+                    (None, None, None, None)
+                } else {
+                    (Some(close), on_dock_complete, on_reach_pile, on_hover)
+                };
                 RisingNoticeView {
                     id,
                     phase,
@@ -294,16 +302,13 @@ impl WorkspaceApp {
                     in_pile,
                     title,
                     description,
-                    close: if dock_evicted { None } else { Some(close) },
+                    close,
                     persistent,
                     flash,
                     dock_evicted,
-                    on_dock_complete: if dock_evicted { None } else { on_dock_complete },
-                    on_reach_pile: if dock_evicted { None } else { on_reach_pile },
-                    // A row that is being squeezed out must not react to the
-                    // pointer: hovering it would freeze the queue's removal
-                    // deadline over the gliding pile.
-                    on_hover: if dock_evicted { None } else { on_hover },
+                    on_dock_complete,
+                    on_reach_pile,
+                    on_hover,
                 }
             })
             .collect::<Vec<_>>();

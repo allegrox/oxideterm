@@ -355,6 +355,15 @@ pub fn is_docked_notice(persistent: bool, phase: ExitPhase) -> bool {
     persistent && phase == ExitPhase::Exiting
 }
 
+/// Pointer authority over a row's motion: a hover on a row still in the queue
+/// (flow stack, or climbing to the dock) freezes it and the rows behind it,
+/// while a settled pile row's hover only reveals the close chip. The shell's
+/// queue gate and the dock rise's climb pause must agree on this rule, so it
+/// lives here as one predicate.
+pub fn hover_holds_queue(hovered: bool, in_pile: bool) -> bool {
+    hovered && !in_pile
+}
+
 /// Dock-stage placement for one row: the pile slot it floors against and its
 /// position in the arriving column. Only dock rows carry one.
 #[derive(Clone, Default)]
@@ -619,7 +628,7 @@ fn rising_notice(
             // behind the frozen probe, exactly like the flow hold. A settled
             // pile row owns no hover authority — the dock roll must not
             // stall under a stationary cursor.
-            paused: view.hovered && !view.in_pile,
+            paused: hover_holds_queue(view.hovered, view.in_pile),
             // The pile-reach trigger runs the same eviction: when the climb
             // touches the pile's measured bottom edge, the overflow row starts
             // sliding out and the pile glides up to receive this row.
@@ -765,8 +774,10 @@ pub fn rising_notice_stack(
         let row = rising_notice(
             tokens,
             notice,
-            exit_offset,
-            exit_offset,
+            // The dock branch returns before the flow exit glide and the
+            // departure-line park, so neither travel reference applies here.
+            0.0,
+            0.0,
             motion,
             RisingNoticeRowPlan {
                 // Dock rows own no flow motion: the rise element carries their

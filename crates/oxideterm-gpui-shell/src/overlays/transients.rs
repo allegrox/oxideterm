@@ -5,7 +5,7 @@ use gpui::{
 };
 use oxideterm_gpui_ui::{
     motion::{ExitPhase, ExitPresence},
-    rising_notice::{RisingNoticeKind, is_docked_notice},
+    rising_notice::{RisingNoticeKind, hover_holds_queue, is_docked_notice},
     toast::{ToastVariant, ToastView, toast_close},
     toaster::toaster,
     tooltip::tooltip_surface,
@@ -323,12 +323,25 @@ impl<N, A> TransientOverlays<N, A> {
             if recall != RecallWindow::CountOnly {
                 entry.ttl = ttl;
                 entry.expires_at = expires_at;
-                // The reading clock restarts now. Re-anchor an active hover
-                // hold to this instant: keeping the original hover start would
-                // bill the time already spent hovering before this duplicate
-                // again when the pointer leaves, pushing the next rise out by
-                // the whole pre-duplicate hover.
-                entry.held_since = entry.hovered_at.map(|_| now);
+                if exiting && entry.persistent {
+                    // A dock-stage persistent row re-enters through the flow
+                    // stack: the remount moves its hover element to a new
+                    // path, so GPUI's stateful hover tracking restarts at
+                    // "not hovered" and can never deliver the hover-exit
+                    // matching a hold armed before the recall. Drop the
+                    // shell-side hold or the orphaned hover freezes the
+                    // reopened row forever; a pointer genuinely resting on
+                    // the descent re-fires hover-in on the next painted frame.
+                    entry.hovered_at = None;
+                    entry.held_since = None;
+                } else {
+                    // The reading clock restarts now. Re-anchor an active hover
+                    // hold to this instant: keeping the original hover start
+                    // would bill the time already spent hovering before this
+                    // duplicate again when the pointer leaves, pushing the next
+                    // rise out by the whole pre-duplicate hover.
+                    entry.held_since = entry.hovered_at.map(|_| now);
+                }
             }
             if exiting {
                 // Only a row the user can still see rising is worth dragging
@@ -346,19 +359,6 @@ impl<N, A> TransientOverlays<N, A> {
                     // moment it lands — instead of letting it dwell for the
                     // full TTL after settling on the line.
                     entry.expires_at += self.rising_enter_duration;
-                    // A persistent row re-enters through the dock stack:
-                    // moving back into the flow stack remounts its hover
-                    // element under a different element path, so GPUI's
-                    // stateful hover tracking restarts at "not hovered" and
-                    // can never deliver the hover-exit matching a hold armed
-                    // before the recall. Drop the shell-side hold or the
-                    // orphaned hover freezes the reopened row forever; a
-                    // pointer genuinely resting on the descent re-fires
-                    // hover-in on the next painted frame.
-                    if entry.persistent {
-                        entry.hovered_at = None;
-                        entry.held_since = None;
-                    }
                 }
             } else if recall == RecallWindow::Recall {
                 // A visible tail parked in a hold-frozen chain sits above the
@@ -548,7 +548,7 @@ impl<N, A> TransientOverlays<N, A> {
     fn hovered_queue_stop(&self) -> Option<usize> {
         self.rising_notices
             .iter()
-            .position(|entry| entry.hovered_at.is_some() && !entry.docked)
+            .position(|entry| hover_holds_queue(entry.hovered_at.is_some(), entry.docked))
     }
 
     fn enforce_rising_limit(&mut self, now: Instant) -> bool {
@@ -638,6 +638,14 @@ impl<N, A> TransientOverlays<N, A> {
         changed
     }
 
+    /// A persistent row squeezed out of the dock stack: the only leaving row
+    /// that carries an armed removal deadline. Single source for the landed
+    /// report channel and the view's eviction flag.
+    fn is_dock_evicted(entry: &RisingNoticeEntry) -> bool {
+        is_docked_notice(entry.persistent, entry.presence.phase())
+            && entry.remove_at.is_some()
+    }
+
     /// `(id, presence generation)` of each row currently in the exit phase
     /// whose flight report the host should consume. The host matches these
     /// against the render's landed report so a row is unmounted exactly when
@@ -651,7 +659,7 @@ impl<N, A> TransientOverlays<N, A> {
             .iter()
             .filter(|entry| {
                 entry.presence.phase() == ExitPhase::Exiting
-                    && (!entry.persistent || entry.remove_at.is_some())
+                    && (!entry.persistent || Self::is_dock_evicted(entry))
             })
             .map(|entry| (entry.id, entry.presence.generation()))
     }
@@ -695,8 +703,7 @@ impl<N, A> TransientOverlays<N, A> {
                             ExitPhase::Visible => true,
                             ExitPhase::Exiting => entry.generation != entry.exit_generation,
                         },
-                    dock_evicted: is_docked_notice(entry.persistent, entry.presence.phase())
-                        && entry.remove_at.is_some(),
+                    dock_evicted: Self::is_dock_evicted(entry),
                 }
             })
             .collect()
