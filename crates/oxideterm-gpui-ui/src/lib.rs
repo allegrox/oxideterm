@@ -84,8 +84,8 @@ pub use privacy::{
 };
 pub use rising_notice::{
     EXIT_HEADROOM, RisingNoticeKind, RisingNoticeMotion, RisingNoticeView, is_docked_notice,
-    rest_row, rising_notice, rising_notice_close, rising_notice_dock_line,
-    rising_notice_foreground, rising_notice_icon, rising_notice_stack,
+    rest_row, rising_notice_close, rising_notice_dock_line, rising_notice_foreground,
+    rising_notice_icon, rising_notice_stack,
 };
 pub use scroll::{Scrollable, ScrollableElement, Scrollbar, ScrollbarAxis};
 pub use section::{SectionHeaderOptions, page_header, section_header};

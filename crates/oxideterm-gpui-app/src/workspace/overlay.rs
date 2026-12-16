@@ -169,7 +169,6 @@ impl WorkspaceApp {
                     in_pile,
                     persistent,
                     flash,
-                    flash_replay,
                     dock_evicted,
                 } = view;
                 let color = foreground.unwrap_or_else(|| rising_notice_foreground(tokens, kind));
@@ -298,7 +297,6 @@ impl WorkspaceApp {
                     close: if dock_evicted { None } else { Some(close) },
                     persistent,
                     flash,
-                    flash_replay,
                     dock_evicted,
                     on_dock_complete: if dock_evicted { None } else { on_dock_complete },
                     on_reach_pile: if dock_evicted { None } else { on_reach_pile },
@@ -614,7 +612,9 @@ pub(in crate::workspace) struct WorkspaceOverlayEntity {
     /// path (landed-report removal) run against it.
     pub(in crate::workspace) rising_notice_motion: oxideterm_gpui_ui::RisingNoticeMotion,
     /// Viewport height from the last notice render, so intent application can
-    /// classify a duplicate's recall window without a window handle.
+    /// classify a duplicate's recall window without a window handle. Zero until
+    /// the first render: an unknown height classifies every duplicate as
+    /// `CountOnly`, which only bumps the counter and never moves a row.
     viewport_height: f32,
     confirm_focused_action: Option<ConfirmDialogAction>,
     confirm_exit_task: Option<Task<()>>,
@@ -679,7 +679,7 @@ impl WorkspaceOverlayEntity {
             confirm: None,
             confirm_presence: oxideterm_gpui_ui::motion::ExitPresence::visible(),
             rising_notice_motion: Default::default(),
-            viewport_height: 800.0,
+            viewport_height: 0.0,
             confirm_focused_action: None,
             confirm_exit_task: None,
         }
@@ -881,6 +881,13 @@ impl WorkspaceOverlayEntity {
     /// removal deadline comes from the drift tier instead of the toast exit.
     pub(in crate::workspace) fn set_rising_exit_duration(&mut self, duration: Duration) {
         self.transients.set_rising_exit_duration(duration);
+    }
+
+    /// A recalled row descends on the control tier's enter spring; its reading
+    /// clock starts once that descent settles, so the recall compensation uses
+    /// the spring's settle window rather than the toast exit duration.
+    pub(in crate::workspace) fn set_rising_enter_duration(&mut self, duration: Duration) {
+        self.transients.set_rising_enter_duration(duration);
     }
 
     pub(in crate::workspace) fn set_control_exit_duration(
@@ -1383,7 +1390,7 @@ impl WorkspaceOverlayEntity {
         // animating its exit; release them once the flight lands.
         if self
             .transients
-            .sync_rising_holds(|_| false, animate_rising, now)
+            .sync_rising_holds(animate_rising, now)
         {
             self.schedule_next_deadline(cx);
             removed = true;

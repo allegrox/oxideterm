@@ -1,6 +1,5 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, Div, Element, ElementId, FontWeight,
@@ -57,21 +56,6 @@ const NOTICE_EXTRA_WIDTH: f32 = 64.0;
 /// viewport. The chip reaches at most half its diameter above the surface.
 pub const DOCK_TOP_MARGIN: f32 = CLOSE_CHIP_SIZE / 2.0;
 
-/// Pace hint (ms) the pile broadcasts once a row lands: the flow queue's
-/// reflow blending reads it so queue rows glide at the dock region's rhythm.
-const DOCK_SHIFT_HINT_MS: f32 = 400.0;
-
-/// Seconds a slot shift glides at: the landed pile's broadcast hint, or the
-/// nominal shift pace before any landing broadcasts one. One mapping keeps
-/// the element durations and the queue's slot-shift deadline consistent.
-fn glide_seconds_from_hint(hint_ms: f32) -> f32 {
-    if hint_ms > 0.0 {
-        hint_ms / 1000.0
-    } else {
-        DOCK_SHIFT_HINT_MS / 1000.0
-    }
-}
-
 /// Rows that may rest in the dock pile at once. A deeper row holds at the
 /// pile's measured bottom edge instead of docking into a lower flex slot, so
 /// the backlog queue slides up in order as evictions free slots. Must match
@@ -116,12 +100,11 @@ pub struct RisingNoticeView {
     /// resuming a recalled notice's previous ascent.
     pub phase_generation: u64,
     pub kind: RisingNoticeKind,
-    /// Whether the arrival flash plays for this notice; the aggregation
-    /// generation still replays it while enabled.
+    /// Whether the arrival flash overlay should render right now: the caller's
+    /// intent folded with the replay gate, so a dock-time remount or an exit's
+    /// first frame never replays the flash for free. A count bump after the
+    /// exit started is a real arrival and replays it.
     pub flash: bool,
-    /// Whether the flash overlay may currently render; false suppresses the
-    /// dock-time remount replay for persistent notices.
-    pub flash_replay: bool,
     /// Per-message font color; `None` falls back to the theme color for the
     /// kind so notices follow the active theme by default.
     pub foreground: Option<u32>,
@@ -144,13 +127,14 @@ pub struct RisingNoticeView {
     /// out of the dock stack instead of rising, and the queue drops its row
     /// once the glide clears the window top.
     pub dock_evicted: bool,
-    /// Called once the dock rise lands in its slot so the queue can squeeze
-    /// out the overflow row after the arrival, not during the flight.
+    /// Called once the dock rise lands in its slot, so the host can mark the
+    /// row as settled; the overflow squeeze itself waits for
+    /// [`Self::on_reach_pile`], which fires when the next arrival touches the
+    /// pile's bottom edge.
     pub on_dock_complete: Option<Rc<dyn Fn(&mut App)>>,
     /// Called once when the climbing row first touches the pile's measured
-    /// bottom edge; runs the same overflow eviction without marking the row
-    /// docked (it is still mid-climb, so it must not become an eviction
-    /// victim).
+    /// bottom edge; runs the overflow squeeze before the row itself can settle,
+    /// so the freed slot is ready by the time it arrives.
     pub on_reach_pile: Option<Rc<dyn Fn(&mut App)>>,
     /// Host hover hook so the owner can persist the hovered state.
     pub on_hover: Option<Box<dyn Fn(&bool, &mut gpui::Window, &mut gpui::App)>>,
@@ -161,92 +145,113 @@ pub struct RisingNoticeView {
 /// landing offset (bottom edge on the dock line).
 #[derive(Default)]
 pub struct RowGeometry {
-    /// Window-space painted row top; NaN until the first paint.
+    /// Window-space painted row top; 0 until the first paint, which every
+    /// reader treats as "not measured" (`top > 0`).
     pub top: Cell<f32>,
     /// Measured pill height; 0 until the first paint.
     pub height: Cell<f32>,
 }
 
-/// Shared motion state for a workspace's rising notices: flow-row positions
-/// keyed by notice id, and the glide pace broadcast by the newest docked row.
+/// Every per-row motion cell, grouped so one map owns a row's whole motion
+/// state: pruning cannot forget a table that a later field would otherwise
+/// need. The cells stay separate `Rc`s because the render elements hold
+/// standing handles to them across frames.
+struct RowMotion {
+    /// Painted geometry of the flow row, written by `RowGlide` each frame.
+    flow: Rc<RowGeometry>,
+    /// Last painted exit offset; a reopened row starts its enter spring from
+    /// here so an aggregated mid-drift notice descends from where it visibly
+    /// was instead of teleporting to the enter line. NaN before the first exit
+    /// frame.
+    exit_offset: Rc<Cell<f32>>,
+    /// `(presence generation, landed)` report, written by the exit surface each
+    /// frame. The host unmounts a row from this report instead of a wall-clock
+    /// deadline: deep rows follow the queue before their ease-out zone, so
+    /// their flight outlasts one zone duration and a deadline would remove
+    /// them while still visibly rising.
+    finished: Rc<Cell<(u64, bool)>>,
+    /// Painted geometry of the row in the dock stack, recorded by a probe
+    /// inside the dock rise element. The pile's bottom edge — the depth-cap
+    /// squeeze trigger — is derived from these cells so rows of varying
+    /// heights are measured, never assumed.
+    dock: Rc<RowGeometry>,
+    /// Eviction fade opacity, written by the rise element's prepaint and
+    /// applied by its request_layout one frame later: layout style must be
+    /// final before prepaint, so the fresh alpha cannot be applied in the same
+    /// frame it is computed.
+    dock_alpha: Rc<Cell<f32>>,
+    /// The row mounted while a hover-frozen suffix was held. Its entry
+    /// placement (departure line, or glued to the chain tail) sticks until the
+    /// row departs or is recalled: the pin value is recomputed each frame, but
+    /// eligibility must outlive the hover or a release before the dwell ends
+    /// would drop the row back onto its layout slot mid-dwell.
+    held: bool,
+}
+
+impl Default for RowMotion {
+    fn default() -> Self {
+        Self {
+            flow: Rc::new(RowGeometry::default()),
+            // NaN marks "never published an exit displacement"; a row without
+            // one must start its enter spring from its slot, not from zero.
+            exit_offset: Rc::new(Cell::new(f32::NAN)),
+            finished: Rc::new(Cell::new((0, false))),
+            dock: Rc::new(RowGeometry::default()),
+            // Fully opaque until an eviction fade writes a lower value.
+            dock_alpha: Rc::new(Cell::new(1.0)),
+            held: false,
+        }
+    }
+}
+
+/// Shared motion state for a workspace's rising notices, keyed by notice id.
 /// Owned by the host and handed to [`rising_notice_stack`], so the view struct
 /// and the queue carry no shared-cell plumbing. Row entries for notices that
 /// are no longer rendered are pruned each frame.
 #[derive(Clone, Default)]
 pub struct RisingNoticeMotion {
-    rows: Rc<RefCell<std::collections::HashMap<u64, Rc<RowGeometry>>>>,
-    /// Last painted exit offset per flow row; a reopened row starts its enter
-    /// spring from here so an aggregated mid-drift notice descends from where
-    /// it visibly was instead of teleporting to the enter line.
-    exit_offsets: Rc<RefCell<std::collections::HashMap<u64, Rc<Cell<f32>>>>>,
-    /// `(presence generation, landed)` per exiting row, written by the exit
-    /// surface each frame. The host unmounts a row from this report instead of
-    /// a wall-clock deadline: deep rows follow the queue before their ease-out
-    /// zone, so their flight outlasts one zone duration and a deadline would
-    /// remove them while still visibly rising.
-    finished: Rc<RefCell<std::collections::HashMap<u64, Rc<Cell<(u64, bool)>>>>>,
-    /// Notices that mounted while a hover-frozen suffix was held. Their entry
-    /// placement (departure line, or glued to the chain tail) sticks until the
-    /// row departs or is recalled: the pin value is recomputed each frame, but
-    /// eligibility must outlive the hover or a release before the dwell ends
-    /// would drop the row back onto its layout slot mid-dwell.
-    held_entries: Rc<RefCell<std::collections::HashSet<u64>>>,
-    /// Painted geometry of rows living in the dock stack, recorded by a
-    /// probe inside the dock rise element. The pile's bottom edge — the
-    /// depth-cap squeeze trigger — is derived from these cells so rows of
-    /// varying heights are measured, never assumed.
-    dock_rows: Rc<RefCell<std::collections::HashMap<u64, Rc<RowGeometry>>>>,
-    /// Eviction fade opacity per dock row, written by the rise element's
-    /// prepaint and applied by its request_layout one frame later: layout
-    /// style must be final before prepaint, so the fresh alpha cannot be
-    /// applied in the same frame it is computed.
-    dock_alphas: Rc<RefCell<std::collections::HashMap<u64, Rc<Cell<f32>>>>>,
-    glide_hint_ms: Rc<Cell<f32>>,
+    rows: Rc<RefCell<std::collections::HashMap<u64, RowMotion>>>,
 }
 
 impl RisingNoticeMotion {
+    /// Run `read` against the row's motion entry, creating it on first use.
+    fn with_row<T>(&self, id: u64, read: impl FnOnce(&RowMotion) -> T) -> T {
+        let mut rows = self.rows.borrow_mut();
+        read(rows.entry(id).or_default())
+    }
+
     fn row(&self, id: u64) -> Rc<RowGeometry> {
-        self.rows.borrow_mut().entry(id).or_default().clone()
+        self.with_row(id, |row| row.flow.clone())
     }
 
     fn exit_offset(&self, id: u64) -> Rc<Cell<f32>> {
-        self.exit_offsets
-            .borrow_mut()
-            .entry(id)
-            .or_insert_with(|| Rc::new(Cell::new(f32::NAN)))
-            .clone()
+        self.with_row(id, |row| row.exit_offset.clone())
     }
 
     fn exit_finished(&self, id: u64) -> Rc<Cell<(u64, bool)>> {
-        self.finished
-            .borrow_mut()
-            .entry(id)
-            .or_insert_with(|| Rc::new(Cell::new((0, false))))
-            .clone()
+        self.with_row(id, |row| row.finished.clone())
     }
 
     fn held_entry(&self, id: u64) -> bool {
-        self.held_entries.borrow().contains(&id)
+        self.rows.borrow().get(&id).is_some_and(|row| row.held)
     }
 
     fn mark_held_entry(&self, id: u64) {
-        self.held_entries.borrow_mut().insert(id);
+        self.rows.borrow_mut().entry(id).or_default().held = true;
     }
 
     fn clear_held_entry(&self, id: u64) {
-        self.held_entries.borrow_mut().remove(&id);
+        if let Some(row) = self.rows.borrow_mut().get_mut(&id) {
+            row.held = false;
+        }
     }
 
     fn dock_row(&self, id: u64) -> Rc<RowGeometry> {
-        self.dock_rows.borrow_mut().entry(id).or_default().clone()
+        self.with_row(id, |row| row.dock.clone())
     }
 
     fn dock_alpha(&self, id: u64) -> Rc<Cell<f32>> {
-        self.dock_alphas
-            .borrow_mut()
-            .entry(id)
-            .or_insert_with(|| Rc::new(Cell::new(1.0)))
-            .clone()
+        self.with_row(id, |row| row.dock_alpha.clone())
     }
 
     /// Painted geometry of a flow row, for host-side measurement of a row's
@@ -272,40 +277,14 @@ impl RisingNoticeMotion {
     /// Whether the exit flight `generation` of row `id` has painted its fade
     /// endpoint, so the host may unmount it.
     pub fn is_finished(&self, id: u64, generation: u64) -> bool {
-        self.finished
+        self.rows
             .borrow()
             .get(&id)
-            .is_some_and(|cell| cell.get() == (generation, true))
-    }
-
-    /// Raw `(generation, landed)` report of row `id`, for diagnostics.
-    pub fn finished_cell(&self, id: u64) -> Option<(u64, bool)> {
-        self.finished.borrow().get(&id).map(|cell| cell.get())
-    }
-
-    /// Glide pace the pile and squeezed rows move at: the hint broadcast by
-    /// the newest landed row, or the nominal squeeze pace before any landing.
-    /// The queue arms a squeezed row's removal deadline from this same value
-    /// so the row can never unmount while it is still gliding on screen.
-    pub fn glide_duration(&self) -> Duration {
-        Duration::from_secs_f32(glide_seconds_from_hint(self.glide_hint_ms.get()))
+            .is_some_and(|row| row.finished.get() == (generation, true))
     }
 
     fn prune_rows(&self, keep: &[u64]) {
         self.rows.borrow_mut().retain(|id, _| keep.contains(id));
-        self.exit_offsets
-            .borrow_mut()
-            .retain(|id, _| keep.contains(id));
-        self.finished.borrow_mut().retain(|id, _| keep.contains(id));
-        self.held_entries
-            .borrow_mut()
-            .retain(|id| keep.contains(id));
-        self.dock_rows
-            .borrow_mut()
-            .retain(|id, _| keep.contains(id));
-        self.dock_alphas
-            .borrow_mut()
-            .retain(|id, _| keep.contains(id));
     }
 }
 
@@ -376,24 +355,68 @@ pub fn is_docked_notice(persistent: bool, phase: ExitPhase) -> bool {
     persistent && phase == ExitPhase::Exiting
 }
 
+/// Dock-stage placement for one row: the pile slot it floors against and its
+/// position in the arriving column. Only dock rows carry one.
+#[derive(Clone, Default)]
+struct RisingNoticeDockSlot {
+    /// Painted geometry of the row docked immediately before this one; its
+    /// bottom edge is the squeeze trigger line. `None` for the pile head.
+    pile_bottom_cell: Option<Rc<RowGeometry>>,
+    /// Zero-based position of this row among the live dock rows (push order).
+    /// Rows beyond the visible pile cap never dock: they hold at the pile's
+    /// measured bottom edge and slide up in order as evictions free slots, so
+    /// the pile itself never grows past the cap during a backlog.
+    queue_index: usize,
+}
+
+/// Formation slot the queue resolves for one flow row: the shared departure
+/// line and the per-row floors are computed once by [`rising_notice_stack`],
+/// so a row receives its plan instead of a dozen positional arguments.
+#[derive(Clone, Default)]
+struct RisingNoticeRowPlan {
+    /// Where this row's painted top must end up for the pill's bottom edge to
+    /// sit on the dock line. Deep rows travel farther than the shared exit
+    /// offset; that extra distance is covered by the constant-speed follow
+    /// phase, not by a longer curve.
+    landing_offset: f32,
+    /// The hovered row itself: frozen in place while the pointer rests on it.
+    exit_paused: bool,
+    /// Spacing floor under the row ahead's last painted bottom, one pitch.
+    exit_hold: Option<f32>,
+    /// The same floor applied to a visible row's slot.
+    vis_hold: Option<f32>,
+    /// Exact entry position for a row that mounted while the chain was
+    /// hover-frozen: the departure line, or the frozen tail.
+    vis_pin: Option<f32>,
+    /// The hovered row and every row behind it freeze with the pointer.
+    pinned: bool,
+    /// Present only for a row that already moved into the dock stack.
+    dock: Option<RisingNoticeDockSlot>,
+}
+
 /// `exit_offset` drives the fade-out travel for transient notices resting in
 /// the main stack. A persistent notice whose dwell ended moves into the dock
 /// stack and instead performs a bounds-aware dock rise (see [`DockRiseElement`])
 /// from its former resting row to its dock slot, without fading.
-pub fn rising_notice(
+/// `resting_line` is the departure line the whole formation shares, resolved
+/// once by the stack so no row re-derives it from `exit_offset`.
+fn rising_notice(
     tokens: &ThemeTokens,
     view: RisingNoticeView,
     exit_offset: f32,
+    resting_line: f32,
     motion: &RisingNoticeMotion,
-    exit_paused: bool,
-    exit_hold: Option<f32>,
-    vis_hold: Option<f32>,
-    vis_pin: Option<f32>,
-    pile_bottom_cell: Option<Rc<RowGeometry>>,
-    dock_queue_index: usize,
-    landing_offset: f32,
-    pinned: bool,
+    plan: RisingNoticeRowPlan,
 ) -> AnyElement {
+    let RisingNoticeRowPlan {
+        landing_offset,
+        exit_paused,
+        exit_hold,
+        vis_hold,
+        vis_pin,
+        pinned,
+        dock,
+    } = plan;
     let border_color = match view.kind {
         RisingNoticeKind::Info => rgb(tokens.ui.border),
         RisingNoticeKind::Error => rgba((tokens.ui.error << 8) | 0x80),
@@ -457,7 +480,7 @@ pub fn rising_notice(
         .text_color(rgb(foreground))
         .shadow_lg()
         .when(
-            tokens.motion.enabled && view.flash && view.flash_replay,
+            tokens.motion.enabled && view.flash,
             |surface| {
                 surface.child(
                     div()
@@ -562,6 +585,7 @@ pub fn rising_notice(
         });
     let pill = div().child(body);
     if is_docked_notice(view.persistent, view.phase) {
+        let dock = dock.unwrap_or_default();
         // The notice lives in the dock stack; its travel is a bounds-aware
         // opaque rise that starts where it left the flow stack and lands on
         // its own dock slot. An evicted row renders through the very same
@@ -600,13 +624,12 @@ pub fn rising_notice(
             // touches the pile's measured bottom edge, the overflow row starts
             // sliding out and the pile glides up to receive this row.
             on_reach_pile: view.on_reach_pile.clone(),
-            queue_index: dock_queue_index,
+            queue_index: dock.queue_index,
             evicted: view.dock_evicted,
             generation: view.phase_generation,
             finished_cell: motion.exit_finished(view.id),
             fade_alpha: motion.dock_alpha(view.id),
-            pile_bottom_cell,
-            glide_hint_ms: motion.glide_hint_ms.clone(),
+            pile_bottom_cell: dock.pile_bottom_cell,
         }
         .into_any_element();
     }
@@ -621,10 +644,9 @@ pub fn rising_notice(
     // way back into the pile, so its next departure starts from the line.
     let geometry = motion.row(view.id);
     let row_top = geometry.top.get();
-    let resting_top = -exit_offset - EXIT_HEADROOM;
     let park_offset = row_top
         .is_finite()
-        .then(|| resting_top - row_top)
+        .then(|| resting_line - row_top)
         .filter(|park| park.is_finite());
     // Per-flight element state: embedding the phase generation in the motion
     // element id gives every flight a fresh spring/exit state, so GPUI cannot
@@ -744,15 +766,17 @@ pub fn rising_notice_stack(
             tokens,
             notice,
             exit_offset,
-            motion,
-            false,
-            None,
-            None,
-            None,
-            pile_bottom_cell,
-            queue_index,
             exit_offset,
-            false,
+            motion,
+            RisingNoticeRowPlan {
+                // Dock rows own no flow motion: the rise element carries their
+                // travel, so only the pile slot and the queue position differ.
+                dock: Some(RisingNoticeDockSlot {
+                    pile_bottom_cell,
+                    queue_index,
+                }),
+                ..Default::default()
+            },
         );
         dock = dock.child(if evicted {
             div()
@@ -817,16 +841,12 @@ pub fn rising_notice_stack(
     let mut chain_bottom: Option<f32> = None;
     let mut chain_height: f32 = 0.0;
     let mut flow_first = true;
-    let mut hold_state: Vec<(bool, Option<f32>)> = Vec::new();
-    let mut vis_hold_state: Vec<Option<f32>> = Vec::new();
-    let mut vis_pin_state: Vec<Option<f32>> = Vec::new();
-    let mut pinned_state: Vec<bool> = Vec::new();
     // The hold suffix starts at the hovered row: it and every row behind it
     // freeze with the pointer, while rows ahead keep flying.
     let mut held_suffix = false;
     // The line a fresh row enters at: the resting line of the shared exit.
     let resting_line = -exit_offset - EXIT_HEADROOM;
-    for notice in flowing.iter() {
+    for notice in flowing {
         // The dock-tail seed binds only a dock-bound row: the first
         // persistent row continues the dock column's formation chain, while
         // a transient in that position is departing and must be free to
@@ -972,9 +992,15 @@ pub fn rising_notice_stack(
         if notice.hovered {
             held_suffix = true;
         }
-        pinned_state.push(held_suffix);
-        vis_hold_state.push(vis_hold);
-        vis_pin_state.push(vis_pin);
+        let plan = RisingNoticeRowPlan {
+            landing_offset,
+            exit_paused,
+            exit_hold,
+            vis_hold,
+            vis_pin,
+            pinned: held_suffix,
+            dock: None,
+        };
         prev_painted = Some((painted_top, row_height));
         // Expected painted top this coming frame: the last published
         // displacement on this row's slot, or the full enter offset for a row
@@ -1005,34 +1031,8 @@ pub fn rising_notice_stack(
             None
         };
         chain_height = est_height;
-        hold_state.push((exit_paused, exit_hold));
-    }
-    for (i, notice) in flowing.into_iter().enumerate() {
-        let geometry = motion.row_geometry(notice.id);
-        let row_top = geometry.top.get();
-        let row_height = geometry.height.get();
-        let landing_offset = if row_top.is_finite() && row_height > 0.0 {
-            DOCK_TOP_MARGIN - row_height - row_top
-        } else {
-            exit_offset
-        };
-        let (exit_paused, exit_hold) = hold_state[i];
-        let vis_hold = vis_hold_state[i];
-        let vis_pin = vis_pin_state[i];
-        let pinned = pinned_state[i];
         flow = flow.child(rising_notice(
-            tokens,
-            notice,
-            exit_offset,
-            motion,
-            exit_paused,
-            exit_hold,
-            vis_hold,
-            vis_pin,
-            None,
-            0,
-            landing_offset,
-            pinned,
+            tokens, notice, exit_offset, resting_line, motion, plan,
         ));
     }
     // The wrapper itself spans the host layer: GPUI positions absolute
@@ -1107,7 +1107,6 @@ struct DockRiseElement {
     /// consumes no time and the followers pile up against its frozen probe
     /// cell. Settled pile rows never pause.
     paused: bool,
-    glide_hint_ms: Rc<Cell<f32>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1358,7 +1357,6 @@ impl Element for DockRiseElement {
         let on_completed = self.on_completed.clone();
         let on_reach_pile = self.on_reach_pile.clone();
         let pile_bottom_cell = self.pile_bottom_cell.clone();
-        let glide_hint_ms = self.glide_hint_ms.clone();
         let fade_alpha = self.fade_alpha.clone();
         let offset_y =
             window.with_element_state(global_id, |state: Option<DockRiseState>, window| {
@@ -1517,9 +1515,6 @@ impl Element for DockRiseElement {
                 }
                 if state.docked && !state.completed {
                     state.completed = true;
-                    // Broadcast the pile's advance pace for the flow
-                    // queue's reflow blending.
-                    glide_hint_ms.set(DOCK_SHIFT_HINT_MS);
                     if let Some(on_completed) = on_completed {
                         on_completed(cx);
                     }
