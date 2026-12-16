@@ -2,7 +2,13 @@ use crate::modem_worker::ModemFailure;
 use oxideterm_modem_transfer::{DetectedModemProtocol, ModemTransfer, ModemTransferDirection};
 use oxideterm_terminal::TerminalModemTransferRequest;
 
+const MODEM_COMPLETION_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
 impl TerminalPane {
+    pub(crate) fn modem_transfer_active(&self) -> bool {
+        self.modem_prompt_active || self.modem_transfer.is_some()
+    }
+
     fn start_manual_modem_transfer(
         &mut self,
         protocol: DetectedModemProtocol,
@@ -10,10 +16,7 @@ impl TerminalPane {
         cx: &mut Context<Self>,
     ) {
         self.invalidate_drop_fallback_state();
-        let request = TerminalModemTransferRequest {
-            protocol,
-            direction,
-        };
+        let request = TerminalModemTransferRequest::new(protocol, direction);
         let result = self.terminal.lock().begin_modem_transfer(request.clone());
         match result {
             Ok(Some(transfer)) => self.handle_modem_transfer_prompt(
@@ -65,10 +68,21 @@ impl TerminalPane {
             return;
         }
 
+        self.modem_transfer_generation = self.modem_transfer_generation.wrapping_add(1);
+        let generation = self.modem_transfer_generation;
+        let auto_detected = source == oxideterm_audit::AuditSource::System;
         self.modem_prompt_active = true;
         self.modem_connection_lost = false;
         self.modem_audit_connection_lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.modem_transfer = Some(transfer.clone());
+        // Expose transfer status and cancellation immediately during file selection
+        // and handshake negotiation instead of waiting for the first payload byte.
+        self.modem_progress = Some(ModemProgressState {
+            file_name: None,
+            transferred_text: format_modem_bytes(0),
+            total_text: None,
+            percent: None,
+        });
         let preselected_drop_path = self.consume_pending_drop_upload_for_modem(&request, source);
         let audit_source = if preselected_drop_path.is_some() {
             oxideterm_audit::AuditSource::User
@@ -98,15 +112,23 @@ impl TerminalPane {
             .as_ref()
             .and_then(|operation| operation.id().map(str::to_owned));
 
+        let mut kermit = self.kermit_options.clone();
+        kermit.config.streaming &= self.session_kind == TerminalSessionKind::SshPty;
+        if let Some(serial) = &self.serial_session_config {
+            kermit.config.baud_rate = Some(serial.baud_rate);
+            kermit.config.seven_bit = serial.data_bits == 7;
+        }
+        let choose_tree = request.protocol == DetectedModemProtocol::Kermit
+            && request.profile != oxideterm_modem_transfer::ModemTransferProfile::UbootLoadb
+            && kermit.config.recursive;
         let receiver = if preselected_drop_path.is_some() {
             None
         } else {
             Some(match request.direction {
                 ModemTransferDirection::Upload => cx.prompt_for_paths(PathPromptOptions {
-                    files: true,
-                    directories: false,
-                    multiple: request.protocol
-                        != oxideterm_modem_transfer::DetectedModemProtocol::Xmodem,
+                    files: !choose_tree,
+                    directories: choose_tree,
+                    multiple: request.allows_multiple_upload_files(),
                     prompt: Some(SharedString::from(
                         self.preferences
                             .trzsz_labels
@@ -151,6 +173,19 @@ impl TerminalPane {
             } else {
                 ModemPromptSelection::Cancelled
             };
+            // A cancel or disconnect while the native chooser was open already
+            // detached this generation; ignore any late chooser resolution.
+            let still_current = weak
+                .update(cx, |this, _cx| {
+                    this.modem_transfer_generation == generation
+                        && this.modem_prompt_active
+                        && !this.modem_connection_lost
+                        && !transfer.is_stopped()
+                })
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
             if matches!(&selection, ModemPromptSelection::Cancelled)
                 && !connection_lost.load(std::sync::atomic::Ordering::Acquire)
                 && let Some(mut context) = cancel_context
@@ -176,6 +211,8 @@ impl TerminalPane {
             let mut worker_handle = Some(std::thread::spawn(move || {
                 run_modem_worker_job(
                     ModemWorkerJob {
+                        auto_detected,
+                        kermit,
                         transfer,
                         request,
                         selection,
@@ -190,11 +227,16 @@ impl TerminalPane {
             }));
             if weak
                 .update(cx, |this, _cx| {
+                    if this.modem_transfer_generation != generation {
+                        return false;
+                    }
                     // The pane owns only this transfer worker; the shared SSH
                     // connection remains owned by the node/session registry.
                     this.modem_worker = worker_handle.take();
+                    true
                 })
-                .is_err()
+                .ok()
+                != Some(true)
             {
                 transfer_status.stop();
                 if let Some(worker_handle) = worker_handle.take() {
@@ -204,12 +246,18 @@ impl TerminalPane {
             }
 
             let mut pending_completion = None;
+            let mut drain_deadline: Option<Instant> = None;
             loop {
                 if pending_completion.is_some() {
+                    let timed_out =
+                        drain_deadline.is_some_and(|deadline| Instant::now() >= deadline);
                     let writes_drained = match weak.update(cx, |this, cx| {
                         this.terminal.lock().read_pending();
                         cx.notify();
-                        this.modem_connection_lost || transfer_status.server_writes_drained()
+                        this.modem_transfer_generation != generation
+                            || this.modem_connection_lost
+                            || timed_out
+                            || transfer_status.server_writes_drained()
                     }) {
                         Ok(writes_drained) => writes_drained,
                         Err(_) => {
@@ -221,6 +269,9 @@ impl TerminalPane {
                         let event = pending_completion.take().expect("modem completion event");
                         let worker_handle = weak
                             .update(cx, |this, cx| {
+                                if this.modem_transfer_generation != generation {
+                                    return None;
+                                }
                                 let _ = this.handle_modem_worker_event(event, cx);
                                 this.terminal.lock().finish_modem_transfer();
                                 this.modem_prompt_active = false;
@@ -248,8 +299,10 @@ impl TerminalPane {
                     Ok(ModemWorkerEvent::Progress(progress)) => {
                         if weak
                             .update(cx, |this, cx| {
-                                this.update_modem_progress(progress);
-                                cx.notify();
+                                if this.modem_transfer_generation == generation {
+                                    this.update_modem_progress(progress);
+                                    cx.notify();
+                                }
                             })
                             .is_err()
                         {
@@ -259,6 +312,7 @@ impl TerminalPane {
                     }
                     Ok(event) => {
                         pending_completion = Some(event);
+                        drain_deadline = Some(Instant::now() + MODEM_COMPLETION_DRAIN_TIMEOUT);
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {
                         let _ = weak.update(cx, |this, cx| {
@@ -273,6 +327,7 @@ impl TerminalPane {
                         transfer_status.stop();
                         pending_completion =
                             Some(ModemWorkerEvent::Failed(ModemFailure::WorkerStopped));
+                        drain_deadline = Some(Instant::now() + MODEM_COMPLETION_DRAIN_TIMEOUT);
                     }
                 }
             }
@@ -371,8 +426,29 @@ impl TerminalPane {
             }
             transfer.stop();
         }
-        self.terminal.lock().interrupt_modem_transfer();
+        {
+            let mut terminal = self.terminal.lock();
+            terminal.interrupt_modem_transfer();
+            terminal.read_pending();
+            if self.modem_worker.is_none() {
+                // Cancelled while the native file chooser was still open: detach
+                // immediately so the terminal recovers without waiting on the dialog.
+                terminal.finish_modem_transfer();
+            }
+        }
         self.modem_progress = None;
+        if self.modem_worker.is_none() {
+            self.modem_transfer_generation = self.modem_transfer_generation.wrapping_add(1);
+            self.modem_prompt_active = false;
+            self.modem_audit_operation_id = None;
+            self.modem_connection_lost = false;
+            self.modem_transfer = None;
+            self.emit_trzsz_notice(
+                self.preferences.trzsz_labels.cancelled_title.clone(),
+                None,
+                TerminalNoticeVariant::Warning,
+            );
+        }
         cx.notify();
     }
 
@@ -402,8 +478,20 @@ impl TerminalPane {
         if let Some(transfer) = &self.modem_transfer {
             transfer.stop();
         }
-        self.terminal.lock().interrupt_modem_transfer();
+        {
+            let mut terminal = self.terminal.lock();
+            terminal.interrupt_modem_transfer();
+            if self.modem_worker.is_none() {
+                terminal.finish_modem_transfer();
+            }
+        }
         self.modem_progress = None;
+        if self.modem_worker.is_none() {
+            self.modem_transfer_generation = self.modem_transfer_generation.wrapping_add(1);
+            self.modem_prompt_active = false;
+            self.modem_audit_operation_id = None;
+            self.modem_transfer = None;
+        }
         self.emit_trzsz_notice(
             self.preferences.trzsz_labels.connection_lost_title.clone(),
             None,

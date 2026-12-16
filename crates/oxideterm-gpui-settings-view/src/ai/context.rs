@@ -1,9 +1,6 @@
 use std::ops::Deref;
 
-use gpui::{
-    AnyElement, App, Div, Entity, MouseButton, MouseDownEvent, Window, div, prelude::*, px, rgb,
-    svg,
-};
+use gpui::{AnyElement, App, Div, Entity, MouseButton, MouseDownEvent, Window, div, px, rgb, svg};
 use oxideterm_gpui_ui::{
     button::{
         ButtonOptions, ButtonRadius, ButtonSize, ButtonVariant, ToolbarButtonOptions,
@@ -119,7 +116,7 @@ impl AiContextPage<'_> {
         self.settings_card(
             "settings_view.ai.memory_title",
             "settings_view.ai.memory_hint",
-            vec![
+            self.separated_settings_rows(vec![
                 self.setting_row(
                     if has_saved_memory {
                         "settings_view.ai.memory_status_saved"
@@ -137,7 +134,7 @@ impl AiContextPage<'_> {
                     set_ai_memory_enabled,
                     cx,
                 ),
-            ],
+            ]),
         )
     }
 
@@ -215,6 +212,35 @@ impl AiContextPage<'_> {
             )
         });
 
+        let mut control_rows = self.separated_settings_rows(vec![
+            self.select_setting_row(
+                "settings_view.ide.agent_mode_label",
+                "settings_view.ide.agent_mode_hint",
+                SettingsSelect::IdeAgentMode,
+                ide_agent_label(settings.ide.agent_mode, self.i18n),
+                self.tokens.metrics.settings_select_width,
+                cx,
+            ),
+            self.bool_row(
+                "settings_view.ai.tool_use_enabled",
+                "settings_view.ai.tool_use_enabled_hint",
+                settings.ai.tool_use.enabled,
+                set_ai_tool_use_enabled,
+                cx,
+            ),
+            self.number_row(
+                "settings_view.ai.tool_use_max_rounds",
+                "settings_view.ai.tool_use_max_rounds_hint",
+                SettingsInput::AiToolUseMaxRounds,
+                settings
+                    .ai
+                    .tool_use
+                    .max_rounds
+                    .unwrap_or(oxideterm_settings::DEFAULT_AI_TOOL_MAX_ROUNDS),
+                cx,
+            ),
+        ]);
+        control_rows.push(self.ai_disabled_tools_notice(settings, cx));
         let controls = self.settings_card_with_header(
             "settings_view.ai.tool_use",
             "",
@@ -224,35 +250,7 @@ impl AiContextPage<'_> {
                 rgb(self.tokens.ui.text_heading),
             )),
             None,
-            vec![
-                self.select_setting_row(
-                    "settings_view.ide.agent_mode_label",
-                    "settings_view.ide.agent_mode_hint",
-                    SettingsSelect::IdeAgentMode,
-                    ide_agent_label(settings.ide.agent_mode, self.i18n),
-                    self.tokens.metrics.settings_select_width,
-                    cx,
-                ),
-                self.bool_row(
-                    "settings_view.ai.tool_use_enabled",
-                    "settings_view.ai.tool_use_enabled_hint",
-                    settings.ai.tool_use.enabled,
-                    set_ai_tool_use_enabled,
-                    cx,
-                ),
-                self.number_row(
-                    "settings_view.ai.tool_use_max_rounds",
-                    "settings_view.ai.tool_use_max_rounds_hint",
-                    SettingsInput::AiToolUseMaxRounds,
-                    settings
-                        .ai
-                        .tool_use
-                        .max_rounds
-                        .unwrap_or(oxideterm_settings::DEFAULT_AI_TOOL_MAX_ROUNDS),
-                    cx,
-                ),
-                self.ai_disabled_tools_notice(settings, cx),
-            ],
+            control_rows,
         );
         let policy = self.settings_card_with_header(
             "settings_view.ai.tool_auto_approval_title",

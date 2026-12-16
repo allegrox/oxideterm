@@ -110,6 +110,7 @@ pub struct TerminalUiPreferences {
     pub selection_highlighting: bool,
     pub semantic_scheme: Arc<CompiledSemanticScheme>,
     pub semantic_shell: SemanticShellDialect,
+    pub application_mouse_first: bool,
     pub selection_requires_shift: bool,
     pub free_type_mode: bool,
     pub autosuggest_enabled: bool,
@@ -270,6 +271,7 @@ impl Default for TerminalUiPreferences {
                 None,
             ),
             semantic_shell: SemanticShellDialect::Auto,
+            application_mouse_first: true,
             selection_requires_shift: TERMINAL_SELECTION_REQUIRES_SHIFT,
             free_type_mode: TERMINAL_FREE_TYPE_MODE,
             autosuggest_enabled: true,
@@ -534,6 +536,10 @@ pub struct TerminalCommandSelectionLabels {
     pub actions: String,
     pub open_link: String,
     pub copy: String,
+    pub select_all: String,
+    pub select_all_shortcut: Option<String>,
+    pub copy_all: String,
+    pub copy_all_shortcut: Option<String>,
     pub copy_title: String,
     pub copy_command: String,
     pub shell_ide: String,
@@ -543,6 +549,7 @@ pub struct TerminalCommandSelectionLabels {
     pub insert_selection_into_command: String,
     pub replace_command_with_selection: String,
     pub find: String,
+    pub long_line_view: String,
     pub manage_triggers: String,
     pub select_command: String,
     pub collapse_output: String,
@@ -561,6 +568,10 @@ impl Default for TerminalCommandSelectionLabels {
             actions: "Command selection actions".to_string(),
             open_link: "Open link".to_string(),
             copy: "Copy".to_string(),
+            select_all: "Select All".to_string(),
+            select_all_shortcut: None,
+            copy_all: "Copy All".to_string(),
+            copy_all_shortcut: None,
             copy_title: "Copy command output".to_string(),
             copy_command: "Copy command".to_string(),
             shell_ide: "Convert to IDE".to_string(),
@@ -570,6 +581,7 @@ impl Default for TerminalCommandSelectionLabels {
             insert_selection_into_command: "Insert selection here".to_string(),
             replace_command_with_selection: "Replace command with selection".to_string(),
             find: "Find...".to_string(),
+            long_line_view: "Long-line view (no wrap)".to_string(),
             manage_triggers: "Manage triggers...".to_string(),
             select_command: "Select command".to_string(),
             collapse_output: "Collapse output".to_string(),
@@ -593,6 +605,18 @@ pub struct TerminalModemLabels {
     pub ymodem_receive: String,
     pub zmodem_upload: String,
     pub zmodem_receive: String,
+    pub kermit_upload: String,
+    pub kermit_receive: String,
+    pub kermit_options: String,
+    pub kermit_binary: String,
+    pub kermit_utf8: String,
+    pub kermit_latin1: String,
+    pub kermit_rename: String,
+    pub kermit_skip: String,
+    pub kermit_replace: String,
+    pub kermit_recursive: String,
+    pub kermit_resume: String,
+    pub kermit_streaming: String,
     pub timeout: String,
     pub protocol_error: String,
     pub file_error: String,
@@ -612,6 +636,18 @@ impl Default for TerminalModemLabels {
             ymodem_receive: "YMODEM receive".to_string(),
             zmodem_upload: "ZMODEM upload".to_string(),
             zmodem_receive: "ZMODEM receive".to_string(),
+            kermit_upload: "Kermit upload".to_string(),
+            kermit_receive: "Kermit receive".to_string(),
+            kermit_options: "Kermit options".to_string(),
+            kermit_binary: "Mode: binary".to_string(),
+            kermit_utf8: "Text: UTF-8".to_string(),
+            kermit_latin1: "Text: Latin-1".to_string(),
+            kermit_rename: "On conflict: rename".to_string(),
+            kermit_skip: "On conflict: skip".to_string(),
+            kermit_replace: "On conflict: replace".to_string(),
+            kermit_recursive: "Include subfolders".to_string(),
+            kermit_resume: "Request resume".to_string(),
+            kermit_streaming: "Stream over SSH".to_string(),
             timeout: "The peer did not respond in time. Start its transfer program, then retry."
                 .to_string(),
             protocol_error: "The peer sent invalid or unexpected transfer data.".to_string(),
@@ -964,6 +1000,7 @@ pub(crate) struct TerminalUiSettings {
     pub(crate) open_links_with_modifier: bool,
     pub(crate) detect_file_paths_as_links: bool,
     pub(crate) keep_selection_on_copy: bool,
+    pub(crate) application_mouse_first: bool,
     pub(crate) selection_requires_shift: bool,
     pub(crate) free_type_mode: bool,
     pub(crate) backspace_sequence: TerminalBackspaceSequence,
@@ -994,6 +1031,7 @@ impl TerminalUiSettings {
             open_links_with_modifier: preferences.open_links_with_modifier,
             detect_file_paths_as_links: preferences.detect_file_paths_as_links,
             keep_selection_on_copy: TERMINAL_KEEP_SELECTION_ON_COPY,
+            application_mouse_first: preferences.application_mouse_first,
             selection_requires_shift: preferences.selection_requires_shift,
             free_type_mode: preferences.free_type_mode,
             backspace_sequence: preferences.backspace_sequence,
@@ -1042,6 +1080,13 @@ impl TerminalMetricsExt for TerminalMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_menu_actions_have_standalone_fallbacks() {
+        let labels = TerminalCommandSelectionLabels::default();
+        assert_eq!(labels.select_all, "Select All");
+        assert_eq!(labels.copy_all, "Copy All");
+    }
 
     #[test]
     fn host_overrides_replace_only_terminal_protocol_defaults() {

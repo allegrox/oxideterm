@@ -274,6 +274,14 @@ impl TerminalSessionBackend for LocalPtySession {
         LocalPtySession::scroll_to_display_offset(self, offset);
     }
 
+    fn retained_grid_bounds(&self) -> TerminalRetainedBounds {
+        LocalPtySession::retained_grid_bounds(self)
+    }
+
+    fn extract_grid_text(&self, request: GridTextExtractRequest) -> GridTextExtractResult {
+        LocalPtySession::extract_grid_text(self, request)
+    }
+
     fn search_matches(&self, query: &str) -> Vec<TerminalSearchMatch> {
         LocalPtySession::search_matches(self, query)
     }
@@ -348,6 +356,13 @@ impl TerminalSessionBackend for LocalPtySession {
         TermMode,
     )> {
         LocalPtySession::try_render_snapshot(self, previous, allow_defer)
+    }
+
+    fn capture_logical_viewport(
+        &self,
+        request: crate::LogicalViewportRequest,
+    ) -> Option<crate::LogicalViewport> {
+        LocalPtySession::capture_logical_viewport(self, request)
     }
 
     fn snapshot_with_display_offset(

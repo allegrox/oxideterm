@@ -1040,6 +1040,8 @@ impl Browser {
             mono_font: "Lilex".into(),
             ui_font: self.ui_font.clone(),
             ime: self.input_frame(SftpInput::DialogValue),
+            bookmark_local_ime: self.input_frame(SftpInput::BookmarkLocalPath),
+            bookmark_remote_ime: self.input_frame(SftpInput::BookmarkRemotePath),
             has_background: false,
             selectable: Rc::new(|_, s, c| div().child(s).text_color(rgb(c)).into_any_element()),
             dispatch: Rc::new(move |r, _, cx| {
@@ -1083,6 +1085,7 @@ impl Render for Browser {
         let frame = SftpBrowserFrame {
             device_folder_picker: self.primary_title.is_none() && super::can_pick_directory(),
             sidebar: self.sidebar.is_some(),
+            scrollbar_right_inset: 0.0,
             sidebar_target: self
                 .sidebar
                 .filter(|s| s.has_target)

@@ -7,7 +7,32 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::error::ModemTransferError;
-use crate::io::ModemIo;
+use crate::io::{MemoryModemIo, ModemIo};
+
+/// ZMODEM completion may inspect bytes owned by the next terminal reader.
+pub trait ModemReceiveIo: ModemIo {
+    fn unread_bytes(&mut self, bytes: &[u8]);
+
+    /// A transport with a persistent parser can release the file worker immediately.
+    fn defer_final_ack(&mut self, _frame: &[u8], _ack: &[u8], _lifetime: Duration) -> bool {
+        false
+    }
+}
+
+impl ModemReceiveIo for MemoryModemIo {
+    fn unread_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        // The in-memory FIFO exposes append only. Preserve queued writes while
+        // moving the unread suffix behind the speculative bytes.
+        let mut input = bytes.to_vec();
+        while let Ok(byte) = self.read_byte(Duration::ZERO) {
+            input.push(byte);
+        }
+        self.push_input(&input);
+    }
+}
 
 pub type ModemWakeCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 
@@ -29,6 +54,7 @@ struct ModemTransferInner {
 
 #[derive(Debug, Default)]
 struct ModemTransferState {
+    final_ack: Option<Box<FinalAck>>,
     remote_output: VecDeque<u8>,
     server_writes: VecDeque<Vec<u8>>,
     server_write_bytes: usize,
@@ -38,7 +64,65 @@ struct ModemTransferState {
     stopped: bool,
 }
 
+#[derive(Debug)]
+pub(crate) struct FinalAck {
+    pub frame: Vec<u8>,
+    pub ack: Vec<u8>,
+    pub matched: usize,
+    pub expires: Instant,
+    pub terminator: bool,
+}
+
+impl ModemTransferState {
+    // Before the consumer detaches, a slow UI or filesystem can leave the
+    // transfer queue owning the wire through the peer's first retry.
+    fn replay_break(&mut self) -> bool {
+        let Some(mut end) = self.final_ack.take() else {
+            return false;
+        };
+        let mut sent = false;
+        while !self.remote_output.is_empty() && Instant::now() < end.expires {
+            if std::mem::take(&mut end.terminator)
+                && self.remote_output.front() == Some(&crate::kermit::CR)
+            {
+                self.remote_output.pop_front();
+                continue;
+            }
+            if !self
+                .remote_output
+                .iter()
+                .zip(&end.frame)
+                .all(|(a, b)| a == b)
+            {
+                return sent;
+            }
+            if self.remote_output.len() < end.frame.len() {
+                break;
+            }
+            if self.server_write_bytes + end.ack.len() > MODEM_SERVER_WRITE_BUFFER_BYTES {
+                return sent;
+            }
+            self.remote_output.drain(..end.frame.len());
+            self.server_write_bytes += end.ack.len();
+            self.server_writes.push_back(end.ack.clone());
+            end.terminator = true;
+            sent = true;
+        }
+        self.final_ack = Some(end);
+        sent
+    }
+}
+
 impl ModemTransfer {
+    pub(crate) fn take_final_ack(&self) -> Option<Box<FinalAck>> {
+        self.inner
+            .state
+            .lock()
+            .expect("modem transfer state")
+            .final_ack
+            .take()
+    }
+
     pub fn new(initial_remote_output: &[u8]) -> Self {
         Self::new_with_wake_and_cancel(initial_remote_output, None, &[])
     }
@@ -70,6 +154,10 @@ impl ModemTransfer {
     }
 
     pub fn push_remote_output(&self, bytes: &[u8]) {
+        self.queue_remote_output(bytes, false);
+    }
+
+    fn queue_remote_output(&self, bytes: &[u8], prepend: bool) {
         if bytes.is_empty() {
             return;
         }
@@ -87,8 +175,19 @@ impl ModemTransfer {
             self.wake_host();
             return;
         }
-        state.remote_output.extend(bytes);
+        if prepend {
+            for &byte in bytes.iter().rev() {
+                state.remote_output.push_front(byte);
+            }
+        } else {
+            state.remote_output.extend(bytes);
+        }
+        let replayed = state.replay_break();
         self.inner.available.notify_all();
+        drop(state);
+        if replayed {
+            self.wake_host();
+        }
     }
 
     pub fn take_server_write(&self) -> Option<Vec<u8>> {
@@ -127,6 +226,14 @@ impl ModemTransfer {
         state.remote_output.drain(..).collect()
     }
 
+    pub fn is_stopped(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .expect("modem transfer state")
+            .stopped
+    }
+
     pub fn stop(&self) {
         let mut state = self.inner.state.lock().expect("modem transfer state");
         Self::cancel_locked(&mut state);
@@ -142,6 +249,7 @@ impl ModemTransfer {
     }
 
     fn cancel_locked(state: &mut ModemTransferState) {
+        state.final_ack = None;
         if state.stopped {
             return;
         }
@@ -169,7 +277,39 @@ impl fmt::Debug for ModemTransfer {
     }
 }
 
+impl ModemReceiveIo for ModemTransfer {
+    fn defer_final_ack(&mut self, frame: &[u8], ack: &[u8], lifetime: Duration) -> bool {
+        let mut state = self.inner.state.lock().expect("modem transfer state");
+        state.final_ack = Some(Box::new(FinalAck {
+            frame: frame.to_vec(),
+            ack: ack.to_vec(),
+            matched: 0,
+            expires: Instant::now() + lifetime,
+            terminator: true,
+        }));
+        let replayed = state.replay_break();
+        drop(state);
+        if replayed {
+            self.wake_host();
+        }
+        true
+    }
+
+    fn unread_bytes(&mut self, bytes: &[u8]) {
+        self.queue_remote_output(bytes, true);
+    }
+}
+
 impl ModemIo for ModemTransfer {
+    fn peer_packet_waiting(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .expect("modem transfer state")
+            .remote_output
+            .contains(&crate::kermit::SOH)
+    }
+
     fn read_byte(&mut self, timeout: Duration) -> Result<u8, ModemTransferError> {
         let deadline = Instant::now() + timeout;
         let mut state = self.inner.state.lock().expect("modem transfer state");

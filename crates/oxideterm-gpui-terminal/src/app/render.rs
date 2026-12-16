@@ -324,6 +324,7 @@ impl Render for TerminalPane {
             self.clear_terminal_hover(cx);
         }
         self.refresh_command_folding();
+        self.refresh_long_line_view();
         let now = Instant::now();
         let _ = self.advance_smooth_scroll_animation(now);
         let fold_animating = self.advance_command_fold_animations(now);
@@ -569,7 +570,7 @@ impl Render for TerminalPane {
                         self.timestamp_gutter_width() + self.command_mark_gutter_width();
                     (
                         text_left + (snapshot.cursor_col as f32 + 0.5) * cell_w
-                            - f32::from(self.horizontal_scroll_offset_px),
+                            - f32::from(self.pinned_horizontal_offset()),
                         (snapshot.cursor_row as f32 + 0.5) * line_h
                             + f32::from(smooth_scroll_y_offset),
                     )
@@ -700,6 +701,18 @@ impl Render for TerminalPane {
             self.theme.header_foreground,
             now,
         );
+        let logical = self.logical_viewport();
+        let display_hits = logical.map(|view| {
+            let hits = view.clipped_search_matches(&search_matches);
+            // Clipping drops whole matches, so the selected index can change.
+            let selected = self.selected_search_match.and_then(|index| {
+                let hit = search_matches.get(index)?;
+                let clipped = view.clipped_search_matches(std::slice::from_ref(hit));
+                let first = clipped.first()?;
+                hits.iter().position(|candidate| candidate == first)
+            });
+            (hits, selected)
+        });
         let terminal_element = TerminalElement::new_with_images_and_bidi(
             snapshot,
             rendered_images,
@@ -770,10 +783,23 @@ impl Render for TerminalPane {
         .scrollbar_opacity(scrollbar_opacity)
         .scrollbar_emphasis(scrollbar_emphasis)
         .scroll_y_offset(smooth_scroll_y_offset)
-        .scroll_x_offset(self.horizontal_scroll_offset_px)
+        .scroll_x_offset(self.output_slice_offset())
+        .long_line_horizontal_scroll(logical.map(|_| TerminalLongLineHorizontalScroll {
+            total_offset_px: self.horizontal_scroll_offset_px,
+            max_scroll_px: self.terminal_horizontal_scroll_limit(),
+            pinned_offset_px: self.pinned_horizontal_offset(),
+        }))
+        .scrollbar_override(self.long_line_scrollbar())
+        .display_selection_spans(logical.map(|view| {
+            view.selection_spans_for_display(view.selection.filter(|_| self.has_selection()))
+        }))
         .performance_metrics_enabled(performance_metrics_enabled)
         .command_mark_gutter_width(self.command_mark_gutter_width())
         .layout_cache(self.layout_cache.clone());
+        let terminal_element = match display_hits {
+            Some((hits, selected)) => terminal_element.display_search_matches(hits, selected),
+            None => terminal_element,
+        };
         let terminal_element = if let Some(trail) = cursor_trail {
             let state = Rc::downgrade(&self.cursor_trail);
             let settings = self.preferences.cursor_trail.clone();
@@ -844,19 +870,13 @@ impl Render for TerminalPane {
             .text_size(self.metrics.font_size)
             .line_height(self.metrics.line_height)
             .track_focus(&self.focus_handle)
-            // Releasing the left button outside the pane (or the window) ends the
-            // drag and stops the autoscroll. A `mouse_up` outside the window never
-            // reaches the pane's `on_mouse_up`, so this is the only place that can
-            // catch it; otherwise dragging past the window edge keeps scrolling.
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _event, _window, cx| {
-                    if this.selecting {
-                        this.selecting = false;
-                        this.selection_autoscroll_position = None;
-                        cx.notify();
-                    }
-                }),
+                cx.listener(|this, event, _window, cx| this.handle_mouse_up_out(event, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Right,
+                cx.listener(|this, event, _window, cx| this.handle_mouse_up_out(event, cx)),
             )
             .when(accepts_ssh_path_drop, |pane| {
                 let accent = self.theme.tokens.ui.accent;
@@ -906,17 +926,10 @@ impl Render for TerminalPane {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.clear_terminal_hover(cx);
                     window.focus(&this.focus_handle, cx);
-                    let mode = this.terminal.lock().mode();
-                    if this.right_click_paste_requested(mode, event.modifiers) {
+                    this.handle_mouse_down(event, cx);
+                    if this.tracked_right_application_modifiers.is_none() {
                         window.prevent_default();
-                        this.handle_mouse_down(event, cx);
-                    } else if mouse_mode(mode, event.modifiers.shift) {
-                        this.handle_mouse_down(event, cx);
-                    } else {
-                        window.prevent_default();
-                        this.open_terminal_context_menu(event, cx);
                     }
                 }),
             )
@@ -2572,6 +2585,9 @@ impl TerminalPane {
     ) -> (TerminalSnapshot, gpui::Pixels, usize) {
         let snapshot = self.displayed_snapshot().clone();
         let viewport_rows = snapshot.rows;
+        if self.long_line_view_active() {
+            return (snapshot, px(0.0), self.snapshot.rows);
+        }
         if !self.settings.smooth_scroll {
             return (snapshot, px(0.0), viewport_rows);
         }
@@ -2786,11 +2802,17 @@ impl TerminalPane {
                         )
                     })),
             )
+        } else if menu.kermit_menu {
+            self.render_kermit_menu(cx)
         } else if menu.serial_transfer_menu {
             self.render_serial_transfer_menu(cx)
         } else {
+            let labels = &self.preferences.command_selection_labels;
+            let long_line_label = labels.long_line_view.clone();
             let mut label_rows: Vec<(&str, Option<&str>)> = vec![
                 (copy_label.as_str(), None),
+                (&labels.copy_all, labels.copy_all_shortcut.as_deref()),
+                (&labels.select_all, labels.select_all_shortcut.as_deref()),
                 (copy_command_label.as_str(), None),
                 (paste_label.as_str(), None),
                 (self.preferences.paste_labels.edit_title.as_str(), None),
@@ -2799,6 +2821,7 @@ impl TerminalPane {
                 (send_to_ai_label.as_str(), None),
                 (fill_command_bar_label.as_str(), None),
                 (find_label.as_str(), None),
+                (long_line_label.as_str(), None),
                 (manage_triggers_label.as_str(), None),
                 (select_command_label.as_str(), None),
                 (previous_command_label.as_str(), None),
@@ -2808,6 +2831,9 @@ impl TerminalPane {
                     clear_screen_shortcut.as_deref(),
                 ),
             ];
+            if self.session_kind == TerminalSessionKind::SshPty {
+                label_rows.push((&self.preferences.modem_labels.kermit_options, None));
+            }
             if menu.link.is_some() {
                 label_rows.push((open_link_label.as_str(), None));
             }
@@ -2889,6 +2915,28 @@ impl TerminalPane {
                         !menu.has_selection,
                         |this, _event, _window, cx| {
                             this.copy_selection_from_context_menu(cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.render_terminal_context_menu_item_with_shortcut(
+                        "lucide/copy.svg",
+                        labels.copy_all.clone(),
+                        labels.copy_all_shortcut.clone(),
+                        false,
+                        |this, _, _, cx| {
+                            this.dismiss_terminal_context_menu(cx);
+                            this.copy_all(cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.render_terminal_context_menu_item_with_shortcut(
+                        "lucide/check-square.svg",
+                        labels.select_all.clone(),
+                        labels.select_all_shortcut.clone(),
+                        false,
+                        |this, _, _, cx| {
+                            this.dismiss_terminal_context_menu(cx);
+                            this.select_all(cx);
                         },
                         cx,
                     ))
@@ -3014,6 +3062,20 @@ impl TerminalPane {
                         cx,
                     ))
                     .child(self.render_terminal_context_menu_item(
+                        if self.long_line_view_enabled() {
+                            "lucide/check.svg"
+                        } else {
+                            "lucide/arrow-left-right.svg"
+                        },
+                        long_line_label,
+                        false,
+                        |this, _, _, cx| {
+                            this.toggle_long_line_view(cx);
+                            this.dismiss_terminal_context_menu(cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.render_terminal_context_menu_item(
                         "lucide/zap.svg",
                         manage_triggers_label,
                         false,
@@ -3089,6 +3151,9 @@ impl TerminalPane {
                         },
                         cx,
                     ))
+                    .when(self.session_kind == TerminalSessionKind::SshPty, |menu| {
+                        menu.child(self.kermit_options_item(cx))
+                    })
                     .when_some(telnet_line_endings, |menu, options| {
                         let labels = &self.preferences.serial_control_labels;
                         menu.child(context_menu_separator(tokens)).children(
@@ -3154,6 +3219,135 @@ impl TerminalPane {
         .into_any_element()
     }
 
+    fn kermit_options_item(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.render_terminal_context_menu_item(
+            "lucide/settings.svg",
+            self.preferences.modem_labels.kermit_options.clone(),
+            self.modem_transfer_active(),
+            |this, _, _, _| {
+                if let Some(menu) = &mut this.context_menu {
+                    menu.kermit_menu = true;
+                }
+            },
+            cx,
+        )
+    }
+
+    fn render_kermit_menu(&self, cx: &mut Context<Self>) -> gpui::Div {
+        use crate::modem_worker::KermitConflict;
+        use oxideterm_modem_transfer::kermit::{KermitCharset, KermitTransferMode};
+        let tokens = &self.theme.tokens;
+        let labels = &self.preferences.modem_labels;
+        let options = &self.kermit_options;
+        let config = &options.config;
+        let mode = match config.charset {
+            KermitCharset::Transparent => &labels.kermit_binary,
+            KermitCharset::Utf8 => &labels.kermit_utf8,
+            KermitCharset::Latin1 => &labels.kermit_latin1,
+        };
+        let conflict = match options.conflict {
+            KermitConflict::Rename => &labels.kermit_rename,
+            KermitConflict::Skip => &labels.kermit_skip,
+            KermitConflict::Replace => &labels.kermit_replace,
+        };
+        let width = oxideterm_gpui_ui::estimate_menu_width(
+            tokens,
+            TERMINAL_CONTEXT_MENU_WIDTH,
+            380.0,
+            true,
+            [
+                &labels.kermit_upload,
+                &labels.kermit_receive,
+                mode,
+                conflict,
+                &labels.kermit_recursive,
+                &labels.kermit_resume,
+                &labels.kermit_streaming,
+            ]
+            .map(String::as_str),
+        );
+        let check = |on| {
+            if on {
+                "lucide/check.svg"
+            } else {
+                "lucide/square.svg"
+            }
+        };
+        context_menu_event_boundary(
+            context_menu_content(tokens)
+                .w(px(width))
+                .child(self.render_terminal_context_menu_item(
+                    "lucide/chevrons-up-down.svg",
+                    mode.clone(),
+                    false,
+                    |this, _, _, _| {
+                        let cfg = &mut this.kermit_options.config;
+                        cfg.charset = match cfg.charset {
+                            KermitCharset::Transparent => KermitCharset::Utf8,
+                            KermitCharset::Utf8 => KermitCharset::Latin1,
+                            KermitCharset::Latin1 => KermitCharset::Transparent,
+                        };
+                        cfg.mode = if cfg.charset == KermitCharset::Transparent {
+                            KermitTransferMode::Binary
+                        } else {
+                            KermitTransferMode::Text
+                        };
+                        cfg.request_resume = false;
+                    },
+                    cx,
+                ))
+                .child(self.render_terminal_context_menu_item(
+                    "lucide/chevrons-up-down.svg",
+                    conflict.clone(),
+                    false,
+                    |this, _, _, _| {
+                        this.kermit_options.conflict = match this.kermit_options.conflict {
+                            KermitConflict::Rename => KermitConflict::Skip,
+                            KermitConflict::Skip => KermitConflict::Replace,
+                            KermitConflict::Replace => KermitConflict::Rename,
+                        };
+                    },
+                    cx,
+                ))
+                .child(self.render_terminal_context_menu_item(
+                    check(config.recursive),
+                    labels.kermit_recursive.clone(),
+                    false,
+                    |this, _, _, _| this.kermit_options.config.recursive ^= true,
+                    cx,
+                ))
+                .child(self.render_terminal_context_menu_item(
+                    check(config.request_resume),
+                    labels.kermit_resume.clone(),
+                    config.mode != KermitTransferMode::Binary,
+                    |this, _, _, _| this.kermit_options.config.request_resume ^= true,
+                    cx,
+                ))
+                .when(self.session_kind == TerminalSessionKind::SshPty, |menu| {
+                    menu.child(self.render_terminal_context_menu_item(
+                        check(config.streaming),
+                        labels.kermit_streaming.clone(),
+                        false,
+                        |this, _, _, _| this.kermit_options.config.streaming ^= true,
+                        cx,
+                    ))
+                })
+                .child(context_menu_separator(tokens))
+                .child(self.render_terminal_modem_context_menu_item(
+                    labels.kermit_upload.clone(),
+                    DetectedModemProtocol::Kermit,
+                    ModemTransferDirection::Upload,
+                    cx,
+                ))
+                .child(self.render_terminal_modem_context_menu_item(
+                    labels.kermit_receive.clone(),
+                    DetectedModemProtocol::Kermit,
+                    ModemTransferDirection::Download,
+                    cx,
+                )),
+        )
+    }
+
     fn render_serial_transfer_menu(&self, cx: &mut Context<Self>) -> gpui::Div {
         let tokens = &self.theme.tokens;
         let modem_labels = self.preferences.modem_labels.clone();
@@ -3169,6 +3363,9 @@ impl TerminalPane {
                 modem_labels.ymodem_receive.as_str(),
                 modem_labels.zmodem_upload.as_str(),
                 modem_labels.zmodem_receive.as_str(),
+                modem_labels.kermit_upload.as_str(),
+                modem_labels.kermit_receive.as_str(),
+                modem_labels.kermit_options.as_str(),
             ],
         );
         context_menu_event_boundary(
@@ -3209,7 +3406,20 @@ impl TerminalPane {
                     DetectedModemProtocol::Zmodem,
                     ModemTransferDirection::Download,
                     cx,
-                )),
+                ))
+                .child(self.render_terminal_modem_context_menu_item(
+                    modem_labels.kermit_upload,
+                    DetectedModemProtocol::Kermit,
+                    ModemTransferDirection::Upload,
+                    cx,
+                ))
+                .child(self.render_terminal_modem_context_menu_item(
+                    modem_labels.kermit_receive,
+                    DetectedModemProtocol::Kermit,
+                    ModemTransferDirection::Download,
+                    cx,
+                ))
+                .child(self.kermit_options_item(cx)),
         )
     }
 
@@ -3417,7 +3627,7 @@ impl TerminalPane {
         cx: &mut Context<Self>,
     ) {
         self.dismiss_terminal_context_menu(cx);
-        if requires_selection && self.selected_text_snapshot().is_none() {
+        if requires_selection && !self.has_selection() {
             return;
         }
         // Workspace owns AI and command-bar behavior; the terminal only records

@@ -7231,6 +7231,7 @@ dependencies = [
  "bytes",
  "chrono",
  "eventsource-stream",
+ "flate2",
  "futures",
  "futures-util",
  "image",
@@ -7394,7 +7395,7 @@ dependencies = [
 
 [[package]]
 name = "oxideterm-cli"
-version = "2.5.2"
+version = "2.5.3"
 dependencies = [
  "chrono",
  "clap",
@@ -7492,6 +7493,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "hkdf 0.12.4",
+ "md-5",
  "oxideterm-atomic-file",
  "oxideterm-audit",
  "oxideterm-docker",
@@ -7752,7 +7754,7 @@ dependencies = [
 
 [[package]]
 name = "oxideterm-gpui-app"
-version = "2.5.2"
+version = "2.5.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8334,6 +8336,7 @@ dependencies = [
  "rusqlite",
  "russh",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -8377,7 +8380,7 @@ dependencies = [
 
 [[package]]
 name = "oxideterm-gpui-web"
-version = "2.5.2"
+version = "2.5.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -10976,7 +10979,7 @@ dependencies = [
 [[package]]
 name = "russh"
 version = "0.66.1"
-source = "git+https://github.com/AnalyseDeCircuit/russh?rev=c31ab20ba4e99706aa51c3c5b10c6cf09538767e#c31ab20ba4e99706aa51c3c5b10c6cf09538767e"
+source = "git+https://github.com/AnalyseDeCircuit/russh?rev=d35ab25f6e4123347cfc47fd8fd1a19dde4a0f61#d35ab25f6e4123347cfc47fd8fd1a19dde4a0f61"
 dependencies = [
  "aes 0.9.1",
  "aws-lc-rs",

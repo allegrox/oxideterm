@@ -1,18 +1,98 @@
 use super::*;
+use oxideterm_gpui_ui::{
+    SegmentedControlOptions, StatusPillOptions, StatusTone, segmented_control,
+    segmented_control::sunken_segmented_item, status_pill, switch,
+};
 
 impl CredentialPage<'_> {
+    fn totp_algorithm_control(&self, selected: TotpAlgorithm) -> Div {
+        let choices = [
+            (TotpAlgorithm::Sha1, "SHA-1"),
+            (TotpAlgorithm::Sha256, "SHA-256"),
+            (TotpAlgorithm::Sha512, "SHA-512"),
+        ];
+        let index = choices
+            .iter()
+            .position(|(value, _)| *value == selected)
+            .unwrap_or(0);
+        let items = choices
+            .iter()
+            .map(|&(value, label)| {
+                let active = value == selected;
+                sunken_segmented_item(self.tokens, label.to_string(), active)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        self.select(move |settings, cx| {
+                            if !active && let Some(draft) = &mut settings.totp_draft {
+                                draft.algorithm = value;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .w(px(CREDENTIAL_CONTROL_WIDTH))
+            .flex_none()
+            .child(segmented_control(
+                self.tokens,
+                "totp-algorithm-segmented",
+                SegmentedControlOptions::new(index, index, choices.len()).sunken(),
+                items,
+            ))
+    }
+
+    fn totp_digits_control(&self, selected: u8) -> Div {
+        let choices = [6u8, 8u8];
+        let index = choices
+            .iter()
+            .position(|&value| value == selected)
+            .unwrap_or(0);
+        let items = choices
+            .iter()
+            .map(|&value| {
+                let active = value == selected;
+                sunken_segmented_item(self.tokens, value.to_string(), active)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        self.select(move |settings, cx| {
+                            if !active && let Some(draft) = &mut settings.totp_draft {
+                                draft.digits = value;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        div().w(px(140.0)).flex_none().child(segmented_control(
+            self.tokens,
+            "totp-digits-segmented",
+            SegmentedControlOptions::new(index, index, choices.len()).sunken(),
+            items,
+        ))
+    }
+
     fn settings_totp_connection_list(
         &self,
         credential_id: Option<&str>,
         connection_ids: &HashSet<String>,
-        _cx: &App,
+        cx: &App,
     ) -> AnyElement {
         let tokens = self.tokens;
+        let theme = tokens.ui;
         let scroll = (self.scroll)("settings-totp-connections-scroll");
-        let mut list = div().w_full().flex().flex_col().gap_1();
+        let mut grid = div().w_full().flex().flex_wrap().gap(px(6.0)).p(px(8.0));
         if self.store.connections().is_empty() {
-            list = list.child(
-                self.settings_privilege_hint(self.i18n.t("sessionManager.table.no_connections")),
+            grid = grid.child(
+                div()
+                    .w_full()
+                    .py(px(12.0))
+                    .text_align(gpui::TextAlign::Center)
+                    .child(self.settings_privilege_hint(
+                        self.i18n.t("sessionManager.table.no_connections"),
+                    )),
             );
         }
         for connection in self.store.connections() {
@@ -31,17 +111,26 @@ impl CredentialPage<'_> {
                         .map(|credential| credential.name.clone())
                         .unwrap_or_else(|| self.i18n.t("settings_view.totp.unavailable"))
                 });
-            list = list.child(
+            grid = grid.child(
                 div()
-                    .w_full()
-                    .min_w_0()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex_basis(px(260.0))
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .p_2()
-                    .rounded(px(tokens.radii.sm))
+                    .gap(px(10.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(tokens.radii.md))
+                    .border_1()
+                    .border_color(if selected {
+                        rgba((theme.accent << 8) | 0x99)
+                    } else {
+                        rgba((theme.border << 8) | 0x66)
+                    })
+                    .when(selected, |tile| tile.bg(rgba((theme.accent << 8) | 0x14)))
                     .cursor_pointer()
-                    .hover(move |row| row.bg(rgb(tokens.ui.bg_hover)))
+                    .hover(move |tile| tile.bg(rgba((theme.bg_hover << 8) | 0xcc)))
                     .on_mouse_down(
                         MouseButton::Left,
                         self.select(move |settings, cx| {
@@ -54,7 +143,7 @@ impl CredentialPage<'_> {
                         }),
                     )
                     .child(checkbox(
-                        &tokens,
+                        tokens,
                         format!("totp-connection-{}", connection.id),
                         String::new(),
                         selected,
@@ -62,108 +151,223 @@ impl CredentialPage<'_> {
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
-                            .child(div().truncate().child(connection.name.clone()))
-                            .child(self.settings_privilege_hint(format!(
-                                "{}@{}:{}",
-                                connection.username, connection.host, connection.port
-                            )))
-                            .when_some(other, |row, name| {
-                                row.child(
-                                    self.settings_privilege_hint(
-                                        self.i18n
-                                            .t("settings_view.totp.replace_binding")
-                                            .replace("{{name}}", &name),
-                                    ),
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(tokens.metrics.ui_text_sm))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.text))
+                                    .child(connection.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(tokens.metrics.ui_text_xs))
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(format!(
+                                        "{}@{}:{}",
+                                        connection.username, connection.host, connection.port
+                                    )),
+                            )
+                            .when_some(other, |tile, name| {
+                                tile.child(
+                                    div()
+                                        .mt(px(2.0))
+                                        .truncate()
+                                        .text_size(px(tokens.metrics.ui_text_xs))
+                                        .text_color(rgb(theme.warning))
+                                        .child(
+                                            self.i18n
+                                                .t("settings_view.totp.replace_binding")
+                                                .replace("{{name}}", &name),
+                                        ),
                                 )
                             }),
                     ),
             );
         }
         div()
+            .w_full()
+            .py(px(10.0))
             .flex()
             .flex_col()
-            .gap_2()
-            .child(form_field(
-                &tokens,
-                self.i18n.t("settings_view.totp.connections"),
+            .gap(px(8.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child((self.label)(
+                        "settings-row-label",
+                        "settings_view.totp.connections",
+                        self.i18n.t("settings_view.totp.connections"),
+                        theme.text,
+                        cx,
+                    ))
+                    .child((self.label)(
+                        "settings-row-hint",
+                        "settings_view.totp.connections_hint",
+                        self.i18n.t("settings_view.totp.connections_hint"),
+                        theme.text_muted,
+                        cx,
+                    )),
+            )
+            .child(
                 div()
                     .id("settings-totp-connections")
                     .relative()
                     .w_full()
-                    .max_h(px(288.0))
+                    .max_h(px(210.0))
+                    .rounded(px(tokens.radii.md))
+                    .border_1()
+                    .border_color(rgba((theme.border << 8) | 0x73))
+                    .bg(rgba((theme.bg_sunken << 8) | 0x38))
+                    .overflow_hidden()
                     .child(
                         div()
                             .id("settings-totp-connections-scroll")
                             .w_full()
-                            .max_h(px(288.0))
+                            .max_h(px(210.0))
                             .overflow_y_scroll()
                             .track_scroll(&scroll)
                             .chain_vertical_scroll(&scroll)
-                            .child(list),
+                            .child(grid),
                     )
                     .vertical_scrollbar(&scroll),
-            ))
-            .child(self.settings_privilege_hint(self.i18n.t("settings_view.totp.connections_hint")))
+            )
             .into_any_element()
     }
 
     pub fn totp(&self, cx: &App) -> AnyElement {
         let tokens = self.tokens;
+        let theme = tokens.ui;
+        let state = self.state.read(cx);
+        let editor_open = state.totp_draft.is_some();
         let entries = self.store.totp_credentials().to_vec();
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(self.workspace_toolbar_action_button(
+
+        let header_actions = self
+            .workspace_toolbar_action_button(
                 self.i18n.t("settings_view.totp.add"),
-                None,
-                ToolbarButtonOptions::default(),
+                Some(
+                    render_icon(
+                        "lucide/plus.svg",
+                        14.0,
+                        if editor_open {
+                            rgb(theme.text_secondary)
+                        } else {
+                            rgb(theme.bg)
+                        },
+                    )
+                    .into_any_element(),
+                ),
+                ToolbarButtonOptions {
+                    button: ButtonOptions {
+                        variant: if editor_open {
+                            ButtonVariant::Outline
+                        } else {
+                            ButtonVariant::Default
+                        },
+                        size: ButtonSize::Sm,
+                        ..ButtonOptions::default()
+                    },
+                    ..ToolbarButtonOptions::default()
+                },
                 self.press(CredentialRequest::EditTotp(None)),
-            ));
+            )
+            .into_any_element();
+
+        let mut rows: Vec<AnyElement> = Vec::new();
         for credential in entries {
             let edit = credential.id.clone();
             let id = credential.id.clone();
-            body = body.child(
+            rows.push(
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .min_h(px(44.0))
+                    .py(px(8.0))
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(rgba((tokens.ui.border << 8) | 0x66))
+                    .gap(px(10.0))
+                    .child(render_icon(
+                        "lucide/shield-check.svg",
+                        15.0,
+                        if credential.enabled {
+                            rgb(theme.success)
+                        } else {
+                            rgb(theme.text_muted)
+                        },
+                    ))
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(0.0))
                             .truncate()
+                            .text_size(px(tokens.metrics.ui_text_sm))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(theme.text))
                             .child(credential.name.clone()),
                     )
-                    .child(
-                        div()
-                            .text_size(px(tokens.metrics.ui_text_xs))
-                            .text_color(rgb(tokens.ui.text_muted))
-                            .child(self.i18n.t(if credential.enabled {
-                                "settings_view.totp.enabled"
-                            } else {
-                                "settings_view.totp.disabled"
-                            })),
-                    )
+                    .child(status_pill(
+                        tokens,
+                        self.i18n.t(if credential.enabled {
+                            "settings_view.totp.enabled"
+                        } else {
+                            "settings_view.totp.disabled"
+                        }),
+                        StatusPillOptions::new(if credential.enabled {
+                            StatusTone::Success
+                        } else {
+                            StatusTone::Neutral
+                        })
+                        .compact(),
+                    ))
                     .child(self.workspace_toolbar_action_button(
                         self.i18n.t("sessionManager.actions.edit"),
                         None,
-                        ToolbarButtonOptions::default(),
+                        ToolbarButtonOptions {
+                            button: ButtonOptions {
+                                variant: ButtonVariant::Ghost,
+                                size: ButtonSize::Sm,
+                                ..ButtonOptions::default()
+                            },
+                            ..ToolbarButtonOptions::default()
+                        },
                         self.press(CredentialRequest::EditTotp(Some(edit))),
                     ))
-                    .child(self.workspace_toolbar_action_button(
-                        self.i18n.t("common.actions.delete"),
-                        None,
-                        ToolbarButtonOptions::default(),
+                    .child(self.workspace_icon_action_button(
+                        "lucide/trash-2.svg",
+                        14.0,
+                        rgb(theme.text_muted),
+                        IconButtonOptions {
+                            hover_background: Some(rgb(theme.bg_hover)),
+                            ..IconButtonOptions::opaque_toolbar(28.0, ButtonRadius::Sm)
+                        },
                         self.press(CredentialRequest::DeleteTotp(id)),
-                    )),
+                        cx,
+                    ))
+                    .into_any_element(),
             );
         }
-        if let Some(draft) = self.state.read(cx).totp_draft.as_ref() {
+
+        let error_message = state.totp_error.map(|error| {
+            let key = match error {
+                TotpError::InvalidSecret => "settings_view.totp.invalid_secret",
+                TotpError::InvalidParameters => "settings_view.totp.invalid_parameters",
+                TotpError::InvalidPattern => "settings_view.totp.invalid_pattern",
+                TotpError::InUse => "settings_view.totp.in_use",
+                TotpError::Unavailable => "settings_view.totp.unavailable",
+                TotpError::SaveFailed => "settings_view.totp.save_failed",
+            };
+            self.i18n.t(key)
+        });
+
+        if let Some(draft) = state.totp_draft.as_ref() {
             let id = draft.id.clone();
             let name = draft.name.clone();
             let pattern = draft.pattern.clone();
@@ -172,119 +376,72 @@ impl CredentialPage<'_> {
             let digits = draft.digits;
             let enabled = draft.enabled;
             let connection_ids = draft.connection_ids.clone();
-            let mut editor = div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(self.settings_privilege_text_field(
-                    "settings_view.totp.name",
-                    SettingsInput::TotpName,
-                    name,
-                    String::new(),
-                    false,
-                    cx,
-                ))
-                .child(self.settings_privilege_text_field(
-                    "settings_view.totp.secret",
-                    SettingsInput::TotpSecret,
-                    "",
-                    self.i18n.t(if id.is_some() {
-                        "settings_view.totp.keep_secret"
-                    } else {
-                        "settings_view.totp.secret_hint"
-                    }),
-                    true,
-                    cx,
-                ))
-                .child(self.settings_privilege_hint(self.i18n.t("settings_view.totp.uri_hint")))
-                .child(self.settings_privilege_text_field(
-                    "settings_view.totp.pattern",
-                    SettingsInput::TotpPattern,
-                    pattern,
-                    String::new(),
-                    false,
-                    cx,
-                ));
-            let mut algorithms = div()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap_2()
-                .child(self.i18n.t("settings_view.totp.algorithm"));
-            for (value, label) in [
-                (TotpAlgorithm::Sha1, "SHA-1"),
-                (TotpAlgorithm::Sha256, "SHA-256"),
-                (TotpAlgorithm::Sha512, "SHA-512"),
-            ] {
-                algorithms = algorithms.child(self.workspace_toolbar_action_button(
-                    label.into(),
-                    None,
-                    ToolbarButtonOptions {
-                        button: ButtonOptions {
-                            variant: if value == algorithm {
-                                ButtonVariant::Default
-                            } else {
-                                ButtonVariant::Ghost
-                            },
-                            size: ButtonSize::Sm,
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    },
-                    self.select(move |settings, cx| {
-                        if let Some(draft) = &mut settings.totp_draft {
-                            draft.algorithm = value;
-                        }
-                        cx.notify();
-                    }),
-                ));
-            }
-            let mut digit_buttons = div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(self.i18n.t("settings_view.totp.digits"));
-            for value in [6, 8] {
-                digit_buttons = digit_buttons.child(self.workspace_toolbar_action_button(
-                    value.to_string(),
-                    None,
-                    ToolbarButtonOptions {
-                        button: ButtonOptions {
-                            variant: if value == digits {
-                                ButtonVariant::Default
-                            } else {
-                                ButtonVariant::Ghost
-                            },
-                            size: ButtonSize::Sm,
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    },
-                    self.select(move |settings, cx| {
-                        if let Some(draft) = &mut settings.totp_draft {
-                            draft.digits = value;
-                        }
-                        cx.notify();
-                    }),
-                ));
-            }
-            editor = editor
-                .child(algorithms)
-                .child(digit_buttons)
-                .child(self.settings_privilege_text_field(
-                    "settings_view.totp.period",
+
+            rows.push(self.credential_text_row(
+                "settings_view.totp.name",
+                "",
+                SettingsInput::TotpName,
+                name,
+                String::new(),
+                false,
+                CREDENTIAL_CONTROL_WIDTH,
+                cx,
+            ));
+            rows.push(self.credential_text_row(
+                "settings_view.totp.secret",
+                "settings_view.totp.uri_hint",
+                SettingsInput::TotpSecret,
+                "",
+                self.i18n.t(if id.is_some() {
+                    "settings_view.totp.keep_secret"
+                } else {
+                    "settings_view.totp.secret_hint"
+                }),
+                true,
+                CREDENTIAL_CONTROL_WIDTH,
+                cx,
+            ));
+            rows.push(self.credential_text_row(
+                "settings_view.totp.pattern",
+                "",
+                SettingsInput::TotpPattern,
+                pattern,
+                String::new(),
+                false,
+                CREDENTIAL_CONTROL_WIDTH,
+                cx,
+            ));
+            rows.push(self.setting_row(
+                "settings_view.totp.algorithm",
+                "",
+                self.totp_algorithm_control(algorithm).into_any_element(),
+                cx,
+            ));
+            rows.push(self.setting_row(
+                "settings_view.totp.digits",
+                "",
+                self.totp_digits_control(digits).into_any_element(),
+                cx,
+            ));
+            rows.push(self.setting_row(
+                "settings_view.totp.period",
+                "",
+                self.field(
                     SettingsInput::TotpPeriod,
-                    period,
+                    &period,
                     "30".into(),
+                    Some(120.0),
+                    TextInputContentAlign::Center,
                     false,
                     cx,
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .cursor_pointer()
+                ),
+                cx,
+            ));
+            rows.push(
+                self.setting_row(
+                    "settings_view.totp.enabled",
+                    "",
+                    switch(tokens, "totp-enabled", "", enabled)
                         .on_mouse_down(
                             MouseButton::Left,
                             self.select(|settings, cx| {
@@ -294,56 +451,74 @@ impl CredentialPage<'_> {
                                 cx.notify();
                             }),
                         )
-                        .child(checkbox(&tokens, "totp-enabled", String::new(), enabled))
-                        .child(self.i18n.t("settings_view.totp.enabled")),
-                )
-                .child(self.settings_totp_connection_list(id.as_deref(), &connection_ids, cx))
-                .child(
+                        .into_any_element(),
+                    cx,
+                ),
+            );
+            rows.push(self.settings_totp_connection_list(id.as_deref(), &connection_ids, cx));
+
+            if let Some(message) = error_message {
+                rows.push(
                     div()
-                        .flex()
-                        .justify_end()
-                        .gap_2()
-                        .child(self.workspace_toolbar_action_button(
-                            self.i18n.t("common.actions.cancel"),
-                            None,
-                            ToolbarButtonOptions::default(),
-                            self.press(CredentialRequest::CancelTotp),
-                        ))
-                        .child(self.workspace_toolbar_action_button(
-                            self.i18n.t("sessionManager.privilege_credentials.save"),
-                            None,
-                            ToolbarButtonOptions {
-                                button: ButtonOptions {
-                                    variant: ButtonVariant::Default,
-                                    size: ButtonSize::Sm,
-                                    ..Default::default()
-                                },
-                                ..Default::default()
-                            },
-                            self.press(CredentialRequest::SaveTotp),
-                        )),
+                        .w_full()
+                        .py(px(8.0))
+                        .child(self.credential_error_banner(message))
+                        .into_any_element(),
                 );
-            body = body.child(editor);
-        }
-        if let Some(error) = self.state.read(cx).totp_error {
-            let key = match error {
-                TotpError::InvalidSecret => "settings_view.totp.invalid_secret",
-                TotpError::InvalidParameters => "settings_view.totp.invalid_parameters",
-                TotpError::InvalidPattern => "settings_view.totp.invalid_pattern",
-                TotpError::InUse => "settings_view.totp.in_use",
-                TotpError::Unavailable => "settings_view.totp.unavailable",
-                TotpError::SaveFailed => "settings_view.totp.save_failed",
-            };
-            body = body.child(
+            }
+
+            let actions = div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(self.workspace_toolbar_action_button(
+                    self.i18n.t("common.actions.cancel"),
+                    None,
+                    ToolbarButtonOptions {
+                        button: ButtonOptions {
+                            variant: ButtonVariant::Ghost,
+                            size: ButtonSize::Sm,
+                            ..ButtonOptions::default()
+                        },
+                        ..ToolbarButtonOptions::default()
+                    },
+                    self.press(CredentialRequest::CancelTotp),
+                ))
+                .child(self.workspace_toolbar_action_button(
+                    self.i18n.t("sessionManager.privilege_credentials.save"),
+                    None,
+                    ToolbarButtonOptions {
+                        button: ButtonOptions {
+                            variant: ButtonVariant::Default,
+                            size: ButtonSize::Sm,
+                            ..ButtonOptions::default()
+                        },
+                        ..ToolbarButtonOptions::default()
+                    },
+                    self.press(CredentialRequest::SaveTotp),
+                ));
+            rows.push(self.credential_footer_row(actions));
+        } else if let Some(message) = error_message {
+            rows.push(
                 div()
-                    .text_color(rgb(tokens.ui.error))
-                    .child(self.i18n.t(key)),
+                    .w_full()
+                    .py(px(8.0))
+                    .child(self.credential_error_banner(message))
+                    .into_any_element(),
             );
         }
-        self.settings_card(
+
+        let card_rows = if rows.is_empty() {
+            Vec::new()
+        } else {
+            self.separated_settings_rows(rows)
+        };
+        self.settings_card_with_header(
             "settings_view.totp.title",
             "settings_view.totp.description",
-            vec![body.into_any_element()],
+            None,
+            Some(header_actions),
+            card_rows,
         )
     }
 }

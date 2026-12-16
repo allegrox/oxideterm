@@ -10,8 +10,9 @@ use gpui::{
 };
 use oxideterm_settings::TerminalRightClickAction;
 use oxideterm_terminal::{
-    ObservedInputOutcome, TermMode, TerminalEditorApplication, TerminalEditorClipboardOperation,
-    TerminalRow, TerminalSearchMatch, TerminalSnapshot,
+    GridTextExtractMode, GridTextExtractRequest, GridTextExtractResult, ObservedInputOutcome,
+    TermMode, TerminalEditorApplication, TerminalEditorClipboardOperation, TerminalRow,
+    TerminalSearchMatch, TerminalSnapshot,
 };
 use oxideterm_terminal_unicode::visual_line_for_row;
 use unicode_segmentation::UnicodeSegmentation;
@@ -20,14 +21,16 @@ use zeroize::Zeroizing;
 
 use super::{
     FreeTypeDragAction, FreeTypeDragState, HorizontalScrollbarDrag, HorizontalScrollbarGeometry,
-    PendingTerminalEditorClipboard, ScrollbarDrag, ScrollbarGeometry, SelectionHighlightCache,
-    SmoothScrollAnimation, TerminalContextAction, TerminalContextMenu, TerminalKeybindings,
-    TerminalPane, TerminalPaneEvent, TerminalShortcut, TmuxSeparatorDirection, TmuxSeparatorDrag,
+    LeftMouseGesture, PendingTerminalEditorClipboard, ScrollbarDrag, ScrollbarGeometry,
+    SelectionHighlightCache, SmoothScrollAnimation, TerminalContextAction, TerminalContextMenu,
+    TerminalKeybindings, TerminalPane, TerminalPaneEvent, TerminalShortcut, TmuxSeparatorDirection,
+    TmuxSeparatorDrag,
 };
 use crate::command_facts::TerminalAutosuggestInputState;
 use crate::terminal_ui::*;
 use crate::terminal_view::*;
 
+const MAX_CLIPBOARD_EXTRACT_BYTES: usize = 32 * 1024 * 1024;
 const TERMINAL_SELECTION_AUTOSCROLL_INTERVAL_MS: u64 = 16;
 const TERMINAL_SELECTION_AUTOSCROLL_MAX_ROWS: i32 = 4;
 const TERMINAL_FREE_TYPE_MAX_CURSOR_STEPS: usize = 4096;
@@ -58,6 +61,7 @@ pub(super) enum DeferredTmuxMouse {
     Down(MouseDownEvent),
     Move(MouseMoveEvent),
     Up(MouseUpEvent),
+    UpOut(MouseUpEvent),
 }
 
 impl TerminalPane {
@@ -76,6 +80,7 @@ impl TerminalPane {
                 DeferredTmuxMouse::Down(event) => self.handle_mouse_down(&event, cx),
                 DeferredTmuxMouse::Move(event) => self.handle_mouse_move(&event, cx),
                 DeferredTmuxMouse::Up(event) => self.handle_mouse_up(&event, cx),
+                DeferredTmuxMouse::UpOut(event) => self.handle_mouse_up_out(&event, cx),
             }
         }
         self.completed_tmux_selection = None;
@@ -208,6 +213,18 @@ impl TerminalPane {
             return true;
         }
 
+        // AltGr (including Shift+AltGr) can look like a configured Control+Alt chord.
+        let printable_altgr = !modifiers.platform
+            && modifiers.control
+            && modifiers.alt
+            && event
+                .keystroke
+                .key_char
+                .as_deref()
+                .is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control));
+        if !self.modem_transfer_active() && (event.prefer_character_input || printable_altgr) {
+            return false;
+        }
         if self.handle_terminal_autosuggest_key(&event.keystroke, cx) {
             return true;
         }
@@ -229,6 +246,18 @@ impl TerminalPane {
             if result.is_ok() {
                 cx.notify();
             }
+            return true;
+        }
+
+        if self.long_line_view_active() && modifiers.platform && matches!(key, "home" | "end") {
+            self.apply_scroll_action(
+                if key == "home" {
+                    TerminalScrollAction::Top
+                } else {
+                    TerminalScrollAction::Bottom
+                },
+                cx,
+            );
             return true;
         }
 
@@ -264,11 +293,34 @@ impl TerminalPane {
         if !mode.contains(TermMode::WIN32_INPUT) {
             self.win32_pressed_keys.clear();
         }
+        if self.modem_transfer_active()
+            && key.eq_ignore_ascii_case("c")
+            && modifiers.control
+            && !modifiers.alt
+            && !modifiers.platform
+            && !modifiers.shift
+        {
+            // Cancel an active or negotiating modem transfer with protocol abort
+            // bytes instead of letting smart copy or raw 0x03 leave lrzsz stuck.
+            self.cancel_active_modem_transfer(cx);
+            return true;
+        }
         if self.handle_editor_free_type_clipboard_shortcut(event, mode, cx) {
             return true;
         }
         if self.handle_free_type_clipboard_shortcut(event, mode, cx) {
             return true;
+        }
+        match configured {
+            Some(TerminalShortcut::SelectAll) => {
+                self.select_all(cx);
+                return true;
+            }
+            Some(TerminalShortcut::CopyAll) => {
+                self.copy_all(cx);
+                return true;
+            }
+            _ => {}
         }
         if configured == Some(TerminalShortcut::Copy)
             || (legacy && is_legacy_terminal_copy_shortcut(key, modifiers))
@@ -301,7 +353,9 @@ impl TerminalPane {
 
         // Shells may enable application cursor mode too; only alternate-screen applications
         // and negotiated keyboard protocols bypass these shell editing shortcuts.
-        if !mode.intersects(TermMode::ALT_SCREEN | TermMode::KITTY_KEYBOARD_PROTOCOL) {
+        if !self.modem_transfer_active()
+            && !mode.intersects(TermMode::ALT_SCREEN | TermMode::KITTY_KEYBOARD_PROTOCOL)
+        {
             let sequence: Option<&[u8]> = match configured {
                 Some(TerminalShortcut::WordBackward) => Some(b"\x1bb"),
                 Some(TerminalShortcut::WordForward) => Some(b"\x1bf"),
@@ -320,11 +374,26 @@ impl TerminalPane {
             Some(TerminalShortcut::LineDown) => Some(TerminalScrollAction::LineDown),
             Some(TerminalShortcut::Top) => Some(TerminalScrollAction::Top),
             Some(TerminalShortcut::Bottom) => Some(TerminalScrollAction::Bottom),
+            None if self.long_line_view_active() && modifiers == Modifiers::default() => {
+                match key {
+                    "pageup" => Some(TerminalScrollAction::PageUp),
+                    "pagedown" => Some(TerminalScrollAction::PageDown),
+                    "home" => Some(TerminalScrollAction::Top),
+                    "end" => Some(TerminalScrollAction::Bottom),
+                    _ => None,
+                }
+            }
             _ if legacy => oxideterm_terminal_scroll_action(&event.keystroke),
             _ => None,
         };
         if let Some(action) = scroll {
             self.apply_scroll_action(action, cx);
+            return true;
+        }
+
+        if self.modem_transfer_active() {
+            // Suppress ordinary keystrokes (Enter, arrows, etc.) while an in-band
+            // modem transfer owns the byte stream so stray input cannot corrupt frames.
             return true;
         }
 
@@ -620,6 +689,13 @@ impl TerminalPane {
         }
 
         self.show_scrollbar(cx);
+        if self.long_line_view_active() {
+            if scroll_delta.rows != 0 {
+                self.move_logical_rows(scroll_delta.rows.saturating_neg());
+                cx.notify();
+            }
+            return;
+        }
         if scroll_delta.rows == 0 {
             let clamped_remainder = self.clamp_smooth_scroll_remainder_to_bounds();
             if scroll_delta.repaint || clamped_remainder {
@@ -715,7 +791,7 @@ impl TerminalPane {
         let next_offset =
             (self.horizontal_scroll_offset_px - requested_delta).clamp(px(0.0), max_scroll);
         if next_offset != self.horizontal_scroll_offset_px {
-            self.horizontal_scroll_offset_px = next_offset;
+            self.set_horizontal_offset(next_offset);
             cx.notify();
         }
         cx.stop_propagation();
@@ -791,7 +867,7 @@ impl TerminalPane {
                     self.scroll_input_remainder_px -=
                         px(rows as f32 * self.metrics.line_height_f32());
                 }
-                let smooth_scroll = self.settings.smooth_scroll;
+                let smooth_scroll = self.settings.smooth_scroll && !self.long_line_view_active();
                 if smooth_scroll && precise {
                     self.smooth_scroll_offset_px = self.scroll_input_remainder_px;
                 } else if !smooth_scroll {
@@ -933,17 +1009,15 @@ impl TerminalPane {
         self.terminal.lock().mode().contains(TermMode::ALT_SCREEN)
     }
 
-    fn copy_text(&self) -> String {
-        self.selected_text()
-            .filter(|text| !text.is_empty())
-            .unwrap_or_else(|| self.snapshot_text())
-    }
-
     pub(super) fn copy_current_selection_or_snapshot(&mut self, cx: &mut Context<Self>) {
-        let had_selection = self
-            .selection
-            .is_some_and(|selection| !selection.is_empty());
-        cx.write_to_clipboard(ClipboardItem::new_string(self.copy_text()));
+        let had_selection = self.has_selection();
+        let text = match self.selected_text() {
+            Some(text) if !text.is_empty() => text,
+            // A rejected selection must never silently turn into a viewport copy.
+            None if had_selection => return,
+            _ => self.snapshot_text(),
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
         if had_selection && !self.settings.keep_selection_on_copy {
             self.set_selection(None);
             cx.notify();
@@ -1159,12 +1233,9 @@ impl TerminalPane {
     }
 
     fn copy_selection_after_select_if_configured(&mut self, cx: &mut Context<Self>) {
-        if !self.settings.copy_on_select {
+        if !self.settings.copy_on_select || !self.has_selection() {
             return;
         }
-        let Some(_) = self.selected_text().filter(|text| !text.is_empty()) else {
-            return;
-        };
 
         self.copy_on_select_generation = self.copy_on_select_generation.wrapping_add(1);
         let generation = self.copy_on_select_generation;
@@ -1191,19 +1262,76 @@ impl TerminalPane {
     }
 
     fn selected_text(&self) -> Option<String> {
-        let selection = self.selection?;
-        let Some(request) = snapshot_request_for_selection(&self.snapshot, selection) else {
-            return selected_text_for_selection(&self.snapshot, selection);
-        };
+        self.text_for_selection(&self.snapshot, self.selection?)
+    }
 
-        // Cross-page selections outlive a viewport snapshot. Materialize only the selected grid
-        // range when copying text or deriving a new selection-highlight query.
-        let snapshot = self.terminal.lock().snapshot_with_display_offset(
-            request.display_offset,
-            request.rows,
-            Some(&self.snapshot),
-        );
-        selected_text_for_selection(&snapshot, selection)
+    pub(super) fn select_all(&mut self, cx: &mut Context<Self>) {
+        let bounds = self.terminal.lock().retained_grid_bounds();
+        // Grid lines are relative to the live screen, even when the viewport is scrolled up.
+        let selection = TerminalSelection {
+            anchor: TerminalGridPoint {
+                line: -(bounds.scrollback_lines as i32),
+                col: 0,
+            },
+            head: TerminalGridPoint {
+                line: bounds.rows.saturating_sub(1) as i32,
+                col: bounds.cols.saturating_sub(1),
+            },
+            // Coincident simple endpoints represent a click, not a selected cell.
+            mode: if bounds.scrollback_lines == 0 && bounds.rows == 1 && bounds.cols == 1 {
+                TerminalSelectionMode::Semantic
+            } else {
+                TerminalSelectionMode::Simple
+            },
+        };
+        self.selecting = false;
+        self.selection_autoscroll_position = None;
+        self.copy_on_select_generation = self.copy_on_select_generation.wrapping_add(1);
+        self.set_selection(Some(selection));
+        cx.notify();
+    }
+
+    pub(super) fn copy_all(&mut self, cx: &mut Context<Self>) {
+        // A direct copy leaves the user's selection and viewport untouched.
+        let request = GridTextExtractRequest::retained(Some(MAX_CLIPBOARD_EXTRACT_BYTES));
+        let result = self.terminal.lock().extract_grid_text(request);
+        if let GridTextExtractResult::Extracted(text) = result {
+            self.copy_on_select_generation = self.copy_on_select_generation.wrapping_add(1);
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn text_for_selection(
+        &self,
+        viewport: &TerminalSnapshot,
+        selection: TerminalSelection,
+    ) -> Option<String> {
+        if snapshot_request_for_selection(viewport, selection).is_none() {
+            return selected_text_for_selection(viewport, selection);
+        }
+        self.extract_selection(selection, MAX_CLIPBOARD_EXTRACT_BYTES)
+    }
+
+    fn extract_selection(&self, selection: TerminalSelection, max_bytes: usize) -> Option<String> {
+        let (start, end) = selection.normalized();
+        let request = GridTextExtractRequest {
+            start_line: start.line,
+            start_col: start.col,
+            end_line: end.line,
+            end_col: end.col,
+            mode: match selection.mode {
+                TerminalSelectionMode::Block => GridTextExtractMode::Block,
+                TerminalSelectionMode::Lines => GridTextExtractMode::Lines,
+                TerminalSelectionMode::Simple | TerminalSelectionMode::Semantic => {
+                    GridTextExtractMode::Simple
+                }
+            },
+            max_bytes: Some(max_bytes),
+        };
+        match self.terminal.lock().extract_grid_text(request) {
+            GridTextExtractResult::Extracted(text) => Some(text),
+            GridTextExtractResult::TooLarge { .. } => None,
+        }
     }
 
     pub(super) fn selection_highlight_query(&mut self) -> Option<Arc<Zeroizing<String>>> {
@@ -1221,17 +1349,19 @@ impl TerminalPane {
         }
         let (start, end) = selection.normalized();
         // Reject ordinary multiline selections before materializing potentially large scrollback.
-        let multiline = selection.mode == TerminalSelectionMode::Lines
+        let skip_query = start.line.abs_diff(end.line) as usize > MAX_HIGHLIGHT_PATTERN_LENGTH
+            || selection.mode == TerminalSelectionMode::Lines
             || (selection.mode == TerminalSelectionMode::Block && start.line != end.line)
             || self.snapshot.lines.iter().enumerate().any(|(row, line)| {
                 let grid_line = row as i32 - self.snapshot.display_offset as i32;
                 grid_line >= start.line && grid_line < end.line && !line.wrapped
             });
-        let query = if multiline {
+        let query = if skip_query {
             None
         } else {
-            self.selected_text_snapshot()
+            self.extract_selection(selection, MAX_HIGHLIGHT_PATTERN_LENGTH * 4)
                 .map(Zeroizing::new)
+                .filter(|text| text.chars().count() <= MAX_HIGHLIGHT_PATTERN_LENGTH)
                 .filter(|text| !text.trim().is_empty() && !text.contains(['\n', '\r']))
                 .map(Arc::new)
         };
@@ -1267,12 +1397,8 @@ impl TerminalPane {
         position: gpui::Point<Pixels>,
     ) -> TerminalPoint {
         let origin = self.content_origin();
-        let col = ((f32::from(position.x - origin.x) - self.terminal_content_padding_x()
-            + f32::from(self.horizontal_scroll_offset_px))
-            / self.metrics.cell_width_f32())
-        .floor()
-        .max(0.0) as usize;
-        let smooth_scroll_y_offset = if self.settings.smooth_scroll {
+        let smooth_scroll_y_offset = if self.settings.smooth_scroll && !self.long_line_view_active()
+        {
             f32::from(self.smooth_scroll_offset_px)
         } else {
             0.0
@@ -1281,8 +1407,24 @@ impl TerminalPane {
             f32::from(position.y - origin.y),
             smooth_scroll_y_offset,
             self.metrics.line_height_f32(),
-            self.snapshot.rows,
+            self.displayed_snapshot().rows.min(self.snapshot.rows),
         );
+        let offset = if self.logical_viewport().is_some()
+            && self
+                .displayed_snapshot()
+                .lines
+                .get(row)
+                .is_some_and(|line| line.active_input)
+        {
+            self.pinned_horizontal_offset()
+        } else {
+            self.output_slice_offset()
+        };
+        let col = ((f32::from(position.x - origin.x) - self.terminal_content_padding_x()
+            + f32::from(offset))
+            / self.metrics.cell_width_f32())
+        .floor()
+        .max(0.0) as usize;
         let logical_col = self
             .displayed_snapshot()
             .lines
@@ -1294,7 +1436,11 @@ impl TerminalPane {
 
         TerminalPoint {
             row,
-            col: logical_col.min(self.snapshot.cols.saturating_sub(1)),
+            col: logical_col.min(if self.logical_viewport().is_some() {
+                self.snapshot.cols + 1
+            } else {
+                self.snapshot.cols.saturating_sub(1)
+            }),
         }
     }
 
@@ -1404,27 +1550,30 @@ impl TerminalPane {
     }
 
     fn scrollbar_geometry(&self) -> Option<ScrollbarGeometry> {
-        terminal_scrollbar_for_viewport_display_offset(
-            self.displayed_snapshot(),
-            &self.metrics,
-            self.snapshot.rows,
-            self.smooth_scroll_display_offset(),
-        )
-        .map(|scrollbar| {
-            let origin = self.content_origin();
-            let viewport_width = self
-                .bounds
-                .map(|bounds| bounds.size.width)
-                .unwrap_or_else(|| px(0.0));
-            let x = terminal_scrollbar_x_for_viewport(viewport_width);
-            ScrollbarGeometry {
-                x: origin.x + x,
-                y: origin.y + px(TERMINAL_CONTENT_PADDING),
-                top: px(scrollbar.top),
-                height: px(scrollbar.height),
-                track_height: px(self.snapshot.rows as f32 * self.metrics.line_height_f32()),
-            }
-        })
+        self.long_line_scrollbar()
+            .or_else(|| {
+                terminal_scrollbar_for_viewport_display_offset(
+                    self.displayed_snapshot(),
+                    &self.metrics,
+                    self.snapshot.rows,
+                    self.smooth_scroll_display_offset(),
+                )
+            })
+            .map(|scrollbar| {
+                let origin = self.content_origin();
+                let viewport_width = self
+                    .bounds
+                    .map(|bounds| bounds.size.width)
+                    .unwrap_or_else(|| px(0.0));
+                let x = terminal_scrollbar_x_for_viewport(viewport_width);
+                ScrollbarGeometry {
+                    x: origin.x + x,
+                    y: origin.y + px(TERMINAL_CONTENT_PADDING),
+                    top: px(scrollbar.top),
+                    height: px(scrollbar.height),
+                    track_height: px(self.snapshot.rows as f32 * self.metrics.line_height_f32()),
+                }
+            })
     }
 
     fn horizontal_scrollbar_geometry(&self) -> Option<HorizontalScrollbarGeometry> {
@@ -1460,7 +1609,7 @@ impl TerminalPane {
         let thumb_left = (position.x - geometry.x - thumb_offset_x).clamp(px(0.0), thumb_travel);
         let next_offset = thumb_left / thumb_travel * geometry.max_scroll;
         if next_offset != self.horizontal_scroll_offset_px {
-            self.horizontal_scroll_offset_px = next_offset;
+            self.set_horizontal_offset(next_offset);
             cx.notify();
         }
     }
@@ -1481,6 +1630,10 @@ impl TerminalPane {
         let available = (geometry.track_height - geometry.height).max(px(1.0));
         let y = (position.y - geometry.y - thumb_offset_y).clamp(px(0.0), available);
         let scroll_fraction = y / available;
+        if self.drag_long_lines(scroll_fraction) {
+            cx.notify();
+            return;
+        }
         let history = self.visible_scroll_history();
         let offset = ((1.0 - scroll_fraction) * history as f32).round() as usize;
         let offset = self.physical_scroll_offset(offset);
@@ -1624,6 +1777,20 @@ impl TerminalPane {
             return;
         }
 
+        if let Some(view) = self.logical_viewport() {
+            let previous = view.physical_top_line;
+            self.pending_search_reveal = false;
+            self.search_navigation_needs_viewport_anchor = true;
+            self.move_logical_rows(-delta_rows);
+            if self
+                .logical_viewport()
+                .is_some_and(|v| v.physical_top_line != previous)
+            {
+                self.update_selection(position, cx);
+                self.schedule_selection_autoscroll(cx);
+            }
+            return;
+        }
         let current_offset = self.visible_scroll_offset();
         let target_offset = if delta_rows > 0 {
             current_offset.saturating_add(delta_rows as usize)
@@ -1663,6 +1830,22 @@ impl TerminalPane {
         self.show_scrollbar(cx);
         self.pending_search_reveal = false;
         self.search_navigation_needs_viewport_anchor = true;
+        if self.long_line_view_active() {
+            self.clear_smooth_scroll_remainder();
+            let page = self.snapshot.rows.saturating_sub(1).max(1) as i32;
+            match action {
+                TerminalScrollAction::PageUp => self.move_logical_rows(-page),
+                TerminalScrollAction::PageDown => self.move_logical_rows(page),
+                TerminalScrollAction::LineUp => self.move_logical_rows(-1),
+                TerminalScrollAction::LineDown => self.move_logical_rows(1),
+                TerminalScrollAction::Top => {
+                    self.seek_long_lines(Some(-(self.snapshot.scrollback_lines as i32)), 0)
+                }
+                TerminalScrollAction::Bottom => self.seek_long_lines(None, 0),
+            }
+            cx.notify();
+            return;
+        }
         let folded_offset = self.folding_active().then(|| {
             let current = self.visible_scroll_offset();
             let page = self.snapshot.rows.saturating_sub(1).max(1);
@@ -1731,8 +1914,10 @@ impl TerminalPane {
     pub(super) fn nearest_search_match(&self, matches: &[TerminalSearchMatch]) -> Option<usize> {
         let origin = self.snapshot.scrollback_lines as i64;
         let top = self.displayed_absolute_line(0) as i64 - origin;
-        let bottom =
-            self.displayed_absolute_line(self.snapshot.rows.saturating_sub(1)) as i64 - origin;
+        let bottom = self.logical_viewport().map_or_else(
+            || self.displayed_absolute_line(self.snapshot.rows.saturating_sub(1)) as i64 - origin,
+            |view| i64::from(view.physical_bottom_line),
+        );
         matches
             .iter()
             .enumerate()
@@ -1766,6 +1951,11 @@ impl TerminalPane {
         // Refresh its history origin before translating relative result lines.
         let snapshot = self.terminal.lock().snapshot();
         self.snapshot = self.stamp_snapshot(snapshot);
+        if self.long_line_view_active() {
+            self.reveal_long_line_match(search_match);
+            cx.notify();
+            return;
+        }
         self.expand_folds_for_search(search_match);
         let line =
             (self.snapshot.scrollback_lines as i64 + i64::from(search_match.line)).max(0) as usize;
@@ -1781,6 +1971,15 @@ impl TerminalPane {
         }
         if self.context_menu.is_some() {
             self.dismiss_terminal_context_menu(cx);
+        }
+
+        match event.button {
+            MouseButton::Left => self.left_mouse_gesture = None,
+            MouseButton::Right => {
+                self.tracked_right_application_modifiers = None;
+                self.mouse_paste_button = None;
+            }
+            _ => {}
         }
 
         if event.button == MouseButton::Left
@@ -1814,11 +2013,17 @@ impl TerminalPane {
         {
             let thumb_offset_y = event.position.y - geometry.y - geometry.top;
             self.scrollbar_drag = Some(ScrollbarDrag { thumb_offset_y });
+            self.begin_long_line_drag();
             self.set_scrollbar_position(event.position, thumb_offset_y, cx);
             return;
         }
 
+        let application_override = event.button == MouseButton::Left
+            && self.terminal_first()
+            && event.modifiers.alt
+            && mouse_mode(self.terminal.lock().mode(), event.modifiers.shift);
         if event.button == MouseButton::Left
+            && !application_override
             && terminal_link_activation_allowed(
                 event.modifiers,
                 self.settings.open_links_with_modifier,
@@ -1829,6 +2034,7 @@ impl TerminalPane {
         }
 
         if event.button == MouseButton::Left
+            && !application_override
             && terminal_link_activation_allowed(
                 event.modifiers,
                 self.settings.open_links_with_modifier,
@@ -1839,18 +2045,10 @@ impl TerminalPane {
             return;
         }
 
-        if event.button == MouseButton::Left
-            && event.click_count <= 1
-            && event.modifiers.shift
-            && self.selection.is_some()
-        {
-            // Preserve the scrollback anchor before tmux hit testing can replace the selection.
-            self.selecting = true;
-            self.update_selection_with_autoscroll(event.position, cx);
-            return;
-        }
-
-        if event.button == MouseButton::Left && event.click_count <= 1 {
+        // Extending a scrollback anchor must skip tmux hit testing, which can replace it.
+        let single_left = event.button == MouseButton::Left && event.click_count <= 1;
+        let extend_selection = single_left && event.modifiers.shift && self.selection.is_some();
+        if single_left && !extend_selection {
             let point = self.terminal_point_for_position(event.position);
             let separator = self.terminal.lock().tmux_separator_at(point.col, point.row);
             if let Some(separator) = separator {
@@ -1866,7 +2064,7 @@ impl TerminalPane {
         }
 
         let mut selected_tmux_pane = false;
-        if event.button == MouseButton::Left && event.click_count <= 1 {
+        if single_left && !extend_selection {
             let point = self.terminal_point_for_position(event.position);
             let selection = match self.completed_tmux_selection.take() {
                 Some(selected) => Ok(Some(selected)),
@@ -1894,9 +2092,6 @@ impl TerminalPane {
         }
 
         let mode = self.terminal.lock().mode();
-        if selected_tmux_pane && !mouse_mode(mode, event.modifiers.shift) {
-            return;
-        }
         if (event.button == MouseButton::Middle && self.settings.middle_click_paste)
             || (event.button == MouseButton::Right
                 && self.right_click_paste_requested(mode, event.modifiers))
@@ -1912,15 +2107,46 @@ impl TerminalPane {
             return;
         }
 
-        if mouse_mode(mode, event.modifiers.shift) {
+        let modifiers = match event.button {
+            MouseButton::Right => {
+                let Some(modifiers) = self.right_application_modifiers(mode, event.modifiers)
+                else {
+                    self.open_terminal_context_menu(event, cx);
+                    return;
+                };
+                self.tracked_right_application_modifiers = Some(modifiers);
+                Some(modifiers)
+            }
+            MouseButton::Left if self.terminal_first() => {
+                application_override.then_some(Modifiers {
+                    alt: false,
+                    ..event.modifiers
+                })
+            }
+            _ => mouse_mode(mode, event.modifiers.shift).then_some(event.modifiers),
+        };
+        if selected_tmux_pane && modifiers.is_none() {
+            return;
+        }
+
+        if let Some(modifiers) = modifiers {
+            if event.button == MouseButton::Left {
+                self.left_mouse_gesture = Some(LeftMouseGesture::Application { modifiers });
+            }
             let point = self.tmux_local_point(self.terminal_point_for_position(event.position));
             self.last_mouse_report_point = Some(point);
-            if let Some(report) =
-                mouse_button_report(point, event.button, event.modifiers, true, mode)
-            {
+            if let Some(report) = mouse_button_report(point, event.button, modifiers, true, mode) {
                 self.send_protocol_bytes(&report, cx);
             }
         } else if self.selection_allowed(event.modifiers.shift) {
+            if event.button == MouseButton::Left {
+                self.left_mouse_gesture = Some(LeftMouseGesture::LocalSelection);
+            }
+            if extend_selection {
+                self.selecting = true;
+                self.update_selection_with_autoscroll(event.position, cx);
+                return;
+            }
             match event.click_count {
                 0 | 1 => self.start_selection(
                     event.position,
@@ -2020,10 +2246,11 @@ impl TerminalPane {
             x: f32::from(event.position.x - bounds.origin.x),
             y: f32::from(event.position.y - bounds.origin.y),
             serial_transfer_menu: false,
+            kermit_menu: false,
             trigger: None,
             link,
             target: self.terminal_point_for_position(event.position),
-            has_selection: self.selected_text_snapshot().is_some(),
+            has_selection: self.has_selection(),
             reference_line: navigation_line,
             command_mark_id,
             has_previous_command: command_mark_ui_visible
@@ -2039,10 +2266,54 @@ impl TerminalPane {
         cx.notify();
     }
 
+    fn terminal_first(&self) -> bool {
+        !self.settings.application_mouse_first && !self.settings.selection_requires_shift
+    }
+
+    fn right_application_modifiers(
+        &self,
+        mode: TermMode,
+        modifiers: Modifiers,
+    ) -> Option<Modifiers> {
+        if !mouse_mode(mode, modifiers.shift) {
+            return None;
+        }
+        if self.terminal_first() && self.has_selection() {
+            // Alt bypasses the selection menu without changing the application's command.
+            return modifiers.alt.then_some(Modifiers {
+                alt: false,
+                ..modifiers
+            });
+        }
+        Some(modifiers)
+    }
+
+    pub(super) fn handle_mouse_up_out(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if self.tmux_selection_pending {
+            self.pending_tmux_mouse
+                .push_back(DeferredTmuxMouse::UpOut(event.clone()));
+            return;
+        }
+        if (event.button == MouseButton::Left && self.left_mouse_gesture.is_some())
+            || (event.button == MouseButton::Right
+                && self.tracked_right_application_modifiers.is_some())
+        {
+            self.finish_mouse_gesture(event, true, cx);
+        }
+    }
+
     pub(crate) fn handle_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         // Releasing the left button outside the window never delivers `mouse_up`,
         // so the drag autoscroll keeps running. When the pointer comes back with
         // the button already released, finish the drag here.
+        if event.pressed_button.is_none() {
+            if self.left_mouse_gesture.take().is_some()
+                || self.tracked_right_application_modifiers.is_some()
+            {
+                self.last_mouse_report_point = None;
+            }
+            self.tracked_right_application_modifiers = None;
+        }
         if event.pressed_button.is_none() && self.selecting {
             self.selecting = false;
             self.selection_autoscroll_position = None;
@@ -2165,7 +2436,21 @@ impl TerminalPane {
             return;
         }
 
-        if mouse_mode(mode, event.modifiers.shift) {
+        let modifiers = match event.pressed_button {
+            Some(MouseButton::Left) => match self.left_mouse_gesture {
+                Some(LeftMouseGesture::Application { modifiers }) => Some(modifiers),
+                Some(LeftMouseGesture::LocalSelection) => {
+                    self.update_selection_with_autoscroll(event.position, cx);
+                    return;
+                }
+                None => None,
+            },
+            Some(MouseButton::Right) => self.tracked_right_application_modifiers,
+            _ => mouse_mode(mode, event.modifiers.shift).then_some(event.modifiers),
+        };
+        if let Some(modifiers) = modifiers
+            && mouse_tracking_active(mode)
+        {
             if self.command_gutter_contains(event.position) {
                 return;
             }
@@ -2174,15 +2459,9 @@ impl TerminalPane {
                 return;
             }
             self.last_mouse_report_point = Some(point);
-            if let Some(report) =
-                mouse_moved_report(point, event.pressed_button, event.modifiers, mode)
-            {
+            if let Some(report) = mouse_moved_report(point, event.pressed_button, modifiers, mode) {
                 self.send_protocol_bytes(&report, cx);
             }
-        } else if event.pressed_button == Some(MouseButton::Left)
-            && self.selection_allowed(event.modifiers.shift)
-        {
-            self.update_selection_with_autoscroll(event.position, cx);
         }
     }
 
@@ -2203,6 +2482,10 @@ impl TerminalPane {
         }
 
         if self.scrollbar_drag.take().is_some() {
+            self.end_long_line_drag();
+            if self.long_line_view_active() {
+                cx.notify();
+            }
             let hovered = self
                 .scrollbar_geometry()
                 .is_some_and(|geometry| geometry.contains_thumb(event.position));
@@ -2221,29 +2504,61 @@ impl TerminalPane {
             self.paste_from_clipboard(cx);
             return;
         }
-        if event.button == MouseButton::Right && self.context_menu.is_some() {
-            return;
-        }
-        if event.button == MouseButton::Left
-            && self.command_gutter_contains(event.position)
-            && self.last_mouse_report_point.is_none()
-        {
-            if self.selecting {
-                self.finish_selection(event.position, cx);
-            }
-            return;
-        }
+        self.finish_mouse_gesture(event, false, cx);
+    }
 
+    fn finish_mouse_gesture(
+        &mut self,
+        event: &MouseUpEvent,
+        outside: bool,
+        cx: &mut Context<Self>,
+    ) {
         let mode = self.terminal.lock().mode();
-        if mouse_mode(mode, event.modifiers.shift) {
-            let point = self.tmux_local_point(self.terminal_point_for_position(event.position));
-            self.last_mouse_report_point = None;
-            if let Some(report) =
-                mouse_button_report(point, event.button, event.modifiers, false, mode)
-            {
+        let modifiers = match event.button {
+            MouseButton::Left => match self.left_mouse_gesture.take() {
+                Some(LeftMouseGesture::Application { modifiers }) => Some(modifiers),
+                Some(LeftMouseGesture::LocalSelection) if outside => {
+                    self.selecting = false;
+                    self.selection_autoscroll_position = None;
+                    cx.notify();
+                    return;
+                }
+                Some(LeftMouseGesture::LocalSelection) => None,
+                None => {
+                    if !outside
+                        && !self.command_gutter_contains(event.position)
+                        && !self.selection_allowed(event.modifiers.shift)
+                    {
+                        self.move_cursor_to_free_type_click(
+                            event.position,
+                            event.modifiers,
+                            mode,
+                            cx,
+                        );
+                    }
+                    return;
+                }
+            },
+            MouseButton::Right => {
+                let Some(modifiers) = self.tracked_right_application_modifiers.take() else {
+                    return;
+                };
+                Some(modifiers)
+            }
+            _ => mouse_mode(mode, event.modifiers.shift).then_some(event.modifiers),
+        };
+
+        let last_point = self.last_mouse_report_point.take();
+        if let Some(modifiers) = modifiers {
+            // Outside coordinates are not part of the application's grid.
+            let point = last_point.filter(|_| outside).unwrap_or_else(|| {
+                self.tmux_local_point(self.terminal_point_for_position(event.position))
+            });
+            if let Some(report) = mouse_button_report(point, event.button, modifiers, false, mode) {
                 self.send_protocol_bytes(&report, cx);
             }
-        } else if self.selection_allowed(event.modifiers.shift) {
+        } else if event.button == MouseButton::Left || self.selection_allowed(event.modifiers.shift)
+        {
             self.finish_selection(event.position, cx);
             if event.button == MouseButton::Left
                 && self.selection.is_some_and(|selection| selection.is_empty())
@@ -2252,14 +2567,9 @@ impl TerminalPane {
                     self.select_command_mark_at_position(event.position, mode, cx);
                 }
             }
-            self.last_mouse_report_point = None;
         } else {
-            if event.button == MouseButton::Left {
-                self.move_cursor_to_free_type_click(event.position, event.modifiers, mode, cx);
-            }
             self.selecting = false;
             self.selection_autoscroll_position = None;
-            self.last_mouse_report_point = None;
         }
     }
 
@@ -4375,14 +4685,26 @@ mod tests {
     }
 
     #[gpui::test]
-    fn configured_terminal_keybindings_replace_fixed_scroll_keys(cx: &mut TestAppContext) {
+    fn configured_terminal_keybindings_scroll_select_and_copy_retained_text(
+        cx: &mut TestAppContext,
+    ) {
         let (_, cx) = cx.add_window_view(|_, _| TerminalScrollTestRoot);
         let pane = cx.update(|window, cx| {
             cx.set_global(TerminalKeybindings {
-                bindings: vec![(
-                    gpui::KeyBinding::new("ctrl-u", gpui::NoAction {}, None),
-                    TerminalShortcut::Top,
-                )],
+                bindings: vec![
+                    (
+                        gpui::KeyBinding::new("ctrl-u", gpui::NoAction {}, None),
+                        TerminalShortcut::Top,
+                    ),
+                    (
+                        gpui::KeyBinding::new("ctrl-alt-shift-a", gpui::NoAction {}, None),
+                        TerminalShortcut::SelectAll,
+                    ),
+                    (
+                        gpui::KeyBinding::new("ctrl-alt-shift-c", gpui::NoAction {}, None),
+                        TerminalShortcut::CopyAll,
+                    ),
+                ],
                 normalize: |key| Some(key.clone()),
             });
             cx.new(|cx| {
@@ -4404,7 +4726,7 @@ mod tests {
         pane.update(cx, |pane, cx| {
             pane.terminal
                 .lock()
-                .feed_recording_output(b"zero\r\none\r\ntwo\r\nthree");
+                .feed_recording_output(b"zero\r\none-1234567890123456two\r\nthree");
             let snapshot = pane.terminal.lock().snapshot();
             pane.snapshot = pane.stamp_snapshot(snapshot);
             pane.handle_key(&event("shift-home"), cx);
@@ -4419,6 +4741,57 @@ mod tests {
                     .trim_end(),
                 "zero"
             );
+            let expected = "zero\none-1234567890123456two\nthree";
+            for (key, text) in [("ctrl-alt-shift-a", "Ą"), ("ctrl-alt-shift-c", "{")] {
+                let mut printable = event(key);
+                printable.keystroke.key_char = Some(text.into());
+                assert!(!pane.handle_key(&printable, cx));
+            }
+            pane.handle_key(&event("ctrl-alt-shift-c"), cx);
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some(expected)
+            );
+            assert!(pane.selection.is_none());
+            let selection = TerminalSelection {
+                anchor: TerminalGridPoint { line: -2, col: 0 },
+                head: TerminalGridPoint { line: -2, col: 3 },
+                mode: TerminalSelectionMode::Simple,
+            };
+            pane.set_selection(Some(selection));
+            pane.set_long_line_view(true, cx);
+            assert!(pane.long_line_view_active());
+            cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+            pane.handle_key(&event("ctrl-alt-shift-c"), cx);
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some(expected)
+            );
+            assert_eq!(pane.selection, Some(selection));
+            assert_eq!(pane.terminal.lock().snapshot().display_offset, 2);
+            pane.settings.copy_on_select = true;
+            cx.write_to_clipboard(ClipboardItem::new_string("pending".into()));
+            pane.copy_selection_after_select_if_configured(cx);
+            pane.handle_key(&event("ctrl-alt-shift-a"), cx);
+            assert_eq!(pane.selected_text_snapshot().as_deref(), Some(expected));
+            assert_eq!(pane.snapshot.display_offset, 2);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(150));
+        cx.run_until_parked();
+        pane.update(cx, |pane, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some("pending")
+            );
+            pane.copy_to_clipboard(cx);
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some("zero\none-1234567890123456two\nthree")
+            );
+            pane.set_long_line_view(false, cx);
             pane.apply_scroll_action(TerminalScrollAction::Bottom, cx);
             cx.set_global(TerminalKeybindings {
                 bindings: Vec::new(),
@@ -4426,6 +4799,14 @@ mod tests {
             });
             pane.handle_key(&event("ctrl-u"), cx);
             assert_eq!(pane.snapshot.display_offset, 0);
+            pane.terminal
+                .lock()
+                .feed_recording_output(b"\x1b[?1049h\x1b[Halt\r\nonly");
+            pane.copy_all(cx);
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some("alt\nonly")
+            );
         });
     }
 
@@ -5023,6 +5404,15 @@ mod tests {
                 mode: TerminalSelectionMode::Semantic,
             }));
             assert!(pane.selection_highlight_query().is_none());
+            let snapshot = {
+                let mut terminal = pane.terminal.lock();
+                terminal.feed_recording_output(b"\x1b[2J\x1b[H");
+                terminal.feed_recording_output(&[b'x'; MAX_HIGHLIGHT_PATTERN_LENGTH + 40]);
+                terminal.snapshot()
+            };
+            pane.snapshot = pane.stamp_snapshot(snapshot);
+            pane.select_all(cx);
+            assert!(pane.selection_highlight_query().is_none());
             pane.set_selection_highlighting_override(Some(false), cx);
             assert!(pane.selection_highlight_query().is_none());
         });
@@ -5120,7 +5510,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn shift_click_extends_selection_across_scrollback(cx: &mut TestAppContext) {
+    fn mouse_priority_and_shift_selection_across_scrollback(cx: &mut TestAppContext) {
         let (_, cx) = cx.add_window_view(|_window, _cx| TerminalScrollTestRoot);
         let pane = cx.update(|window, cx| {
             cx.new(|cx| {
@@ -5218,6 +5608,24 @@ mod tests {
             assert_eq!(pane.selected_text_snapshot(), Some(lines[9..11].join("\n")));
             gesture(pane, (0, 0), (0, 0), true, cx);
             assert_eq!(pane.selected_text_snapshot(), Some(lines[8..11].join("\n")));
+
+            pane.terminal.lock().feed_recording_output(b"\x1b[?1002h");
+            pane.set_selection(None);
+            pane.settings.application_mouse_first = false;
+            pane.settings.copy_on_select = true;
+            gesture(pane, (1, 0), (1, 6), false, cx);
+            assert_eq!(pane.selected_text_snapshot().as_deref(), Some("line-09"));
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(150));
+        cx.run_until_parked();
+        pane.update(cx, |_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("line-09")
+            );
         });
     }
 

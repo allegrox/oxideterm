@@ -292,18 +292,32 @@ fn decode_managed_private_key(
     private_key: &SecretString,
     passphrase: Option<&SecretString>,
 ) -> Result<PrivateKey> {
-    russh::keys::decode_secret_key(
-        private_key.expose_secret(),
-        passphrase.map(SecretString::expose_secret),
-    )
-    .map_err(|error| {
+    let private_key = private_key.expose_secret();
+    let passphrase = passphrase.map(SecretString::expose_secret);
+    russh::keys::decode_secret_key(private_key, passphrase).map_err(|error| {
+        if passphrase.is_none() && matches!(error, russh::keys::Error::KeyIsEncrypted) {
+            return anyhow::anyhow!("SSH key requires a passphrase");
+        }
         let normalized = error.to_string().to_ascii_lowercase();
-        if normalized.contains("encrypted")
+        if matches!(
+            error,
+            russh::keys::Error::UnsupportedKeyType { .. } | russh::keys::Error::UnknownAlgorithm(_)
+        ) || normalized.contains("unsupported")
+            || normalized.contains("not supported")
+            || normalized.contains("unknown cipher")
+            || normalized.contains("unknown algorithm")
+            || normalized.contains("unknown key type")
+            || normalized.contains("unknown format")
+        {
+            anyhow::anyhow!("Unsupported SSH private key format")
+        } else if normalized.contains("encrypted")
             || normalized.contains("decrypt")
             || normalized.contains("password")
             || normalized.contains("passphrase")
             || normalized.contains("bcrypt")
             || normalized.contains("kdf")
+            || normalized.contains("cryptographic error")
+            || private_key.contains("ENCRYPTED")
         {
             if passphrase.is_some() {
                 anyhow::anyhow!("Invalid SSH key passphrase")
@@ -323,13 +337,69 @@ fn fingerprint_public_key(public_key: &russh::keys::PublicKey) -> String {
     format!("SHA256:{}", BASE64.encode(hash).trim_end_matches('='))
 }
 
+/// CPU-bound generation can run on a worker without borrowing the connection store.
+pub fn generate_openssh_keypair(
+    algorithm: SshKeyGenerationAlgorithm,
+    comment: Option<&str>,
+    passphrase: Option<&SecretString>,
+) -> Result<GeneratedSshKeyMaterial> {
+    use rand10::{rand_core::UnwrapErr, rngs::SysRng};
+    use russh::keys::ssh_key::{Algorithm, EcdsaCurve, LineEnding, private::RsaKeypair};
+
+    let comment = comment.unwrap_or_default();
+    if comment.chars().any(char::is_control) {
+        bail!("SSH key comments cannot contain control characters");
+    }
+    let mut rng = UnwrapErr(SysRng);
+    let mut key = match algorithm {
+        SshKeyGenerationAlgorithm::Ed25519 => PrivateKey::random(&mut rng, Algorithm::Ed25519),
+        SshKeyGenerationAlgorithm::EcdsaP256 => PrivateKey::random(
+            &mut rng,
+            Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP256,
+            },
+        ),
+        SshKeyGenerationAlgorithm::Rsa4096 => {
+            RsaKeypair::random(&mut rng, 4096).map(PrivateKey::from)
+        }
+    }
+    .map_err(|_| anyhow::anyhow!("Failed to generate SSH key"))?;
+    key.set_comment(comment.trim());
+    let public_key = public_key_line_from_private_key(&key);
+    let fingerprint = fingerprint_public_key(key.public_key());
+    if let Some(password) = passphrase.filter(|value| !value.is_empty()) {
+        key = key
+            .encrypt(&mut rng, password.expose_secret())
+            .map_err(|_| anyhow::anyhow!("Failed to encrypt SSH key"))?;
+    }
+    let pem = key
+        .to_openssh(LineEnding::LF)
+        .map_err(|_| anyhow::anyhow!("Failed to encode SSH key"))?;
+    Ok(GeneratedSshKeyMaterial {
+        private_key: SecretString::from(pem),
+        public_key,
+        fingerprint,
+        algorithm,
+        requires_passphrase: key.is_encrypted(),
+    })
+}
+
 fn public_key_line_from_private_key(private_key: &PrivateKey) -> String {
     let public_key = private_key.public_key();
-    format!(
+    let mut line = format!(
         "{} {}",
         public_key.algorithm(),
         BASE64.encode(public_key.public_key_bytes())
-    )
+    );
+    // Imported keys may contain arbitrary comment bytes; never emit extra key lines.
+    if let Ok(comment) = private_key.comment().as_str()
+        && !comment.chars().any(char::is_control)
+        && !comment.trim().is_empty()
+    {
+        line.push(' ');
+        line.push_str(comment.trim());
+    }
+    line
 }
 
 fn managed_key_requires_passphrase(

@@ -577,6 +577,35 @@ impl<S: CoreSelectOwner> CoreSelectMenu<'_, S> {
                 }
                 Some(popup)
             }
+            (SettingsTab::Terminal, SettingsSelect::TerminalMousePriority) => {
+                if settings.terminal.selection_requires_shift {
+                    return None;
+                }
+                let mut popup = select_overlay_popup(&self.tokens, width);
+                for application_first in [false, true] {
+                    popup = popup.child(select_option_action(
+                        select_option(
+                            &self.tokens,
+                            mouse_priority_label(application_first, &self.i18n),
+                            application_first == settings.terminal.application_mouse_first,
+                        ),
+                        false,
+                        false,
+                        self.action(move |this, _event, window, cx| {
+                            this.send(SelectMenuRequest::Close, window, cx);
+                            this.send(
+                                SelectMenuRequest::Edit(Box::new(move |settings| {
+                                    settings.terminal.application_mouse_first = application_first;
+                                })),
+                                window,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    ));
+                }
+                Some(popup)
+            }
             (SettingsTab::Terminal, SettingsSelect::TerminalRightClickAction) => {
                 let mut popup = select_overlay_popup(&self.tokens, width);
                 for action in TERMINAL_RIGHT_CLICK_ACTIONS {
@@ -1068,6 +1097,14 @@ pub fn connection_duration_label(select: SettingsSelect, seconds: i64, i18n: &I1
         _ => return seconds.to_string(),
     };
     i18n.t(key)
+}
+
+pub fn host_tools_sampling_interval_label(seconds: u64, i18n: &I18n) -> String {
+    if seconds == 0 {
+        return i18n.t("settings_view.connections.host_tools.manual");
+    }
+    i18n.t("settings_view.connections.host_tools.seconds")
+        .replace("{{seconds}}", &seconds.to_string())
 }
 
 pub fn network_proxy_protocol_label(

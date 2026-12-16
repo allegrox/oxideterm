@@ -13,6 +13,7 @@ pub struct AiImportInput {
 pub struct AiImportLocalResult {
     pub preview: ConnectionImportPreview,
     pub staged_passwords: StagedImportPasswords,
+    pub omitted_passwords: usize,
     pub resolved_via: AiImportResolutionMode,
 }
 
@@ -65,7 +66,10 @@ pub struct DecryptRecipe {
     pub format_name: Option<String>,
     pub kdf: RecipeKdf,
     pub salt: Option<RecipeValueSource>,
-    pub nonce: RecipeValueSource,
+    #[serde(default)]
+    pub nonce: Option<RecipeValueSource>,
+    #[serde(default)]
+    pub input_encoding: Option<RecipeEncoding>,
     pub ciphertext: RecipeValueSource,
     pub tag: Option<RecipeValueSource>,
     pub aad: Option<RecipeValueSource>,
@@ -77,6 +81,18 @@ pub struct DecryptRecipe {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RecipeKdf {
+    Argon2i {
+        memory_kib: u32,
+        iterations: u32,
+        parallelism: u32,
+        key_len: usize,
+    },
+    Argon2d {
+        memory_kib: u32,
+        iterations: u32,
+        parallelism: u32,
+        key_len: usize,
+    },
     Argon2id {
         memory_kib: u32,
         iterations: u32,
@@ -107,6 +123,13 @@ pub enum RecipeKdf {
     },
     Sha256,
     Sha512,
+    Md5,
+    EvpBytesToKeyMd5 {
+        key_len: usize,
+    },
+    EvpBytesToKeySha256 {
+        key_len: usize,
+    },
     Blake2b {
         key_len: usize,
     },
@@ -118,10 +141,19 @@ pub enum RecipeKdf {
 pub enum RecipeCipher {
     Aes256Gcm,
     Aes128Gcm,
+    #[serde(alias = "chacha20_poly1305")]
     ChaCha20Poly1305,
+    #[serde(rename = "xchacha20_poly1305")]
+    XChaCha20Poly1305,
     Aes256Cbc,
+    Aes192Cbc,
     Aes128Cbc,
     Aes256Ctr,
+    Aes192Ctr,
+    Aes128Ctr,
+    Aes256Ecb,
+    Aes192Ecb,
+    Aes128Ecb,
 }
 
 #[derive(Default, Serialize, Deserialize, Clone, Copy)]
@@ -140,6 +172,7 @@ pub enum RecipeDecompression {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RecipeValueSource {
+    DerivedIv,
     JsonPath {
         path: String,
         encoding: RecipeEncoding,
@@ -172,6 +205,8 @@ pub struct MappingRecipe {
     pub group_tree: Option<GroupTree>,
     pub group_lookup: Option<GroupLookup>,
     pub fields: MappingFields,
+    #[serde(default)]
+    pub password_decrypt: Option<DecryptRecipe>,
     pub default_protocol: Option<ImportedConnectionProtocol>,
     #[serde(default)]
     pub protocol_map: BTreeMap<String, ImportedConnectionProtocol>,
@@ -261,16 +296,81 @@ pub enum AiImportPlan {
     },
 }
 
+#[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
+pub enum ClipboardAiImportError {
+    #[error("Import exceeds size limit")]
+    ExceedsSizeLimit,
+    #[error("Expected connection JSON or CSV")]
+    NotConnectionDocument,
+    #[error("Malformed connection JSON")]
+    MalformedJson,
+    #[error("Expected a single connection JSON document")]
+    MultipleJsonDocuments,
+    #[error("Expected an array or a connections array with optional schema, format and version")]
+    InvalidRootShape,
+    #[error("The connections array is empty")]
+    EmptyConnections,
+    #[error("Invalid connection CSV")]
+    InvalidCsv,
+}
+
+pub const EXTERNAL_AI_SCHEMA_DOC_URL: &str = "https://raw.githubusercontent.com/AnalyseDeCircuit/oxideterm/main/docs/connection-import-schema.md";
+pub const EXTERNAL_AI_PARSER_SOURCE_URL: &str = "https://raw.githubusercontent.com/AnalyseDeCircuit/oxideterm/main/crates/oxideterm-connections/src/connection_import/ai_import/clipboard.rs";
+
+pub const EXTERNAL_AI_JSON_EXAMPLE: &str = r#"{
+  "schema": "oxideterm-connections",
+  "version": 1,
+  "connections": [
+    {
+      "protocol": "ssh", "name": "Web server", "host": "web.example.invalid", "username": "deploy",
+      "auth_type": "key", "key_path": "~/.ssh/id_ed25519",
+      "group": "Production/Web", "tags": ["web", "production"], "note": "Primary site"
+    },
+    {
+      "protocol": "ssh", "host": "app.invalid", "username": "ops", "password": "<local-password>",
+      "proxy_chain": [
+        {"host": "jump.invalid", "port": 2222, "username": "ops", "auth_type": "agent", "agent_forwarding": false}
+      ]
+    },
+    {
+      "protocol": "sftp", "host": "files.invalid", "username": "sync",
+      "key_path": "~/.ssh/files", "initial_remote_path": "/srv/files"
+    },
+    {
+      "protocol": "ftps", "host": "archive.invalid", "username": "backup",
+      "password": "<local-password>", "initial_remote_path": "/archive"
+    },
+    {
+      "protocol": "rdp", "host": "desk.invalid", "username": "alex",
+      "domain": "LAB", "password": "<local-password>"
+    },
+    {
+      "protocol": "vnc", "host": "screen.invalid", "password": "<local-password>"
+    }
+  ]
+}"#;
+
 pub fn build_external_ai_import_prompt(legal_notice: &str, include_passwords: bool) -> String {
     let policy = if include_passwords {
-        "Only in a local, offline conversion may an entry contain an optional password string."
+        r#"Only for local, offline conversion, include the optional "password" string if supplied."#
     } else {
-        "Omit all password fields."
+        r#"Omit the optional "password" field from every entry."#
     };
     format!(
         r#"{legal_notice}
-Convert only the supplied records to OxideTerm JSON: {{"connections":[{{"name":"example","host":"example.invalid","port":22,"username":"user","protocol":"ssh","group":"folder","domain":null,"initial_remote_path":null}}]}}.
-Only host is required. Protocol: ssh, sftp, ftp, ftps, rdp or vnc. Return only JSON. Never invent records.
-Decrypt encrypted input locally only. Never paste passphrases, passwords, private keys or real login details into cloud chat. Use placeholders for cloud conversion and restore them locally. {policy}"#
+
+Convert the supplied connections to one OxideTerm JSON object. Return only JSON, without Markdown or commentary. Never invent records or missing values.
+If you can browse the web, you may inspect OxideTerm's schema ({EXTERNAL_AI_SCHEMA_DOC_URL}) and parser source ({EXTERNAL_AI_PARSER_SOURCE_URL}). For unfamiliar source formats, inspect the source client's public repository source code or official documentation instead of guessing—never include any user connection data or secrets in web queries.
+
+Privacy: Decrypt locally. For cloud conversion, replace login details with placeholders and restore them locally. Never send passwords, passphrases or private keys to cloud chat. {policy}
+
+Fields:
+- Require host (hostname or IP only). Keep username, port (integer 1–65535) and optional domain separate.
+- Use ssh (default), sftp, ftp, ftps, rdp or vnc. FTP uses the FTPS fields with port 21. Skip unsupported protocols.
+- Use password, key, certificate or agent for auth_type. Use cert_path for a certificate file and proxy_chain only for SSH.
+- Use / for nested groups, a string array for tags and a file path for key_path. Omit unknown fields. Keep secrets out of metadata.
+
+Example (format only; never copy placeholder passwords):
+{EXTERNAL_AI_JSON_EXAMPLE}"#
     )
 }

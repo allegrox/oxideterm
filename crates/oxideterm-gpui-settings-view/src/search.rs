@@ -2,8 +2,8 @@ use std::collections::HashSet;
 
 use oxideterm_i18n::I18n;
 use oxideterm_settings_model::{
-    AiSettingsPage, SettingsDynamicSectionCounts, SettingsSectionId, SettingsTab,
-    TerminalSettingsPage, settings_section_index,
+    AiSettingsPage, ConnectionsSettingsPage, SettingsDynamicSectionCounts, SettingsSectionId,
+    SettingsTab, TerminalSettingsPage, settings_section_index,
 };
 
 const SETTINGS_SEARCH_RESULT_LIMIT: usize = 40;
@@ -11,6 +11,7 @@ const SETTINGS_SEARCH_RESULT_LIMIT: usize = 40;
 #[derive(Clone, Debug)]
 pub struct SettingsSearchResult {
     pub tab: SettingsTab,
+    pub connections_page: Option<ConnectionsSettingsPage>,
     pub terminal_page: Option<TerminalSettingsPage>,
     pub ai_page: Option<AiSettingsPage>,
     pub section: SettingsSectionId,
@@ -23,6 +24,7 @@ pub struct SettingsSearchResult {
 #[derive(Clone, Copy)]
 struct SettingsSearchEntrySpec {
     tab: SettingsTab,
+    connections_page: Option<ConnectionsSettingsPage>,
     terminal_page: Option<TerminalSettingsPage>,
     ai_page: Option<AiSettingsPage>,
     section: SettingsSectionId,
@@ -38,6 +40,24 @@ const fn settings_search_entry(
 ) -> SettingsSearchEntrySpec {
     SettingsSearchEntrySpec {
         tab,
+        connections_page: None,
+        terminal_page: None,
+        ai_page: None,
+        section,
+        title_key,
+        search_keys,
+    }
+}
+
+const fn connections_search_entry(
+    page: ConnectionsSettingsPage,
+    section: SettingsSectionId,
+    title_key: &'static str,
+    search_keys: &'static [&'static str],
+) -> SettingsSearchEntrySpec {
+    SettingsSearchEntrySpec {
+        tab: SettingsTab::Connections,
+        connections_page: Some(page),
         terminal_page: None,
         ai_page: None,
         section,
@@ -54,6 +74,7 @@ const fn terminal_search_entry(
 ) -> SettingsSearchEntrySpec {
     SettingsSearchEntrySpec {
         tab: SettingsTab::Terminal,
+        connections_page: None,
         terminal_page: Some(page),
         ai_page: None,
         section,
@@ -70,6 +91,7 @@ const fn ai_search_entry(
 ) -> SettingsSearchEntrySpec {
     SettingsSearchEntrySpec {
         tab: SettingsTab::Ai,
+        connections_page: None,
         terminal_page: None,
         ai_page: Some(page),
         section,
@@ -80,6 +102,9 @@ const fn ai_search_entry(
 
 fn search_spec_section_rank(spec: &SettingsSearchEntrySpec) -> usize {
     let dynamic = SettingsDynamicSectionCounts {
+        connections_page: spec
+            .connections_page
+            .unwrap_or(ConnectionsSettingsPage::General),
         terminal_page: spec.terminal_page.unwrap_or(TerminalSettingsPage::Display),
         ai_page: spec.ai_page.unwrap_or(AiSettingsPage::General),
         visible_keybinding_scope_count: 1,
@@ -149,7 +174,7 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             ],
         ),
         settings_search_entry(
-            SettingsTab::Portable,
+            SettingsTab::General,
             SettingsSectionId::PortableRuntime,
             "settings_view.general.portable_runtime",
             &[
@@ -158,7 +183,7 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             ],
         ),
         settings_search_entry(
-            SettingsTab::Portable,
+            SettingsTab::General,
             SettingsSectionId::PortableRuntime,
             "settings_view.general.portable_migration",
             &[
@@ -263,6 +288,12 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             SettingsSectionId::TerminalInputMouseLinks,
             "settings_view.terminal.input_mouse_links",
             &[
+                #[cfg(not(target_family = "wasm"))]
+                "settings_view.terminal.mouse_priority",
+                #[cfg(not(target_family = "wasm"))]
+                "settings_view.terminal.mouse_priority_hint",
+                #[cfg(not(target_family = "wasm"))]
+                "settings_view.terminal.mouse_priority_disabled_hint",
                 "settings_view.terminal.selection_requires_shift",
                 "settings_view.terminal.selection_requires_shift_hint",
                 "settings_view.terminal.open_links_with_modifier",
@@ -312,7 +343,7 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             &["settings_view.local_terminal.privilege_credentials_hint"],
         ),
         terminal_search_entry(
-            TerminalSettingsPage::CommandBar,
+            TerminalSettingsPage::Input,
             SettingsSectionId::TerminalCommandBarControls,
             "settings_view.terminal.command_bar",
             &[
@@ -333,13 +364,13 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             ],
         ),
         terminal_search_entry(
-            TerminalSettingsPage::CommandBar,
+            TerminalSettingsPage::Input,
             SettingsSectionId::TerminalCommandBarFocusHandoff,
             "settings_view.terminal.command_bar_focus_handoff",
             &["settings_view.terminal.command_bar_focus_handoff_hint"],
         ),
         terminal_search_entry(
-            TerminalSettingsPage::CommandBar,
+            TerminalSettingsPage::Input,
             SettingsSectionId::TerminalCommandBarQuickCommands,
             "settings_view.terminal.quick_commands",
             &[
@@ -350,7 +381,7 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             ],
         ),
         terminal_search_entry(
-            TerminalSettingsPage::Awareness,
+            TerminalSettingsPage::Highlight,
             SettingsSectionId::TerminalAwarenessControls,
             "settings_view.terminal.awareness_title",
             &[
@@ -359,7 +390,7 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             ],
         ),
         terminal_search_entry(
-            TerminalSettingsPage::Awareness,
+            TerminalSettingsPage::Highlight,
             SettingsSectionId::TerminalAwarenessShellIntegration,
             "settings_view.connections.shell_integration.title",
             &[
@@ -368,7 +399,7 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             ],
         ),
         terminal_search_entry(
-            TerminalSettingsPage::Awareness,
+            TerminalSettingsPage::Highlight,
             SettingsSectionId::TerminalAwarenessTriggers,
             "settings_view.terminal.triggers.title",
             &[
@@ -400,7 +431,7 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             ],
         ),
         terminal_search_entry(
-            TerminalSettingsPage::Logging,
+            TerminalSettingsPage::Transfer,
             SettingsSectionId::TerminalLoggingSession,
             "settings_view.terminal.session_log_title",
             &[
@@ -540,8 +571,8 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
                 ]
             },
         ),
-        settings_search_entry(
-            SettingsTab::Connections,
+        connections_search_entry(
+            ConnectionsSettingsPage::KeysAndTrust,
             SettingsSectionId::ConnectionsSshKeys,
             "settings_view.ssh_keys.title",
             &[
@@ -551,8 +582,8 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
                 "settings_view.ssh_keys.paste_key",
             ],
         ),
-        settings_search_entry(
-            SettingsTab::Connections,
+        connections_search_entry(
+            ConnectionsSettingsPage::General,
             SettingsSectionId::ConnectionsDefaults,
             "settings_view.connections.title",
             &[
@@ -560,14 +591,14 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
                 "settings_view.connections.default_port",
             ],
         ),
-        settings_search_entry(
-            SettingsTab::Connections,
+        connections_search_entry(
+            ConnectionsSettingsPage::General,
             SettingsSectionId::ConnectionsGroups,
             "settings_view.connections.groups.title",
             &["settings_view.connections.expand_groups_by_default"],
         ),
-        settings_search_entry(
-            SettingsTab::Connections,
+        connections_search_entry(
+            ConnectionsSettingsPage::General,
             SettingsSectionId::ConnectionsDisplay,
             "settings_view.connections.display.title",
             &[
@@ -575,8 +606,8 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
                 "settings_view.connections.show_connection_type_badges_hint",
             ],
         ),
-        settings_search_entry(
-            SettingsTab::Connections,
+        connections_search_entry(
+            ConnectionsSettingsPage::General,
             SettingsSectionId::ConnectionsIdleTimeout,
             "settings_view.connections.idle_timeout.title",
             &[
@@ -584,8 +615,8 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
                 "settings_view.connections.idle_timeout.hint",
             ],
         ),
-        settings_search_entry(
-            SettingsTab::Connections,
+        connections_search_entry(
+            ConnectionsSettingsPage::General,
             SettingsSectionId::ConnectionsRetention,
             "sidebar.active_sessions",
             &[
@@ -593,11 +624,42 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
                 "settings_view.connections.retention.hint",
             ],
         ),
-        settings_search_entry(
-            SettingsTab::Connections,
+        connections_search_entry(
+            ConnectionsSettingsPage::General,
             SettingsSectionId::ConnectionsReconnect,
             "settings_view.reconnect.title",
-            &["settings_view.reconnect.description"],
+            &[
+                "settings_view.reconnect.description",
+                "settings_view.reconnect.enabled",
+                "settings_view.reconnect.strategy",
+                "settings_view.reconnect.max_attempts",
+                "settings_view.reconnect.base_delay",
+                "settings_view.reconnect.max_delay",
+            ],
+        ),
+        connections_search_entry(
+            ConnectionsSettingsPage::General,
+            SettingsSectionId::ConnectionsHostTools,
+            "settings_view.connections.host_tools.title",
+            &[
+                "settings_view.connections.host_tools.description",
+                "settings_view.connections.host_tools.monitor_interval",
+                "settings_view.connections.host_tools.monitor_interval_hint",
+                "settings_view.connections.host_tools.gpu_interval",
+                "settings_view.connections.host_tools.gpu_interval_hint",
+                "settings_view.connections.host_tools.processes_interval",
+                "settings_view.connections.host_tools.processes_interval_hint",
+                "settings_view.connections.host_tools.container_interval",
+                "settings_view.connections.host_tools.container_interval_hint",
+                "settings_view.connections.host_tools.services_interval",
+                "settings_view.connections.host_tools.services_interval_hint",
+                "settings_view.connections.host_tools.logs_interval",
+                "settings_view.connections.host_tools.logs_interval_hint",
+                "settings_view.connections.host_tools.ports_interval",
+                "settings_view.connections.host_tools.ports_interval_hint",
+                "settings_view.connections.host_tools.filesystems_interval",
+                "settings_view.connections.host_tools.filesystems_interval_hint",
+            ],
         ),
         settings_search_entry(
             SettingsTab::Discovery,
@@ -605,8 +667,8 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             "settings_view.discovery.title",
             &["settings_view.discovery.interval"],
         ),
-        settings_search_entry(
-            SettingsTab::Connections,
+        connections_search_entry(
+            ConnectionsSettingsPage::Import,
             SettingsSectionId::ConnectionsSshConfigImport,
             "settings_view.connections.ssh_config.title",
             &[
@@ -615,8 +677,8 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
                 "settings_view.connections.ssh_config.allow_proxy_command",
             ],
         ),
-        settings_search_entry(
-            SettingsTab::Connections,
+        connections_search_entry(
+            ConnectionsSettingsPage::Import,
             SettingsSectionId::ConnectionsImporters,
             "settings_view.connections.importers.title",
             &[
@@ -626,8 +688,8 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
                 "settings_view.connections.importers.duplicate",
             ],
         ),
-        settings_search_entry(
-            SettingsTab::Connections,
+        connections_search_entry(
+            ConnectionsSettingsPage::KeysAndTrust,
             SettingsSectionId::ConnectionsKnownHosts,
             "settings_view.known_hosts.title",
             &[
@@ -668,8 +730,8 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             "settings_view.network.routing",
             &["settings_view.network.routing_hint"],
         ),
-        settings_search_entry(
-            SettingsTab::Network,
+        ai_search_entry(
+            AiSettingsPage::Mcp,
             SettingsSectionId::NetworkPublicMcp,
             "settings_view.network.public_mcp",
             &[
@@ -803,6 +865,8 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             "settings_view.ai.model_context_windows",
             &[
                 "settings_view.ai.model_context_windows_hint",
+                "settings_view.ai.ctx_catalog_sync",
+                "settings_view.ai.ctx_catalog_sync_hint",
                 "settings_view.ai.compaction_title",
                 "settings_view.ai.compaction_auto",
                 "settings_view.ai.compaction_threshold",
@@ -849,7 +913,7 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             ],
         ),
         ai_search_entry(
-            AiSettingsPage::Tools,
+            AiSettingsPage::Mcp,
             SettingsSectionId::AiToolsMcpServers,
             "settings_view.mcp.title",
             &["settings_view.mcp.description"],
@@ -952,9 +1016,16 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             SettingsSectionId::HelpResources,
             "settings_view.help.resources",
             &[
+                "settings_view.help.website",
                 "settings_view.help.documentation",
                 "settings_view.help.github",
+                "settings_view.help.atomgit_mirror",
+                "settings_view.help.plugins_repo",
+                "settings_view.help.mobile_app",
                 "settings_view.help.issues",
+                "settings_view.help.community",
+                "settings_view.help.community_wechat",
+                "settings_view.help.community_discussions",
             ],
         ),
         settings_search_entry(
@@ -1122,6 +1193,10 @@ pub(crate) fn filtered_results(
             }
             let score = settings_search_score(&label, &search_text, query)?;
             let mut breadcrumb = i18n.t(spec.tab.label_key());
+            if let Some(page) = spec.connections_page {
+                breadcrumb.push_str(" · ");
+                breadcrumb.push_str(&i18n.t(page.label_key()));
+            }
             if let Some(page) = spec.terminal_page {
                 breadcrumb.push_str(" · ");
                 breadcrumb.push_str(&i18n.t(page.label_key()));
@@ -1132,6 +1207,7 @@ pub(crate) fn filtered_results(
             }
             Some(SettingsSearchResult {
                 tab: spec.tab,
+                connections_page: spec.connections_page,
                 terminal_page: spec.terminal_page,
                 ai_page: spec.ai_page,
                 section: spec.section,
@@ -1154,6 +1230,9 @@ pub(crate) fn filtered_results(
     results.retain(|result| {
         seen.insert((
             result.tab,
+            result
+                .connections_page
+                .map(ConnectionsSettingsPage::label_key),
             result.terminal_page.map(TerminalSettingsPage::label_key),
             result.ai_page.map(AiSettingsPage::label_key),
             result.section,
@@ -1170,10 +1249,12 @@ mod settings_search_tests {
     #[test]
     fn search_routes_visible_controls_to_their_cards_and_omits_removed_controls() {
         let i18n = I18n::new(oxideterm_i18n::Locale::En);
-        for (query, tab, terminal_page, section) in [
+        for (query, tab, connections_page, terminal_page, ai_page, section) in [
             (
                 "SFTP follow terminal directory",
                 SettingsTab::Sftp,
+                None,
+                None,
                 None,
                 SettingsSectionId::SftpOpening,
             ),
@@ -1181,35 +1262,47 @@ mod settings_search_tests {
                 "SSH login credentials",
                 SettingsTab::Privilege,
                 None,
+                None,
+                None,
                 SettingsSectionId::SshLoginCredentials,
             ),
             (
                 "Free Type Mode",
                 SettingsTab::Terminal,
+                None,
                 Some(TerminalSettingsPage::Input),
+                None,
                 SettingsSectionId::TerminalInputKeyboard,
             ),
             (
                 "SSH client-side command history fallback",
                 SettingsTab::Terminal,
-                Some(TerminalSettingsPage::CommandBar),
+                None,
+                Some(TerminalSettingsPage::Input),
+                None,
                 SettingsSectionId::TerminalCommandBarControls,
             ),
             (
                 "OSC 52 Clipboard Read Access",
                 SettingsTab::Terminal,
+                None,
                 Some(TerminalSettingsPage::Input),
+                None,
                 SettingsSectionId::TerminalInputClipboard,
             ),
             (
                 "Ask Where to Save Manual Logs",
                 SettingsTab::Terminal,
-                Some(TerminalSettingsPage::Logging),
+                None,
+                Some(TerminalSettingsPage::Transfer),
+                None,
                 SettingsSectionId::TerminalLoggingSession,
             ),
             (
                 "Deploy Path",
                 SettingsTab::Ide,
+                None,
+                None,
                 None,
                 SettingsSectionId::IdeAgentPrivacy,
             ),
@@ -1217,19 +1310,49 @@ mod settings_search_tests {
                 "Semantic Search",
                 SettingsTab::Knowledge,
                 None,
+                None,
+                None,
                 SettingsSectionId::KnowledgeEmbeddingConfig,
             ),
             (
                 "External Connection Links",
                 SettingsTab::General,
                 None,
+                None,
+                None,
                 SettingsSectionId::GeneralExternalConnectionUris,
+            ),
+            (
+                "Portable Runtime",
+                SettingsTab::General,
+                None,
+                None,
+                None,
+                SettingsSectionId::PortableRuntime,
+            ),
+            (
+                "Known Hosts",
+                SettingsTab::Connections,
+                Some(ConnectionsSettingsPage::KeysAndTrust),
+                None,
+                None,
+                SettingsSectionId::ConnectionsKnownHosts,
             ),
             (
                 "MCP Servers",
                 SettingsTab::Ai,
                 None,
+                None,
+                Some(AiSettingsPage::Mcp),
                 SettingsSectionId::AiToolsMcpServers,
+            ),
+            (
+                "External MCP Control",
+                SettingsTab::Ai,
+                None,
+                None,
+                Some(AiSettingsPage::Mcp),
+                SettingsSectionId::NetworkPublicMcp,
             ),
         ] {
             let results = settings_search_results(&i18n, query);
@@ -1237,8 +1360,14 @@ mod settings_search_tests {
                 .first()
                 .unwrap_or_else(|| panic!("missing search result for {query}"));
             assert_eq!(
-                (result.tab, result.terminal_page, result.section),
-                (tab, terminal_page, section),
+                (
+                    result.tab,
+                    result.connections_page,
+                    result.terminal_page,
+                    result.ai_page,
+                    result.section
+                ),
+                (tab, connections_page, terminal_page, ai_page, section),
                 "{query}"
             );
         }

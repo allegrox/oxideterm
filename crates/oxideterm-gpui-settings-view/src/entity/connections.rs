@@ -116,6 +116,7 @@ impl SettingsWorkspaceEntity {
     pub fn connection_import_snapshot(&self) -> ConnectionImportSnapshot {
         ConnectionImportSnapshot {
             source: self.connection_import_source,
+            last_client_source: self.connection_import_last_client_source,
             paths: self.connection_import_paths.clone(),
             preview: self.connection_import_preview.clone(),
             selected_draft_ids: self.selected_connection_import_drafts.clone(),
@@ -124,6 +125,7 @@ impl SettingsWorkspaceEntity {
             staged_password_count: self.connection_import_staged_passwords.len(),
             ai_doc_paths: self.connection_import_ai_doc_paths.clone(),
             ai_docs_expanded: self.connection_import_ai_docs_expanded,
+            ai_external_expanded: self.connection_import_ai_external_expanded,
             ai_has_pasted_text: !self.connection_import_ai_text.trim().is_empty(),
             ai_has_doc_input: !self.connection_import_ai_doc_paths.is_empty()
                 || !self.connection_import_ai_doc_url.trim().is_empty()
@@ -153,7 +155,7 @@ impl SettingsWorkspaceEntity {
         Option<usize>,
         usize,
         &'static str,
-        bool,
+        (bool, Option<bool>),
         usize,
         bool,
         Option<u8>,
@@ -182,7 +184,10 @@ impl SettingsWorkspaceEntity {
                 .map(|preview| preview.drafts.len()),
             self.selected_connection_import_drafts.len(),
             self.connection_import_duplicate_strategy.tag(),
-            self.connection_import_ai_docs_expanded,
+            (
+                self.connection_import_ai_docs_expanded,
+                self.connection_import_ai_external_expanded,
+            ),
             self.connection_import_ai_doc_paths.len(),
             self.connection_import_ai_running,
             stage_code,
@@ -204,6 +209,9 @@ impl SettingsWorkspaceEntity {
         self.connection_import_ai_doc_picker_task = None;
         self.abort_connection_import_ai_task();
         self.connection_import_source = source;
+        if source != ConnectionImportSource::AiSmartImport {
+            self.connection_import_last_client_source = source;
+        }
         self.connection_import_paths.clear();
         self.connection_import_master_password.zeroize();
         self.connection_import_ai_text.zeroize();
@@ -211,6 +219,7 @@ impl SettingsWorkspaceEntity {
         self.connection_import_ai_doc_url.clear();
         self.connection_import_ai_doc_text.clear();
         self.connection_import_ai_docs_expanded = false;
+        self.connection_import_ai_external_expanded = None;
         self.connection_import_ai_feedback = None;
         self.clear_connection_import_preview();
         self.connection_import_status = None;
@@ -379,6 +388,15 @@ impl SettingsWorkspaceEntity {
         cx.notify();
     }
 
+    pub fn toggle_ai_import_external_expanded(
+        &mut self,
+        currently_expanded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.connection_import_ai_external_expanded = Some(!currently_expanded);
+        cx.notify();
+    }
+
     pub fn toggle_ai_import_include_passwords(&mut self, cx: &mut Context<Self>) {
         self.connection_import_ai_include_passwords = !self.connection_import_ai_include_passwords;
         cx.notify();
@@ -449,6 +467,13 @@ impl SettingsWorkspaceEntity {
                 private_key_present: !self.managed_key_paste_private_key.trim().is_empty(),
                 presence,
             }),
+            SettingsManagedKeyDialog::Generate => Some(ManagedKeyDialogSnapshot::Generate {
+                name: self.managed_key_generate_name.clone(),
+                comment: self.managed_key_generate_comment.clone(),
+                algorithm: self.managed_key_generate_algorithm,
+                pending: self.managed_key_generate_pending,
+                presence,
+            }),
             SettingsManagedKeyDialog::Rename { .. } => Some(ManagedKeyDialogSnapshot::Rename {
                 name: self.managed_key_rename_name.clone(),
                 presence,
@@ -486,6 +511,76 @@ impl SettingsWorkspaceEntity {
         self.managed_key_status = None;
         self.managed_key_dialog_presence.reopen();
         self.managed_key_dialog = Some(SettingsManagedKeyDialog::Paste);
+        cx.notify();
+    }
+
+    pub fn open_managed_key_generate_dialog(&mut self, cx: &mut Context<Self>) {
+        self.managed_key_dialog_exit_task = None;
+        self.clear_managed_key_dialog_drafts();
+        self.managed_key_status = None;
+        self.managed_key_dialog_presence.reopen();
+        self.managed_key_dialog = Some(SettingsManagedKeyDialog::Generate);
+        cx.notify();
+    }
+
+    pub fn set_managed_key_generate_algorithm(
+        &mut self,
+        algorithm: oxideterm_connections::SshKeyGenerationAlgorithm,
+        cx: &mut Context<Self>,
+    ) {
+        if self.managed_key_generate_pending || self.managed_key_generate_algorithm == algorithm {
+            return;
+        }
+        self.managed_key_generate_algorithm = algorithm;
+        self.managed_key_status = None;
+        cx.notify();
+    }
+
+    pub fn begin_managed_key_generate(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<oxideterm_connections::GenerateManagedSshKeyRequest> {
+        if !matches!(
+            self.managed_key_dialog,
+            Some(SettingsManagedKeyDialog::Generate)
+        ) || self.managed_key_generate_pending
+        {
+            return None;
+        }
+        let passphrase = if self.managed_key_generate_passphrase.is_empty() {
+            None
+        } else {
+            Some(SecretString::from(std::mem::replace(
+                &mut self.managed_key_generate_passphrase,
+                zeroize::Zeroizing::new(String::new()),
+            )))
+        };
+        let request = oxideterm_connections::GenerateManagedSshKeyRequest {
+            name: optional_trimmed_string(&self.managed_key_generate_name),
+            algorithm: self.managed_key_generate_algorithm,
+            comment: optional_trimmed_string(&self.managed_key_generate_comment),
+            passphrase,
+        };
+        self.managed_key_generate_pending = true;
+        self.managed_key_status = None;
+        cx.notify();
+        Some(request)
+    }
+
+    pub fn finish_managed_key_generate(
+        &mut self,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.managed_key_generate_pending = false;
+        match result {
+            Ok(status) => self.finish_managed_key_action(status, true, cx),
+            Err(error) => self.finish_managed_key_action(error, false, cx),
+        }
+    }
+
+    pub fn set_managed_key_status(&mut self, status: String, cx: &mut Context<Self>) {
+        self.managed_key_status = Some(status);
         cx.notify();
     }
 
@@ -553,6 +648,12 @@ impl SettingsWorkspaceEntity {
         zeroize::Zeroize::zeroize(&mut *self.managed_key_paste_private_key);
         zeroize::Zeroize::zeroize(&mut *self.managed_key_paste_passphrase);
         self.managed_key_rename_name.clear();
+        self.managed_key_generate_name.clear();
+        self.managed_key_generate_comment.clear();
+        zeroize::Zeroize::zeroize(&mut *self.managed_key_generate_passphrase);
+        self.managed_key_generate_algorithm =
+            oxideterm_connections::SshKeyGenerationAlgorithm::Ed25519;
+        self.managed_key_generate_pending = false;
         if self
             .settings_focused_input
             .is_some_and(is_managed_key_input)
@@ -686,6 +787,9 @@ fn is_managed_key_input(input: SettingsInput) -> bool {
             | SettingsInput::ManagedKeyPastePrivateKey
             | SettingsInput::ManagedKeyPastePassphrase
             | SettingsInput::ManagedKeyRenameName
+            | SettingsInput::ManagedKeyGenerateName
+            | SettingsInput::ManagedKeyGenerateComment
+            | SettingsInput::ManagedKeyGeneratePassphrase
     )
 }
 

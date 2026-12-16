@@ -206,7 +206,9 @@
     "cmd_open_telnet_terminal": "Abrir terminal Telnet",
     "cmd_open_rdp_preview": "Abrir prévia RDP",
     "cmd_open_vnc_preview": "Abrir prévia VNC",
-    "cmd_privacy_mode": "Alternar modo de privacidade"
+    "cmd_privacy_mode": "Alternar modo de privacidade",
+    "cmd_deploy_public_key": "Implantar chave pública SSH no host ativo",
+    "cmd_toggle_long_line_view": "Terminal: Alternar modo linha longa (sem quebra)"
   },
   "common": {
     "enabled": "Ativado",
@@ -264,7 +266,8 @@
       "close_hint": "Clique fora para fechar",
       "open_forwards": "Abrir redirecionamentos",
       "open_ide": "Abrir IDE",
-      "disconnect": "Desconectar"
+      "disconnect": "Desconectar",
+      "deploy_public_key": "Implantar chave pública"
     },
     "controls": {
       "instructions": "Scroll para zoom · Arraste para mover · Duplo clique no nó para menu"
@@ -1466,6 +1469,8 @@
     "close_all_tabs": "Fechar todas as abas",
     "copy_title": "Copiar título",
     "detach_to_window": "Mover para nova janela",
+    "new_terminal_in_group": "Novo terminal no grupo",
+    "move_group": "Mover para o outro grupo de abas",
     "return_to_main_window": "Voltar para a janela principal",
     "switch_to_sidebar": "Mostrar na barra lateral",
     "split_into_active_horizontal": "Mesclar na aba ativa (lado a lado)",

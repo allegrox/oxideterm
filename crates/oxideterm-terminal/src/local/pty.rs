@@ -1059,6 +1059,14 @@ impl LocalPtySession {
         }
     }
 
+    pub fn retained_grid_bounds(&self) -> TerminalRetainedBounds {
+        retained_grid_bounds_from_term(&self.display_term().lock())
+    }
+
+    pub fn extract_grid_text(&self, request: GridTextExtractRequest) -> GridTextExtractResult {
+        extract_grid_text_from_term(&self.display_term().lock(), request)
+    }
+
     pub fn search_matches(&self, query: &str) -> Vec<TerminalSearchMatch> {
         let term = self.display_term();
         let term = term.lock();
@@ -1175,6 +1183,17 @@ impl LocalPtySession {
         // Selection coordinates must describe this grid revision, without a second blocking lock.
         let selection = crate::selection::term_selection(&term);
         Some((snapshot, selection, *term.mode()))
+    }
+
+    pub fn capture_logical_viewport(
+        &self,
+        request: crate::LogicalViewportRequest,
+    ) -> Option<crate::LogicalViewport> {
+        Some(crate::capture_logical_viewport_from_term(
+            &self.display_term().lock(),
+            &self.palette,
+            request,
+        ))
     }
 
     pub fn snapshot_with_display_offset(

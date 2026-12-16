@@ -17,9 +17,9 @@ use oxideterm_connections::{
 };
 use oxideterm_gpui_ui::confirm::ConfirmDialogAction;
 use oxideterm_settings_model::{
-    AiSettingsPage, SettingsNavigationLayout, SettingsTab, TerminalSettingsPage,
-    ThemeEditorSection, ThemeEditorState, ThemeTarget, app_ui_colors_to_colors,
-    editor_terminal_theme, terminal_theme_to_colors,
+    AiSettingsPage, ConnectionsSettingsPage, SettingsNavigationLayout, SettingsTab,
+    TerminalSettingsPage, ThemeEditorSection, ThemeEditorState, ThemeTarget,
+    app_ui_colors_to_colors, editor_terminal_theme, terminal_theme_to_colors,
 };
 use oxideterm_theme::{derive_ui_colors_from_terminal, theme_by_id};
 use zeroize::{Zeroize, Zeroizing};
@@ -61,6 +61,7 @@ pub enum PortableSettingsDialog {
 pub enum SettingsManagedKeyDialog {
     ImportFile,
     Paste,
+    Generate,
     Rename {
         key_id: String,
     },
@@ -166,6 +167,13 @@ pub enum ManagedKeyDialogSnapshot {
         private_key_present: bool,
         presence: oxideterm_gpui_ui::motion::ExitPresence,
     },
+    Generate {
+        name: String,
+        comment: String,
+        algorithm: oxideterm_connections::SshKeyGenerationAlgorithm,
+        pending: bool,
+        presence: oxideterm_gpui_ui::motion::ExitPresence,
+    },
     Rename {
         name: String,
         presence: oxideterm_gpui_ui::motion::ExitPresence,
@@ -264,6 +272,7 @@ pub enum AiSmartImportFeedback {
 /// Read-only projection for the connection importer settings surface.
 pub struct ConnectionImportSnapshot {
     pub source: ConnectionImportSource,
+    pub last_client_source: ConnectionImportSource,
     pub paths: Vec<String>,
     pub preview: Option<ConnectionImportPreview>,
     pub selected_draft_ids: HashSet<String>,
@@ -272,6 +281,7 @@ pub struct ConnectionImportSnapshot {
     pub staged_password_count: usize,
     pub ai_doc_paths: Vec<String>,
     pub ai_docs_expanded: bool,
+    pub ai_external_expanded: Option<bool>,
     pub ai_has_pasted_text: bool,
     pub ai_has_doc_input: bool,
     pub ai_include_passwords: bool,
@@ -450,6 +460,11 @@ pub struct SettingsWorkspaceEntity {
     pub managed_key_paste_private_key: Zeroizing<String>,
     pub managed_key_paste_passphrase: Zeroizing<String>,
     pub managed_key_rename_name: String,
+    pub managed_key_generate_name: String,
+    pub managed_key_generate_comment: String,
+    pub managed_key_generate_passphrase: Zeroizing<String>,
+    pub managed_key_generate_algorithm: oxideterm_connections::SshKeyGenerationAlgorithm,
+    pub managed_key_generate_pending: bool,
     pub managed_key_dialog_presence: oxideterm_gpui_ui::motion::ExitPresence,
     pub managed_key_dialog_exit_task: Option<Task<()>>,
     pub managed_key_file_picker_task: Option<Task<()>>,
@@ -483,6 +498,7 @@ pub struct SettingsWorkspaceEntity {
     pub ssh_config_export_task: Option<Task<()>>,
     pub connection_import_status: Option<String>,
     pub connection_import_source: ConnectionImportSource,
+    pub connection_import_last_client_source: ConnectionImportSource,
     pub connection_import_paths: Vec<String>,
     pub connection_import_preview: Option<ConnectionImportPreview>,
     pub selected_connection_import_drafts: HashSet<String>,
@@ -495,6 +511,7 @@ pub struct SettingsWorkspaceEntity {
     pub connection_import_ai_doc_url: String,
     pub connection_import_ai_doc_text: String,
     pub connection_import_ai_docs_expanded: bool,
+    pub connection_import_ai_external_expanded: Option<bool>,
     pub connection_import_ai_include_passwords: bool,
     pub connection_import_ai_allow_web_docs: bool,
     pub connection_import_ai_running: bool,
@@ -538,10 +555,11 @@ pub struct SettingsWorkspaceEntity {
 
     pub skill_search_query: String,
     pub ai_tool_policy_expanded: bool,
+    pub help_community_expanded: bool,
+    pub(crate) help_update_error_copied: Option<String>,
     pub ai_context_windows: crate::ai::context_windows::AiContextWindowState,
     pub ai_mcp: crate::ai::mcp_draft::McpDraftState,
     pub ai_acp_expanded: bool,
-    pub ai_subagent_picker_open: bool,
     pub skill_scope_filter: Option<oxideterm_skills::SkillScope>,
     pub expanded_skill_paths: HashSet<PathBuf>,
     pub skill_diagnostics_expanded: bool,
@@ -687,6 +705,12 @@ impl SettingsWorkspaceEntity {
             managed_key_paste_private_key: Zeroizing::new(String::new()),
             managed_key_paste_passphrase: Zeroizing::new(String::new()),
             managed_key_rename_name: String::new(),
+            managed_key_generate_name: String::new(),
+            managed_key_generate_comment: String::new(),
+            managed_key_generate_passphrase: Zeroizing::new(String::new()),
+            managed_key_generate_algorithm:
+                oxideterm_connections::SshKeyGenerationAlgorithm::Ed25519,
+            managed_key_generate_pending: false,
             managed_key_dialog_presence: oxideterm_gpui_ui::motion::ExitPresence::visible(),
             managed_key_dialog_exit_task: None,
             managed_key_file_picker_task: None,
@@ -720,6 +744,7 @@ impl SettingsWorkspaceEntity {
             ssh_config_export_task: None,
             connection_import_status: None,
             connection_import_source: ConnectionImportSource::SecureCrt,
+            connection_import_last_client_source: ConnectionImportSource::SecureCrt,
             connection_import_paths: Vec::new(),
             connection_import_preview: None,
             selected_connection_import_drafts: HashSet::new(),
@@ -732,6 +757,7 @@ impl SettingsWorkspaceEntity {
             connection_import_ai_doc_url: String::new(),
             connection_import_ai_doc_text: String::new(),
             connection_import_ai_docs_expanded: false,
+            connection_import_ai_external_expanded: None,
             connection_import_ai_include_passwords: false,
             connection_import_ai_allow_web_docs: true,
             connection_import_ai_running: false,
@@ -775,10 +801,11 @@ impl SettingsWorkspaceEntity {
 
             skill_search_query: String::new(),
             ai_tool_policy_expanded: true,
+            help_community_expanded: false,
+            help_update_error_copied: None,
             ai_context_windows: Default::default(),
             ai_mcp: Default::default(),
             ai_acp_expanded: false,
-            ai_subagent_picker_open: false,
             skill_scope_filter: None,
             expanded_skill_paths: HashSet::new(),
             skill_diagnostics_expanded: false,
@@ -847,6 +874,18 @@ impl SettingsWorkspaceEntity {
         if let Some(page) = crate::terminal_settings_page_from_ai_section(section) {
             self.set_terminal_page(page, cx);
         }
+    }
+
+    pub fn set_connections_page(
+        &mut self,
+        page: ConnectionsSettingsPage,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let changed = self.route.set_connections_page(page);
+        if changed {
+            cx.notify();
+        }
+        changed
     }
 
     pub fn set_terminal_page(
@@ -2305,6 +2344,7 @@ impl SettingsWorkspaceEntity {
                 .map(String::as_str),
             SettingsInput::KeybindingSearch => Some(&self.shortcuts.keybinding_search_query),
             SettingsInput::SkillSearch => Some(&self.skill_search_query),
+            SettingsInput::AiContextWindowSearch => Some(&self.ai_context_windows.search_query),
             SettingsInput::PortableCurrentPassword => Some(&self.portable_current_password),
             SettingsInput::VaultCurrentPassword => Some(&self.vault_current_password),
             SettingsInput::VaultNewPassword => Some(&self.vault_new_password),
@@ -2332,6 +2372,11 @@ impl SettingsWorkspaceEntity {
             SettingsInput::ManagedKeyPastePrivateKey => Some(&self.managed_key_paste_private_key),
             SettingsInput::ManagedKeyPastePassphrase => Some(&self.managed_key_paste_passphrase),
             SettingsInput::ManagedKeyRenameName => Some(&self.managed_key_rename_name),
+            SettingsInput::ManagedKeyGenerateName => Some(&self.managed_key_generate_name),
+            SettingsInput::ManagedKeyGenerateComment => Some(&self.managed_key_generate_comment),
+            SettingsInput::ManagedKeyGeneratePassphrase => {
+                Some(&self.managed_key_generate_passphrase)
+            }
             SettingsInput::NetworkProxyPassword => Some(&self.network_proxy_password),
             SettingsInput::NetworkProxyTestHost => Some(&self.network_proxy_test_host),
             SettingsInput::NetworkProxyTestPort => Some(&self.network_proxy_test_port),
@@ -2420,6 +2465,7 @@ impl SettingsWorkspaceEntity {
             | SettingsInput::CustomThemeUiColor(_) => self.theme_editor.is_some(),
             SettingsInput::KeybindingSearch => true,
             SettingsInput::SkillSearch => true,
+            SettingsInput::AiContextWindowSearch => true,
             SettingsInput::AiProviderApiKey(_) | SettingsInput::AiProviderNewModel(_) => true,
             SettingsInput::PortableCurrentPassword
             | SettingsInput::PortableNewPassword
@@ -2443,6 +2489,14 @@ impl SettingsWorkspaceEntity {
                 self.managed_key_dialog,
                 Some(SettingsManagedKeyDialog::Rename { .. })
             ),
+            SettingsInput::ManagedKeyGenerateName
+            | SettingsInput::ManagedKeyGenerateComment
+            | SettingsInput::ManagedKeyGeneratePassphrase => {
+                matches!(
+                    self.managed_key_dialog,
+                    Some(SettingsManagedKeyDialog::Generate)
+                ) && !self.managed_key_generate_pending
+            }
             SettingsInput::NetworkProxyPassword
             | SettingsInput::NetworkProxyTestHost
             | SettingsInput::NetworkProxyTestPort => true,
@@ -2642,7 +2696,10 @@ impl SettingsWorkspaceEntity {
             | SettingsInput::ManagedKeyPasteName
             | SettingsInput::ManagedKeyPastePrivateKey
             | SettingsInput::ManagedKeyPastePassphrase
-            | SettingsInput::ManagedKeyRenameName => self.managed_key_status = None,
+            | SettingsInput::ManagedKeyRenameName
+            | SettingsInput::ManagedKeyGenerateName
+            | SettingsInput::ManagedKeyGenerateComment
+            | SettingsInput::ManagedKeyGeneratePassphrase => self.managed_key_status = None,
             SettingsInput::NetworkProxyPassword => self.network_proxy_password_status = None,
             SettingsInput::NetworkProxyTestHost | SettingsInput::NetworkProxyTestPort => {
                 self.network_proxy_test_result = None;
@@ -2711,6 +2768,7 @@ impl SettingsWorkspaceEntity {
                 .and_then(|editor| editor.ui_colors.get_mut(index)),
             SettingsInput::KeybindingSearch => Some(&mut self.shortcuts.keybinding_search_query),
             SettingsInput::SkillSearch => Some(&mut self.skill_search_query),
+            SettingsInput::AiContextWindowSearch => Some(&mut self.ai_context_windows.search_query),
             SettingsInput::PortableCurrentPassword => Some(&mut self.portable_current_password),
             SettingsInput::VaultCurrentPassword => Some(&mut self.vault_current_password),
             SettingsInput::VaultNewPassword => Some(&mut self.vault_new_password),
@@ -2742,6 +2800,13 @@ impl SettingsWorkspaceEntity {
                 Some(&mut self.managed_key_paste_passphrase)
             }
             SettingsInput::ManagedKeyRenameName => Some(&mut self.managed_key_rename_name),
+            SettingsInput::ManagedKeyGenerateName => Some(&mut self.managed_key_generate_name),
+            SettingsInput::ManagedKeyGenerateComment => {
+                Some(&mut self.managed_key_generate_comment)
+            }
+            SettingsInput::ManagedKeyGeneratePassphrase => {
+                Some(&mut self.managed_key_generate_passphrase)
+            }
             SettingsInput::NetworkProxyPassword => Some(&mut self.network_proxy_password),
             SettingsInput::NetworkProxyTestHost => Some(&mut self.network_proxy_test_host),
             SettingsInput::NetworkProxyTestPort => Some(&mut self.network_proxy_test_port),
@@ -2880,7 +2945,7 @@ mod tests {
         let (worker_release_tx, worker_release_rx) = std::sync::mpsc::sync_channel(1);
         let (worker_done_tx, worker_done_rx) = std::sync::mpsc::sync_channel(1);
         entity.update(cx, |entity, cx| {
-            entity.set_active_tab(SettingsTab::Portable, cx);
+            entity.set_active_tab(SettingsTab::General, cx);
             assert!(entity.start_portable_status_refresh(
                 true,
                 Arc::clone(&runtime),

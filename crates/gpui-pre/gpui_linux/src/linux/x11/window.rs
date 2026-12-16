@@ -169,8 +169,12 @@ struct VisualSet {
     black_pixel: u32,
 }
 
-fn find_visuals(xcb: &XCBConnection, screen_index: usize) -> VisualSet {
-    let screen = &xcb.setup().roots[screen_index];
+fn find_visuals(xcb: &XCBConnection, screen_index: usize) -> anyhow::Result<VisualSet> {
+    let screen = xcb
+        .setup()
+        .roots
+        .get(screen_index)
+        .with_context(|| format!("No X11 screen found with index {screen_index}"))?;
     let mut set = VisualSet {
         inherit: Visual {
             id: screen.root_visual,
@@ -224,7 +228,7 @@ fn find_visuals(xcb: &XCBConnection, screen_index: usize) -> VisualSet {
         }
     }
 
-    set
+    Ok(set)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -362,7 +366,8 @@ impl rwh::HasDisplayHandle for X11Window {
         };
         let screen_id = {
             let state = self.0.state.borrow();
-            u64::from(state.display.id()) as i32
+            // `display.id()` encodes RandR monitor identity, whereas XCB expects the screen index.
+            state.x_screen_index as i32
         };
         let handle = rwh::XcbDisplayHandle::new(Some(non_zero), screen_id);
         Ok(unsafe { rwh::DisplayHandle::borrow_raw(handle.into()) })
@@ -486,11 +491,15 @@ impl X11WindowState {
             return Err(PopupNotSupportedError.into());
         }
 
-        let x_screen_index = params
-            .display_id
-            .map_or(x_main_screen_index, |did| u64::from(did) as usize);
+        let display = Rc::new(X11Display::resolve_for_window(
+            xcb,
+            scale_factor,
+            params.display_id,
+            x_main_screen_index,
+        )?);
+        let x_screen_index = display.x_screen_index();
 
-        let visual_set = find_visuals(xcb, x_screen_index);
+        let visual_set = find_visuals(xcb, x_screen_index)?;
 
         let visual = match visual_set.transparent {
             Some(visual) => visual,
@@ -833,8 +842,6 @@ impl X11WindowState {
                 )?;
             }
 
-            let display = Rc::new(X11Display::new(xcb, scale_factor, x_screen_index)?);
-
             Ok(Self {
                 parent,
                 children: FxHashSet::default(),
@@ -1069,6 +1076,14 @@ impl X11Window {
 }
 
 impl X11WindowStatePtr {
+    pub(super) fn is_secure_input(&self) -> bool {
+        self.state
+            .borrow()
+            .input_handler
+            .as_ref()
+            .is_some_and(PlatformInputHandler::is_secure)
+    }
+
     pub fn should_close(&self) -> bool {
         let mut cb = self.callbacks.borrow_mut();
         if let Some(mut should_close) = cb.should_close.take() {
@@ -1259,7 +1274,7 @@ impl X11WindowStatePtr {
     }
 
     pub fn handle_ime_commit(&self, text: String) {
-        if self.is_blocked() {
+        if self.is_blocked() || self.is_secure_input() {
             return;
         }
         let mut state = self.state.borrow_mut();
@@ -1562,6 +1577,15 @@ impl PlatformWindow for X11Window {
             .upgrade()
             .map(|ref_cell| ref_cell.borrow().capslock)
             .unwrap_or_default()
+    }
+
+    fn set_text_input_configuration(&mut self, configuration: gpui::TextInputConfiguration) {
+        if configuration.secure
+            && self.0.state.borrow().active
+            && let Some(client) = self.0.state.borrow().client.get_client()
+        {
+            client.reset_ime();
+        }
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {

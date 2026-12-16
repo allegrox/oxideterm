@@ -376,6 +376,8 @@ pub trait TerminalSessionBackend: Send {
     fn scroll_to_top(&mut self);
     fn scroll_to_bottom(&mut self);
     fn scroll_to_display_offset(&mut self, offset: usize);
+    fn retained_grid_bounds(&self) -> TerminalRetainedBounds;
+    fn extract_grid_text(&self, request: GridTextExtractRequest) -> GridTextExtractResult;
     fn search_matches(&self, query: &str) -> Vec<TerminalSearchMatch>;
     fn search_source(&self) -> Option<crate::TerminalSearchSource> {
         None
@@ -438,6 +440,13 @@ pub trait TerminalSessionBackend: Send {
             self.mode(),
         ))
     }
+    fn capture_logical_viewport(
+        &self,
+        _request: crate::LogicalViewportRequest,
+    ) -> Option<crate::LogicalViewport> {
+        None
+    }
+
     fn snapshot_with_display_offset(
         &self,
         display_offset: usize,

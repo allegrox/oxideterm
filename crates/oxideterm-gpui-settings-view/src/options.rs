@@ -108,6 +108,14 @@ pub fn set_timestamp_hover(settings: &mut PersistedSettings, value: bool) {
     settings.terminal.timestamp_hover = value;
 }
 
+pub(crate) fn mouse_priority_label(application_first: bool, i18n: &I18n) -> String {
+    if application_first {
+        i18n.t("settings_view.terminal.application_first")
+    } else {
+        i18n.t("settings_view.terminal.terminal_first")
+    }
+}
+
 pub fn set_selection_requires_shift(settings: &mut PersistedSettings, value: bool) {
     settings.terminal.selection_requires_shift = value;
 }
@@ -657,6 +665,7 @@ pub fn update_channel_label(channel: UpdateChannel, i18n: &I18n) -> String {
 
 pub fn update_source_label(source: UpdateSource, i18n: &I18n) -> String {
     match source {
+        UpdateSource::Auto => i18n.t("settings_view.help.source_auto"),
         UpdateSource::Github => i18n.t("settings_view.help.source_github"),
         UpdateSource::Atomgit => i18n.t("settings_view.help.source_atomgit"),
     }

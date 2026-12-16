@@ -603,6 +603,8 @@ impl ConnectionOptions {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedProxyHop {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_connection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_credential_id: Option<String>,
     pub host: String,
     #[serde(default = "default_port")]
@@ -893,6 +895,8 @@ impl<'de> Deserialize<'de> for SavedPrivilegeCredential {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProxyHopInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_connection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_credential_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_credential_id: Option<String>,
@@ -925,6 +929,7 @@ pub struct ProxyHopInfo {
 impl From<&SavedProxyHop> for ProxyHopInfo {
     fn from(hop: &SavedProxyHop) -> Self {
         Self {
+            saved_connection_id: hop.saved_connection_id.clone(),
             totp_credential_id: hop.totp_credential_id.clone(),
             host: hop.host.clone(),
             port: hop.port,
@@ -1101,29 +1106,28 @@ pub struct ConnectionInfo {
 
 impl ConnectionInfo {
     pub fn matches_search_query(&self, query: &str) -> bool {
-        let query = query.trim().to_lowercase();
-        if query.is_empty() {
-            return true;
-        }
+        let port = self.port.to_string();
+        crate::pinyin::matches_search_fields(
+            self.display_search_fields()
+                .chain([self.host.as_str(), port.as_str(), self.username.as_str()]),
+            query,
+        )
+    }
 
-        // Keep every saved-connection search surface on one non-secret field set.
-        self.name.to_lowercase().contains(&query)
-            || self.host.to_lowercase().contains(&query)
-            || self.port.to_string().contains(&query)
-            || self.username.to_lowercase().contains(&query)
-            || self
-                .group
-                .as_deref()
-                .is_some_and(|group| group.to_lowercase().contains(&query))
-            || self
-                .tags
-                .iter()
-                .any(|tag| tag.to_lowercase().contains(&query))
+    fn display_search_fields(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.name.as_str())
+            .chain(self.group.as_deref())
+            .chain(self.tags.iter().map(String::as_str))
     }
 
     pub fn search_text(&self) -> String {
-        // Palette filtering consumes one normalized haystack while the other
-        // surfaces use matches_search_query directly.
+        let mut text = self.raw_search_text();
+        crate::pinyin::append_pinyin_search_channels(&mut text, self.display_search_fields());
+        text
+    }
+
+    /// Catalog rows keep their own index separate from literal matches.
+    pub fn raw_search_text(&self) -> String {
         format!(
             "{}\n{}\n{}\n{}\n{}\n{}",
             self.name,
@@ -3268,6 +3272,31 @@ pub enum ManagedSshKeyOrigin {
     ImportedFile,
     PastedText,
     OxideImport,
+    Generated,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SshKeyGenerationAlgorithm {
+    #[default]
+    Ed25519,
+    EcdsaP256,
+    Rsa4096,
+}
+
+pub struct GenerateManagedSshKeyRequest {
+    pub name: Option<String>,
+    pub algorithm: SshKeyGenerationAlgorithm,
+    pub comment: Option<String>,
+    pub passphrase: Option<SecretString>,
+}
+
+pub struct GeneratedSshKeyMaterial {
+    pub private_key: SecretString,
+    pub public_key: String,
+    pub fingerprint: String,
+    pub algorithm: SshKeyGenerationAlgorithm,
+    pub requires_passphrase: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

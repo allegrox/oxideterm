@@ -7,6 +7,116 @@ impl Focusable for WorkspaceApp {
 }
 
 impl WorkspaceApp {
+    fn chrome_menu_listener_for(
+        action: ChromeMenuAction,
+        cx: &Context<Self>,
+    ) -> impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+            if !this.onboarding_disclaimer_locked() {
+                this.dismiss_workspace_context_menus(cx);
+                this.chrome_menu = Some((action, event.position));
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+            }
+        })
+    }
+
+    pub(in crate::workspace) fn chrome_menu_listener(
+        cx: &Context<Self>,
+    ) -> impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static {
+        Self::chrome_menu_listener_for(ChromeMenuAction::NewTerminalInGroup, cx)
+    }
+
+    pub(in crate::workspace) fn sidebar_placement_menu_listener(
+        cx: &Context<Self>,
+    ) -> impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static {
+        Self::chrome_menu_listener_for(ChromeMenuAction::SwapSidebars, cx)
+    }
+
+    pub(in crate::workspace) fn sidebar_placement_menu_target(
+        &self,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        div().flex_none().on_mouse_down(
+            MouseButton::Right,
+            Self::sidebar_placement_menu_listener(cx),
+        )
+    }
+
+    fn run_chrome_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((action, position)) = self.chrome_menu.take() {
+            match action {
+                ChromeMenuAction::NewTerminalInGroup => {
+                    if let Some(right) = self.strip_at(position, cx) {
+                        self.new_terminal_in_group(right, window, cx);
+                    }
+                    cx.notify();
+                }
+                ChromeMenuAction::SwapSidebars => self.swap_sidebars(cx),
+            }
+        }
+    }
+
+    fn render_chrome_menu(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        use oxideterm_gpui_ui::context_menu::*;
+        let (action, position) = self.chrome_menu?;
+        let (key, icon) = match action {
+            ChromeMenuAction::NewTerminalInGroup => {
+                ("tabbar.new_terminal_in_group", "lucide/terminal.svg")
+            }
+            ChromeMenuAction::SwapSidebars => {
+                ("sidebar.actions.swap_sides", "lucide/arrow-left-right.svg")
+            }
+        };
+        let label = self.i18n.t(key);
+        let width = oxideterm_gpui_ui::estimate_menu_width(
+            &self.tokens,
+            180.,
+            380.,
+            true,
+            [label.as_str()].into_iter(),
+        );
+        let item = context_menu_action(
+            context_menu_item_with_icon(&self.tokens, icon, label, false, false),
+            false,
+            false,
+            cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.run_chrome_action(window, cx);
+            }),
+        );
+        let menu = context_menu_event_boundary(
+            context_menu_content(&self.tokens).w(px(width)).child(item),
+        );
+        let mut backdrop = context_menu_backdrop();
+        for button in [MouseButton::Left, MouseButton::Right] {
+            backdrop = backdrop.on_mouse_down(
+                button,
+                cx.listener(|this, _, _, cx| {
+                    this.chrome_menu = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
+        }
+        Some(
+            backdrop
+                .child(
+                    deferred(
+                        anchored()
+                            .anchor(gpui::Corner::TopLeft)
+                            .position_mode(gpui::AnchoredPositionMode::Window)
+                            .position(position)
+                            .snap_to_window_with_margin(px(8.))
+                            .child(menu),
+                    )
+                    .with_priority(oxideterm_gpui_ui::modal::TAURI_SELECT_LAYER_PRIORITY),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// Renders modal overlays owned by the tab displayed in the current window.
     pub(in crate::workspace) fn render_tab_window_modals(
         &mut self,
@@ -168,6 +278,7 @@ impl WorkspaceApp {
 impl WorkspaceApp {
     pub(in crate::workspace) fn shell_environment(&self) -> ShellEnvironment {
         ShellEnvironment {
+            swap_sidebars: self.settings_store.settings().sidebar_ui.swap_sidebars,
             tokens: self.tokens,
             i18n: self.i18n.clone(),
             zen_mode: self.settings_store.settings().sidebar_ui.zen_mode,
@@ -188,11 +299,23 @@ impl WorkspaceApp {
         let window_id = window.window_handle().window_id();
         let previous_tab = self.active_tab_id(cx);
         self.sync_tab_scope(cx);
+        self.sync_visible_main_tabs(cx);
         if previous_tab != self.active_tab_id(cx) {
             self.sync_active_tab_surface(cx);
             self.needs_active_pane_focus = true;
         }
-        let active_ime_target = self.active_ime_target_for_window(window_id, cx);
+        let mut active_ime_target = self.active_ime_target_for_window(window_id, cx);
+        // Shared fields can take focus without changing GPUI's FocusHandle. An
+        // independent editor, on the other hand, takes the handle itself.
+        if self.terminal_command_sender.read(cx).compact_focused()
+            && (active_ime_target != Some(WorkspaceImeTarget::TerminalCommandSenderCompact)
+                || !self.focus_handle.is_focused(window))
+        {
+            self.blur_compact_terminal_command_sender(cx);
+            if active_ime_target == Some(WorkspaceImeTarget::TerminalCommandSenderCompact) {
+                active_ime_target = None;
+            }
+        }
         self.workspace_input.update(cx, |input, cx| {
             input.sync_active_target(active_ime_target, cx);
         });
@@ -317,7 +440,7 @@ impl WorkspaceApp {
             self.render_empty_workspace(available_width, has_background, cx)
         };
         let content = if let Some((tab, _, _)) = &active_tab_projection {
-            self.wrap_split_drop_region(*tab, None, content, window, cx)
+            self.wrap_split_drop_region(*tab, None, content, window)
         } else {
             content
         };
@@ -410,7 +533,7 @@ impl WorkspaceApp {
         let embedded_sftp_resize_cursor_active = self.embedded_sftp_sidebar_resizing;
         let disclaimer_locked = environment.chrome_locked;
         let read_only_selection_workspace = cx.entity();
-        self.update_main_window_tabbar_drop_bounds(window, titlebar_visible, tabbar_visible, cx);
+        self.tab_strip_window_origin = tabbar_visible.then(|| window.bounds().origin);
 
         let mut key_context = gpui::KeyContext::new_with_defaults(cx.platform_info().os);
         key_context.add(oxideterm_gpui_shell::shortcuts::WORKSPACE_CONTEXT);
@@ -506,6 +629,19 @@ impl WorkspaceApp {
                 cx.stop_propagation();
                 return;
             }
+            if this.chrome_menu.is_some() {
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        this.chrome_menu = None;
+                        cx.notify();
+                    }
+                    "enter" => this.run_chrome_action(window, cx),
+                    _ => {}
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
             if this.tab_context_menu.is_some() {
                 return;
             }
@@ -553,8 +689,14 @@ impl WorkspaceApp {
                 // route that gives document keys to the focused editor.
                 return;
             }
-            let active_ime_target =
-                this.active_ime_target_for_window(window.window_handle().window_id(), cx);
+            // The expanded sender has its own editor. Workspace text shortcuts must not
+            // consume its keystrokes before the editor receives them.
+            let sender_editor_focused = this.terminal_command_sender_editor_focused(window, cx);
+            let active_ime_target = if sender_editor_focused {
+                None
+            } else {
+                this.active_ime_target_for_window(window.window_handle().window_id(), cx)
+            };
             let active_ime_should_receive_key = active_ime_target.is_some()
                 && this.defer_active_ime_key(&event.keystroke, window, cx);
             if active_ime_should_receive_key {
@@ -597,7 +739,9 @@ impl WorkspaceApp {
             } else if this.handle_terminal_git_branch_picker_key(event, cx) {
                 window.prevent_default();
                 cx.stop_propagation();
-            } else if this.handle_compact_terminal_command_sender_key(event, window, cx) {
+            } else if active_ime_target == Some(WorkspaceImeTarget::TerminalCommandSenderCompact)
+                && this.handle_compact_terminal_command_sender_key(event, window, cx)
+            {
                 window.prevent_default();
                 cx.stop_propagation();
             } else if active_ime_target.is_some()
@@ -661,7 +805,7 @@ impl WorkspaceApp {
             } else if this.handle_privilege_prompt_helper_key(event, window, cx) {
                 window.prevent_default();
                 cx.stop_propagation();
-            } else if this.terminal_command_sender_editor_focused(window, cx)
+            } else if sender_editor_focused
                 || (window.context_stack().iter().any(|context| {
                     context
                         .primary()
@@ -809,6 +953,7 @@ impl WorkspaceApp {
             this.update_sftp_resize(event, window, cx);
             this.update_terminal_command_sender_resize(event, window, cx);
             this.update_terminal_quick_commands_resize(event, cx);
+            this.update_group_resize(event, cx);
             this.update_split_drag(event, window, cx);
             this.update_settings_slider_drag(event, cx);
             this.update_terminal_cast_seek_drag(event, cx);
@@ -1182,7 +1327,18 @@ impl WorkspaceApp {
             effective_titlebar_height,
             cx,
         );
-        let tab_bar = tabbar_visible.then(|| self.main_window_tabs.clone().into_any_element());
+        let (tab_bar, content) = self.render_tab_groups(content, tabbar_visible, window, cx);
+        let owner = cx.entity().downgrade();
+        // Both columns must finish measuring before a drag target can be invalidated.
+        let content = div()
+            .size_full()
+            .child(content)
+            .on_children_prepainted(move |_, window, cx| {
+                let _ = owner.update(cx, |host, cx| {
+                    host.refresh_split_drop_after_layout(window, cx)
+                });
+            })
+            .into_any_element();
         let right_body = (!zen_mode && self.rails.right.mounted())
             .then(|| self.render_context_right_sidebar_frame(cx));
         let right_visible = self.context_sidebar_visible();
@@ -1195,6 +1351,20 @@ impl WorkspaceApp {
         );
         let right_rail =
             (!zen_mode).then(|| self.render_context_activity_bar(window, &environment, cx));
+        let rail = |body| {
+            self.sidebar_placement_menu_target(cx)
+                .h_full()
+                .w(px(self.tokens.metrics.activity_bar_width))
+                .child(body)
+                .into_any_element()
+        };
+        let (left_rail, left_panel, right_panel, right_rail) = if environment.swap_sidebars {
+            (right_rail, right_panel, left_panel, left_rail)
+        } else {
+            (left_rail, left_panel, right_panel, right_rail)
+        };
+        let left_rail = left_rail.map(rail);
+        let right_rail = right_rail.map(rail);
         use super::modal_owner::DesktopPortal;
         let frame = ShellFrameSlots {
             root, environment, background: window_background_layer, title_row, left_rail, left_panel,
@@ -1236,6 +1406,7 @@ impl WorkspaceApp {
                 self.render_active_session_selection_menu(window, cx),
                 |root, menu| root.child(menu),
             )
+            .when_some(self.render_chrome_menu(cx), |root, menu| root.child(menu))
             .when_some(self.render_context_tools_menu(window, cx), |root, menu| {
                 root.child(menu)
             })
@@ -1258,6 +1429,7 @@ impl WorkspaceApp {
             .child(self.connections.batch_menus())
             .at(DesktopPortal::HostKeyChallenge as u16)
             .child(self.connections.authentication())
+            .child(self.connections.deploy_public_key_dialog())
             .at(DesktopPortal::AiEnable as u16)
             .child(self.settings_views.ai_confirm.clone())
             .at(DesktopPortal::AiSafety as u16)
@@ -1485,6 +1657,27 @@ impl WorkspaceApp {
             .when(self.mermaid_zoom.is_some(), |root| {
                 root.child(self.render_mermaid_zoom_modal(window, cx))
             })
+            .at(DesktopPortal::AiFloatingApproval as u16)
+            .child({
+                let remote_desktop_fullscreen = window.is_fullscreen()
+                    && self
+                        .active_content_tab(cx)
+                        .is_some_and(|tab| tab.kind == TabKind::RemoteDesktop);
+                let right_offset = self.tabbar_right_width();
+                self.ai.floating_approval.update(cx, |overlay, cx| {
+                    overlay.configure(
+                        oxideterm_gpui_ai::floating_approval::FloatingApprovalFrame {
+                            ai_sidebar_visible: self.ai_sidebar_visible(),
+                            remote_desktop_fullscreen,
+                            right_offset,
+                            tokens: self.tokens,
+                            i18n: self.i18n.clone(),
+                        },
+                        cx,
+                    );
+                });
+                self.ai.floating_approval.clone()
+            })
             .children(overlay_layers)
             .when(self.app_lock.unlock_exiting, |root| {
                 root.child(self.render_app_lock_exit_overlay(window, cx))
@@ -1562,6 +1755,7 @@ impl WorkspaceApp {
         self.finish_sftp_resize(cx);
         self.finish_terminal_command_sender_resize(cx);
         self.finish_terminal_quick_commands_resize(cx);
+        self.finish_group_resize(cx);
         self.finish_split_drag(cx);
         self.finish_settings_slider_drag(cx);
         self.finish_terminal_cast_seek_drag(cx);

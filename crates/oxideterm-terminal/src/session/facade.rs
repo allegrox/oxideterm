@@ -1083,6 +1083,14 @@ impl TerminalSession {
         self.backend.scroll_to_display_offset(offset);
     }
 
+    pub fn retained_grid_bounds(&self) -> TerminalRetainedBounds {
+        self.backend.retained_grid_bounds()
+    }
+
+    pub fn extract_grid_text(&self, request: GridTextExtractRequest) -> GridTextExtractResult {
+        self.backend.extract_grid_text(request)
+    }
+
     pub fn search_matches(&self, query: &str) -> Vec<TerminalSearchMatch> {
         self.backend.search_matches(query)
     }
@@ -1153,6 +1161,13 @@ impl TerminalSession {
         TermMode,
     )> {
         self.backend.try_render_snapshot(previous, allow_defer)
+    }
+
+    pub fn capture_logical_viewport(
+        &self,
+        request: crate::LogicalViewportRequest,
+    ) -> Option<crate::LogicalViewport> {
+        self.backend.capture_logical_viewport(request)
     }
 
     pub fn snapshot_with_display_offset(

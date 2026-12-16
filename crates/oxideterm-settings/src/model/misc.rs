@@ -520,6 +520,41 @@ pub struct HostToolsSettings {
         deserialize_with = "deserialize_container_sampling_interval_secs"
     )]
     pub container_sampling_interval_secs: u64,
+    #[serde(
+        default = "default_monitor_sampling_interval_secs",
+        deserialize_with = "deserialize_monitor_sampling_interval_secs"
+    )]
+    pub monitor_sampling_interval_secs: u64,
+    #[serde(
+        default = "default_monitor_sampling_interval_secs",
+        deserialize_with = "deserialize_monitor_sampling_interval_secs"
+    )]
+    pub processes_sampling_interval_secs: u64,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_snapshot_sampling_interval_secs"
+    )]
+    pub services_sampling_interval_secs: u64,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_snapshot_sampling_interval_secs"
+    )]
+    pub logs_sampling_interval_secs: u64,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_snapshot_sampling_interval_secs"
+    )]
+    pub ports_sampling_interval_secs: u64,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_snapshot_sampling_interval_secs"
+    )]
+    pub filesystems_sampling_interval_secs: u64,
+    #[serde(
+        default = "default_gpu_sampling_interval_secs",
+        deserialize_with = "deserialize_gpu_sampling_interval_secs"
+    )]
+    pub gpu_sampling_interval_secs: u64,
     #[serde(default = "default_host_tool_enabled")]
     pub redis_enabled: bool,
     #[serde(default = "default_host_tool_enabled")]
@@ -546,6 +581,13 @@ impl Default for HostToolsSettings {
             tmux_enabled: true,
             docker_enabled: true,
             container_sampling_interval_secs: default_container_sampling_interval_secs(),
+            monitor_sampling_interval_secs: default_monitor_sampling_interval_secs(),
+            processes_sampling_interval_secs: default_monitor_sampling_interval_secs(),
+            services_sampling_interval_secs: 0,
+            logs_sampling_interval_secs: 0,
+            ports_sampling_interval_secs: 0,
+            filesystems_sampling_interval_secs: 0,
+            gpu_sampling_interval_secs: default_gpu_sampling_interval_secs(),
             redis_enabled: true,
             ports_enabled: true,
             schedules_enabled: true,
@@ -560,24 +602,78 @@ fn default_host_tool_enabled() -> bool {
     true
 }
 
+pub const MONITOR_SAMPLING_INTERVAL_PRESETS: [u64; 6] = [2, 5, 10, 15, 30, 60];
+pub const GPU_SAMPLING_INTERVAL_PRESETS: [u64; 6] = [1, 2, 5, 10, 15, 30];
+pub const CONTAINER_SAMPLING_INTERVAL_PRESETS: [u64; 4] = [5, 15, 30, 60];
+/// Zero keeps snapshot tools manual-only until polling is explicitly enabled.
+pub const SNAPSHOT_SAMPLING_INTERVAL_PRESETS: [u64; 6] = [0, 5, 10, 15, 30, 60];
+
+fn default_monitor_sampling_interval_secs() -> u64 {
+    10
+}
+
+pub fn clamp_monitor_sampling_interval_secs(secs: u64) -> u64 {
+    MONITOR_SAMPLING_INTERVAL_PRESETS
+        .into_iter()
+        .min_by_key(|value| value.abs_diff(secs))
+        .expect("sampling presets are non-empty")
+}
+
+fn deserialize_monitor_sampling_interval_secs<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    u64::deserialize(deserializer).map(clamp_monitor_sampling_interval_secs)
+}
+
+fn default_gpu_sampling_interval_secs() -> u64 {
+    2
+}
+
+pub fn clamp_gpu_sampling_interval_secs(secs: u64) -> u64 {
+    GPU_SAMPLING_INTERVAL_PRESETS
+        .into_iter()
+        .min_by_key(|value| value.abs_diff(secs))
+        .expect("sampling presets are non-empty")
+}
+
+fn deserialize_gpu_sampling_interval_secs<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    u64::deserialize(deserializer).map(clamp_gpu_sampling_interval_secs)
+}
+
 fn default_container_sampling_interval_secs() -> u64 {
     15
 }
 
-const CONTAINER_SAMPLING_INTERVALS: [u64; 4] = [5, 15, 30, 60];
+pub fn clamp_container_sampling_interval_secs(secs: u64) -> u64 {
+    CONTAINER_SAMPLING_INTERVAL_PRESETS
+        .into_iter()
+        .min_by_key(|value| value.abs_diff(secs))
+        .expect("sampling presets are non-empty")
+}
 
-/// Loading snaps hand-edited or legacy values to the cadences the panel and
-/// sampler expose; writing through the UI already snaps.
 fn deserialize_container_sampling_interval_secs<'de, D>(deserializer: D) -> Result<u64, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let secs = u64::deserialize(deserializer)?;
-    Ok(CONTAINER_SAMPLING_INTERVALS
-        .iter()
-        .copied()
+    u64::deserialize(deserializer).map(clamp_container_sampling_interval_secs)
+}
+
+pub fn clamp_snapshot_sampling_interval_secs(secs: u64) -> u64 {
+    SNAPSHOT_SAMPLING_INTERVAL_PRESETS
+        .into_iter()
         .min_by_key(|value| value.abs_diff(secs))
-        .unwrap_or_else(default_container_sampling_interval_secs))
+        .expect("sampling presets are non-empty")
+}
+
+fn deserialize_snapshot_sampling_interval_secs<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    u64::deserialize(deserializer).map(clamp_snapshot_sampling_interval_secs)
 }
 
 /// Device-local placement for the main application window.
@@ -587,6 +683,8 @@ where
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowUiState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_group_percent: Option<f32>,
     #[serde(default)]
     pub knowledge_editor: KnowledgeEditorUiState,
     #[serde(default)]
@@ -743,8 +841,8 @@ impl PersistedSettings {
 
 #[cfg(test)]
 mod misc_tests {
-    use super::{PersistedSettings, SettingsApplicationProxyMode};
-    use crate::DEFAULT_WINDOW_OPACITY;
+    use super::{HostToolsSettings, PersistedSettings, SettingsApplicationProxyMode};
+    use crate::{DEFAULT_WINDOW_OPACITY, UpdateProxyMode, UpdateSource};
 
     #[test]
     fn command_palette_mru_deduplicates_promotes_and_bounds_entries() {
@@ -771,6 +869,8 @@ mod misc_tests {
     #[test]
     fn persisted_settings_round_trip_and_missing_field_defaults() {
         let mut settings = PersistedSettings::default();
+        assert_eq!(settings.window_ui.left_group_percent, None);
+        settings.window_ui.left_group_percent = Some(37.5);
         settings.settings_navigation.groups = vec![
             vec!["terminal".to_string(), "general".to_string()],
             vec!["appearance".to_string()],
@@ -782,11 +882,14 @@ mod misc_tests {
             serde_json::from_value(serialized.clone()).expect("settings should deserialize");
         assert_eq!(serialized["settingsNavigation"]["groups"][0][0], "terminal");
         assert_eq!(restored.settings_navigation, settings.settings_navigation);
+        assert_eq!(serialized["windowUI"]["leftGroupPercent"], 37.5);
+        assert_eq!(restored.window_ui.left_group_percent, Some(37.5));
         assert_eq!(serialized["onboardingDisclaimerAccepted"], true);
         assert!(restored.onboarding_disclaimer_accepted);
         assert!(!restored.onboarding_completed);
 
         let mut sparse = PersistedSettings::default().to_value();
+        sparse["windowUI"] = serde_json::json!({"maximized": true});
         let root = sparse.as_object_mut().unwrap();
         root.remove("onboardingDisclaimerAccepted");
         root.remove("sshConfig");
@@ -798,15 +901,88 @@ mod misc_tests {
             .as_object_mut()
             .unwrap()
             .remove("wrapTabSwitching");
+        sparse["general"]
+            .as_object_mut()
+            .unwrap()
+            .remove("updateSource");
+        sparse["general"]
+            .as_object_mut()
+            .unwrap()
+            .remove("update_proxy");
 
         let defaulted: PersistedSettings = serde_json::from_value(sparse).unwrap();
+        assert!(defaulted.window_ui.maximized);
+        assert_eq!(defaulted.window_ui.left_group_percent, None);
         assert!(!defaulted.onboarding_disclaimer_accepted);
         assert!(defaulted.general.wrap_tab_switching);
+        assert_eq!(defaulted.general.update_source, UpdateSource::Auto);
+        assert_eq!(
+            defaulted.general.update_proxy.mode,
+            UpdateProxyMode::Application
+        );
         assert!(defaulted.appearance.show_window_titlebar);
         assert_eq!(defaulted.appearance.window_opacity, DEFAULT_WINDOW_OPACITY);
         assert!(defaulted.ssh_config.auto_load_hosts);
         assert!(!defaulted.ssh_config.auto_sync_hosts);
         assert!(!defaulted.ssh_config.allow_proxy_command);
+
+        // Explicit legacy selections must remain honored instead of being overwritten by defaults.
+        let mut explicit = PersistedSettings::default().to_value();
+        explicit["general"]["updateSource"] = serde_json::json!("github");
+        explicit["general"]["update_proxy"]["mode"] = serde_json::json!("direct");
+        let preserved: PersistedSettings = serde_json::from_value(explicit).unwrap();
+        assert_eq!(preserved.general.update_source, UpdateSource::Github);
+        assert_eq!(preserved.general.update_proxy.mode, UpdateProxyMode::Direct);
+    }
+
+    #[test]
+    fn host_tools_sampling_defaults_and_persisted_presets() {
+        for settings in [
+            HostToolsSettings::default(),
+            serde_json::from_str("{}").unwrap(),
+        ] {
+            assert_eq!(settings.monitor_sampling_interval_secs, 10);
+            assert_eq!(settings.gpu_sampling_interval_secs, 2);
+            assert_eq!(settings.processes_sampling_interval_secs, 10);
+            assert_eq!(settings.services_sampling_interval_secs, 0);
+            assert_eq!(settings.logs_sampling_interval_secs, 0);
+            assert_eq!(settings.ports_sampling_interval_secs, 0);
+            assert_eq!(settings.filesystems_sampling_interval_secs, 0);
+        }
+        for (input, monitor, gpu, snapshot) in [
+            (0, 2, 1, 0),
+            (3, 2, 2, 5),
+            (4, 5, 5, 5),
+            (12, 10, 10, 10),
+            (999, 60, 30, 60),
+        ] {
+            let settings: HostToolsSettings = serde_json::from_value(serde_json::json!({
+                "monitorSamplingIntervalSecs": input,
+                "gpuSamplingIntervalSecs": input,
+                "processesSamplingIntervalSecs": input,
+                "servicesSamplingIntervalSecs": input,
+                "logsSamplingIntervalSecs": input,
+                "portsSamplingIntervalSecs": input,
+                "filesystemsSamplingIntervalSecs": input,
+            }))
+            .unwrap();
+            assert_eq!(settings.monitor_sampling_interval_secs, monitor, "{input}");
+            assert_eq!(settings.gpu_sampling_interval_secs, gpu, "{input}");
+            assert_eq!(
+                settings.processes_sampling_interval_secs, monitor,
+                "{input}"
+            );
+            assert_eq!(
+                settings.services_sampling_interval_secs, snapshot,
+                "{input}"
+            );
+            assert_eq!(settings.logs_sampling_interval_secs, snapshot, "{input}");
+            assert_eq!(settings.ports_sampling_interval_secs, snapshot, "{input}");
+            assert_eq!(
+                settings.filesystems_sampling_interval_secs, snapshot,
+                "{input}"
+            );
+        }
     }
 
     #[test]

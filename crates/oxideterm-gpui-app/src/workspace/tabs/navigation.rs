@@ -1,5 +1,6 @@
 use super::*;
 use crate::workspace::sftp::{SftpRemoteId, SftpSurfaceId};
+use oxideterm_gpui_shell::tabs::GroupClose;
 
 fn is_terminal_tab_kind(kind: &TabKind) -> bool {
     // Terminal focus and display behavior is transport-neutral.
@@ -142,7 +143,6 @@ impl WorkspaceApp {
                 self.release_remote_desktop_inputs_for_tab(previous_tab_id, cx);
             }
             self.set_main_window_active_tab(Some(tab_id), cx);
-            self.resume_remote_desktop_frame_delivery(tab_id, cx);
             self.sync_active_tab_surface(cx);
             self.needs_active_pane_focus = self
                 .active_tab(cx)
@@ -777,7 +777,17 @@ impl WorkspaceApp {
             return;
         }
 
-        let tab_ids = self.tab_host.read(cx).other_main_tab_ids(active_tab_id);
+        self.request_group_close(active_tab_id, GroupClose::Others, window, cx);
+    }
+
+    pub(in crate::workspace) fn request_group_close(
+        &mut self,
+        id: TabId,
+        action: GroupClose,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_ids = self.tab_host.read(cx).group_close_targets(id, action);
         self.request_close_tab_batch(tab_ids, window, cx);
     }
     pub(in crate::workspace) fn request_close_tab_batch(
@@ -1377,11 +1387,13 @@ impl WorkspaceApp {
         cx: &App,
     ) -> Option<ExitingTabVisual> {
         let tab = self.tabs(cx).get(index)?;
-        let live_visual_index = self
-            .main_tabs(cx)
+        let host = self.tab_host.read(cx);
+        let right = host.in_right_group(tab.id);
+        let live_visual_index = host
+            .group_tabs(right)
             .position(|(_, candidate)| candidate.id == tab.id)?;
         let mut occupied_indices = self
-            .main_window_tabs
+            .group_strip(right)
             .read(cx)
             .state
             .exiting_tabs
@@ -1390,14 +1402,17 @@ impl WorkspaceApp {
             .collect::<Vec<_>>();
         occupied_indices.sort_unstable();
         let visual_index = tab_exit_visual_index(live_visual_index, &occupied_indices);
-        let bounds = self.tab_strip_layout(window, cx).bounds(tab.id)?;
+        let bounds = self
+            .measure_tab_strip(right, &self.group_strip(right).read(cx).state, window, cx)
+            .bounds(tab.id)?;
         Some(ExitingTabVisual {
             tab_id: tab.id,
             kind: tab.kind.clone(),
             title: self.tab_display_title(tab),
             width: bounds.end - bounds.start,
             visual_index,
-            was_active: Some(tab.id) == self.active_tab_id(cx),
+            was_active: Some(tab.id) == host.group_selection(right),
+            right_group: right,
             started_at: cx.background_executor().now(),
             duration: oxideterm_gpui_ui::motion::exit_duration(
                 &self.tokens,
@@ -1412,7 +1427,7 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) {
         if self.tokens.motion.enabled && !exiting_visual.duration.is_zero() {
-            self.main_window_tabs
+            self.group_strip(exiting_visual.right_group)
                 .update(cx, |strip, cx| strip.begin_exit(exiting_visual, cx));
         }
     }
@@ -1497,7 +1512,7 @@ impl WorkspaceApp {
 
     fn tabbar_outer_width(&self, window: &Window) -> f32 {
         let window_width = f32::from(window.inner_window_bounds().get_bounds().size.width);
-        let context_sidebar_width = self.context_sidebar_occupied_width();
+        let context_sidebar_width = self.tabbar_right_width();
         (window_width
             - self.tabbar_left_x(window)
             - context_sidebar_width
@@ -1516,7 +1531,7 @@ impl WorkspaceApp {
         cx: &App,
     ) -> f32 {
         let measured_width = f32::from(
-            self.main_window_tabs
+            self.group_strip(self.tab_host.read(cx).right_focused())
                 .read(cx)
                 .state
                 .scroll_handle
@@ -1531,33 +1546,51 @@ impl WorkspaceApp {
     }
 
     pub(in crate::workspace) fn tabbar_left_x(&self, window: &Window) -> f32 {
-        if self.settings_store.settings().sidebar_ui.zen_mode {
-            // AppKit keeps its native window buttons above the first row in windowed mode.
-            if cfg!(target_os = "macos") && !window.is_fullscreen() {
-                self.tokens.metrics.titlebar_label_x()
-            } else {
-                0.0
-            }
-        } else if self.rails.left.collapsed() {
+        let settings = &self.settings_store.settings().sidebar_ui;
+        let macos_zen_inset = if cfg!(target_os = "macos") && !window.is_fullscreen() {
+            self.tokens.metrics.titlebar_label_x()
+        } else {
+            0.0
+        };
+        physical_sidebar_widths(
+            settings.zen_mode,
+            settings.swap_sidebars,
+            macos_zen_inset,
+            self.navigator_width(),
+            self.context_sidebar_occupied_width(),
+        )
+        .0
+    }
+
+    pub(in crate::workspace) fn tabbar_right_width(&self) -> f32 {
+        let settings = &self.settings_store.settings().sidebar_ui;
+        physical_sidebar_widths(
+            settings.zen_mode,
+            settings.swap_sidebars,
+            0.0,
+            self.navigator_width(),
+            self.context_sidebar_occupied_width(),
+        )
+        .1
+    }
+
+    fn navigator_width(&self) -> f32 {
+        if self.rails.left.collapsed() {
             self.tokens.metrics.activity_bar_width
         } else {
             self.rails.left.width()
         }
     }
 
-    pub(super) fn tabbar_effective_scroll_x(&self, window: &Window, cx: &App) -> f32 {
-        self.main_window_tabs.read(cx).state.offset(
-            (self.tab_strip_layout(window, cx).content_width()
-                - self.tabbar_scroll_viewport_width(window, cx))
-            .max(0.),
-        )
-    }
     pub(in crate::workspace) fn reveal_active_tab(&mut self, window: &Window, cx: &App) {
-        self.main_window_tabs.read(cx).state.reveal(
-            &self.tab_strip_layout(window, cx),
-            self.active_tab_id(cx),
-            self.tabbar_scroll_viewport_width(window, cx),
-        );
+        self.group_strip(self.tab_host.read(cx).right_focused())
+            .read(cx)
+            .state
+            .reveal(
+                &self.tab_strip_layout(window, cx),
+                self.active_tab_id(cx),
+                self.tabbar_scroll_viewport_width(window, cx),
+            );
     }
     pub(in crate::workspace) fn tab_display_title(&self, tab: &Tab) -> String {
         let mut title = match tab.title_source {
@@ -1595,7 +1628,7 @@ impl WorkspaceApp {
                 cx.notify()
             }
             ShellTabRequest::DragChanged => {
-                if self.main_window_tabs.read(cx).state.drag.is_none() {
+                if self.drag_strip(cx).read(cx).state.drag.is_none() {
                     self.split_drop_target = None
                 }
                 cx.notify()
@@ -1652,6 +1685,23 @@ impl WorkspaceApp {
     }
 }
 
+fn physical_sidebar_widths(
+    zen_mode: bool,
+    swap_sidebars: bool,
+    macos_zen_inset: f32,
+    navigator_width: f32,
+    context_width: f32,
+) -> (f32, f32) {
+    if zen_mode {
+        // AppKit keeps its native window buttons above the first row in windowed mode.
+        (macos_zen_inset, 0.0)
+    } else if swap_sidebars {
+        (context_width, navigator_width)
+    } else {
+        (navigator_width, context_width)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1666,5 +1716,76 @@ mod tests {
 
         assert_eq!(active_node_id, Some(node_id.clone()));
         assert!(expanded_node_ids.contains(&node_id));
+    }
+
+    #[test]
+    fn physical_sidebar_widths_follow_swapped_rails_and_zen_mode() {
+        for (
+            label,
+            zen_mode,
+            swap_sidebars,
+            macos_zen_inset,
+            navigator_width,
+            context_width,
+            expected,
+        ) in [
+            (
+                "unswapped asymmetric expanded rails",
+                false,
+                false,
+                78.0,
+                280.0,
+                360.0,
+                (280.0, 360.0),
+            ),
+            (
+                "swapped asymmetric expanded rails",
+                false,
+                true,
+                78.0,
+                280.0,
+                360.0,
+                (360.0, 280.0),
+            ),
+            (
+                "swapped with collapsed context rail and expanded navigator",
+                false,
+                true,
+                78.0,
+                280.0,
+                40.0,
+                (40.0, 280.0),
+            ),
+            (
+                "windowed zen mode keeps macos traffic-light inset only on the left",
+                true,
+                true,
+                78.0,
+                280.0,
+                360.0,
+                (78.0, 0.0),
+            ),
+            (
+                "fullscreen zen mode clears both chrome edges",
+                true,
+                false,
+                0.0,
+                280.0,
+                360.0,
+                (0.0, 0.0),
+            ),
+        ] {
+            assert_eq!(
+                physical_sidebar_widths(
+                    zen_mode,
+                    swap_sidebars,
+                    macos_zen_inset,
+                    navigator_width,
+                    context_width,
+                ),
+                expected,
+                "{label}"
+            );
+        }
     }
 }

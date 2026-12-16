@@ -206,7 +206,9 @@
     "cmd_open_telnet_terminal": "Telnet ターミナルを開く",
     "cmd_open_rdp_preview": "RDP プレビューを開く",
     "cmd_open_vnc_preview": "VNC プレビューを開く",
-    "cmd_privacy_mode": "プライバシーモード切替"
+    "cmd_privacy_mode": "プライバシーモード切替",
+    "cmd_deploy_public_key": "アクティブホストへ SSH 公開鍵を配備",
+    "cmd_toggle_long_line_view": "ターミナル: 長い行表示を切り替え（折り返し無効）"
   },
   "common": {
     "enabled": "有効",
@@ -264,7 +266,8 @@
       "close_hint": "外側をクリックして閉じる",
       "open_forwards": "ポートフォワードを開く",
       "open_ide": "リモート IDE を開く",
-      "disconnect": "切断"
+      "disconnect": "切断",
+      "deploy_public_key": "公開鍵を配備"
     },
     "controls": {
       "instructions": "スクロールでズーム · ドラッグでパン · ノードをダブルクリックでメニュー"
@@ -1466,6 +1469,8 @@
     "close_all_tabs": "すべてのタブを閉じる",
     "copy_title": "タイトルをコピー",
     "detach_to_window": "新しいウィンドウへ移動",
+    "new_terminal_in_group": "グループに新しいターミナルを開く",
+    "move_group": "別のタブグループに移動",
     "return_to_main_window": "メインウィンドウへ戻す",
     "switch_to_sidebar": "サイドバーに表示",
     "split_into_active_horizontal": "アクティブなタブに統合（左右分割）",

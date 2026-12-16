@@ -695,6 +695,29 @@ pub(super) struct WorkspaceInputHandler {
 }
 
 impl WorkspaceInputHandler {
+    // Some editors protect server data from clipboard export but still need composition.
+    fn is_password(&self, target: WorkspaceImeTarget, cx: &App) -> bool {
+        match target {
+            WorkspaceImeTarget::KeyboardInteractive(index) => self
+                .view
+                .read(cx)
+                .connections
+                .flow
+                .read(cx)
+                .keyboard_interactive_challenge()
+                .and_then(|challenge| challenge.request.prompts.get(index))
+                .is_none_or(|prompt| !prompt.echo),
+            WorkspaceImeTarget::NewConnection(field) => field.is_secret(),
+            WorkspaceImeTarget::Settings(input) => {
+                input.is_secret() && input != SettingsInput::CloudSyncBasicUsername
+            }
+            WorkspaceImeTarget::SessionManager(input) => input.is_secret(),
+            WorkspaceImeTarget::HostRedisPassword
+            | WorkspaceImeTarget::PluginControl { secret: true, .. } => true,
+            _ => false,
+        }
+    }
+
     fn active_ime_target(&self, cx: &App) -> Option<WorkspaceImeTarget> {
         self.view
             .read(cx)
@@ -757,6 +780,26 @@ fn input_history_action(keystroke: &Keystroke, target: Option<WorkspaceImeTarget
 }
 
 impl InputHandler for WorkspaceInputHandler {
+    fn text_input_configuration(
+        &mut self,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> gpui::TextInputConfiguration {
+        gpui::TextInputConfiguration {
+            secure: self
+                .active_ime_target(cx)
+                .is_some_and(|target| self.is_password(target, cx)),
+            ..Default::default()
+        }
+    }
+
+    fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut App) {
+        if let Some(target) = self.active_ime_target(cx) {
+            self.view
+                .update(cx, |view, cx| view.paste_text_input_item(target, item, cx));
+        }
+    }
+
     fn selected_text_range(
         &mut self,
         _ignore_disabled_input: bool,
@@ -841,6 +884,9 @@ impl InputHandler for WorkspaceInputHandler {
         let Some(target) = self.active_ime_target(cx) else {
             return;
         };
+        if self.is_password(target, cx) {
+            return;
+        }
         let _ = self.view.update(cx, |view, cx| {
             if new_text.is_empty() {
                 if let Some(marked) = view.ime_marked_text.take() {
@@ -1491,6 +1537,7 @@ impl WorkspaceApp {
         if self.session_search_open
             && !self.rails.left.collapsed()
             && !self.session_sort_menu_open
+            && self.chrome_menu.is_none()
             && self.context_tools_menu.is_none()
             && self.effective_sidebar_panel_section() == super::SidebarSection::Sessions
             && (self.selected_ime_target == Some(WorkspaceImeTarget::ActiveSessionSearch)
@@ -1546,7 +1593,8 @@ impl WorkspaceApp {
 
         let terminal_tab_visible = self.keyboard_content_tab(cx).is_some_and(is_terminal_tab);
         if terminal_tab_visible {
-            if self.terminal.read(cx).broadcast_group_editor().is_some() {
+            let panel_focused = self.terminal.read(cx).command_panel_input_focused;
+            if panel_focused && self.terminal.read(cx).broadcast_group_editor().is_some() {
                 return Some(WorkspaceImeTarget::TerminalBroadcastGroupName);
             }
             let quick_command_input = {
@@ -1560,11 +1608,11 @@ impl WorkspaceApp {
                 return Some(WorkspaceImeTarget::QuickCommand(input));
             }
 
-            if self.terminal.read(cx).cwd_picker_open() {
+            if panel_focused && self.terminal.read(cx).cwd_picker_open() {
                 return Some(WorkspaceImeTarget::TerminalCwdSearch);
             }
 
-            if self.terminal.read(cx).git_panel_open() {
+            if panel_focused && self.terminal.read(cx).git_panel_open() {
                 return match self.terminal.read(cx).git_panel_active_section() {
                     TerminalGitPanelSection::Branches => {
                         Some(WorkspaceImeTarget::TerminalGitBranchSearch)
@@ -1576,13 +1624,8 @@ impl WorkspaceApp {
                 };
             }
 
-            if self.terminal.read(cx).project_panel_open() {
+            if panel_focused && self.terminal.read(cx).project_panel_open() {
                 return Some(WorkspaceImeTarget::TerminalProjectSearch);
-            }
-
-            let sender = self.terminal_command_sender.read(cx);
-            if sender.is_visible() && !sender.is_expanded() && sender.compact_focused() {
-                return Some(WorkspaceImeTarget::TerminalCommandSenderCompact);
             }
         }
 
@@ -1684,6 +1727,12 @@ impl WorkspaceApp {
 
         if terminal_tab_visible && self.terminal.read(cx).cast_search_focused() {
             return Some(WorkspaceImeTarget::TerminalCastSearch);
+        }
+
+        // Entering the sender blurs the other fields. Any field focused since then
+        // owns input immediately, even before the next frame updates the caret.
+        if terminal_tab_visible && self.terminal_command_sender.read(cx).compact_focused() {
+            return Some(WorkspaceImeTarget::TerminalCommandSenderCompact);
         }
 
         if let Some(selection) = self.selected_ime_range.as_ref()
@@ -1927,6 +1976,9 @@ impl WorkspaceApp {
     ) -> bool {
         // This helper owns the repaint notification for all mouse-down
         // selection paths, so callers must not issue a second cx.notify().
+        if target != WorkspaceImeTarget::TerminalCommandSenderCompact {
+            self.blur_compact_terminal_command_sender(cx);
+        }
         if event.click_count <= 1 || event.modifiers.shift {
             return self.begin_ime_selection(
                 target,
@@ -3410,15 +3462,25 @@ impl WorkspaceApp {
         if ime_target_is_read_only(target) {
             return true;
         }
-        let item = cx.read_from_clipboard();
-        if target == WorkspaceImeTarget::AiChatInput
-            && let Some(item) = item.as_ref()
-            && self.paste_ai_image(item, cx)
-        {
-            return true;
+        if let Some(item) = cx.read_from_clipboard() {
+            self.paste_text_input_item(target, item, cx);
         }
-        let Some(text) = item.and_then(|item| item.text()) else {
-            return true;
+        true
+    }
+
+    fn paste_text_input_item(
+        &mut self,
+        target: WorkspaceImeTarget,
+        item: ClipboardItem,
+        cx: &mut Context<Self>,
+    ) {
+        if ime_target_is_read_only(target)
+            || (target == WorkspaceImeTarget::AiChatInput && self.paste_ai_image(&item, cx))
+        {
+            return;
+        }
+        let Some(text) = item.into_text() else {
+            return;
         };
         // Clipboard reads can contain private keys or passphrases. Own both the
         // platform result and normalized copy with zeroizing drop semantics.
@@ -3439,7 +3501,6 @@ impl WorkspaceApp {
         if matches!(target, WorkspaceImeTarget::Sftp(..)) {
             self.notify_ime_target(target, cx);
         }
-        true
     }
 
     pub(super) fn select_all_active_text_input(&mut self, cx: &mut Context<Self>) -> bool {

@@ -759,6 +759,14 @@ impl TerminalSessionBackend for DockerExecSession {
         }
     }
 
+    fn retained_grid_bounds(&self) -> TerminalRetainedBounds {
+        retained_grid_bounds_from_term(&self.term.lock())
+    }
+
+    fn extract_grid_text(&self, request: GridTextExtractRequest) -> GridTextExtractResult {
+        extract_grid_text_from_term(&self.term.lock(), request)
+    }
+
     fn search_matches(&self, query: &str) -> Vec<TerminalSearchMatch> {
         let term = self.term.lock();
         search_matches_from_term(&term, self.resize.cols, query)
@@ -856,6 +864,17 @@ impl TerminalSessionBackend for DockerExecSession {
             &self.palette,
             previous,
         )
+    }
+
+    fn capture_logical_viewport(
+        &self,
+        request: crate::LogicalViewportRequest,
+    ) -> Option<crate::LogicalViewport> {
+        Some(crate::capture_logical_viewport_from_term(
+            &self.term.lock(),
+            &self.palette,
+            request,
+        ))
     }
 
     fn snapshot_with_display_offset(

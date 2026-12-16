@@ -38,6 +38,9 @@ pub fn is_connection_key_input(input: SettingsInput) -> bool {
             | SettingsInput::ManagedKeyPastePrivateKey
             | SettingsInput::ManagedKeyPastePassphrase
             | SettingsInput::ManagedKeyRenameName
+            | SettingsInput::ManagedKeyGenerateName
+            | SettingsInput::ManagedKeyGenerateComment
+            | SettingsInput::ManagedKeyGeneratePassphrase
     )
 }
 
@@ -46,6 +49,7 @@ pub fn is_surface_input(input: SettingsInput) -> bool {
         input,
         SettingsInput::SettingsSearch
             | SettingsInput::SkillSearch
+            | SettingsInput::AiContextWindowSearch
             | SettingsInput::AiToolUseMaxRounds
             | SettingsInput::AiModelContextWindow(_, _)
             | SettingsInput::KeybindingSearch
@@ -132,14 +136,8 @@ impl SettingsControls<'_> {
         width: Option<f32>,
         _: &App,
     ) -> AnyElement {
-        let resolved_width = width.map(|min_width| {
-            oxideterm_gpui_ui::select::estimate_select_trigger_width(
-                self.tokens,
-                min_width,
-                360.0,
-                [value.as_str()],
-            )
-        });
+        // Keep trigger widths deterministic by tier so sibling selects in the
+        // same card stay left-aligned without jittering as the selected label changes.
         let trigger = self.select_trigger(
             value,
             false,
@@ -147,13 +145,7 @@ impl SettingsControls<'_> {
             self.open_select == Some(select),
             self.select_origin,
         );
-        self.select_control(
-            select,
-            disabled,
-            resolved_width,
-            trigger,
-            self.dispatch.clone(),
-        )
+        self.select_control(select, disabled, width, trigger, self.dispatch.clone())
     }
 
     pub fn setting_row(

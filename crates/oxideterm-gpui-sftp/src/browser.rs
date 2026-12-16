@@ -114,6 +114,7 @@ pub struct SftpBrowserFrame {
     #[cfg(target_family = "wasm")]
     pub device_folder_picker: bool,
     pub sidebar: bool,
+    pub scrollbar_right_inset: f32,
     pub sidebar_target: Option<NodeId>,
     pub sidebar_open: Option<NodeId>,
     pub active_sftp_tab: bool,
@@ -160,9 +161,7 @@ impl SftpBrowserView {
         cx: &mut App,
     ) -> AnyElement {
         source.update(cx, |state, _| {
-            state
-                .ime_overrides
-                .retain(|input, _| *input == SftpInput::DialogValue);
+            state.ime_overrides.retain(|input, _| input.is_dialog());
         });
         if let Some(view) = source.read(cx).feature_views.browser.clone() {
             view.update(cx, |view, cx| view.configure(frame, cx));
@@ -630,6 +629,7 @@ impl SftpBrowserView {
         let frame = SftpFileListFrame {
             pane,
             tree_enabled: self.tree_enabled,
+            scrollbar_right_inset: self.scrollbar_right_inset,
             tokens: self.tokens,
             i18n: self.i18n.clone(),
             focus: self.focus_handle.clone(),
@@ -715,7 +715,7 @@ impl SftpBrowserView {
                     }
                 });
             }
-            SftpFileListRequest::BlankPressed { pane, tree } => {
+            SftpFileListRequest::BlankPressed { pane, tree, go_up } => {
                 window.focus(&self.focus_handle, cx);
                 let menu_changed = self
                     .sftp_view()
@@ -740,7 +740,10 @@ impl SftpBrowserView {
                         }
                         changed
                     });
-                if menu_changed || selection_changed || tree_selection_changed {
+                if *go_up {
+                    self.navigate_path(*pane, "..", cx);
+                    cx.notify();
+                } else if menu_changed || selection_changed || tree_selection_changed {
                     cx.notify();
                 }
             }
@@ -989,6 +992,7 @@ mod tests {
     fn browser_frame(bookmarks: Entity<SftpBookmarks>, cx: &mut gpui::App) -> SftpBrowserFrame {
         SftpBrowserFrame {
             sidebar: false,
+            scrollbar_right_inset: 0.0,
             sidebar_target: None,
             sidebar_open: None,
             active_sftp_tab: true,
@@ -1057,6 +1061,8 @@ mod tests {
             mono_font: "monospace".into(),
             ui_font: "sans-serif".into(),
             ime: test_ime(99, None),
+            bookmark_local_ime: test_ime(100, None),
+            bookmark_remote_ime: test_ime(101, None),
             has_background: false,
             selectable: Rc::new(|_, text, _| div().child(text).into_any_element()),
             dispatch: Rc::new(|_, _, _| {}),

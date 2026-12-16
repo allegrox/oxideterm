@@ -8,8 +8,9 @@
 
 use oxideterm_gpui_ui::select::SelectAnchorId;
 pub use oxideterm_settings_model::{
-    SettingsBackgroundTabIcon, SettingsInput, SettingsKeybindingScopeFilter, SettingsSelect,
-    SettingsSlider, SettingsTab, SettingsTabIcon, TerminalSettingsPage,
+    ConnectionsSettingsPage, SettingsBackgroundTabIcon, SettingsInput,
+    SettingsKeybindingScopeFilter, SettingsSelect, SettingsSlider, SettingsTab, SettingsTabIcon,
+    TerminalSettingsPage,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -20,8 +21,7 @@ pub enum ActiveSurface {
 
 pub fn settings_tab_from_ai_section(section: &str) -> Option<SettingsTab> {
     match section {
-        "general" => Some(SettingsTab::General),
-        "portable" => Some(SettingsTab::Portable),
+        "general" | "portable" => Some(SettingsTab::General),
         "terminal" => Some(SettingsTab::Terminal),
         "appearance" => Some(SettingsTab::Appearance),
         "local" | "local_terminal" => Some(SettingsTab::Terminal),
@@ -32,7 +32,7 @@ pub fn settings_tab_from_ai_section(section: &str) -> Option<SettingsTab> {
         "reconnect" => Some(SettingsTab::Connections),
         "sftp" => Some(SettingsTab::Sftp),
         "ide" => Some(SettingsTab::Ide),
-        "ai" | "assistant" => Some(SettingsTab::Ai),
+        "ai" | "assistant" | "mcp" => Some(SettingsTab::Ai),
         "knowledge" | "rag" => Some(SettingsTab::Knowledge),
         "keybindings" | "keyboard" => Some(SettingsTab::Keybindings),
         "help" => Some(SettingsTab::Help),
@@ -87,6 +87,7 @@ impl SettingsSelectAnchorExt for SettingsSelect {
             Self::SshLatencyInterval => SelectAnchorId::SettingsSshLatencyInterval,
             Self::TerminalBackspaceSequence => SelectAnchorId::SettingsTerminalBackspaceSequence,
             Self::TerminalDeleteSequence => SelectAnchorId::SettingsTerminalDeleteSequence,
+            Self::TerminalMousePriority => SelectAnchorId::SettingsTerminalMousePriority,
             Self::TerminalRightClickAction => SelectAnchorId::SettingsTerminalRightClickAction,
             Self::TerminalSessionLogFileMode => SelectAnchorId::SettingsTerminalSessionLogFileMode,
             Self::TerminalCursorStyle => SelectAnchorId::SettingsTerminalCursorStyle,
@@ -117,6 +118,16 @@ impl SettingsSelectAnchorExt for SettingsSelect {
             Self::LoginManagedKey => SelectAnchorId::SettingsLoginManagedKey,
             Self::ConnectionIdleTimeout => SelectAnchorId::SettingsConnectionIdleTimeout,
             Self::ClosedSessionRetention => SelectAnchorId::SettingsClosedSessionRetention,
+            Self::MonitorSamplingInterval => SelectAnchorId::SettingsMonitorSamplingInterval,
+            Self::GpuSamplingInterval => SelectAnchorId::SettingsGpuSamplingInterval,
+            Self::ProcessesSamplingInterval => SelectAnchorId::SettingsProcessesSamplingInterval,
+            Self::ContainerSamplingInterval => SelectAnchorId::SettingsContainerSamplingInterval,
+            Self::ServicesSamplingInterval => SelectAnchorId::SettingsServicesSamplingInterval,
+            Self::LogsSamplingInterval => SelectAnchorId::SettingsLogsSamplingInterval,
+            Self::PortsSamplingInterval => SelectAnchorId::SettingsPortsSamplingInterval,
+            Self::FilesystemsSamplingInterval => {
+                SelectAnchorId::SettingsFilesystemsSamplingInterval
+            }
             Self::ReconnectMaxAttempts => SelectAnchorId::SettingsReconnectMaxAttempts,
             Self::ReconnectBaseDelay => SelectAnchorId::SettingsReconnectBaseDelay,
             Self::ReconnectMaxDelay => SelectAnchorId::SettingsReconnectMaxDelay,
@@ -128,6 +139,7 @@ impl SettingsSelectAnchorExt for SettingsSelect {
             Self::AiProviderTemplate => SelectAnchorId::SettingsAiProviderTemplate,
             Self::AiEmbeddingProvider => SelectAnchorId::SettingsAiEmbeddingProvider,
             Self::AiWebSearchProvider => SelectAnchorId::SettingsAiWebSearchProvider,
+            Self::AiSubagentModel => SelectAnchorId::SettingsAiSubagentModel,
             Self::KnowledgeCollectionScope => SelectAnchorId::SettingsKnowledgeCollectionScope,
             Self::KnowledgeDocumentFormat => SelectAnchorId::SettingsKnowledgeDocumentFormat,
             Self::AiMcpTransport => SelectAnchorId::SettingsAiMcpTransport,

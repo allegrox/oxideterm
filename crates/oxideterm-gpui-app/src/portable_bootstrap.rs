@@ -8,23 +8,36 @@ use std::ops::Range;
 use gpui::{
     App, AppContext, Bounds, Context, CursorStyle, Element, ElementId, FocusHandle, Focusable,
     GlobalElementId, InputHandler, InspectorElementId, InteractiveElement, IntoElement,
-    KeyDownEvent, LayoutId, MouseButton, ParentElement, Pixels, Render, SharedString, Styled, Task,
-    UTF16Selection, Window, WindowDecorations, div, prelude::FluentBuilder, px, rgb, rgba,
+    KeyDownEvent, LayoutId, MouseButton, ParentElement, Pixels, Render, SharedString, Styled,
+    StyledImage, Task, UTF16Selection, Window, WindowDecorations, div, prelude::FluentBuilder, px,
+    relative, rgb, rgba, svg,
 };
 use oxideterm_editor_core::utf16::utf16_offset_for_char_index;
+use oxideterm_gpui_ui::icons::LucideIcon;
 use oxideterm_gpui_ui::text_input::{
     TextInputViewport, text_input_visual_range, text_input_with_viewport,
 };
-use oxideterm_gpui_ui::{ButtonTone, TextInputView, button, text_input_anchor_probe};
+use oxideterm_gpui_ui::{
+    ButtonTone, MonospaceDatumOptions, MonospaceDatumTone, TextInputView, apply_ui_font, button,
+    monospace_datum, text_input_anchor_probe,
+};
 use oxideterm_i18n::I18n;
 use oxideterm_portable_runtime::{PortableBootstrapStatus, PortableStatusSnapshot};
 use oxideterm_secret_store::vault::{self, VaultBootstrapStatus, VaultError, VaultStatusSnapshot};
-use oxideterm_settings::{PersistedSettings, WindowUiState};
+use oxideterm_settings::{AppIconVariant, PersistedSettings, WindowUiState};
 use oxideterm_theme::ThemeTokens;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::single_instance::SingleInstanceReceiver;
-use crate::workspace::{locale_from_settings, portable_bootstrap_tokens_from_settings};
+use crate::workspace::{
+    locale_from_settings, lock_screen_visual, portable_bootstrap_tokens_from_settings,
+};
+
+const BOOTSTRAP_CONSOLE_WIDE_WIDTH: f32 = 780.0;
+const BOOTSTRAP_CONSOLE_NARROW_WIDTH: f32 = 440.0;
+const BOOTSTRAP_CONSOLE_WIDE_BREAKPOINT: f32 = 780.0;
+const BOOTSTRAP_CHAMBER_WIDE_RATIO: f32 = 0.44;
+const BOOTSTRAP_BRAND_ICON_SIZE: f32 = 22.0;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum BootstrapInput {
@@ -75,6 +88,8 @@ struct BootstrapWindow {
     portable_status: Option<PortableStatusSnapshot>,
     i18n: I18n,
     tokens: ThemeTokens,
+    ui_font_family: String,
+    app_icon: AppIconVariant,
     focus_handle: FocusHandle,
     active_input: BootstrapInput,
     password: Zeroizing<String>,
@@ -83,7 +98,6 @@ struct BootstrapWindow {
     selection_reversed: bool,
     input_viewports: [TextInputViewport; 2],
     drag_anchor: Option<usize>,
-    marked_range: Option<Range<usize>>,
     password_bounds: Option<Bounds<Pixels>>,
     confirm_password_bounds: Option<Bounds<Pixels>>,
     error: Option<String>,
@@ -215,6 +229,8 @@ impl BootstrapWindow {
                     gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
                 ),
             ),
+            ui_font_family: settings.appearance.ui_font_family.clone(),
+            app_icon: settings.appearance.app_icon,
             focus_handle,
             active_input: BootstrapInput::Password,
             password: Zeroizing::new(String::new()),
@@ -223,7 +239,6 @@ impl BootstrapWindow {
             selection_reversed: false,
             input_viewports: Default::default(),
             drag_anchor: None,
-            marked_range: None,
             password_bounds: None,
             confirm_password_bounds: None,
             error: None,
@@ -273,7 +288,6 @@ impl BootstrapWindow {
 
     fn focus_input(&mut self, input: BootstrapInput, window: &mut Window, cx: &mut Context<Self>) {
         self.active_input = input;
-        self.marked_range = None;
         self.drag_anchor = None;
         let end = self.input_value(input).encode_utf16().count();
         self.selection = end..end;
@@ -286,16 +300,13 @@ impl BootstrapWindow {
         &mut self,
         replacement_range: Option<Range<usize>>,
         text: &str,
-        mark_inserted_text: bool,
         cx: &mut Context<Self>,
     ) {
         if !self.accepts_input() {
             return;
         }
         let value_len = self.input_value(self.active_input).encode_utf16().count();
-        let range = replacement_range
-            .or_else(|| self.marked_range.clone())
-            .unwrap_or_else(|| self.selection.clone());
+        let range = replacement_range.unwrap_or_else(|| self.selection.clone());
         let clamped = range.start.min(value_len)..range.end.min(value_len);
         let inserted_len = text.encode_utf16().count();
         replace_utf16(
@@ -306,13 +317,12 @@ impl BootstrapWindow {
         let inserted_range = clamped.start..clamped.start + inserted_len;
         self.selection = inserted_range.end..inserted_range.end;
         self.selection_reversed = false;
-        self.marked_range = mark_inserted_text.then_some(inserted_range);
         cx.notify();
     }
 
     fn delete_backward(&mut self, cx: &mut Context<Self>) {
         if self.selection.start != self.selection.end {
-            self.replace_active_text(None, "", false, cx);
+            self.replace_active_text(None, "", cx);
             return;
         }
         let caret = self.selection.start;
@@ -321,21 +331,21 @@ impl BootstrapWindow {
         }
         let value = self.input_value(self.active_input);
         let previous = previous_utf16_boundary(value, caret);
-        self.replace_active_text(Some(previous..caret), "", false, cx);
+        self.replace_active_text(Some(previous..caret), "", cx);
     }
 
-    fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
+    fn paste_item(&mut self, item: gpui::ClipboardItem, cx: &mut Context<Self>) {
         if !self.accepts_input() {
             return;
         }
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+        let Some(text) = item.into_text() else {
             return;
         };
         let clipboard_text = Zeroizing::new(text);
         // Browser password inputs are single-line. Keep that contract while
         // zeroizing both the clipboard copy and its normalized replacement.
         let normalized = Zeroizing::new(clipboard_text.replace(['\r', '\n'], ""));
-        self.replace_active_text(None, normalized.as_str(), false, cx);
+        self.replace_active_text(None, normalized.as_str(), cx);
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -356,7 +366,6 @@ impl BootstrapWindow {
         let password = std::mem::replace(&mut self.password, Zeroizing::new(String::new()));
         self.confirm_password.zeroize();
         self.selection = 0..0;
-        self.marked_range = None;
         self.error = None;
         let action = self.action;
         let window_handle = window.window_handle();
@@ -461,16 +470,12 @@ impl BootstrapWindow {
                     let end = self.input_value(self.active_input).encode_utf16().count();
                     self.selection = 0..end;
                     self.selection_reversed = false;
-                    self.marked_range = None;
                     cx.stop_propagation();
                     cx.notify();
                 }
                 // Passwords must never leave the bootstrap owner via
                 // an ordinary copy or cut action.
                 "c" | "x" => cx.stop_propagation(),
-                // The bound Paste action owns clipboard insertion. Stop the
-                // following raw key event so the same text cannot be inserted twice.
-                "v" => cx.stop_propagation(),
                 _ => {}
             }
             return;
@@ -515,12 +520,12 @@ impl BootstrapWindow {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .child(
                 div()
-                    .text_size(px(self.tokens.metrics.ui_text_sm))
+                    .text_size(px(self.tokens.metrics.ui_text_xs))
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(self.tokens.ui.text))
+                    .text_color(rgb(self.tokens.ui.text_secondary))
                     .child(self.i18n.t(label_key)),
             )
             .child(text_input_anchor_probe(
@@ -587,27 +592,81 @@ impl BootstrapWindow {
             ))
     }
 
-    fn render_path_row(&self, label_key: &str, value: String) -> impl IntoElement {
+    fn render_path_item(
+        &self,
+        icon: LucideIcon,
+        label_key: &str,
+        value: String,
+    ) -> impl IntoElement {
         div()
             .w_full()
+            .min_w(px(0.0))
+            .px(px(12.0))
+            .py(px(9.0))
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(3.0))
             .child(
                 div()
-                    .text_size(px(self.tokens.metrics.ui_text_sm))
-                    .text_color(rgb(self.tokens.ui.text_muted))
-                    .child(self.i18n.t(label_key)),
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        svg()
+                            .path(icon.path())
+                            .size(px(12.0))
+                            .flex_none()
+                            .text_color(rgb(self.tokens.ui.text_muted)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(self.tokens.metrics.ui_text_xs))
+                            .text_color(rgb(self.tokens.ui.text_muted))
+                            .child(self.i18n.t(label_key)),
+                    ),
             )
             .child(
-                div()
-                    .w_full()
-                    .p(px(10.0))
-                    .rounded(px(self.tokens.radii.sm))
-                    .bg(rgb(self.tokens.ui.bg_sunken))
-                    .text_size(px(self.tokens.metrics.ui_text_xs))
-                    .text_color(rgb(self.tokens.ui.text_secondary))
-                    .child(value),
+                div().w_full().min_w(px(0.0)).overflow_hidden().child(
+                    monospace_datum(
+                        &self.tokens,
+                        value,
+                        Some(SharedString::from(
+                            self.tokens.metrics.markdown_code_font_family,
+                        )),
+                        MonospaceDatumOptions::new(MonospaceDatumTone::Primary)
+                            .text_size(self.tokens.metrics.ui_text_xs),
+                    )
+                    .text_color(rgb(self.tokens.ui.text_secondary)),
+                ),
+            )
+    }
+
+    fn render_portable_paths_card(&self, status: &PortableStatusSnapshot) -> impl IntoElement {
+        div()
+            .w_full()
+            .min_w(px(0.0))
+            .rounded(px(self.tokens.radii.md))
+            .border_1()
+            .border_color(rgb(self.tokens.ui.border))
+            .bg(rgb(self.tokens.ui.bg_sunken))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(self.render_path_item(
+                LucideIcon::Folder,
+                "portable_bootstrap.data_dir_label",
+                status.data_dir.clone(),
+            ))
+            .child(div().w_full().h(px(1.0)).bg(rgb(self.tokens.ui.border)))
+            .child(
+                self.render_path_item(
+                    LucideIcon::FileLock,
+                    "portable_bootstrap.keystore_path_label",
+                    status
+                        .keystore_path
+                        .clone()
+                        .unwrap_or_else(|| self.i18n.t("portable_bootstrap.keystore_pending")),
+                ),
             )
     }
 }
@@ -657,9 +716,12 @@ impl Render for BootstrapWindow {
             (BootstrapAction::CreateVault, true) => self.i18n.t("vault_bootstrap.setup_pending"),
             (BootstrapAction::UnlockVault, true) => self.i18n.t("vault_bootstrap.unlock_pending"),
         };
+        let submit_disabled = pending || (self.accepts_input() && self.password.is_empty());
         let submit = button(&self.tokens, submit_label, ButtonTone::Primary)
             .w_full()
-            .opacity(if pending { 0.55 } else { 1.0 })
+            .h(px(36.0))
+            .justify_center()
+            .opacity(if submit_disabled { 0.55 } else { 1.0 })
             .when(!pending, |button| {
                 button.on_mouse_down(
                     MouseButton::Left,
@@ -670,7 +732,7 @@ impl Render for BootstrapWindow {
                 )
             });
 
-        let mut form = div().w_full().flex().flex_col().gap(px(16.0));
+        let mut form = div().w_full().flex().flex_col().gap(px(14.0));
         if self.action != BootstrapAction::RetryOsKeychain {
             form = form.child(self.render_password_input(
                 BootstrapInput::Password,
@@ -699,93 +761,227 @@ impl Render for BootstrapWindow {
             form = form.child(
                 div()
                     .w_full()
-                    .p(px(10.0))
-                    .rounded(px(self.tokens.radii.sm))
+                    .rounded(px(self.tokens.radii.md))
                     .border_1()
-                    .border_color(rgba((self.tokens.ui.error << 8) | 0x66))
-                    .bg(rgba((self.tokens.ui.error << 8) | 0x18))
-                    .text_size(px(self.tokens.metrics.ui_text_sm))
-                    .text_color(rgb(self.tokens.ui.error))
-                    .child(error),
+                    .border_color(rgba((self.tokens.ui.error << 8) | 0x4d))
+                    .bg(rgba((self.tokens.ui.error << 8) | 0x1a))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .flex()
+                    .items_start()
+                    .gap(px(8.0))
+                    .child(
+                        svg()
+                            .path(LucideIcon::AlertCircle.path())
+                            .size(px(14.0))
+                            .mt(px(2.0))
+                            .flex_none()
+                            .text_color(rgb(self.tokens.ui.error)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(self.tokens.metrics.ui_text_sm))
+                            .text_color(rgb(self.tokens.ui.error))
+                            .child(error),
+                    ),
             );
         }
         form = form.child(submit);
 
-        div()
-            .id("bootstrap-window")
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::handle_key_down))
-            .on_action(cx.listener(|_this, _: &crate::Copy, _window, cx| {
-                cx.stop_propagation();
-            }))
-            .on_action(cx.listener(|_this, _: &crate::Cut, _window, cx| {
-                cx.stop_propagation();
-            }))
-            .on_action(cx.listener(|this, _: &crate::Paste, _window, cx| {
-                this.paste_from_clipboard(cx);
-                cx.stop_propagation();
-            }))
-            .size_full()
+        let wide = f32::from(window.viewport_size().width) >= BOOTSTRAP_CONSOLE_WIDE_BREAKPOINT;
+        let padlock = if self.error.is_some() {
+            lock_screen_visual::PadlockVisual::settled_error()
+        } else {
+            lock_screen_visual::PadlockVisual::settled_locked()
+        };
+        let padlock_size = if wide {
+            lock_screen_visual::APP_LOCK_CHAMBER_SIZE_WIDE
+        } else {
+            88.0
+        };
+        let icon_source = crate::app_icon::app_icon_trimmed_source_sized(
+            self.app_icon,
+            BOOTSTRAP_BRAND_ICON_SIZE,
+        );
+
+        let chamber = div()
+            .bg(rgb(self.tokens.ui.bg_panel))
+            .when(wide, |chamber| {
+                chamber
+                    .w(relative(BOOTSTRAP_CHAMBER_WIDE_RATIO))
+                    .flex_none()
+                    .border_r_1()
+                    .border_color(rgb(self.tokens.ui.border))
+            })
+            .when(!wide, |chamber| {
+                chamber
+                    .w_full()
+                    .border_b_1()
+                    .border_color(rgb(self.tokens.ui.border))
+            })
+            .px(px(if wide { 28.0 } else { 24.0 }))
+            .py(px(if wide { 28.0 } else { 20.0 }))
             .flex()
-            .items_center()
-            .justify_center()
-            .p(px(32.0))
-            .bg(rgb(self.tokens.ui.bg))
-            .text_color(rgb(self.tokens.ui.text))
-            .font_family(self.tokens.metrics.font_family)
+            .flex_col()
+            .justify_between()
+            .gap(px(if wide { 16.0 } else { 12.0 }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .when(!wide, |row| row.justify_center())
+                    .gap(px(8.0))
+                    .child(
+                        gpui::img(icon_source)
+                            .size(px(BOOTSTRAP_BRAND_ICON_SIZE))
+                            .flex_none()
+                            .object_fit(gpui::ObjectFit::Contain),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .line_height(px(20.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(self.tokens.ui.text_heading))
+                            .child("OxideTerm"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .py(px(4.0))
+                    .child(lock_screen_visual::render_padlock_mechanism(
+                        self.tokens.ui,
+                        padlock_size,
+                        padlock,
+                    )),
+            )
             .child(
                 div()
                     .w_full()
-                    .max_w(px(760.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(22.0))
-                    .p(px(28.0))
-                    .rounded(px(self.tokens.radii.lg))
-                    .border_1()
-                    .border_color(rgb(self.tokens.ui.border))
-                    .bg(rgb(self.tokens.ui.bg_card))
-                    .child(
-                        div()
-                            .text_size(px(self.tokens.metrics.ui_text_2xl))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(self.tokens.ui.text_heading))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(self.tokens.metrics.ui_text_base))
-                            .line_height(px(self.tokens.metrics.ui_text_base + 8.0))
-                            .text_color(rgb(self.tokens.ui.text_muted))
-                            .child(description),
-                    )
-                    .when_some(self.portable_status.as_ref(), |card, status| {
-                        card.child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .gap(px(12.0))
-                                .child(self.render_path_row(
-                                    "portable_bootstrap.data_dir_label",
-                                    status.data_dir.clone(),
-                                ))
-                                .child(self.render_path_row(
-                                    "portable_bootstrap.keystore_path_label",
-                                    status.keystore_path.clone().unwrap_or_else(|| {
-                                        self.i18n.t("portable_bootstrap.keystore_pending")
-                                    }),
-                                )),
-                        )
-                    })
-                    .child(form),
+                    .when(!wide, |desc| desc.text_center())
+                    .text_size(px(self.tokens.metrics.ui_text_xs))
+                    .line_height(px(18.0))
+                    .text_color(rgb(self.tokens.ui.text_muted))
+                    .child(description),
+            );
+
+        let form_panel = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .bg(rgb(self.tokens.ui.bg_card))
+            .px(px(if wide { 36.0 } else { 26.0 }))
+            .py(px(if wide { 34.0 } else { 24.0 }))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(18.0))
+            .child(
+                div()
+                    .text_size(px(20.0))
+                    .line_height(px(26.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(self.tokens.ui.text_heading))
+                    .child(title),
             )
-            .when(self.accepts_input(), |root| {
-                root.child(BootstrapInputElement {
-                    entity: cx.entity(),
-                    focus_handle: self.focus_handle.clone(),
-                })
+            .when_some(self.portable_status.as_ref(), |panel, status| {
+                panel.child(self.render_portable_paths_card(status))
             })
+            .child(form);
+
+        let light = self.tokens.ui.is_light();
+        let console_shadows = vec![
+            gpui::BoxShadow {
+                color: gpui::rgba(if light { 0x00000014 } else { 0x0000005c }).into(),
+                offset: gpui::point(px(0.0), px(22.0)),
+                blur_radius: px(48.0),
+                spread_radius: px(-8.0),
+                inset: false,
+            },
+            gpui::BoxShadow {
+                color: gpui::rgba(if light { 0x0000000c } else { 0x00000038 }).into(),
+                offset: gpui::point(px(0.0), px(6.0)),
+                blur_radius: px(16.0),
+                spread_radius: px(-2.0),
+                inset: false,
+            },
+            gpui::BoxShadow {
+                color: gpui::rgba(if light { 0xffffff80 } else { 0xffffff12 }).into(),
+                offset: gpui::point(px(0.0), px(1.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+        ];
+
+        let console = div()
+            .w_full()
+            .max_w(px(if wide {
+                BOOTSTRAP_CONSOLE_WIDE_WIDTH
+            } else {
+                BOOTSTRAP_CONSOLE_NARROW_WIDTH
+            }))
+            .when(wide, |card| card.min_h(px(412.0)))
+            .rounded(px(self.tokens.radii.lg + 6.0))
+            .bg(rgb(self.tokens.ui.bg_card))
+            .border_1()
+            .border_color(rgb(self.tokens.ui.border))
+            .shadow(console_shadows)
+            .overflow_hidden()
+            .flex()
+            .when(wide, |card| card.flex_row())
+            .when(!wide, |card| card.flex_col())
+            .child(chamber)
+            .child(form_panel);
+
+        apply_ui_font(
+            div()
+                .id("bootstrap-window")
+                .size_full()
+                .relative()
+                .bg(rgb(self.tokens.ui.bg))
+                .text_color(rgb(self.tokens.ui.text)),
+            &self.ui_font_family,
+        )
+        .track_focus(&self.focus_handle)
+        .on_key_down(cx.listener(Self::handle_key_down))
+        .on_action(cx.listener(|_this, _: &crate::Copy, _window, cx| {
+            cx.stop_propagation();
+        }))
+        .on_action(cx.listener(|_this, _: &crate::Cut, _window, cx| {
+            cx.stop_propagation();
+        }))
+        .on_action(cx.listener(|this, _: &crate::Paste, _window, cx| {
+            if let Some(item) = cx.read_from_clipboard() {
+                this.paste_item(item, cx);
+            }
+            cx.stop_propagation();
+        }))
+        .child(lock_screen_visual::render_lock_screen_backdrop(
+            self.tokens.ui,
+        ))
+        .child(
+            div()
+                .size_full()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(32.0))
+                .py(px(28.0))
+                .child(console),
+        )
+        .when(self.accepts_input(), |root| {
+            root.child(BootstrapInputElement {
+                entity: cx.entity(),
+                focus_handle: self.focus_handle.clone(),
+            })
+        })
     }
 }
 
@@ -871,9 +1067,8 @@ impl InputHandler for BootstrapInputHandler {
         }))
     }
 
-    fn marked_text_range(&mut self, _window: &mut Window, cx: &mut App) -> Option<Range<usize>> {
-        self.entity
-            .update(cx, |this, _cx| this.marked_range.clone())
+    fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
+        None
     }
 
     fn text_for_range(
@@ -896,28 +1091,24 @@ impl InputHandler for BootstrapInputHandler {
         cx: &mut App,
     ) {
         self.entity.update(cx, |this, cx| {
-            this.replace_active_text(replacement_range, text, false, cx);
+            this.replace_active_text(replacement_range, text, cx);
         });
     }
 
     fn replace_and_mark_text_in_range(
         &mut self,
-        range_utf16: Option<Range<usize>>,
-        new_text: &str,
-        _new_selected_range: Option<Range<usize>>,
-        _window: &mut Window,
-        cx: &mut App,
+        _: Option<Range<usize>>,
+        _: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut App,
     ) {
-        self.entity.update(cx, |this, cx| {
-            this.replace_active_text(range_utf16, new_text, true, cx);
-        });
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, cx: &mut App) {
-        self.entity.update(cx, |this, cx| {
-            this.marked_range = None;
-            cx.notify();
-        });
+    fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
+
+    fn paste(&mut self, item: gpui::ClipboardItem, _: &mut Window, cx: &mut App) {
+        self.entity.update(cx, |this, cx| this.paste_item(item, cx));
     }
 
     fn bounds_for_range(
@@ -954,8 +1145,15 @@ impl InputHandler for BootstrapInputHandler {
         })
     }
 
-    fn prefers_ime_for_printable_keys(&mut self, _window: &mut Window, _cx: &mut App) -> bool {
-        true
+    fn text_input_configuration(
+        &mut self,
+        _: &mut Window,
+        _: &mut App,
+    ) -> gpui::TextInputConfiguration {
+        gpui::TextInputConfiguration {
+            secure: true,
+            ..Default::default()
+        }
     }
 }
 

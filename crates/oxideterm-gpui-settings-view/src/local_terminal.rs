@@ -17,9 +17,6 @@ use crate::{
     terminal_semantic_scheme_label,
 };
 
-const SETTINGS_RECONNECT_FIELD_BASIS: f32 = 240.0;
-const SETTINGS_RECONNECT_HINT_LINE_HEIGHT: f32 = 16.0;
-
 #[derive(Clone)]
 pub enum LocalTerminalRequest {
     BrowseShell(String),
@@ -160,25 +157,30 @@ impl LocalTerminalPage<'_> {
                     ))
                 })
                 .into_any_element();
-            rows.push(self.card_separator());
-            rows.push(self.setting_row(
-                "settings_view.local_terminal.shell_path",
-                "settings_view.local_terminal.shell_path_hint",
-                controls,
-                cx,
-            ));
+            let mut path_slot = div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(self.setting_row(
+                    "settings_view.local_terminal.shell_path",
+                    "settings_view.local_terminal.shell_path_hint",
+                    controls,
+                    cx,
+                ));
             if invalid {
-                rows.push(
+                path_slot = path_slot.child(
                     div()
                         .text_size(px(self.tokens.metrics.ui_text_xs))
                         .text_color(rgb(self.tokens.ui.error))
                         .child(
                             self.i18n
                                 .t("settings_view.local_terminal.shell_path_invalid"),
-                        )
-                        .into_any_element(),
+                        ),
                 );
             }
+            rows.push(path_slot.into_any_element());
         }
         let scheme_label = settings
             .local_terminal
@@ -192,7 +194,6 @@ impl LocalTerminalPage<'_> {
                         &application_semantic_scheme_label(settings, &self.i18n),
                     )
             });
-        rows.push(self.card_separator());
         rows.push(self.setting_row(
             "settings_view.local_terminal.shell_scheme",
             "",
@@ -214,7 +215,6 @@ impl LocalTerminalPage<'_> {
             SettingsSectionId::TerminalLocalShell => {
                 let mut shell_rows = vec![self.local_shell_select_row(settings, cx)];
                 shell_rows.extend(self.local_shell_options_rows(settings, cx));
-                shell_rows.push(self.card_separator());
                 shell_rows.push(
                     self.setting_row(
                         "settings_view.local_terminal.default_cwd",
@@ -238,10 +238,13 @@ impl LocalTerminalPage<'_> {
                         settings.local_terminal.default_shell_id.as_deref(),
                     )
                 {
-                    shell_rows.push(self.card_separator());
                     shell_rows.extend(self.local_oh_my_posh_rows(settings, cx));
                 }
-                self.settings_card("settings_view.local_terminal.shell", "", shell_rows)
+                self.settings_card(
+                    "settings_view.local_terminal.shell",
+                    "",
+                    self.separated_settings_rows(shell_rows),
+                )
             }
             SettingsSectionId::TerminalLocalShellProfile => self.settings_card(
                 "settings_view.local_terminal.shell_profile",
@@ -262,21 +265,26 @@ impl LocalTerminalPage<'_> {
     }
 
     fn local_oh_my_posh_rows(&self, settings: &PersistedSettings, cx: &App) -> Vec<AnyElement> {
-        let mut rows = vec![
-            self.card_subsection_header(
+        let mut header_and_toggle = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(self.card_subsection_header(
                 self.i18n.t("settings_view.local_terminal.oh_my_posh"),
                 None,
-            ),
-            self.bool_row(
+            ))
+            .child(self.bool_row(
                 "settings_view.local_terminal.oh_my_posh_enable",
                 "settings_view.local_terminal.oh_my_posh_enable_hint",
                 settings.local_terminal.oh_my_posh_enabled,
                 set_oh_my_posh,
                 cx,
-            ),
-        ];
+            ));
+        let mut rows = Vec::new();
         if settings.local_terminal.oh_my_posh_enabled {
-            rows.push(
+            header_and_toggle = header_and_toggle.child(
                 self.settings_callout(
                     SettingsCalloutTone::Info,
                     Some("lucide/info.svg"),
@@ -287,7 +295,7 @@ impl LocalTerminalPage<'_> {
                         .into_any_element(),
                 ),
             );
-            rows.push(self.card_separator());
+            rows.push(header_and_toggle.into_any_element());
             rows.push(
                 self.setting_row(
                     "settings_view.local_terminal.oh_my_posh_theme",
@@ -301,12 +309,14 @@ impl LocalTerminalPage<'_> {
                             .unwrap_or_default(),
                         self.i18n
                             .t("settings_view.local_terminal.oh_my_posh_theme_placeholder"),
-                        300.0,
+                        self.tokens.metrics.settings_text_input_wide_width,
                         cx,
                     ),
                     cx,
                 ),
             );
+        } else {
+            rows.push(header_and_toggle.into_any_element());
         }
         rows
     }
@@ -380,66 +390,49 @@ impl LocalTerminalPage<'_> {
         let reconnect_enabled = settings.reconnect.enabled;
         // Keep reconnect controls in one virtual-list item so the shared card
         // surface cannot be split by list spacing or independent measurement.
-        let strategy = div()
-            .flex()
-            .flex_col()
-            .gap(px(self.tokens.metrics.settings_card_gap))
-            .opacity(if reconnect_enabled { 1.0 } else { 0.4 })
-            .child(
-                self.card_subsection_header(self.i18n.t("settings_view.reconnect.strategy"), None),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(32.0))
-                    .child(self.reconnect_select_field(
-                        "settings_view.reconnect.max_attempts",
-                        "settings_view.reconnect.max_attempts_hint",
-                        SettingsSelect::ReconnectMaxAttempts,
-                        reconnect_attempt_label(settings.reconnect.max_attempts),
-                        reconnect_enabled,
-                        cx,
-                    ))
-                    .child(self.reconnect_select_field(
-                        "settings_view.reconnect.base_delay",
-                        "settings_view.reconnect.base_delay_hint",
-                        SettingsSelect::ReconnectBaseDelay,
-                        reconnect_delay_label(settings.reconnect.base_delay_ms),
-                        reconnect_enabled,
-                        cx,
-                    ))
-                    .child(self.reconnect_select_field(
-                        "settings_view.reconnect.max_delay",
-                        "settings_view.reconnect.max_delay_hint",
-                        SettingsSelect::ReconnectMaxDelay,
-                        reconnect_delay_label(settings.reconnect.max_delay_ms),
-                        reconnect_enabled,
-                        cx,
-                    )),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .pt(px(4.0))
-                    .text_size(px(self.tokens.metrics.ui_text_xs))
-                    .text_color(rgb(self.tokens.ui.text_muted))
-                    .child(self.i18n.t("settings_view.reconnect.formula_hint")),
-            )
-            .into_any_element();
+        let mut content = self.separated_settings_rows(vec![
+            self.reconnect_enabled_row(reconnect_enabled, cx),
+            self.reconnect_select_row(
+                "settings_view.reconnect.max_attempts",
+                "settings_view.reconnect.max_attempts_hint",
+                SettingsSelect::ReconnectMaxAttempts,
+                reconnect_attempt_label(settings.reconnect.max_attempts),
+                reconnect_enabled,
+                cx,
+            ),
+            self.reconnect_select_row(
+                "settings_view.reconnect.base_delay",
+                "settings_view.reconnect.base_delay_hint",
+                SettingsSelect::ReconnectBaseDelay,
+                reconnect_delay_label(settings.reconnect.base_delay_ms),
+                reconnect_enabled,
+                cx,
+            ),
+            self.reconnect_select_row(
+                "settings_view.reconnect.max_delay",
+                "settings_view.reconnect.max_delay_hint",
+                SettingsSelect::ReconnectMaxDelay,
+                reconnect_delay_label(settings.reconnect.max_delay_ms),
+                reconnect_enabled,
+                cx,
+            ),
+        ]);
+        content.push(
+            div()
+                .w_full()
+                .min_w_0()
+                .opacity(if reconnect_enabled { 1.0 } else { 0.45 })
+                .text_size(px(self.tokens.metrics.ui_text_xs))
+                .line_height(px(18.0))
+                .text_color(rgb(self.tokens.ui.text_muted))
+                .child(self.i18n.t("settings_view.reconnect.formula_hint"))
+                .into_any_element(),
+        );
 
         self.settings_card(
             "settings_view.reconnect.title",
             "settings_view.reconnect.description",
-            vec![
-                self.reconnect_enabled_row(reconnect_enabled, cx),
-                self.card_separator(),
-                strategy,
-            ],
+            content,
         )
     }
 
@@ -453,7 +446,7 @@ impl LocalTerminalPage<'_> {
         )
     }
 
-    pub fn reconnect_select_field(
+    fn reconnect_select_row(
         &self,
         label_key: &str,
         hint_key: &str,
@@ -462,44 +455,27 @@ impl LocalTerminalPage<'_> {
         enabled: bool,
         cx: &App,
     ) -> AnyElement {
-        let control = self.settings_select_control(select_id, value, !enabled, None, cx);
-
-        div()
-            .min_w_0()
-            .max_w_full()
-            .flex_1()
-            .flex_basis(px(SETTINGS_RECONNECT_FIELD_BASIS))
-            .grid()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .grid()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_size(px(self.tokens.metrics.ui_text_sm))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(rgb(self.tokens.ui.text))
-                            .child(self.i18n.t(label_key)),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .text_size(px(self.tokens.metrics.ui_text_xs))
-                            .line_height(px(SETTINGS_RECONNECT_HINT_LINE_HEIGHT))
-                            .text_color(rgb(self.tokens.ui.text_muted))
-                            .child(self.i18n.t(hint_key)),
-                    ),
-            )
-            .child(control)
-            .when(!enabled, |field| {
-                field.on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+        let control = self.settings_select_control(
+            select_id,
+            value,
+            !enabled,
+            Some(self.tokens.metrics.settings_select_width),
+            cx,
+        );
+        let row = self.setting_row(label_key, hint_key, control, cx);
+        if enabled {
+            row
+        } else {
+            div()
+                .w_full()
+                .min_w_0()
+                .opacity(0.45)
+                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
                     cx.stop_propagation();
                 })
-            })
-            .into_any_element()
+                .child(row)
+                .into_any_element()
+        }
     }
 }
 

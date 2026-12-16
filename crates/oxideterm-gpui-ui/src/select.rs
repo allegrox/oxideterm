@@ -163,6 +163,7 @@ pub enum SelectAnchorId {
     SettingsSshLatencyInterval,
     SettingsTerminalBackspaceSequence,
     SettingsTerminalDeleteSequence,
+    SettingsTerminalMousePriority,
     SettingsTerminalRightClickAction,
     SettingsTerminalSessionLogFileMode,
     SettingsTerminalCursorStyle,
@@ -187,6 +188,14 @@ pub enum SelectAnchorId {
     SettingsLoginManagedKey,
     SettingsConnectionIdleTimeout,
     SettingsClosedSessionRetention,
+    SettingsMonitorSamplingInterval,
+    SettingsGpuSamplingInterval,
+    SettingsProcessesSamplingInterval,
+    SettingsContainerSamplingInterval,
+    SettingsServicesSamplingInterval,
+    SettingsLogsSamplingInterval,
+    SettingsPortsSamplingInterval,
+    SettingsFilesystemsSamplingInterval,
     SettingsReconnectMaxAttempts,
     SettingsReconnectBaseDelay,
     SettingsReconnectMaxDelay,
@@ -196,6 +205,7 @@ pub enum SelectAnchorId {
     SettingsAiProviderTemplate,
     SettingsAiEmbeddingProvider,
     SettingsAiWebSearchProvider,
+    SettingsAiSubagentModel,
     SettingsKnowledgeCollectionScope,
     SettingsKnowledgeDocumentFormat,
     SettingsAiMcpTransport,
@@ -349,6 +359,14 @@ impl SelectAnchorId {
                 | Self::SettingsLoginManagedKey
                 | Self::SettingsConnectionIdleTimeout
                 | Self::SettingsClosedSessionRetention
+                | Self::SettingsMonitorSamplingInterval
+                | Self::SettingsGpuSamplingInterval
+                | Self::SettingsProcessesSamplingInterval
+                | Self::SettingsContainerSamplingInterval
+                | Self::SettingsServicesSamplingInterval
+                | Self::SettingsLogsSamplingInterval
+                | Self::SettingsPortsSamplingInterval
+                | Self::SettingsFilesystemsSamplingInterval
                 | Self::SettingsReconnectMaxAttempts
                 | Self::SettingsReconnectBaseDelay
                 | Self::SettingsReconnectMaxDelay
@@ -358,6 +376,7 @@ impl SelectAnchorId {
                 | Self::SettingsAiProviderTemplate
                 | Self::SettingsAiEmbeddingProvider
                 | Self::SettingsAiWebSearchProvider
+                | Self::SettingsAiSubagentModel
                 | Self::SettingsKnowledgeCollectionScope
                 | Self::SettingsKnowledgeDocumentFormat
                 | Self::SettingsAiMcpTransport
@@ -836,6 +855,17 @@ pub fn select_option_highlighted(
     // checkmark. Expose that state for portal/select popups that are not using
     // the inline select row primitive.
     select_item_with_state(tokens, label.into(), selected, highlighted, true).cursor_pointer()
+}
+
+/// Same highlighted chrome as `select_option_highlighted` for structured rows
+/// with leading icons or secondary metadata ahead of the trailing check slot.
+pub fn select_option_element_highlighted(
+    tokens: &ThemeTokens,
+    content: impl IntoElement,
+    selected: bool,
+    highlighted: bool,
+) -> Div {
+    select_item_with_state(tokens, content, selected, highlighted, true).cursor_pointer()
 }
 
 pub fn select_option_is_actionable(disabled: bool, loading: bool) -> bool {

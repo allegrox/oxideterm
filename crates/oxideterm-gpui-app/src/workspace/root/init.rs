@@ -728,6 +728,28 @@ impl WorkspaceApp {
             cx,
         );
         let inline_owner = cx.weak_entity();
+        let floating_approval_owner = inline_owner.clone();
+        let floating_approval = cx.new(|cx| {
+            use oxideterm_gpui_ai::floating_approval::{
+                FloatingApprovalFrame, FloatingApprovalOverlay,
+            };
+            FloatingApprovalOverlay::new(
+                ai_entity.clone(),
+                FloatingApprovalFrame {
+                    ai_sidebar_visible: false,
+                    remote_desktop_fullscreen: false,
+                    right_offset: 0.0,
+                    tokens,
+                    i18n: i18n.clone(),
+                },
+                Rc::new(move |conversation_id, agent_run_id, cx| {
+                    let _ = floating_approval_owner.update(cx, |workspace, cx| {
+                        workspace.inspect_ai_floating_approval(conversation_id, agent_run_id, cx);
+                    });
+                }),
+                cx,
+            )
+        });
         let inline_request_owner = inline_owner.clone();
         let inline_anchor_owner = inline_owner.clone();
         let inline_target = ime::WorkspaceImeTarget::AiInlinePrompt;
@@ -864,7 +886,12 @@ impl WorkspaceApp {
                 workspace.enqueue_plugin_window_effect(event, cx);
             },
         );
-        if !settings_store.settings().general.effective_offline_mode() {
+        let offline_mode = settings_store.settings().general.effective_offline_mode();
+        oxideterm_ai::set_models_dev_catalog_sync_policy(
+            settings_store.settings().ai.model_catalog_sync_enabled,
+            offline_mode,
+        );
+        if !offline_mode {
             plugin_entity.update(cx, |plugins, _cx| plugins.start_compatibility_refresh());
         }
         let text_input_anchors = TextInputAnchorStore::default();
@@ -960,42 +987,52 @@ impl WorkspaceApp {
             state: knowledge_state,
             view: knowledge_view,
         };
-        let host = cx.weak_entity();
-        let request_host = host.clone();
-        let drop_host = host.clone();
-        let main_window_tabs = cx.new(|_| {
-            MeasuredTabStrip::new(
-                move |state, window, cx| {
-                    host.update(cx, |host, cx| host.tab_strip_frame(state, window, cx))
+        let mut make_strip = |right: bool| {
+            let host = cx.weak_entity();
+            let request_host = host.clone();
+            let drop_host = host.clone();
+            cx.new(|_| {
+                MeasuredTabStrip::new(
+                    move |state, window, cx| {
+                        host.update(cx, |host, cx| {
+                            host.tab_strip_frame(right, state, window, cx)
+                        })
                         .ok()
-                },
-                move |request, window, cx| {
-                    let _ = request_host
-                        .update(cx, |host, cx| host.handle_tab_request(request, window, cx));
-                },
-            )
-            .with_content_drop(move |event, window, cx| {
-                use oxideterm_gpui_shell::tabs::strip::TabContentDrop;
-                drop_host
-                    .update(cx, |host, cx| match event {
-                        TabContentDrop::Probe(drag, event) => {
-                            let previous = host.split_drop_target;
-                            let over = host.update_tab_split_destination(drag, event, window, cx);
-                            if host.split_drop_target != previous {
-                                cx.notify()
+                    },
+                    move |request, window, cx| {
+                        let _ = request_host
+                            .update(cx, |host, cx| host.handle_tab_request(request, window, cx));
+                    },
+                )
+                .with_content_drop(move |event, window, cx| {
+                    use oxideterm_gpui_shell::tabs::strip::TabContentDrop;
+                    drop_host
+                        .update(cx, |host, cx| match event {
+                            TabContentDrop::Probe(drag, event) => {
+                                let previous = host.split_drop_target;
+                                let over =
+                                    host.update_tab_split_destination(drag, event, window, cx);
+                                if host.split_drop_target != previous {
+                                    cx.notify()
+                                }
+                                over
                             }
-                            over
-                        }
-                        TabContentDrop::Commit(tab, point) => {
-                            host.finish_tab_split_drop(tab, point, window, cx)
-                        }
-                    })
-                    .unwrap_or(false)
+                            TabContentDrop::Commit(tab, point) => {
+                                host.finish_tab_split_drop(tab, point, window, cx)
+                            }
+                        })
+                        .unwrap_or(false)
+                })
             })
-        });
+        };
+        let main_window_tabs = make_strip(false);
+        let right_window_tabs = make_strip(true);
         let mut workspace = Self {
+            chrome_menu: None,
             focus_handle,
             main_window_tabs,
+            right_window_tabs,
+            group_resize: None,
             tab_context_menu: None,
             tab_rename_dialog: None,
             #[cfg(debug_assertions)]
@@ -1003,7 +1040,7 @@ impl WorkspaceApp {
             detached_tab_return_drag: None,
             detached_tab_return_handoff: None,
             next_tab_window_handoff_generation: 0,
-            main_window_tabbar_drop_bounds: None,
+            tab_strip_window_origin: None,
             split_drop_regions: Rc::new(RefCell::new(Vec::new())),
             split_drop_target: None,
             pending_auto_close_terminal_sessions: HashSet::new(),
@@ -1109,6 +1146,7 @@ impl WorkspaceApp {
                 acp: acp_entity,
                 background: ai_background_tasks,
                 inline_panel,
+                floating_approval,
                 transcript,
                 model_picker,
                 authority: ai_runtime_context,
@@ -1721,6 +1759,7 @@ impl WorkspaceApp {
                 terminal.active_custom_semantic_scheme(),
             ),
             semantic_shell: SemanticShellDialect::Auto,
+            application_mouse_first: terminal.application_mouse_first,
             selection_requires_shift: terminal.selection_requires_shift,
             free_type_mode: terminal.free_type_mode,
             autosuggest_enabled: terminal.autosuggest.enabled,
@@ -1863,6 +1902,20 @@ impl WorkspaceApp {
                 actions: self.i18n.t("terminal.command_selection.actions"),
                 open_link: self.i18n.t("terminal.command_selection.open_link"),
                 copy: self.i18n.t("terminal.command_selection.copy"),
+                select_all: self
+                    .i18n
+                    .t("settings_view.keybindings.actions.terminal.selectAll"),
+                select_all_shortcut: tabs::effective_shortcut_label(
+                    "terminal.selectAll",
+                    &settings.keybindings.overrides,
+                ),
+                copy_all: self
+                    .i18n
+                    .t("settings_view.keybindings.actions.terminal.copyAll"),
+                copy_all_shortcut: tabs::effective_shortcut_label(
+                    "terminal.copyAll",
+                    &settings.keybindings.overrides,
+                ),
                 copy_title: self.i18n.t("terminal.command_selection.copy_title"),
                 copy_command: self.i18n.t("terminal.command_selection.copy_command"),
                 shell_ide: self.i18n.t("terminal.shell_ide.convert"),
@@ -1886,6 +1939,7 @@ impl WorkspaceApp {
                 next_command: self.i18n.t("terminal.command_selection.next_command"),
                 clear_screen: self.i18n.t("terminal.command_selection.clear_screen"),
                 clear_screen_shortcut,
+                long_line_view: self.i18n.t("terminal.long_line_view.menu"),
             },
             modem_labels: TerminalModemLabels {
                 binary_transfer: self.i18n.t("terminal.modem.binary_transfer"),
@@ -1895,6 +1949,18 @@ impl WorkspaceApp {
                 ymodem_receive: self.i18n.t("terminal.modem.ymodem_receive"),
                 zmodem_upload: self.i18n.t("terminal.modem.zmodem_upload"),
                 zmodem_receive: self.i18n.t("terminal.modem.zmodem_receive"),
+                kermit_upload: self.i18n.t("terminal.modem.kermit_upload"),
+                kermit_receive: self.i18n.t("terminal.modem.kermit_receive"),
+                kermit_options: self.i18n.t("terminal.modem.kermit_options"),
+                kermit_binary: self.i18n.t("terminal.modem.kermit_binary"),
+                kermit_utf8: self.i18n.t("terminal.modem.kermit_utf8"),
+                kermit_latin1: self.i18n.t("terminal.modem.kermit_latin1"),
+                kermit_rename: self.i18n.t("terminal.modem.kermit_rename"),
+                kermit_skip: self.i18n.t("terminal.modem.kermit_skip"),
+                kermit_replace: self.i18n.t("terminal.modem.kermit_replace"),
+                kermit_recursive: self.i18n.t("terminal.modem.kermit_recursive"),
+                kermit_resume: self.i18n.t("terminal.modem.kermit_resume"),
+                kermit_streaming: self.i18n.t("terminal.modem.kermit_streaming"),
                 timeout: self.i18n.t("terminal.modem.timeout"),
                 protocol_error: self.i18n.t("terminal.modem.protocol_error"),
                 file_error: self.i18n.t("terminal.modem.file_error"),

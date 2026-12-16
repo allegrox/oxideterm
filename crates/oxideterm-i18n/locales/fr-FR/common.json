@@ -206,7 +206,9 @@
     "cmd_open_telnet_terminal": "Ouvrir un terminal Telnet",
     "cmd_open_rdp_preview": "Ouvrir l’aperçu RDP",
     "cmd_open_vnc_preview": "Ouvrir l’aperçu VNC",
-    "cmd_privacy_mode": "Basculer le mode confidentialité"
+    "cmd_privacy_mode": "Basculer le mode confidentialité",
+    "cmd_deploy_public_key": "Déployer une clé publique SSH sur l'hôte actif",
+    "cmd_toggle_long_line_view": "Terminal : Basculer l'affichage lignes longues (sans retour)"
   },
   "common": {
     "enabled": "Activé",
@@ -264,7 +266,8 @@
       "close_hint": "Cliquez à l'extérieur pour fermer",
       "open_forwards": "Ouvrir les redirections",
       "open_ide": "Ouvrir l'IDE",
-      "disconnect": "Déconnecter"
+      "disconnect": "Déconnecter",
+      "deploy_public_key": "Déployer une clé publique"
     },
     "controls": {
       "instructions": "Molette pour zoomer · Glisser pour déplacer · Double-clic sur le nœud pour le menu"
@@ -1466,6 +1469,8 @@
     "close_all_tabs": "Fermer tous les onglets",
     "copy_title": "Copier le titre",
     "detach_to_window": "Déplacer vers une nouvelle fenêtre",
+    "new_terminal_in_group": "Nouveau terminal dans le groupe",
+    "move_group": "Déplacer vers l’autre groupe d’onglets",
     "return_to_main_window": "Renvoyer vers la fenêtre principale",
     "switch_to_sidebar": "Afficher dans la barre latérale",
     "split_into_active_horizontal": "Fusionner dans l’onglet actif (côte à côte)",

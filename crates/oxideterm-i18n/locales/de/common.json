@@ -206,7 +206,9 @@
     "cmd_open_telnet_terminal": "Telnet-Terminal öffnen",
     "cmd_open_rdp_preview": "RDP-Vorschau öffnen",
     "cmd_open_vnc_preview": "VNC-Vorschau öffnen",
-    "cmd_privacy_mode": "Datenschutzmodus umschalten"
+    "cmd_privacy_mode": "Datenschutzmodus umschalten",
+    "cmd_deploy_public_key": "SSH-Schlüssel auf aktivem Host bereitstellen",
+    "cmd_toggle_long_line_view": "Terminal: Langzeilenansicht umschalten (ohne Umbruch)"
   },
   "common": {
     "enabled": "Aktiviert",
@@ -264,7 +266,8 @@
       "close_hint": "Außerhalb klicken zum Schließen",
       "open_forwards": "Weiterleitungen öffnen",
       "open_ide": "IDE öffnen",
-      "disconnect": "Trennen"
+      "disconnect": "Trennen",
+      "deploy_public_key": "Schlüssel bereitstellen"
     },
     "controls": {
       "instructions": "Scrollen zum Zoomen · Ziehen zum Verschieben · Doppelklick auf Knoten für Menü"
@@ -1466,6 +1469,8 @@
     "close_all_tabs": "Alle Tabs schließen",
     "copy_title": "Titel kopieren",
     "detach_to_window": "In neues Fenster verschieben",
+    "new_terminal_in_group": "Neues Terminal in Gruppe",
+    "move_group": "In andere Tabgruppe verschieben",
     "return_to_main_window": "Ins Hauptfenster zurückholen",
     "switch_to_sidebar": "In Seitenleiste anzeigen",
     "split_into_active_horizontal": "In aktiven Tab einfügen (nebeneinander)",

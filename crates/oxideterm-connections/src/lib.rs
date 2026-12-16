@@ -4,6 +4,7 @@ mod connection_transport;
 mod draft;
 mod keychain;
 pub mod oxide_file;
+pub mod pinyin;
 mod secret;
 mod ssh_config;
 mod ssh_config_export;
@@ -40,6 +41,10 @@ pub use draft::{
     first_available_default_key_path, save_request_from_draft, saved_auth_from_draft,
     saved_connection_from_ssh_host,
 };
+pub use pinyin::{
+    PINYIN_FULL_DELIMITER, PINYIN_INITIALS_DELIMITER, PinyinSearchIndex,
+    append_pinyin_search_channels, matches_search_fields,
+};
 pub use secret::SecretString;
 pub use ssh_config::{
     SshBatchImportResult, SshConfigHost, SshConfigImportError, SshConfigProxyHop,
@@ -70,12 +75,13 @@ pub use store::{
     DEFAULT_SSH_KEEP_ALIVE_INTERVAL_SECONDS, DEFAULT_X11_UNTRUSTED_TIMEOUT_SECONDS,
     DeletedConnectionTombstone, EtIpFamily, EtProfilesSyncSnapshot, FtpProfile,
     FtpProfilesSyncSnapshot, FtpSecurity, GLOBAL_UPSTREAM_PROXY_PASSWORD_KEYCHAIN_ID,
-    LOCAL_SHELL_PRIVILEGE_CONNECTION_ID, LocalSyncMetadata, LocalTerminalProfile,
-    ManagedSshKeyInfo, ManagedSshKeyOrigin, ManagedSshKeySyncRecord, ManagedSshKeyUsage,
-    MoshIpFamily, MoshPredictionMode, MoshProfile, MoshProfilesSyncSnapshot, MoshUdpPortSelection,
-    PROFILE_CREDENTIAL_KIND, PluginConnectionProfile, PreparedProfileCredentials,
-    PreparedSavedConnectionsSync, PrivilegeCredentialSyncRecord, PrivilegePromptType,
-    PrivilegeResponseMode, ProfileCredentialRestoreSummary, ProxyHopInfo, RemoteDesktopProfile,
+    GenerateManagedSshKeyRequest, GeneratedSshKeyMaterial, LOCAL_SHELL_PRIVILEGE_CONNECTION_ID,
+    LocalSyncMetadata, LocalTerminalProfile, ManagedSshKeyInfo, ManagedSshKeyOrigin,
+    ManagedSshKeySyncRecord, ManagedSshKeyUsage, MoshIpFamily, MoshPredictionMode, MoshProfile,
+    MoshProfilesSyncSnapshot, MoshUdpPortSelection, PROFILE_CREDENTIAL_KIND,
+    PluginConnectionProfile, PreparedProfileCredentials, PreparedSavedConnectionsSync,
+    PrivilegeCredentialSyncRecord, PrivilegePromptType, PrivilegeResponseMode,
+    ProfileCredentialRestoreSummary, ProxyHopInfo, RemoteDesktopProfile,
     RemoteDesktopProfilesSyncSnapshot, ResolvedConnectionConfiguration, SaveBleProfileRequest,
     SaveConnectionRequest, SaveConnectionWithSftpPolicy, SaveContainerProfileRequest,
     SaveFtpProfileRequest, SaveLocalTerminalProfileRequest, SaveMoshProfileRequest,
@@ -88,10 +94,11 @@ pub use store::{
     SavedUpstreamProxyAuth, SavedUpstreamProxyConfig, SavedUpstreamProxyPolicy,
     SavedUpstreamProxyProtocol, SerialDisplayMode, SerialFlowControl, SerialLineEnding,
     SerialParity, SerialProfile, SerialProfilesSyncSnapshot, SerialSendMode,
-    SshAlgorithmPreferences, SshChannelStrategy, StandaloneSftpEndpoint, StandaloneSftpProfile,
-    StandaloneSftpProfilesSyncSnapshot, StandaloneSftpTransferMode, TelnetProfile,
-    TelnetProfilesSyncSnapshot, default_telnet_upstream_proxy, is_profile_credential,
-    privilege_host_pattern_matches, privilege_host_scope_matches, validate_group_name,
+    SshAlgorithmPreferences, SshChannelStrategy, SshKeyGenerationAlgorithm, StandaloneSftpEndpoint,
+    StandaloneSftpProfile, StandaloneSftpProfilesSyncSnapshot, StandaloneSftpTransferMode,
+    TelnetProfile, TelnetProfilesSyncSnapshot, default_telnet_upstream_proxy,
+    generate_openssh_keypair, is_profile_credential, privilege_host_pattern_matches,
+    privilege_host_scope_matches, validate_group_name,
 };
 pub use store::{SSH_COMMON_PRIVILEGE_SCOPE_ID, TotpBinding, TotpResolver};
 pub use store::{

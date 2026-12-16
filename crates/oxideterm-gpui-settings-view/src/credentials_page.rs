@@ -34,6 +34,7 @@ const PRIVILEGE_SCOPE_LIST_WIDTH: f32 = 280.0; // Match the current scope rail w
 const PRIVILEGE_DETAIL_MIN_WIDTH: f32 = 320.0; // Wrap the detail pane before fixed controls crush its labels.
 const PRIVILEGE_FORM_FIELD_MIN_WIDTH: f32 = 260.0; // Keep paired fields readable before the form wraps to one column.
 const PRIVILEGE_SCOPE_LIST_MAX_HEIGHT: f32 = 360.0;
+const CREDENTIAL_CONTROL_WIDTH: f32 = 340.0; // Align SSH login and TOTP editor controls on one shared right rail.
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct SettingsPrivilegeScopeRow {
@@ -182,6 +183,71 @@ impl CredentialPage<'_> {
                 }
             },
         )
+    }
+
+    fn credential_error_banner(&self, message: String) -> Div {
+        let theme = self.tokens.ui;
+        div()
+            .w_full()
+            .rounded(px(self.tokens.radii.md))
+            .border_1()
+            .border_color(rgba((theme.error << 8) | 0x52))
+            .bg(rgba((theme.error << 8) | 0x1a))
+            .px(px(10.0))
+            .py(px(8.0))
+            .flex()
+            .items_start()
+            .gap(px(8.0))
+            .child(div().mt(px(1.0)).flex_none().child(render_icon(
+                "lucide/alert-circle.svg",
+                14.0,
+                rgb(theme.error),
+            )))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(self.tokens.metrics.ui_text_xs))
+                    .line_height(px(self.tokens.metrics.ui_text_xs + 5.0))
+                    .text_color(rgb(theme.error))
+                    .child(message),
+            )
+    }
+
+    fn credential_text_row(
+        &self,
+        label_key: &str,
+        hint_key: &str,
+        input: SettingsInput,
+        value: impl AsRef<str>,
+        placeholder: String,
+        secret: bool,
+        width: f32,
+        cx: &App,
+    ) -> AnyElement {
+        let control = self.field(
+            input,
+            value.as_ref(),
+            placeholder,
+            Some(width),
+            TextInputContentAlign::Start,
+            secret,
+            cx,
+        );
+        self.setting_row(label_key, hint_key, control, cx)
+    }
+
+    fn credential_footer_row(&self, actions: Div) -> AnyElement {
+        div()
+            .w_full()
+            .pt(px(10.0))
+            .pb(px(2.0))
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(actions)
+            .into_any_element()
     }
 
     pub fn credentials(&self, cx: &App) -> AnyElement {

@@ -70,6 +70,11 @@ pub use oxideterm_modem_transfer::{
     DetectedModemProtocol, ModemTransferDirection,
     ModemTransferRequest as TerminalModemTransferRequest,
 };
+pub use oxideterm_terminal_emulator::logical_viewport::{
+    LogicalDisplayRow, LogicalPhysicalSegment, LogicalRowKind, LogicalViewport,
+    LogicalViewportAnchor, LogicalViewportRequest, MAX_LOGICAL_CHAIN_SEGMENTS,
+    MAX_LOGICAL_VIEWPORT_SEGMENTS, capture_logical_viewport_from_term,
+};
 pub use oxideterm_terminal_emulator::{
     GraphicsOptions, KittyFileTransmissionControl, KittyFileTransmissionPrompt, TerminalAttrs,
     TerminalCell, TerminalColor, TerminalCursorShape, TerminalImageAnimationState,
@@ -78,6 +83,10 @@ pub use oxideterm_terminal_emulator::{
     TerminalLogicalMember, TerminalRow, TerminalSearchMatch, TerminalSearchRange, TerminalSnapshot,
     TerminalStyleOrigin, TerminalUnderlineStyle,
 };
+pub use oxideterm_terminal_emulator::{
+    GridTextExtractMode, GridTextExtractRequest, GridTextExtractResult, TerminalRetainedBounds,
+};
+use oxideterm_terminal_emulator::{extract_grid_text_from_term, retained_grid_bounds_from_term};
 pub use oxideterm_terminal_encoding::command_sender::{
     TerminalSenderFrame, TerminalSenderInputMode, TerminalSenderPacing, TerminalSenderPlan,
     TerminalSenderPlanError, build_terminal_sender_plan,
