@@ -221,74 +221,74 @@ impl WorkspaceApp {
                         cx,
                     )
                 });
-                let owner = owner.clone();
-                let hover_owner = owner.clone();
-                // The dock pile squeezes out its overflow row only after the
-                // arriving notice lands, so the shift never interrupts a rise.
-                let dock_owner = owner.clone();
-                let close = rising_notice_close(tokens)
-                    .on_mouse_down(gpui::MouseButton::Left, move |_, _window, cx| {
-                        let _ = owner.update(cx, |this, cx| {
-                            this.overlay
-                                .update(cx, |overlay, cx| overlay.dismiss_rising_notice(id, cx));
-                        });
-                        cx.stop_propagation();
-                    })
-                    .into_any_element();
-                let on_hover = Some(Box::new(
-                    move |hovered: &bool, _window: &mut gpui::Window, cx: &mut gpui::App| {
-                        let _ = hover_owner.update(cx, |this, cx| {
-                            this.overlay.update(cx, |overlay, cx| {
-                                overlay.set_rising_hovered(id, *hovered, cx);
-                            });
-                        });
-                    },
-                )
-                    as Box<dyn Fn(&bool, &mut gpui::Window, &mut gpui::App)>);
-                let reach_owner = dock_owner.clone();
-                let on_dock_complete: Option<std::rc::Rc<dyn Fn(&mut gpui::App)>> = if persistent {
-                    let id = id;
-                    Some(std::rc::Rc::new(move |cx: &mut gpui::App| {
-                        let _ = dock_owner.update(cx, |this, cx| {
-                            this.overlay.update(cx, |overlay, cx| {
-                                // Mark the row docked so the arrival-time
-                                // eviction always prefers settled pile rows.
-                                // No release runs here: a row docking into a
-                                // free slot never overflows the pile, and
-                                // counting mid-flight rows would evict the
-                                // row the moment it lands.
-                                overlay.transients.mark_rising_docked(id);
-                                cx.notify();
-                            });
-                        });
-                    }))
-                } else {
-                    None
-                };
-                let on_reach_pile: Option<std::rc::Rc<dyn Fn(&mut gpui::App)>> = if persistent {
-                    Some(std::rc::Rc::new(move |cx: &mut gpui::App| {
-                        let _ = reach_owner.update(cx, |this, cx| {
-                            this.overlay.update(cx, |overlay, cx| {
-                                if overlay
-                                    .transients
-                                    .finish_dock_rise(std::time::Instant::now())
-                                {
-                                    overlay.schedule_next_deadline(cx);
-                                }
-                                cx.notify();
-                            });
-                        });
-                    }))
-                } else {
-                    None
-                };
                 // A row being squeezed out carries no interaction: hovering it
                 // would freeze the queue's removal deadline over the gliding
                 // pile, and its dock callbacks describe arrivals, not exits.
-                let (close, on_dock_complete, on_reach_pile, on_hover) = if dock_evicted {
+                let (close, on_hover, on_dock_complete, on_reach_pile) = if dock_evicted {
                     (None, None, None, None)
                 } else {
-                    (Some(close), on_dock_complete, on_reach_pile, on_hover)
+                    let close_owner = owner.clone();
+                    let close = rising_notice_close(tokens)
+                        .on_mouse_down(gpui::MouseButton::Left, move |_, _window, cx| {
+                            let _ = close_owner.update(cx, |this, cx| {
+                                this.overlay.update(cx, |overlay, cx| {
+                                    overlay.dismiss_rising_notice(id, cx)
+                                });
+                            });
+                            cx.stop_propagation();
+                        })
+                        .into_any_element();
+                    let hover_owner = owner.clone();
+                    let on_hover = Some(Box::new(
+                        move |hovered: &bool, _window: &mut gpui::Window, cx: &mut gpui::App| {
+                            let _ = hover_owner.update(cx, |this, cx| {
+                                this.overlay.update(cx, |overlay, cx| {
+                                    overlay.set_rising_hovered(id, *hovered, cx);
+                                });
+                            });
+                        },
+                    )
+                        as Box<dyn Fn(&bool, &mut gpui::Window, &mut gpui::App)>);
+                    // The dock pile squeezes out its overflow row only after
+                    // the arriving notice lands, so the shift never interrupts
+                    // a rise; only persistent rows carry dock callbacks.
+                    let (on_dock_complete, on_reach_pile) = if persistent {
+                        let dock_owner = owner.clone();
+                        let on_dock_complete: Option<std::rc::Rc<dyn Fn(&mut gpui::App)>> =
+                            Some(std::rc::Rc::new(move |cx: &mut gpui::App| {
+                                let _ = dock_owner.update(cx, |this, cx| {
+                                    this.overlay.update(cx, |overlay, cx| {
+                                        // Mark the row docked so the arrival-time
+                                        // eviction always prefers settled pile rows.
+                                        // No release runs here: a row docking into a
+                                        // free slot never overflows the pile, and
+                                        // counting mid-flight rows would evict the
+                                        // row the moment it lands.
+                                        overlay.transients.mark_rising_docked(id);
+                                        cx.notify();
+                                    });
+                                });
+                            }));
+                        let reach_owner = owner.clone();
+                        let on_reach_pile: Option<std::rc::Rc<dyn Fn(&mut gpui::App)>> =
+                            Some(std::rc::Rc::new(move |cx: &mut gpui::App| {
+                                let _ = reach_owner.update(cx, |this, cx| {
+                                    this.overlay.update(cx, |overlay, cx| {
+                                        if overlay
+                                            .transients
+                                            .finish_dock_rise(std::time::Instant::now())
+                                        {
+                                            overlay.schedule_next_deadline(cx);
+                                        }
+                                        cx.notify();
+                                    });
+                                });
+                            }));
+                        (on_dock_complete, on_reach_pile)
+                    } else {
+                        (None, None)
+                    };
+                    (Some(close), on_hover, on_dock_complete, on_reach_pile)
                 };
                 RisingNoticeView {
                     id,

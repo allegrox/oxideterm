@@ -220,11 +220,17 @@ impl RisingNoticeMotion {
         read(rows.entry(id).or_default())
     }
 
-    fn row(&self, id: u64) -> Rc<RowGeometry> {
+    /// Painted geometry of a flow row, used both to render and to measure a
+    /// row's live position (the duplicate-recall window classification).
+    pub fn row_geometry(&self, id: u64) -> Rc<RowGeometry> {
         self.with_row(id, |row| row.flow.clone())
     }
 
-    fn exit_offset(&self, id: u64) -> Rc<Cell<f32>> {
+    /// Painted exit displacement cell of a flow row, or NaN before the first
+    /// exit frame. Together with [`Self::row_geometry`] this gives the pill's
+    /// live painted top, and the render surface resumes its enter spring from
+    /// the same cell.
+    pub fn exit_offset(&self, id: u64) -> Rc<Cell<f32>> {
         self.with_row(id, |row| row.exit_offset.clone())
     }
 
@@ -246,32 +252,15 @@ impl RisingNoticeMotion {
         }
     }
 
-    fn dock_row(&self, id: u64) -> Rc<RowGeometry> {
+    /// Painted geometry of a dock-stack row, for the same host-side recall
+    /// classification: docked, climbing, and backlog-hold rows all measure
+    /// here instead of the stale flow probe.
+    pub fn dock_row_geometry(&self, id: u64) -> Rc<RowGeometry> {
         self.with_row(id, |row| row.dock.clone())
     }
 
     fn dock_alpha(&self, id: u64) -> Rc<Cell<f32>> {
         self.with_row(id, |row| row.dock_alpha.clone())
-    }
-
-    /// Painted geometry of a flow row, for host-side measurement of a row's
-    /// live position (the duplicate-recall window classification).
-    pub fn row_geometry(&self, id: u64) -> Rc<RowGeometry> {
-        self.row(id)
-    }
-
-    /// Painted geometry of a dock-stack row, for the same host-side recall
-    /// classification: docked, climbing, and backlog-hold rows all measure
-    /// here instead of the stale flow probe.
-    pub fn dock_row_geometry(&self, id: u64) -> Rc<RowGeometry> {
-        self.dock_row(id)
-    }
-
-    /// Last painted exit displacement of a flow row, or NaN before the first
-    /// exit frame. Together with [`Self::row_geometry`] this gives the pill's
-    /// live painted top.
-    pub fn exit_painted_offset(&self, id: u64) -> f32 {
-        self.exit_offset(id).get()
     }
 
     /// Whether the exit flight `generation` of row `id` has painted its fade
@@ -357,9 +346,10 @@ pub fn is_docked_notice(persistent: bool, phase: ExitPhase) -> bool {
 
 /// Pointer authority over a row's motion: a hover on a row still in the queue
 /// (flow stack, or climbing to the dock) freezes it and the rows behind it,
-/// while a settled pile row's hover only reveals the close chip. The shell's
-/// queue gate and the dock rise's climb pause must agree on this rule, so it
-/// lives here as one predicate.
+/// while a settled pile row's hover only reveals the close chip. The dock
+/// rise's climb pause reads this rule; the shell's queue gate only treats
+/// flow-column rows as reading stops, because a dock row's position does not
+/// depend on flow slot reflow.
 pub fn hover_holds_queue(hovered: bool, in_pile: bool) -> bool {
     hovered && !in_pile
 }
@@ -608,20 +598,16 @@ fn rising_notice(
             id: gpui::ElementId::Name(format!("rising-notice-dock-{}", view.id).into()),
             child: Some(
                 GeometryProbe {
-                    geometry: motion.dock_row(view.id),
+                    geometry: motion.dock_row_geometry(view.id),
                     child: Some(pill.into_any_element()),
                 }
                 .into_any_element(),
             ),
-            // No hover freeze in the dock region: a pointer resting on the
-            // pile must not stall the arrival climb or the post-close slot
-            // glides (the row rising under a stationary cursor would freeze
-            // mid-shift and only finish when the pointer leaves).
             gap: tokens.spacing.two,
             base_seconds: phase_duration(tokens, MotionDuration::Drift, MotionPhase::Exit)
                 .as_secs_f32(),
             animate: tokens.motion.enabled && tokens.motion.spatial_enabled,
-            rise_from_y: motion.row(view.id),
+            rise_from_y: motion.row_geometry(view.id),
             on_completed: view.on_dock_complete.clone(),
             // Hover freeze applies to a row still climbing (not yet in the
             // pile): the pointer catches it mid-rise and the queue piles up
@@ -651,7 +637,7 @@ fn rising_notice(
     // A recalled row that already drifted above the departure line parks on
     // the line (its painted displacement at rest) instead of sliding all the
     // way back into the pile, so its next departure starts from the line.
-    let geometry = motion.row(view.id);
+    let geometry = motion.row_geometry(view.id);
     let row_top = geometry.top.get();
     let park_offset = row_top
         .is_finite()
@@ -665,7 +651,7 @@ fn rising_notice(
     );
     RowGlide {
         id: gpui::ElementId::Name(format!("rising-notice-row-{}", view.id).into()),
-        geometry: motion.row(view.id),
+        geometry: motion.row_geometry(view.id),
         // `pinned` covers the hovered row and every row behind it — exactly
         // the span the pointer's freeze must hold still.
         pinned,
@@ -744,6 +730,9 @@ pub fn rising_notice_stack(
     let (docked_all, flowing): (Vec<_>, Vec<_>) = notices
         .into_iter()
         .partition(|view| is_docked_notice(view.persistent, view.phase));
+    // Shared row pitch for both columns: the dock gap and the flow gap/hold
+    // floors must stay one value.
+    let row_gap = tokens.spacing.two;
     let mut dock = div()
         .id("rising-notice-dock-stack")
         .absolute()
@@ -753,7 +742,7 @@ pub fn rising_notice_stack(
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(tokens.spacing.two))
+        .gap(px(row_gap))
         .px(px(tokens.metrics.ui_toast_padding));
     // One chain, one element type: evicted rows stay in this loop and render
     // through the same DockRiseElement (an absolute wrapper inside the dock
@@ -803,12 +792,12 @@ pub fn rising_notice_stack(
         } else {
             row
         });
-        prev_dock_cell = Some(motion.dock_row(notice_id));
+        prev_dock_cell = Some(motion.dock_row_geometry(notice_id));
     }
     // Row pitch for the rising queue: two-thirds of the dock stack gap. The
     // layout gap and the hold floor below must share this value or the
     // formation would settle to a pitch other than the visible spacing.
-    let gap_px = f32::from(tokens.spacing.two);
+    let gap_px = f32::from(row_gap);
     let mut flow = div()
         // Named so a notice moving from the flow stack into the dock stack
         // changes its global element-id path: the dock rise must start a fresh
@@ -823,7 +812,7 @@ pub fn rising_notice_stack(
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(gap_px))
+        .gap(px(row_gap))
         .px(px(tokens.metrics.ui_toast_padding));
     // Row spacing discipline: every exiting row's floor is one pitch below
     // the row IMMEDIATELY AHEAD's last-frame painted position (the hovered
@@ -884,7 +873,7 @@ pub fn rising_notice_stack(
         } else {
             exit_offset
         };
-        let painted_top = row_top + motion.exit_painted_offset(notice.id);
+        let painted_top = row_top + motion.exit_offset(notice.id).get();
         let (exit_paused, exit_hold) = if notice.hovered {
             // The hovered row itself: frozen in place.
             (true, None)
@@ -1018,7 +1007,7 @@ pub fn rising_notice_stack(
         // that has never painted; then floored by this row's own vis_hold,
         // because the enter surface will publish the clamped position.
         let expected_top = if row_top.is_finite() && row_top > 0.0 {
-            let published = motion.exit_painted_offset(notice.id);
+            let published = motion.exit_offset(notice.id).get();
             let spring_top = if published.is_finite() {
                 painted_top
             } else {
@@ -1059,9 +1048,6 @@ pub fn rising_notice_stack(
         .child(flow)
 }
 
-/// Floor for the distance-scaled duration. A short hop must still read as a
-/// motion rather than a snap, but it must not stretch into a slow crawl that
-/// breaks the constant-speed feel.
 /// Bounds-aware dock rise for a persistent notice. The notice's layout slot in
 /// the dock column depends on the rendered heights of the rows docked before
 /// it, which the host cannot predict, so this element reads its real laid-out
@@ -1318,6 +1304,13 @@ impl Element for GeometryProbe {
     }
 }
 
+/// Curve clock that places `remaining` on the shared exit's ease-out segment.
+/// `None` before the remaining distance enters the curve zone, matching the
+/// follow segment's handoff.
+fn curve_elapsed_for(remaining: f32, zone: f32, base_seconds: f32) -> Option<f32> {
+    (zone > 0.0 && remaining <= zone).then(|| base_seconds * (1.0 - (remaining / zone).cbrt()))
+}
+
 impl Element for DockRiseElement {
     type RequestLayoutState = AnyElement;
     type PrepaintState = ();
@@ -1409,11 +1402,8 @@ impl Element for DockRiseElement {
                     let remaining0 = painted0 - end_y;
                     DockRiseState {
                         remaining: remaining0,
-                        curve_elapsed: if zone > 0.0 && remaining0 <= zone {
-                            self.base_seconds * (1.0 - (remaining0 / zone).cbrt())
-                        } else {
-                            0.0
-                        },
+                        curve_elapsed: curve_elapsed_for(remaining0, zone, self.base_seconds)
+                            .unwrap_or(0.0),
                         docked: !animate,
                         completed: false,
                         last_seen: None,
@@ -1446,8 +1436,8 @@ impl Element for DockRiseElement {
                         let follow_speed = 3.0 * zone / self.base_seconds.max(0.001);
                         let next = state.remaining - follow_speed * dt;
                         state.remaining = next;
-                        if next <= zone && zone > 0.0 {
-                            state.curve_elapsed = self.base_seconds * (1.0 - (next / zone).cbrt());
+                        if let Some(elapsed) = curve_elapsed_for(next, zone, self.base_seconds) {
+                            state.curve_elapsed = elapsed;
                         }
                         window.request_animation_frame();
                     } else if zone > 0.0 {
@@ -1487,9 +1477,10 @@ impl Element for DockRiseElement {
                     if painted < floor {
                         painted = floor;
                         state.remaining = floor - end_y;
-                        if zone > 0.0 && state.remaining <= zone {
-                            state.curve_elapsed =
-                                self.base_seconds * (1.0 - (state.remaining / zone).cbrt());
+                        if let Some(elapsed) =
+                            curve_elapsed_for(state.remaining, zone, self.base_seconds)
+                        {
+                            state.curve_elapsed = elapsed;
                         }
                     }
                 }
@@ -1506,9 +1497,10 @@ impl Element for DockRiseElement {
                 if !self.evicted && painted <= slot_y + 1.0 && self.queue_index < DOCK_PILE_ROWS {
                     painted = slot_y;
                     state.remaining = slot_y - end_y;
-                    if zone > 0.0 && state.remaining <= zone {
-                        state.curve_elapsed =
-                            self.base_seconds * (1.0 - (state.remaining / zone).cbrt());
+                    if let Some(elapsed) =
+                        curve_elapsed_for(state.remaining, zone, self.base_seconds)
+                    {
+                        state.curve_elapsed = elapsed;
                     }
                     state.docked = true;
                 }
