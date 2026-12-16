@@ -33,10 +33,14 @@ pub use oxideterm_gpui_ui::rising_notice::DOCK_PILE_ROWS as RISING_NOTICE_DOCK_L
 /// clocks, and `enforce_rising_limit` may only evict rows the host has already
 /// painted. This ceiling bounds that transient backlog; the oldest never-painted
 /// rows go because the user could not have read them, while the newest ones
-/// survive so restoring the window still shows what just happened. Persistent
-/// notices are excluded: their lifetime is owned by the close affordance, which
-/// only exists once they paint, so they simply wait for the window to return.
+/// survive so restoring the window still shows what just happened.
 pub const RISING_NOTICE_PENDING_LIMIT: usize = RISING_NOTICE_VISIBLE_LIMIT;
+/// Painted persistent notices keep their close promise, but a hidden window's
+/// unpainted persistent queue still needs a hard bound so a burst cannot grow
+/// without limit. The ceiling sits above the dock pile cap: a restored window
+/// shows the full pile plus its immediate backlog, and the oldest unseen rows
+/// past that point go — the user could not have read them either.
+pub const RISING_NOTICE_PENDING_PERSISTENT_LIMIT: usize = RISING_NOTICE_DOCK_LIMIT * 2;
 #[derive(Clone, Debug)]
 pub struct OverlayToast<N, A> {
     id: u64,
@@ -407,9 +411,10 @@ impl<N, A> TransientOverlays<N, A> {
     /// counter (`CountOnly`), while a row above the line restarts its reading
     /// time (`Recall`) and slides back down. Persistent rows in the dock
     /// stage measure against the dock stack's painted geometry. A transient
-    /// drifting past the dock line is past saving (`Closed` — the duplicate
-    /// gets its own row); a persistent row never classifies `Closed` because
-    /// an evicted one can never be the tail the window consults.
+    /// already drifting past the dock line is past saving (`Closed` — the
+    /// duplicate gets its own row); a persistent row never classifies
+    /// `Closed` because an evicted one can never be the tail the window
+    /// consults.
     pub fn rising_recall_window(
         &self,
         key: &str,
@@ -453,10 +458,13 @@ impl<N, A> TransientOverlays<N, A> {
         if painted_top >= resting_top {
             return RecallWindow::CountOnly;
         }
-        // A transient whose bottom edge already cleared the dock line is past
-        // saving, so the duplicate gets its own row. A persistent row never
+        // Only a row already leaving can be past saving: a transient whose
+        // bottom cleared the dock line gets a fresh row. A visible row still
+        // descending from a high recall is heading to the departure line, so
+        // it recalls like any other row above it. A persistent row never
         // lands here: an evicted one can never be the tail this window reads.
-        if !docked && painted_top + height <= oxideterm_gpui_ui::rising_notice_dock_line() {
+        if !visible && !docked && painted_top + height <= oxideterm_gpui_ui::rising_notice_dock_line()
+        {
             return RecallWindow::Closed;
         }
         RecallWindow::Recall
@@ -583,10 +591,10 @@ impl<N, A> TransientOverlays<N, A> {
         }
         // A hidden window cannot paint, so its rows stay unpainted and the cap
         // above can never evict them. Bound that backlog on its own; painted
-        // rows are already covered by the visible and dock limits. Only
-        // transients go: a persistent notice promises to stay until explicitly
-        // closed, and its close affordance only exists once the row has
-        // painted, so a hidden window simply queues them until it returns.
+        // rows are already covered by the visible and dock limits. Transients
+        // go at the visible limit; a persistent notice's close promise starts
+        // once the row paints, so its unseen queue only faces the looser
+        // ceiling below and otherwise waits for the window to return.
         while self
             .rising_notices
             .iter()
@@ -598,6 +606,28 @@ impl<N, A> TransientOverlays<N, A> {
                 .rising_notices
                 .iter()
                 .find(|entry| !entry.presented && !entry.persistent)
+                .map(|entry| entry.id)
+            else {
+                break;
+            };
+            self.rising_notices.retain(|entry| entry.id != oldest);
+            changed = true;
+        }
+        // Hard bound for the unseen persistent queue: a burst while the window
+        // is hidden must not grow without limit. Only never-painted rows are
+        // sacrificed — the close promise covers painted ones, whose lifetime
+        // stays owned by the dock (close affordance or overflow eviction).
+        while self
+            .rising_notices
+            .iter()
+            .filter(|entry| !entry.presented && entry.persistent)
+            .count()
+            > RISING_NOTICE_PENDING_PERSISTENT_LIMIT
+        {
+            let Some(oldest) = self
+                .rising_notices
+                .iter()
+                .find(|entry| !entry.presented && entry.persistent)
                 .map(|entry| entry.id)
             else {
                 break;
@@ -1750,6 +1780,36 @@ mod tests {
         assert_eq!(
             overlays.rising_notice_views()[3].phase,
             ExitPhase::Exiting
+        );
+    }
+
+    /// A burst of persistent notices into a hidden window must stay bounded:
+    /// the close promise protects painted rows, but an unseen backlog grows
+    /// without limit otherwise and floods the queue on restore.
+    #[test]
+    fn unseen_persistent_backlog_is_bounded() {
+        let now = Instant::now();
+        let mut overlays = TransientOverlays::<(), ()>::new(Duration::ZERO);
+        for index in 0..RISING_NOTICE_PENDING_PERSISTENT_LIMIT + 2 {
+            let key = format!("p{index}");
+            overlays.push_rising_notice(
+                key.clone(),
+                content(&key),
+                None,
+                true,
+                true,
+                Duration::from_secs(5),
+                RecallWindow::Closed,
+                now,
+            );
+        }
+        let views = overlays.rising_notice_views();
+        assert_eq!(views.len(), RISING_NOTICE_PENDING_PERSISTENT_LIMIT);
+        // The oldest unseen rows went and the newest survived, in order.
+        assert_eq!(views[0].title.as_str(), "p2");
+        assert_eq!(
+            views[views.len() - 1].title.as_str(),
+            format!("p{}", RISING_NOTICE_PENDING_PERSISTENT_LIMIT + 1)
         );
     }
 }
