@@ -729,6 +729,12 @@ impl WorkspaceOverlayEntity {
                 self.transients.push_rising_notice(
                     key, content, foreground, persistent, flash, ttl, recall, now,
                 );
+                // A recall resurrects a row from the dock stage, where it
+                // contributed no deadline and the timer chain may already be
+                // dead. Re-arm here so the freshly set expiry is processed;
+                // for non-persistent rows this only recomputes the existing
+                // schedule.
+                self.schedule_next_deadline(cx);
                 true
             }
             WorkspaceOverlayIntent::PluginRequired {

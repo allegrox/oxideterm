@@ -283,16 +283,13 @@ impl<N, A> TransientOverlays<N, A> {
         let expires_at = now + ttl;
         if let Some(entry) = self.rising_notices.last_mut()
             && entry.key == key
-            // A row already being squeezed out of the dock is leaving: its
-            // view has no dock rise origin, so reviving it by aggregation
-            // would replay the whole rise from a stale flow row. The new
-            // message gets its own row instead.
-            && !(entry.persistent && entry.remove_at.is_some())
-            // A drifting row past the dock line is about to be removed; a
-            // counter bump there would be invisible, so it gets a fresh row.
-            && (entry.persistent
-                || entry.presence.phase() != ExitPhase::Exiting
-                || recall != RecallWindow::Closed)
+            // A tail the recall window measured as past saving — a transient
+            // drifting past the dock line — is about to be removed: a counter
+            // bump there would be invisible, so it gets a fresh row. A
+            // persistent tail never classifies `Closed` (an evicted one can
+            // never be the tail), so no separate eviction guard is needed.
+            && !(entry.presence.phase() == ExitPhase::Exiting
+                && recall == RecallWindow::Closed)
         {
             entry.content = content;
             entry.foreground = foreground;
@@ -338,6 +335,19 @@ impl<N, A> TransientOverlays<N, A> {
                     // moment it lands — instead of letting it dwell for the
                     // full TTL after settling on the line.
                     entry.expires_at += self.control_exit_duration;
+                    // A persistent row re-enters through the dock stack:
+                    // moving back into the flow stack remounts its hover
+                    // element under a different element path, so GPUI's
+                    // stateful hover tracking restarts at "not hovered" and
+                    // can never deliver the hover-exit matching a hold armed
+                    // before the recall. Drop the shell-side hold or the
+                    // orphaned hover freezes the reopened row forever; a
+                    // pointer genuinely resting on the descent re-fires
+                    // hover-in on the next painted frame.
+                    if entry.persistent {
+                        entry.hovered_at = None;
+                        entry.held_since = None;
+                    }
                 }
             } else if recall == RecallWindow::Recall {
                 // A visible tail parked in a hold-frozen chain sits above the
@@ -394,11 +404,14 @@ impl<N, A> TransientOverlays<N, A> {
     }
 
     /// Recall window for a duplicate of `key`, measured from the tail row's
-    /// live painted geometry. A resting or docked row restarts its reading
-    /// time (`Recall`); a drifting row still below the departure line only
-    /// bumps its counter (`CountOnly`) so an off-screen backlog is not dragged
-    /// back; a ghost already past the dock line is too late to update
-    /// (`Closed` — the duplicate gets its own row).
+    /// live painted geometry. Both modes share one resting rule: a tail parked
+    /// at or below the departure line (or never painted) only bumps its
+    /// counter (`CountOnly`), while a row above the line restarts its reading
+    /// time (`Recall`) and slides back down. Persistent rows in the dock
+    /// stage measure against the dock stack's painted geometry. A transient
+    /// drifting past the dock line is past saving (`Closed` — the duplicate
+    /// gets its own row); a persistent row never classifies `Closed` because
+    /// an evicted one can never be the tail the window consults.
     pub fn rising_recall_window(
         &self,
         key: &str,
@@ -411,20 +424,37 @@ impl<N, A> TransientOverlays<N, A> {
         if entry.key != key {
             return RecallWindow::Closed;
         }
-        if entry.persistent {
-            return RecallWindow::Recall;
-        }
         match entry.presence.phase() {
             ExitPhase::Visible => {
-                // A visible tail parked in a hold-frozen chain can sit above
-                // the departure line; a duplicate there recalls it onto the
-                // line. A tail resting at its slot below the line only counts,
-                // same as an exiting one below the line. The enter surface
-                // publishes its clamped offset into the same cell the exit
-                // uses, so the painted position is available here.
+                // One resting rule for both modes: a tail parked at or below
+                // the departure line (or never painted) only counts — nobody
+                // is reading it yet, and restarting its reading time would
+                // drag an off-screen row onto the line and hold its queue
+                // turn back.
                 let geometry = motion.row_geometry(entry.id);
                 let painted_top = geometry.top.get() + motion.exit_painted_offset(entry.id);
                 if !painted_top.is_finite() || painted_top >= resting_top {
+                    RecallWindow::CountOnly
+                } else {
+                    RecallWindow::Recall
+                }
+            }
+            ExitPhase::Exiting if entry.persistent => {
+                // A docked, climbing, or backlog-holding persistent row is
+                // measured in the dock stack: its flow probe froze at the
+                // handoff position while the dock element climbs away. Settled
+                // pile rows sit above the departure line and recall onto it;
+                // a backlog row holding at the pile's bottom edge below the
+                // line is off-screen queue territory and only counts, same as
+                // a resting visible tail. Geometry not yet painted (first
+                // climb frame) falls back to the recall: the row is
+                // transitioning into the dock region.
+                let geometry = motion.dock_row_geometry(entry.id);
+                let painted_top = geometry.top.get();
+                if geometry.height.get() > 0.0
+                    && painted_top.is_finite()
+                    && painted_top >= resting_top
+                {
                     RecallWindow::CountOnly
                 } else {
                     RecallWindow::Recall
@@ -528,7 +558,11 @@ impl<N, A> TransientOverlays<N, A> {
             // Persistent notices only leave on an explicit close, and a row
             // that has never been painted must not be sacrificed for the cap
             // (it would flash through without ever resting); eviction picks
-            // the oldest painted transient instead.
+            // the oldest painted transient instead. A hovered row is under
+            // active reading: the TTL path already grants it absolute
+            // protection, and condemning it here would only freeze its exit
+            // under the pointer — the cap yields to the reader first and
+            // drains once the pointer lets go.
             let Some(oldest) = self
                 .rising_notices
                 .iter()
@@ -536,6 +570,7 @@ impl<N, A> TransientOverlays<N, A> {
                     entry.presence.phase() == ExitPhase::Visible
                         && !entry.persistent
                         && entry.presented
+                        && entry.hovered_at.is_none()
                 })
                 .map(|entry| entry.id)
             else {
@@ -571,14 +606,21 @@ impl<N, A> TransientOverlays<N, A> {
         }
     }
 
-    /// `(id, presence generation)` of each transient row currently in the
-    /// exit phase. The host matches these against the render's landed report
-    /// so a row is unmounted exactly when its pill reaches the terminal
-    /// offset, regardless of how long the queue clamp or a hover delayed it.
+    /// `(id, presence generation)` of each row currently in the exit phase
+    /// whose flight report the host should consume. The host matches these
+    /// against the render's landed report so a row is unmounted exactly when
+    /// its pill reaches the terminal offset, regardless of how long the queue
+    /// clamp or a hover delayed it. Dock-evicted persistent rows fly through
+    /// the same dock rise element and report the same channel, so only the
+    /// settled pile rows stay excluded: their lifetime is owned by the close
+    /// affordance, not a flight.
     pub fn rising_exiting_rows(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.rising_notices
             .iter()
-            .filter(|entry| !entry.persistent && entry.presence.phase() == ExitPhase::Exiting)
+            .filter(|entry| {
+                entry.presence.phase() == ExitPhase::Exiting
+                    && (!entry.persistent || entry.remove_at.is_some())
+            })
             .map(|entry| (entry.id, entry.presence.generation()))
     }
 
@@ -1463,5 +1505,128 @@ mod tests {
         assert_ne!(views[1].id, first);
         assert_eq!(views[1].phase, ExitPhase::Visible);
         assert_eq!(views[1].count, 1);
+    }
+
+    #[test]
+    fn persistent_tail_below_the_departure_line_only_counts_like_a_transient() {
+        let now = Instant::now();
+        let mut overlays = TransientOverlays::<(), ()>::new(Duration::ZERO);
+        overlays.set_rising_exit_duration(Duration::from_secs(10));
+        overlays.push_rising_notice(
+            "same".to_string(),
+            content("same"),
+            None,
+            true,
+            true,
+            Duration::from_secs(5),
+            RecallWindow::Recall,
+            now,
+        );
+        overlays.mark_rising_presented(now);
+        let id = overlays.rising_notice_views()[0].id;
+        let motion = oxideterm_gpui_ui::RisingNoticeMotion::default();
+        let resting_top = 100.0;
+
+        // A persistent tail parked at or below the departure line — the
+        // fixture's unpainted geometry reads as the same conservative case —
+        // must classify like a transient. The old unconditional recall dragged
+        // the off-screen backlog tail onto the departure line and restarted
+        // its reading time on every duplicate.
+        assert_eq!(
+            overlays.rising_recall_window("same", &motion, resting_top),
+            RecallWindow::CountOnly
+        );
+        overlays.push_rising_notice(
+            "same".to_string(),
+            content("same"),
+            None,
+            true,
+            true,
+            Duration::from_secs(5),
+            RecallWindow::CountOnly,
+            now + Duration::from_secs(1),
+        );
+        let views = overlays.rising_notice_views();
+        assert_eq!(views[0].id, id);
+        assert_eq!(views[0].count, 2);
+        assert_eq!(views[0].phase, ExitPhase::Visible);
+        // CountOnly must not reopen the presence: the row keeps its original
+        // entry choreography and its original reading schedule.
+        assert_eq!(views[0].phase_generation, 0);
+
+        // A tail already in the dock stage (climbing or docked) is measured
+        // against the dock stack's painted geometry. Unpainted dock geometry
+        // (first climb frame) falls back to the recall.
+        assert!(overlays.begin_rising_exit(id, now + Duration::from_secs(2)));
+        assert_eq!(
+            overlays.rising_recall_window("same", &motion, resting_top),
+            RecallWindow::Recall
+        );
+        // A backlog row holding at the pile's bottom edge below the line is
+        // off-screen queue territory: count only, like a resting visible tail.
+        let dock = motion.dock_row_geometry(id);
+        dock.top.set(resting_top + 40.0);
+        dock.height.set(34.0);
+        assert_eq!(
+            overlays.rising_recall_window("same", &motion, resting_top),
+            RecallWindow::CountOnly
+        );
+        // A settled pile row above the line recalls onto the departure line.
+        dock.top.set(resting_top - 40.0);
+        assert_eq!(
+            overlays.rising_recall_window("same", &motion, resting_top),
+            RecallWindow::Recall
+        );
+    }
+
+    /// The capacity-eviction path must honor the same reading protection as
+    /// the TTL exit path: a hovered row is under active reading, so the cap
+    /// condemns the oldest painted transient that is not under the pointer.
+    /// The cap degrades to a soft bound while the reader holds a row and
+    /// drains once the pointer lets go.
+    #[test]
+    fn capacity_eviction_skips_the_hovered_row() {
+        let now = Instant::now();
+        let mut overlays = TransientOverlays::<(), ()>::new(Duration::ZERO);
+        overlays.set_rising_exit_duration(Duration::from_secs(10));
+        for index in 0..3 {
+            let key = format!("row{index}");
+            overlays.push_rising_notice(
+                key.clone(),
+                content(&key),
+                None,
+                false,
+                true,
+                Duration::from_secs(60),
+                RecallWindow::Closed,
+                now,
+            );
+        }
+        overlays.mark_rising_presented(now);
+        let oldest = overlays.rising_notice_views()[0].id;
+        assert!(overlays.set_rising_hovered(oldest, true, now));
+
+        // A fourth visible arrival trips the cap while the pointer rests on
+        // the oldest row's dwell.
+        overlays.push_rising_notice(
+            "row3".to_string(),
+            content("row3"),
+            None,
+            false,
+            true,
+            Duration::from_secs(60),
+            RecallWindow::Closed,
+            now + Duration::from_secs(1),
+        );
+
+        let views = overlays.rising_notice_views();
+        assert_eq!(views.len(), 4);
+        // The hovered oldest row keeps dwelling; the second-oldest painted
+        // row is condemned instead, keeping the visible count at the cap.
+        let phases: Vec<_> = views.iter().map(|v| v.phase).collect();
+        assert_eq!(
+            phases,
+            vec![ExitPhase::Visible, ExitPhase::Exiting, ExitPhase::Visible, ExitPhase::Visible]
+        );
     }
 }

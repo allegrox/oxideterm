@@ -255,6 +255,13 @@ impl RisingNoticeMotion {
         self.row(id)
     }
 
+    /// Painted geometry of a dock-stack row, for the same host-side recall
+    /// classification: docked, climbing, and backlog-hold rows all measure
+    /// here instead of the stale flow probe.
+    pub fn dock_row_geometry(&self, id: u64) -> Rc<RowGeometry> {
+        self.dock_row(id)
+    }
+
     /// Last painted exit displacement of a flow row, or NaN before the first
     /// exit frame. Together with [`Self::row_geometry`] this gives the pill's
     /// live painted top.
