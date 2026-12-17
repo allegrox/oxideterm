@@ -421,6 +421,14 @@ struct VisualSlideSurface {
     scale: f32,
     transform_origin: Point<f32>,
     rendered: Option<AnyElement>,
+    /// When set, `offset.y` is an absolute window-space top edge instead of a
+    /// translation relative to the layout bounds; prepaint rebases it against
+    /// the live bounds origin so a fresh flow slot or column reflow cannot
+    /// shift an anchored descent.
+    absolute_top: bool,
+    /// Reports the final relative vertical offset after prepaint rebasing, for
+    /// callers whose spring output is anchored in window space.
+    offset_report: Option<Rc<Cell<f32>>>,
 }
 
 /// Distance above this row's landing point where the exit fade completes: the
@@ -788,11 +796,17 @@ impl Element for VisualSlideSurface {
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
     ) {
+        if self.absolute_top {
+            self.offset = point(self.offset.x, self.offset.y - bounds.origin.y);
+        }
+        if let Some(report) = &self.offset_report {
+            report.set(f32::from(self.offset.y));
+        }
         let rendered = self
             .rendered
             .as_mut()
@@ -890,6 +904,8 @@ fn zoom_slide_fade_axis(
         scale: if spatial && visible { from_scale } else { 1.0 },
         transform_origin,
         rendered: None,
+        absolute_top: false,
+        offset_report: None,
     }
     // Positive travel maps entrance offset and scale (1.0 -> 0.0); negative travel
     // maps zoomed-overlay exit tuck (0.0 -> -1.0) on the same spring so mid-flight
@@ -965,6 +981,22 @@ pub fn slide_fade_y(
     )
 }
 
+/// Absolute window-space endpoints for a recalled row descending back to the
+/// departure line. The flow offset cell and geometry probe can lag the live
+/// row position (a pinned row's frozen row, or a row recalled out of the dock
+/// stack), so the descent is anchored in window coordinates and rebased
+/// against the live layout at prepaint instead of chasing the gliding slot.
+#[derive(Clone, Copy, Debug)]
+pub struct RecallDescent {
+    /// Painted top of the row when the recall started.
+    pub start_top: f32,
+    /// Window-space top of the departure line where the descent parks.
+    pub park_top: f32,
+    /// Optional absolute floor (larger y = lower) from a hover-held chain the
+    /// recalled row still queues behind. `None` when no flow hold applies.
+    pub floor_top: Option<f32>,
+}
+
 /// Motion parameters for [`rise_fade_y`], keeping call sites readable instead
 /// of threading a row of adjacent booleans positionally.
 pub struct RiseFadeY {
@@ -1011,6 +1043,11 @@ pub struct RiseFadeY {
     /// instead of sliding all the way back into the pile, so its next
     /// departure starts from the line.
     pub park_offset: Option<f32>,
+    /// Enter-only: absolute descent endpoints for a recalled row returning to
+    /// the departure line. Takes precedence over the relative offset resume so
+    /// the descent stays anchored when the flow slot glides under it or the
+    /// dock element never wrote the flow offset cell.
+    pub recall_descent: Option<RecallDescent>,
     /// Exit-only: presence generation of this flight; a change resets the
     /// flight state so a recalled notice starts fresh.
     pub phase_generation: u64,
@@ -1060,6 +1097,7 @@ pub fn rise_fade_y(
         vis_hold_offset,
         vis_pin,
         park_offset,
+        recall_descent,
         phase_generation,
         finished_feedback,
         offset_feedback,
@@ -1135,15 +1173,29 @@ pub fn rise_fade_y(
     // park line: an exact-equality check flips back to the slot target and
     // the row would slide down a second time.
     let recalled = params.phase_generation >= 1 && last.is_finite() && last != 0.0;
-    let target = match park_offset {
-        Some(park) if recalled => 1.0 - park / enter_offset,
-        _ => 1.0,
+    let dock_recall = recall_descent
+        .filter(|descent| descent.start_top.is_finite() && descent.park_top.is_finite());
+    let (from, target, recalled) = if dock_recall.is_some() {
+        // The dock-recall descent runs as a normal 0..=1 enter spring; the
+        // closure maps travel onto the absolute top interval instead of the
+        // relative enter offset.
+        (0.0, 1.0, true)
+    } else {
+        (
+            from,
+            match park_offset {
+                Some(park) if recalled => 1.0 - park / enter_offset,
+                _ => 1.0,
+            },
+            recalled,
+        )
     };
     let travel = phase_spatial_spring(tokens, tier, MotionPhase::Enter, target).from(from);
     // Hover freezes only the fresh-arrival slide-up (0..=1): a recall descent
     // (outside that range) must return to the departure position even while
-    // the pointer rests on the row, or the row stays stranded mid-air.
-    let travel = if paused && (0.0..=1.0).contains(&from) {
+    // the pointer rests on the row, or the row stays stranded mid-air. A dock
+    // recall always returns to the line for the same reason.
+    let travel = if dock_recall.is_none() && paused && (0.0..=1.0).contains(&from) {
         travel.playback(SpringPlayback::Paused)
     } else {
         travel
@@ -1158,6 +1210,8 @@ pub fn rise_fade_y(
         scale: 1.0,
         transform_origin: point(0.5, 0.5),
         rendered: None,
+        absolute_top: false,
+        offset_report: None,
     }
     .with_spring(id, travel, move |mut surface, travel| {
         // A resumed (recalled) row was fully visible when the duplicate
@@ -1172,7 +1226,17 @@ pub fn rise_fade_y(
         // offset may not rise above the chain tail's slot. The clamp also
         // feeds the offset report, so the exit that eventually starts picks
         // up from the clamped position instead of the unclamped slot.
-        let mut y = if let Some(pin) = vis_pin {
+        let mut y = if let Some(descent) = dock_recall {
+            let mut top = if spatial {
+                descent.park_top + (descent.start_top - descent.park_top) * (1.0 - travel)
+            } else {
+                descent.park_top
+            };
+            if let Some(floor) = descent.floor_top {
+                top = top.max(floor);
+            }
+            top
+        } else if let Some(pin) = vis_pin {
             // Exact pin overrides the slot spring in both directions: the row
             // must sit precisely on the departure line or glued to the frozen
             // chain tail, not merely below it.
@@ -1187,11 +1251,17 @@ pub fn rise_fade_y(
             0.0
         };
         if let Some(floor) = vis_hold_offset {
-            y = y.max(floor);
+            if dock_recall.is_none() {
+                y = y.max(floor);
+            }
         }
         surface.offset = point(px(0.0), px(y));
         surface.opacity = progress;
-        offset_feedback.set(y);
+        surface.absolute_top = dock_recall.is_some();
+        surface.offset_report = dock_recall.map(|_| offset_feedback.clone());
+        if dock_recall.is_none() {
+            offset_feedback.set(y);
+        }
         surface
     })
     .into_any_element()

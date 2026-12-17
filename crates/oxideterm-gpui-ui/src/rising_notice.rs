@@ -9,8 +9,8 @@ use gpui::{
 use oxideterm_theme::ThemeTokens;
 
 use crate::motion::{
-    EXIT_FADE_BAND_PX, ExitPhase, MotionDuration, MotionPhase, RiseFadeY, phase_duration,
-    reflow_blend, rise_fade_y, surface_opacity,
+    EXIT_FADE_BAND_PX, ExitPhase, MotionDuration, MotionPhase, RecallDescent, RiseFadeY,
+    phase_duration, reflow_blend, rise_fade_y, surface_opacity,
 };
 
 const ENTER_OFFSET_Y: f32 = 14.0;
@@ -186,6 +186,17 @@ struct RowMotion {
     /// eligibility must outlive the hover or a release before the dwell ends
     /// would drop the row back onto its layout slot mid-dwell.
     held: bool,
+    /// Whether the row rendered in the dock stack last frame, used to detect
+    /// the dock→flow transition of a recalled persistent row.
+    in_dock: bool,
+    /// Absolute dock painted top captured at the dock→flow transition for the
+    /// reopen generation, so the flow enter descends from where the user last
+    /// saw the row instead of replaying a fresh slide-up.
+    dock_recall: Option<(u64, f32)>,
+    /// Absolute painted top captured when a flow row is recalled for the
+    /// reopen generation. Parking on a moving flow slot would otherwise chase
+    /// the RowGlide lift and slide the row down before its next departure.
+    park_recall: Option<(u64, f32)>,
 }
 
 impl Default for RowMotion {
@@ -200,6 +211,9 @@ impl Default for RowMotion {
             // Fully opaque until an eviction fade writes a lower value.
             dock_alpha: Rc::new(Cell::new(1.0)),
             held: false,
+            in_dock: false,
+            dock_recall: None,
+            park_recall: None,
         }
     }
 }
@@ -250,6 +264,75 @@ impl RisingNoticeMotion {
         if let Some(row) = self.rows.borrow_mut().get_mut(&id) {
             row.held = false;
         }
+    }
+
+    /// Record that this row rendered in the dock stack this frame; any pending
+    /// dock-recall anchor belongs to a previous flow visit and must not leak
+    /// into the new dock stage.
+    fn mark_dock_stage(&self, id: u64) {
+        let mut rows = self.rows.borrow_mut();
+        let row = rows.entry(id).or_default();
+        row.in_dock = true;
+        row.dock_recall = None;
+        row.park_recall = None;
+    }
+
+    /// Absolute window-space top where a dock-recalled row last painted, kept
+    /// for the reopen generation that brought it back into the flow stack. On
+    /// the first flow frame after dock stage the dock probe still holds that
+    /// painted top while the flow probe and offset cell are stale, so capture
+    /// it before the dock element is gone. A later reopen within the flow stack
+    /// bumps the generation and clears the stale dock anchor, letting the
+    /// regular relative park descent take over.
+    fn dock_recall_start(&self, id: u64, phase_generation: u64) -> Option<f32> {
+        let mut rows = self.rows.borrow_mut();
+        let row = rows.entry(id).or_default();
+        if row.in_dock {
+            row.in_dock = false;
+            let top = row.dock.top.get();
+            row.dock_recall = (top.is_finite() && top > 0.0).then_some((phase_generation, top));
+        }
+        match row.dock_recall {
+            Some((generation, top)) if generation == phase_generation => Some(top),
+            Some(_) => {
+                row.dock_recall = None;
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Absolute window-space top where a flow-recalled row started its park
+    /// descent, captured once per reopen generation. The flow slot can still
+    /// be gliding (a pinned suffix released after rows above were removed), so
+    /// the start must be fixed in window coordinates instead of re-derived from
+    /// the moving slot every frame.
+    fn park_recall_start(
+        &self,
+        id: u64,
+        phase_generation: u64,
+        row_top: f32,
+        last_offset: f32,
+    ) -> Option<f32> {
+        let mut rows = self.rows.borrow_mut();
+        let row = rows.entry(id).or_default();
+        if phase_generation == 0 {
+            row.park_recall = None;
+            return None;
+        }
+        if let Some((generation, start)) = row.park_recall
+            && generation == phase_generation
+        {
+            return Some(start);
+        }
+        let start = row_top + last_offset;
+        let valid = row_top.is_finite()
+            && row_top > 0.0
+            && last_offset.is_finite()
+            && last_offset != 0.0
+            && start.is_finite();
+        row.park_recall = valid.then_some((phase_generation, start));
+        valid.then_some(start)
     }
 
     /// Painted geometry of a dock-stack row, for the same host-side recall
@@ -594,6 +677,7 @@ fn rising_notice(
         // The probe records the painted geometry so the pile's bottom edge is
         // measured per row, and the row behind it can trigger the depth-cap
         // squeeze exactly when it reaches that edge.
+        motion.mark_dock_stage(view.id);
         return DockRiseElement {
             id: gpui::ElementId::Name(format!("rising-notice-dock-{}", view.id).into()),
             child: Some(
@@ -643,6 +727,31 @@ fn rising_notice(
         .is_finite()
         .then(|| resting_line - row_top)
         .filter(|park| park.is_finite());
+    let offset_cell = motion.exit_offset(view.id);
+    let dock_start = motion.dock_recall_start(view.id, view.phase_generation);
+    let recall_descent = if !visible {
+        None
+    } else if let Some(start_top) = dock_start {
+        Some(RecallDescent {
+            start_top,
+            park_top: resting_line,
+            floor_top: None,
+        })
+    } else {
+        motion
+            .park_recall_start(view.id, view.phase_generation, row_top, offset_cell.get())
+            .map(|start_top| RecallDescent {
+                start_top,
+                park_top: resting_line,
+                // The stack computed the floor as a displacement relative to
+                // this row; convert it back to window space so the descent
+                // clamps against the same chain tail the relative path would.
+                floor_top: vis_hold
+                    .filter(|_| row_top.is_finite() && row_top > 0.0)
+                    .map(|floor| row_top + floor)
+                    .filter(|top| top.is_finite()),
+            })
+    };
     // Per-flight element state: embedding the phase generation in the motion
     // element id gives every flight a fresh spring/exit state, so GPUI cannot
     // resume a settled spring from a previous flight on a reopened row.
@@ -681,9 +790,10 @@ fn rising_notice(
                 vis_pin: if visible { vis_pin } else { None },
                 landing_offset,
                 park_offset,
+                recall_descent,
                 phase_generation: view.phase_generation,
                 finished_feedback: Some(motion.exit_finished(view.id)),
-                offset_feedback: motion.exit_offset(view.id),
+                offset_feedback: offset_cell,
             },
         )),
     }
@@ -1553,5 +1663,166 @@ impl Element for DockRiseElement {
         cx: &mut App,
     ) {
         child.paint(window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Context, Render};
+
+    struct DockRecallHarness {
+        tokens: oxideterm_theme::ThemeTokens,
+        motion: RisingNoticeMotion,
+    }
+
+    impl Render for DockRecallHarness {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let notice = RisingNoticeView {
+                id: 7,
+                phase: ExitPhase::Visible,
+                count: 1,
+                generation: 1,
+                phase_generation: 1,
+                kind: RisingNoticeKind::Info,
+                flash: false,
+                foreground: None,
+                hovered: false,
+                in_pile: false,
+                title: div().child("Recalled notice").into_any_element(),
+                description: None,
+                close: None,
+                persistent: true,
+                dock_evicted: false,
+                on_dock_complete: None,
+                on_reach_pile: None,
+                on_hover: None,
+            };
+            div().relative().size_full().child(rising_notice_stack(
+                &self.tokens,
+                vec![notice],
+                -(rest_row(800.0) + EXIT_HEADROOM),
+                &self.motion,
+            ))
+        }
+    }
+
+    /// A persistent row recalled out of the dock stack still has a zero flow
+    /// offset cell and a pre-dock flow geometry, so its flow enter must be
+    /// anchored to the dock probe's painted top rather than replaying a fresh
+    /// slide-up from below the departure line.
+    #[gpui::test]
+    fn dock_recalled_row_descends_from_its_dock_painted_top(cx: &mut gpui::TestAppContext) {
+        let motion = RisingNoticeMotion::default();
+        let dock_top = 120.0;
+        let resting_top = rest_row(800.0);
+        assert!(dock_top < resting_top);
+        let dock = motion.dock_row_geometry(7);
+        dock.top.set(dock_top);
+        dock.height.set(34.0);
+        motion.mark_dock_stage(7);
+
+        let render_motion = motion.clone();
+        let (_view, cx) = cx.add_window_view(move |_, _| DockRecallHarness {
+            tokens: oxideterm_theme::default_tokens(),
+            motion: render_motion,
+        });
+        cx.simulate_resize(gpui::size(gpui::px(360.0), gpui::px(800.0)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let geometry = motion.row_geometry(7);
+        let painted_top = geometry.top.get() + motion.exit_offset(7).get();
+        assert!(
+            (painted_top - dock_top).abs() <= 1.0,
+            "a dock-recalled row must start at its dock painted top {dock_top}, got {painted_top} (resting line {resting_top})"
+        );
+    }
+
+    #[test]
+    fn dock_recall_anchor_is_cleared_by_flow_reopen_and_dock_reentry() {
+        let motion = RisingNoticeMotion::default();
+        let dock = motion.dock_row_geometry(9);
+        dock.top.set(120.0);
+        dock.height.set(34.0);
+        motion.mark_dock_stage(9);
+        assert_eq!(motion.dock_recall_start(9, 1), Some(120.0));
+        // A reopen within the flow stack bumps the generation and must drop
+        // the stale dock anchor so the regular relative park descent applies.
+        assert_eq!(motion.dock_recall_start(9, 2), None);
+        assert_eq!(motion.dock_recall_start(9, 2), None);
+        // Re-entering the dock clears the anchor and captures the new top.
+        dock.top.set(90.0);
+        motion.mark_dock_stage(9);
+        assert_eq!(motion.dock_recall_start(9, 3), Some(90.0));
+    }
+
+    struct RecalledParkHarness {
+        tokens: oxideterm_theme::ThemeTokens,
+        motion: RisingNoticeMotion,
+    }
+
+    impl Render for RecalledParkHarness {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let notice = RisingNoticeView {
+                id: 11,
+                phase: ExitPhase::Visible,
+                count: 1,
+                generation: 1,
+                phase_generation: 1,
+                kind: RisingNoticeKind::Info,
+                flash: false,
+                foreground: None,
+                hovered: false,
+                in_pile: false,
+                title: div().child("Recalled notice").into_any_element(),
+                description: None,
+                close: None,
+                persistent: false,
+                dock_evicted: false,
+                on_dock_complete: None,
+                on_reach_pile: None,
+                on_hover: None,
+            };
+            div().relative().size_full().child(rising_notice_stack(
+                &self.tokens,
+                vec![notice],
+                -(rest_row(800.0) + EXIT_HEADROOM),
+                &self.motion,
+            ))
+        }
+    }
+
+    /// A recalled transient row parked on the departure line must stay there
+    /// when its flow slot lifts: the frozen RowGlide row from a hover-held
+    /// suffix leaves the relative park target chasing the glide, so the row
+    /// first slides down toward the line before its next departure instead of
+    /// holding its window-space position.
+    #[gpui::test]
+    fn recalled_parked_row_stays_on_departure_line_after_slot_lift(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let motion = RisingNoticeMotion::default();
+        let resting_top = rest_row(800.0);
+        let frozen_top = resting_top + 60.0;
+        let geometry = motion.row_geometry(11);
+        geometry.top.set(frozen_top);
+        geometry.height.set(34.0);
+        // The row was visibly parked on the line even though its frozen
+        // RowGlide base still sits one slot below.
+        motion.exit_offset(11).set(resting_top - frozen_top);
+
+        let render_motion = motion.clone();
+        let (_view, cx) = cx.add_window_view(move |_, _| RecalledParkHarness {
+            tokens: oxideterm_theme::default_tokens(),
+            motion: render_motion,
+        });
+        cx.simulate_resize(gpui::size(gpui::px(360.0), gpui::px(800.0)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let painted_top = geometry.top.get() + motion.exit_offset(11).get();
+        assert!(
+            (painted_top - resting_top).abs() <= 1.0,
+            "a recalled row parked on departure line {resting_top} must not follow its stale frozen slot {frozen_top}, got {painted_top}"
+        );
     }
 }
