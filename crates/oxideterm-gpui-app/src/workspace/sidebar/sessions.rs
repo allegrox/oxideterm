@@ -1565,6 +1565,7 @@ impl WorkspaceApp {
         self.queue_ssh_terminal_tab_for_node_with_mark_used(
             TerminalLaunchOrigin::Manual,
             node_id,
+            crate::workspace::tabs::SshOpenPreflight::SessionTree,
             post_connect_command,
             config,
             title,

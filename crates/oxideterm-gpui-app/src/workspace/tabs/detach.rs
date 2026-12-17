@@ -747,8 +747,16 @@ impl WorkspaceApp {
         let entry_handoff_origin = entry_handoff_origin.filter(|_| self.tokens.motion.enabled);
         // Mount ownership is provisional until GPUI finishes creating the window.
         let background_cache_byte_limit = self.render_policy.image_cache_bytes;
+        let use_system_titlebar = self
+            .settings_store
+            .settings()
+            .appearance
+            .use_system_titlebar;
         let open_result = cx.open_window(
-            oxideterm_gpui_platform::workspace_window_options(bounds),
+            oxideterm_gpui_platform::workspace_window_options_with_system_titlebar(
+                bounds,
+                use_system_titlebar,
+            ),
             move |detached_window, cx| {
                 cx.new(|cx| {
                     super::detached_tab_window::DetachedTabWindow::new(
@@ -1478,6 +1486,9 @@ impl WorkspaceApp {
             Detach
         }];
         let host = self.tab_host.read(cx);
+        if self.can_duplicate_terminal_for_tab(id, cx) {
+            actions.push(DuplicateTerminal);
+        }
         if !host.is_outside_main_window(id) {
             actions.push(NewTerminalInGroup);
             if host.group_eligible(id) {
@@ -1542,6 +1553,9 @@ impl WorkspaceApp {
     ) {
         use TabCommand::*;
         match cmd {
+            DuplicateTerminal => {
+                self.duplicate_terminal_for_tab(id, w, cx);
+            }
             NewTerminalInGroup => {
                 let right = self.tab_host.read(cx).in_right_group(id);
                 self.new_terminal_in_group(right, w, cx);
@@ -1846,9 +1860,9 @@ impl WorkspaceApp {
             .items_center()
             .border_b_1()
             .border_color(self.workspace_chrome_divider())
-            .when(
-                oxideterm_gpui_ui::in_app_frosted_glass_blur_active(),
-                |bar| bar.backdrop_blur(px(16.0)),
+            .when_some(
+                oxideterm_gpui_ui::in_app_frosted_glass_blur(16.0),
+                |bar, radius| bar.backdrop_blur(radius),
             )
             .bg(titlebar_bg)
             // Linux controls must begin at the configured edge; keep the

@@ -100,6 +100,8 @@
       "suspended_title": "Forward Suspended",
       "suspended_desc": "SSH connection lost. Forward will auto-recover on reconnect.",
       "error_title": "Forward Error",
+      "bind_denied": "The operating system denied permission to listen on {address}.",
+      "bind_denied_low_port": "Permission denied binding to {address}. Ports below 1024 may require elevated privileges.",
       "session_suspended_title": "Session Disconnected",
       "session_suspended_desc": "{{count}} forwards suspended. Will auto-recover on reconnect."
     },
@@ -116,7 +118,13 @@
       "action": "Action",
       "scanning": "Detecting listening ports...",
       "noPorts": "No listening ports detected yet",
-      "alreadyForwarded": "Forwarded"
+      "retryScan": "Port scan failed. Retry",
+      "alreadyForwarded": "Forwarded",
+      "myTunnel": "My Tunnel",
+      "otherSsh": "Other SSH",
+      "filterAll": "All",
+      "filterMine": "Mine",
+      "filterServices": "Services"
     },
     "messages": {
       "node_not_ready": "Unable to start the SSH connection. Connect this server and try again.",

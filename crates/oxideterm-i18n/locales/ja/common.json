@@ -129,6 +129,7 @@
     "section_sessions": "アクティブセッション",
     "quick_connect": "クイック接続",
     "cmd_new_terminal": "新規ローカルターミナル",
+    "cmd_duplicate_terminal": "現在のターミナルを複製",
     "cmd_new_connection": "新規 SSH 接続",
     "cmd_settings": "設定を開く",
     "cmd_manage_terminal_triggers": "ターミナルトリガーを管理",
@@ -431,6 +432,7 @@
         "microsoft_oauth_login": "Microsoft ログイン",
         "google_oauth_login": "Google ログイン",
         "import_local": "ローカルファイルからインポート",
+        "skip_orphaned_forwards": "スキップしてエクスポート",
         "export_local": "ローカルファイルへエクスポート",
         "open_configure": "設定を開く"
       },
@@ -844,6 +846,9 @@
         "clear_backups_description": "クラウド同期状態からすべてのローカルロールバックバックアップを削除します。既存のリモートスナップショットは変更されません。",
         "clear_history_title": "同期履歴を消去しますか？",
         "clear_history_description": "ローカルのクラウド同期履歴エントリを削除します。既存のリモートスナップショットとロールバックバックアップは変更されません。",
+        "forward_owners_title": "必要な接続が未選択です",
+        "orphaned_forwards_title": "接続のないルールをスキップしますか？",
+        "orphaned_forwards_description": "以下のルールに対応する保存済みの SSH 接続が見つかりません。今回のエクスポートでのみスキップし、ローカルのルールは変更しません。",
         "enable_sensitive_sync_title": "機密資格情報の同期を有効にしますか？",
         "enable_sensitive_sync_description": "接続パスワード、キーパスフレーズ、管理対象秘密鍵、AI キー、権限昇格用資格情報を暗号化されたクラウド同期オブジェクトに入れてアップロードします。共有または信頼できない同期ストレージではオフのままにしてください。"
       },
@@ -1470,6 +1475,7 @@
     "copy_title": "タイトルをコピー",
     "detach_to_window": "新しいウィンドウへ移動",
     "new_terminal_in_group": "グループに新しいターミナルを開く",
+    "duplicate_terminal": "ターミナルを複製",
     "move_group": "別のタブグループに移動",
     "return_to_main_window": "メインウィンドウへ戻す",
     "switch_to_sidebar": "サイドバーに表示",

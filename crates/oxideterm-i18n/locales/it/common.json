@@ -129,6 +129,7 @@
     "section_sessions": "Sessioni attive",
     "quick_connect": "Connessione rapida",
     "cmd_new_terminal": "Nuovo terminale locale",
+    "cmd_duplicate_terminal": "Duplica terminale attivo",
     "cmd_new_connection": "Nuova connessione SSH",
     "cmd_settings": "Apri impostazioni",
     "cmd_manage_terminal_triggers": "Gestisci trigger del terminale",
@@ -431,6 +432,7 @@
         "microsoft_oauth_login": "Accesso Microsoft",
         "google_oauth_login": "Accesso Google",
         "import_local": "Importa da file locale",
+        "skip_orphaned_forwards": "Salta ed esporta",
         "export_local": "Esporta in un file locale",
         "open_configure": "Apri configurazione"
       },
@@ -844,6 +846,9 @@
         "clear_backups_description": "Questo rimuove tutti i backup di ripristino locali dallo stato di Cloud Sync. Gli snapshot remoti esistenti non vengono modificati.",
         "clear_history_title": "Svuotare la cronologia di sincronizzazione?",
         "clear_history_description": "Questo rimuove le voci locali della cronologia di Cloud Sync. Gli snapshot remoti e i backup di ripristino esistenti non vengono modificati.",
+        "forward_owners_title": "Connessioni necessarie non selezionate",
+        "orphaned_forwards_title": "Saltare le regole senza connessione?",
+        "orphaned_forwards_description": "Nessuna connessione SSH salvata corrisponde a queste regole. Verranno saltate solo per questa esportazione e resteranno invariate in locale.",
         "enable_sensitive_sync_title": "Attivare la sincronizzazione delle credenziali sensibili?",
         "enable_sensitive_sync_description": "Password di connessione, passphrase delle chiavi, chiavi private gestite, chiavi AI e credenziali di elevazione verranno caricate in un oggetto Cloud Sync cifrato. Tieni questa opzione disattivata su archivi condivisi o non affidabili."
       },
@@ -1470,6 +1475,7 @@
     "copy_title": "Copia titolo",
     "detach_to_window": "Sposta in nuova finestra",
     "new_terminal_in_group": "Nuovo terminale nel gruppo",
+    "duplicate_terminal": "Duplica terminale",
     "move_group": "Sposta nell’altro gruppo di schede",
     "return_to_main_window": "Riporta alla finestra principale",
     "switch_to_sidebar": "Mostra nella barra laterale",

@@ -355,6 +355,7 @@ impl WorkspaceApp {
         set_in_app_frosted_glass_state(
             appearance.in_app_frosted_glass,
             appearance.in_app_frosted_glass_opacity as f32,
+            appearance.in_app_frosted_glass_blur_strength as f32,
         );
         oxideterm_gpui_ui::set_privacy_mode(self.privacy_mode);
         if self.needs_active_pane_focus
@@ -1260,6 +1261,12 @@ impl WorkspaceApp {
             }))
             .on_action(cx.listener(|this, _: &TerminalFreeTypeMode, _window, cx| {
                 this.toggle_free_type_mode(cx);
+            }))
+            .on_action(cx.listener(|this, _: &DuplicateTerminal, window, cx| {
+                this.duplicate_active_terminal(window, cx);
+                // GPUI dispatches the action before raw key capture; stop here
+                // so one shortcut press does not open two duplicate terminals.
+                cx.stop_propagation();
             }))
             .on_action(cx.listener(|this, _: &PaletteEventLog, window, cx| {
                 this.open_notification_center_tab(window, cx);

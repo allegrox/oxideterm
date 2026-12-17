@@ -82,6 +82,15 @@ impl<T: GridCell> PartialEq for Storage<T> {
 }
 
 impl<T: GridCell> Storage<T> {
+    #[cfg(feature = "serde")]
+    pub(super) fn restore_visible_lines(&mut self, lines: usize) -> bool {
+        if self.visible_lines != lines && self.visible_lines.checked_add(1) != Some(lines) {
+            return false;
+        }
+        self.visible_lines = lines;
+        true
+    }
+
     #[inline]
     pub fn with_capacity(visible_lines: usize, columns: usize) -> Storage<T>
     where
@@ -246,6 +255,22 @@ impl<T: GridCell> Storage<T> {
         self.sample.take();
         self.inner = vec.into();
         self.zero = 0;
+    }
+
+    /// Only the small writable ring is normalized, never the archived prefix.
+    pub(super) fn detach_oldest(&mut self, count: usize) -> Vec<Row<T>> {
+        self.rezero();
+        let end = self.len;
+        self.len -= count;
+        self.sample.take();
+        self.inner.drain(self.len..end).collect()
+    }
+
+    pub(super) fn restore_oldest(&mut self, rows: Vec<Row<T>>) {
+        self.truncate();
+        self.sample.take();
+        self.len += rows.len();
+        self.inner.extend(rows);
     }
 
     /// Remove all rows from storage.

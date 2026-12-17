@@ -100,6 +100,8 @@
       "suspended_title": "轉發已暫停",
       "suspended_desc": "SSH 連線已中斷。重新連線後將自動恢復。",
       "error_title": "轉發錯誤",
+      "bind_denied": "系統拒絕了在 {address} 上監聽的要求。",
+      "bind_denied_low_port": "沒有權限繫結 {address}。低於 1024 的連接埠可能需要較高權限。",
       "session_suspended_title": "工作階段已中斷",
       "session_suspended_desc": "{{count}} 個轉發已暫停。重新連線後將自動恢復。"
     },
@@ -116,7 +118,13 @@
       "action": "操作",
       "scanning": "正在偵測監聽連接埠...",
       "noPorts": "尚未偵測到監聽連接埠",
-      "alreadyForwarded": "已轉發"
+      "retryScan": "連接埠偵測失敗，點擊重試",
+      "alreadyForwarded": "已轉發",
+      "myTunnel": "我的通道",
+      "otherSsh": "其他 SSH",
+      "filterAll": "全部",
+      "filterMine": "我的",
+      "filterServices": "服務"
     },
     "messages": {
       "node_not_ready": "無法啟動 SSH 連線，請連線至此伺服器後重試。",

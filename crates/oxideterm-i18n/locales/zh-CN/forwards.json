@@ -100,6 +100,8 @@
       "suspended_title": "转发已挂起",
       "suspended_desc": "SSH 连接断开。重连后将自动恢复。",
       "error_title": "转发错误",
+      "bind_denied": "系统拒绝了在 {address} 上监听的请求。",
+      "bind_denied_low_port": "没有权限绑定 {address}。低于 1024 的端口可能需要更高权限。",
       "session_suspended_title": "会话断开",
       "session_suspended_desc": "{{count}} 个转发已挂起，重连后将自动恢复。"
     },
@@ -116,7 +118,13 @@
       "action": "操作",
       "scanning": "正在检测监听端口...",
       "noPorts": "暂未检测到监听端口",
-      "alreadyForwarded": "已转发"
+      "retryScan": "端口检测失败，点击重试",
+      "alreadyForwarded": "已转发",
+      "myTunnel": "我的隧道",
+      "otherSsh": "其他 SSH",
+      "filterAll": "全部",
+      "filterMine": "我的",
+      "filterServices": "服务"
     },
     "messages": {
       "node_not_ready": "无法启动 SSH 连接，请连接此服务器后重试。",

@@ -98,6 +98,7 @@ const APPEARANCE_KEYS: &[&str] = &[
     "frostedGlass",
     "inAppFrostedGlass",
     "inAppFrostedGlassOpacity",
+    "inAppFrostedGlassBlurStrength",
     "renderProfile",
 ];
 const CONNECTION_DEFAULT_KEYS: &[&str] = &["username", "port"];

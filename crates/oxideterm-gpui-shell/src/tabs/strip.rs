@@ -417,9 +417,9 @@ impl Render for MeasuredTabStrip {
             .overflow_hidden()
             .border_b_1()
             .border_color(frame.divider)
-            .when(
-                oxideterm_gpui_ui::in_app_frosted_glass_blur_active(),
-                |bar| bar.backdrop_blur(px(16.0)),
+            .when_some(
+                oxideterm_gpui_ui::in_app_frosted_glass_blur(16.0),
+                |bar, radius| bar.backdrop_blur(radius),
             )
             .bg(frame.background);
         // Tauri's scroll container measures the full inline-flex tab row as

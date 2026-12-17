@@ -4,13 +4,14 @@ use std::cmp::{max, min};
 use std::ops::{Bound, Deref, Index, IndexMut, Range, RangeBounds};
 
 #[cfg(feature = "serde")]
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::index::{Column, Line, Point};
 use crate::term::cell::{Flags, ResetDiscriminant};
 use crate::vte::ansi::{CharsetIndex, StandardCharset};
 
 pub mod resize;
+mod archive;
 mod history;
 mod row;
 mod storage;
@@ -22,6 +23,8 @@ pub use self::history::{CellView, HistoryCursor, HistoryStorage};
 use self::storage::Storage;
 
 pub trait GridCell: Sized + Clone + PartialEq + std::fmt::Debug {
+    /// Only cell implementations which expose terminal wrap flags can seal history.
+    const REFLOW_HISTORY: bool = false;
     type View<'a>: CellView<Self> where Self: 'a;
     type History: HistoryStorage<Self>;
     fn view(&self) -> Self::View<'_>;
@@ -111,19 +114,18 @@ pub enum Scroll {
 ///                        columns
 /// ```
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Grid<T: GridCell> {
     /// Current cursor for writing data.
-    #[cfg_attr(feature = "serde", serde(skip))]
     pub cursor: Cursor<T>,
 
     /// Last saved cursor.
-    #[cfg_attr(feature = "serde", serde(skip))]
     pub saved_cursor: Cursor<T>,
 
     /// Lines in the grid. Each row holds a list of cells corresponding to the
     /// columns in that row.
     raw: Storage<T>,
+    /// Complete logical lines above the writable ring. Small grids need no directory.
+    archive: Option<Box<archive::Archive<T>>>,
 
     /// Number of columns.
     columns: usize,
@@ -142,19 +144,48 @@ pub struct Grid<T: GridCell> {
     max_scroll_limit: usize,
 
     /// Rows evicted by scrolling, independent of the bounded history size.
-    #[cfg_attr(feature = "serde", serde(skip))]
     scrolled_out_lines: usize,
     // Independent of viewport damage: read-only history observers never consume this state.
-    #[cfg_attr(feature = "serde", serde(skip))]
     history_revision: u64,
-    #[cfg_attr(feature = "serde", serde(skip))]
     history_cleared: u64,
+}
+
+#[cfg(feature = "serde")]
+impl<'de, T: GridCell + Default + Deserialize<'de>> Deserialize<'de> for Grid<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Snapshot<T: GridCell> {
+            raw: Storage<T>,
+            columns: usize,
+            lines: usize,
+            display_offset: usize,
+            max_scroll_limit: usize,
+        }
+
+        let Snapshot { mut raw, columns, lines, display_offset, max_scroll_limit } =
+            Snapshot::<T>::deserialize(d)?;
+        // Older recordings stored the last visible index rather than the height.
+        // Normalize the ring origin before indexing either history or screen rows.
+        if lines > raw.len() || !raw.restore_visible_lines(lines) {
+            return Err(serde::de::Error::custom("inconsistent terminal grid height"));
+        }
+        Ok(Self {
+            raw, columns, lines, display_offset, max_scroll_limit,
+            cursor: Cursor::default(),
+            saved_cursor: Cursor::default(),
+            archive: None,
+            scrolled_out_lines: 0,
+            history_revision: 0,
+            history_cleared: 0,
+        })
+    }
 }
 
 impl<T: GridCell + Default> Grid<T> {
     pub fn new(lines: usize, columns: usize, max_scroll_limit: usize) -> Grid<T> {
         Grid {
             raw: Storage::with_capacity(lines, columns),
+            archive: None,
             max_scroll_limit,
             scrolled_out_lines: 0,
             history_revision: 0,
@@ -174,7 +205,7 @@ impl<T: GridCell + Default> Grid<T> {
         if current_history_size > history_size {
             self.scrolled_out_lines = self.scrolled_out_lines
                 .wrapping_add(current_history_size - history_size);
-            self.raw.shrink_lines(current_history_size - history_size);
+            self.discard_oldest(current_history_size - history_size);
             self.raw.shrink_capacity();
         }
         self.display_offset = min(self.display_offset, history_size);
@@ -183,7 +214,7 @@ impl<T: GridCell + Default> Grid<T> {
 
     /// Approximate total bytes allocated for visible and scrollback rows in this grid.
     pub fn memory_bytes(&self) -> usize {
-        self.raw.memory_bytes()
+        self.raw.memory_bytes() + self.archive.as_ref().map_or(0, |pages| pages.bytes())
     }
 
     pub fn scroll_display(&mut self, scroll: Scroll) {
@@ -199,7 +230,9 @@ impl<T: GridCell + Default> Grid<T> {
     }
 
     fn increase_scroll_limit(&mut self, count: usize) {
-        let count = min(count, self.max_scroll_limit.saturating_sub(self.history_size()));
+        let available = min(count, self.max_scroll_limit.saturating_sub(self.history_size()));
+        // An eviction in the directory frees a logical slot, not a slot in the ring.
+        let count = available + self.evict_archive(count - available);
         if count != 0 {
             self.raw.initialize(count, self.columns);
         }
@@ -208,7 +241,7 @@ impl<T: GridCell + Default> Grid<T> {
     fn decrease_scroll_limit(&mut self, count: usize) {
         let count = min(count, self.history_size());
         if count != 0 {
-            self.raw.shrink_lines(min(count, self.history_size()));
+            self.discard_oldest(count);
             self.display_offset = min(self.display_offset, self.history_size());
         }
     }
@@ -297,6 +330,9 @@ impl<T: GridCell + Default> Grid<T> {
             let excess = self.history_size().saturating_sub(self.max_scroll_limit);
             self.decrease_scroll_limit(excess);
             self.scrolled_out_lines = self.scrolled_out_lines.wrapping_add(excess);
+            // Only regular output seals rows here. A height change rotates
+            // temporary slots through history before removing them again.
+            self.archive_history();
         }
     }
 
@@ -338,7 +374,7 @@ impl<T: GridCell + Default> Grid<T> {
         if region.start == 0 {
             // Wide-character repair may have expanded the immediately preceding history row.
             // Recompact it before it moves deeper into history, without scanning older rows.
-            if self.history_size() != 0 {
+            if self.hot_top() < 0 {
                 drop(self.raw[Line(-1)].compact());
             }
             // Create scrollback for the new lines.
@@ -512,6 +548,7 @@ impl<T: GridCell> Grid<T> {
         self.history_revision = self.history_revision.wrapping_add(1);
         self.history_cleared = self.history_cleared.wrapping_add(1);
         // Explicitly purge all lines from history.
+        self.archive = None;
         self.raw.shrink_lines(self.history_size());
         self.raw.shrink_capacity();
 
@@ -527,6 +564,7 @@ impl<T: GridCell> Grid<T> {
     {
         // Remove all cached lines to clear them of any content.
         self.truncate();
+        self.restore_history(self.history_size());
 
         // Initialize everything with empty new lines.
         self.raw.initialize(self.max_scroll_limit.saturating_sub(self.history_size()), self.columns);
@@ -542,7 +580,7 @@ impl<T: GridCell> Grid<T> {
     #[inline]
     pub fn iter_from(&self, point: Point) -> GridIterator<'_, T> {
         let end = Point::new(self.bottommost_line(), self.last_column());
-        GridIterator { grid: self, point, end, cursor: HistoryCursor::default(), cached: None }
+        GridIterator { grid: self, point, end, cursor: HistoryCursor::default(), cached: None, row: None }
     }
 
     /// Iterate over all visible cells.
@@ -556,7 +594,7 @@ impl<T: GridCell> Grid<T> {
         let end_line = min(start.line + self.screen_lines(), self.bottommost_line());
         let end = Point::new(end_line, last_column);
 
-        GridIterator { grid: self, point: start, end, cursor: HistoryCursor::default(), cached: None }
+        GridIterator { grid: self, point: start, end, cursor: HistoryCursor::default(), cached: None, row: None }
     }
 
     #[inline]
@@ -574,10 +612,11 @@ impl<T: GridCell> Grid<T> {
 impl<T: GridCell> PartialEq for Grid<T> {
     fn eq(&self, other: &Self) -> bool {
         // Compare struct fields and check result of grid comparison.
-        self.raw.eq(&other.raw)
+        self.total_lines() == other.total_lines()
             && self.columns.eq(&other.columns)
             && self.lines.eq(&other.lines)
             && self.display_offset.eq(&other.display_offset)
+            && (self.topmost_line().0..self.lines as i32).all(|i| self[Line(i)] == other[Line(i)])
     }
 }
 
@@ -586,6 +625,9 @@ impl<T: GridCell> Index<Line> for Grid<T> {
 
     #[inline]
     fn index(&self, index: Line) -> &Row<T> {
+        if index.0 < self.hot_top() {
+            return self.archive.as_ref().unwrap().row((self.hot_top() - index.0) as usize);
+        }
         &self.raw[index]
     }
 }
@@ -594,6 +636,10 @@ impl<T: GridCell> IndexMut<Line> for Grid<T> {
     #[inline]
     fn index_mut(&mut self, index: Line) -> &mut Row<T> {
         self.history_revision = self.history_revision.wrapping_add(1);
+        if index.0 < self.hot_top() {
+            let distance = (self.hot_top() - index.0) as usize;
+            return self.archive.as_mut().unwrap().row_mut(distance);
+        }
         &mut self.raw[index]
     }
 }
@@ -648,7 +694,7 @@ pub trait Dimensions {
 impl<G: GridCell> Dimensions for Grid<G> {
     #[inline]
     fn total_lines(&self) -> usize {
-        self.raw.len()
+        self.raw.len() + self.archive.as_ref().map_or(0, |pages| pages.len())
     }
 
     #[inline]
@@ -704,6 +750,8 @@ pub struct GridIterator<'a, T: GridCell> {
     end: Point,
     cursor: HistoryCursor,
     cached: Option<T::View<'a>>,
+    // A sequential search should resolve the directory once per row, not per cell.
+    row: Option<&'a Row<T>>,
 }
 
 impl<'a, T: GridCell> GridIterator<'a, T> {
@@ -736,11 +784,13 @@ impl<'a, T: GridCell> Iterator for GridIterator<'a, T> {
                 self.point.column = Column(0);
                 self.point.line += 1;
                 self.cursor = HistoryCursor::default();
+                self.row = None;
             },
             _ => self.point.column += Column(1),
         }
 
-        let cell = self.grid[self.point.line].cell_with_cursor(self.point.column, &mut self.cursor);
+        let row = *self.row.get_or_insert_with(|| &self.grid[self.point.line]);
+        let cell = row.cell_with_cursor(self.point.column, &mut self.cursor);
         self.cached = Some(cell);
         Some(Indexed { cell, point: self.point })
     }
@@ -785,11 +835,13 @@ impl<T: GridCell> BidirectionalIterator for GridIterator<'_, T> {
                 self.point.column = last_column;
                 self.point.line -= 1;
                 self.cursor = HistoryCursor::default();
+                self.row = None;
             },
             _ => self.point.column -= Column(1),
         }
 
-        let cell = self.grid[self.point.line].cell_with_cursor(self.point.column, &mut self.cursor);
+        let row = *self.row.get_or_insert_with(|| &self.grid[self.point.line]);
+        let cell = row.cell_with_cursor(self.point.column, &mut self.cursor);
         self.cached = Some(cell);
         Some(Indexed { cell, point: self.point })
     }

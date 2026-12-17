@@ -129,6 +129,7 @@
     "section_sessions": "活躍工作階段",
     "quick_connect": "快速連線",
     "cmd_new_terminal": "新增本機終端",
+    "cmd_duplicate_terminal": "複製目前終端機",
     "cmd_new_connection": "新增 SSH 連線",
     "cmd_settings": "開啟設定",
     "cmd_manage_terminal_triggers": "管理終端觸發器",
@@ -431,6 +432,7 @@
         "microsoft_oauth_login": "Microsoft 登入",
         "google_oauth_login": "Google 登入",
         "import_local": "從本機檔案匯入",
+        "skip_orphaned_forwards": "略過並匯出",
         "export_local": "匯出到本機檔案",
         "open_configure": "前往設定"
       },
@@ -844,6 +846,9 @@
         "clear_backups_description": "這只會清除本機保留的回滾備份，不會修改遠端快照。",
         "clear_history_title": "確認清除同步歷史？",
         "clear_history_description": "這只會清除本機同步歷史記錄，不會修改遠端快照或回滾備份。",
+        "forward_owners_title": "尚未選取以下連線",
+        "orphaned_forwards_title": "略過沒有所屬連線的規則？",
+        "orphaned_forwards_description": "以下規則找不到對應的已儲存 SSH 連線。只會在本次匯出時略過，本機規則不會被刪除。",
         "enable_sensitive_sync_title": "要啟用敏感憑證同步嗎？",
         "enable_sensitive_sync_description": "這會將連線密碼、金鑰密碼、受管理私鑰、AI 金鑰和提權憑證放入加密的雲端同步物件中上傳。共用或不可信的同步儲存空間建議保持關閉。"
       },
@@ -1470,6 +1475,7 @@
     "copy_title": "複製標題",
     "detach_to_window": "移到新視窗",
     "new_terminal_in_group": "在群組中新增終端機",
+    "duplicate_terminal": "複製終端機",
     "move_group": "移至另一個分頁群組",
     "return_to_main_window": "移回主視窗",
     "switch_to_sidebar": "在側邊欄中顯示",

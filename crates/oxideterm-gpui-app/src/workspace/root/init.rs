@@ -193,6 +193,7 @@ impl WorkspaceApp {
         set_in_app_frosted_glass_state(
             settings.appearance.in_app_frosted_glass,
             settings.appearance.in_app_frosted_glass_opacity as f32,
+            settings.appearance.in_app_frosted_glass_blur_strength as f32,
         );
         let ssh_registry = SshConnectionRegistry::new(ConnectionPoolConfig {
             idle_timeout: settings.connection_pool.idle_timeout(),
@@ -1464,22 +1465,12 @@ impl WorkspaceApp {
         kind: &TabKind,
         cx: &mut Context<Self>,
     ) -> TerminalUiPreferences {
-        // The large CJK fallback is terminal-only, so keep an empty workspace
-        // lean and register it immediately before the first terminal is built.
+        // Explicit choices must be available before measuring the primary font.
         let settings = self.settings_store.settings();
         if let Err(error) =
             bundled_fonts::load_terminal_font_open_critical(settings, &cx.text_system())
         {
             tracing::warn!(%error, "failed to load selected bundled terminal font");
-        }
-        let cjk_font_family = &settings.terminal.cjk_font_family;
-        if let Err(error) =
-            bundled_fonts::load_terminal_cjk_fallback_regular(&cx.text_system(), cjk_font_family)
-        {
-            tracing::warn!(
-                error = %format!("{error:#}"),
-                "failed to load bundled CJK terminal fallback; falling back to system fonts"
-            );
         }
         self.terminal_preferences_for_background_key(tab_background_key(kind), cx)
     }
@@ -1754,7 +1745,7 @@ impl WorkspaceApp {
             timestamp_hover: terminal.timestamp_hover,
             semantic_coloring: terminal.semantic_coloring,
             selection_highlighting: terminal.selection_highlighting,
-            semantic_scheme: resolved_terminal_semantic_scheme(
+            semantic_scheme: TerminalSemanticSchemeSource::new(
                 terminal.semantic_scheme,
                 terminal.active_custom_semantic_scheme(),
             ),
@@ -1918,6 +1909,10 @@ impl WorkspaceApp {
                 ),
                 copy_title: self.i18n.t("terminal.command_selection.copy_title"),
                 copy_command: self.i18n.t("terminal.command_selection.copy_command"),
+                copy_command_and_output: self
+                    .i18n
+                    .t("terminal.command_selection.copy_command_and_output"),
+                copy_options: self.i18n.t("terminal.command_selection.copy_options"),
                 shell_ide: self.i18n.t("terminal.shell_ide.convert"),
                 shell_ide_preparing: self.i18n.t("terminal.shell_ide.preparing"),
                 send_to_ai: self.i18n.t("terminal.command_selection.send_to_ai"),
@@ -2266,11 +2261,11 @@ pub(in crate::workspace) fn terminal_preference_overrides(
 ) -> TerminalUiPreferenceOverrides {
     let semantic_scheme_id = options.semantic_scheme.clone();
     let semantic_scheme = options.semantic_scheme.as_deref().and_then(|id| match id {
-        "balanced" => Some(resolved_terminal_semantic_scheme(
+        "balanced" => Some(TerminalSemanticSchemeSource::new(
             oxideterm_settings::TerminalSemanticScheme::Balanced,
             None,
         )),
-        "conservative" => Some(resolved_terminal_semantic_scheme(
+        "conservative" => Some(TerminalSemanticSchemeSource::new(
             oxideterm_settings::TerminalSemanticScheme::Conservative,
             None,
         )),
@@ -2279,7 +2274,7 @@ pub(in crate::workspace) fn terminal_preference_overrides(
             .iter()
             .find(|scheme| scheme.id == custom_id)
             .map(|scheme| {
-                resolved_terminal_semantic_scheme(
+                TerminalSemanticSchemeSource::new(
                     oxideterm_settings::TerminalSemanticScheme::Balanced,
                     Some(scheme),
                 )

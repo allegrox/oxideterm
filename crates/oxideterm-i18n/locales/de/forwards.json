@@ -100,6 +100,8 @@
       "suspended_title": "Weiterleitung pausiert",
       "suspended_desc": "SSH-Verbindung verloren. Weiterleitung wird bei Wiederverbindung automatisch wiederhergestellt.",
       "error_title": "Weiterleitungsfehler",
+      "bind_denied": "Das Betriebssystem hat das Lauschen auf {address} nicht erlaubt.",
+      "bind_denied_low_port": "Keine Berechtigung zum Binden an {address}. Für Ports unter 1024 sind möglicherweise erhöhte Rechte erforderlich.",
       "session_suspended_title": "Sitzung getrennt",
       "session_suspended_desc": "{{count}} Weiterleitungen pausiert. Werden bei Wiederverbindung automatisch wiederhergestellt."
     },
@@ -116,7 +118,13 @@
       "action": "Aktion",
       "scanning": "Listening-Ports werden erkannt...",
       "noPorts": "Noch keine Listening-Ports erkannt",
-      "alreadyForwarded": "Weitergeleitet"
+      "retryScan": "Portsuche fehlgeschlagen. Erneut versuchen",
+      "alreadyForwarded": "Weitergeleitet",
+      "myTunnel": "Mein Tunnel",
+      "otherSsh": "Anderes SSH",
+      "filterAll": "Alle",
+      "filterMine": "Meine",
+      "filterServices": "Dienste"
     },
     "messages": {
       "node_not_ready": "Die SSH-Verbindung konnte nicht gestartet werden. Verbinden Sie diesen Server und versuchen Sie es erneut.",
