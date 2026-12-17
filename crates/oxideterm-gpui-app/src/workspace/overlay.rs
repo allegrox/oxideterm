@@ -326,7 +326,22 @@ impl WorkspaceApp {
         let motion = self.overlay.read(cx).rising_notice_motion.clone();
         self.overlay
             .update(cx, |entity, _| entity.viewport_height = window_height);
-        Some(rising_notice_stack(tokens, notices, exit_offset, &motion).into_any_element())
+        let element = rising_notice_stack(tokens, notices, exit_offset, &motion).into_any_element();
+        // Stage transitions reset the UI hover gate and queue the matching
+        // release together; clear the shell's hover authority after this
+        // render so an old mount can never leave `hovered_at` set.
+        let hover_releases = motion.drain_hover_releases();
+        if !hover_releases.is_empty() {
+            let release_owner = owner.clone();
+            window.defer(cx, move |_window, cx| {
+                let _ = release_owner.update(cx, |this, cx| {
+                    this.overlay.update(cx, |overlay, cx| {
+                        overlay.release_rising_hovers(hover_releases, cx);
+                    });
+                });
+            });
+        }
+        Some(element)
     }
 }
 
@@ -867,6 +882,24 @@ impl WorkspaceOverlayEntity {
     ) {
         let now = cx.background_executor().now();
         if self.transients.set_rising_hovered(id, hovered, now) {
+            self.schedule_next_deadline(cx);
+            cx.notify();
+        }
+    }
+
+    /// Clears shell hover authority for rows whose element mount was replaced;
+    /// pairs with the UI hover lifecycle's drained remount releases.
+    pub(in crate::workspace) fn release_rising_hovers(
+        &mut self,
+        ids: impl IntoIterator<Item = u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let now = cx.background_executor().now();
+        let mut changed = false;
+        for id in ids {
+            changed |= self.transients.set_rising_hovered(id, false, now);
+        }
+        if changed {
             self.schedule_next_deadline(cx);
             cx.notify();
         }
@@ -3674,6 +3707,38 @@ mod tests {
             assert_eq!(
                 overlay.terminal_font_size_hud.map(|hud| hud.font_size),
                 Some(18)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn remount_hover_release_clears_shell_hover_authority(cx: &mut TestAppContext) {
+        let overlay = cx.new(|cx| WorkspaceOverlayEntity::new(Duration::from_millis(300), cx));
+        overlay.update(cx, |overlay, cx| {
+            overlay.apply_intent(
+                WorkspaceOverlayIntent::RisingNotice {
+                    title: "Persistent notice".to_string(),
+                    description: None,
+                    kind: RisingNoticeKind::Info,
+                    ttl: Duration::from_secs(60),
+                    foreground: None,
+                    persistent: true,
+                    flash: true,
+                },
+                cx,
+            );
+            let id = overlay.transients.rising_notice_views()[0].id;
+            overlay.set_rising_hovered(id, true, cx);
+            assert!(
+                overlay.transients.rising_notice_views()[0].hovered,
+                "hover authority must be armed before the release"
+            );
+            // A flow/dock remount disarms the UI gate and drains the id here;
+            // the shell's hovered flag must clear or the frozen row stays dead.
+            overlay.release_rising_hovers([id], cx);
+            assert!(
+                !overlay.transients.rising_notice_views()[0].hovered,
+                "remount hover release must clear the shell hovered flag"
             );
         });
     }

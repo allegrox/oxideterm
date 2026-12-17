@@ -358,9 +358,9 @@ impl<N, A> TransientOverlays<N, A> {
                     // path, so GPUI's stateful hover tracking restarts at
                     // "not hovered" and can never deliver the hover-exit
                     // matching a hold armed before the recall. Drop the
-                    // shell-side hold or the orphaned hover freezes the
-                    // reopened row forever; a pointer genuinely resting on
-                    // the descent re-fires hover-in on the next painted frame.
+                    // shell-side hold (the UI remount gate also queues a host
+                    // release for an armed gate); a stationary pointer does
+                    // not re-engage hover until it moves over the new mount.
                     entry.hovered_at = None;
                     entry.held_since = None;
                 } else {

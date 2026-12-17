@@ -266,19 +266,25 @@ pub fn spatial_spring(
     phase_spatial_spring(tokens, tier, MotionPhase::Enter, target)
 }
 
+/// Whether spatial transforms should animate at all. Motion disabled stops the
+/// whole timeline, and reduced motion keeps fades while disabling spatial
+/// interpolation everywhere; every spatial gate shares this predicate so a
+/// spring cannot complete while an absolute or dock transform still applies.
+pub fn spatial_motion_enabled(tokens: &ThemeTokens) -> bool {
+    tokens.motion.enabled && tokens.motion.spatial_enabled
+}
+
 pub fn phase_spatial_spring(
     tokens: &ThemeTokens,
     tier: MotionDuration,
     phase: MotionPhase,
     target: f32,
 ) -> SpringAnimation<f32> {
-    phase_spring(tokens, tier, phase, target).playback(
-        if tokens.motion.enabled && tokens.motion.spatial_enabled {
-            SpringPlayback::Running
-        } else {
-            SpringPlayback::Completed
-        },
-    )
+    phase_spring(tokens, tier, phase, target).playback(if spatial_motion_enabled(tokens) {
+        SpringPlayback::Running
+    } else {
+        SpringPlayback::Completed
+    })
 }
 
 /// GPUI fades individual primitives; fading the surface alone exposes its own
@@ -878,7 +884,7 @@ fn zoom_slide_fade_axis(
     tier: MotionDuration,
     visible: bool,
 ) -> AnyElement {
-    let spatial = tokens.motion.spatial_enabled;
+    let spatial = spatial_motion_enabled(tokens);
     let phase = if visible {
         MotionPhase::Enter
     } else {
@@ -1117,7 +1123,7 @@ pub fn rise_fade_y(
         offset_feedback,
         ..
     } = params;
-    let spatial = tokens.motion.spatial_enabled;
+    let spatial = spatial_motion_enabled(tokens);
     let id = id.into();
     if !visible {
         // The transient exit follows the queue at the curve's departure speed
@@ -1134,7 +1140,7 @@ pub fn rise_fade_y(
             landing_offset,
             paused,
             hold_floor,
-            animate: tokens.motion.enabled && spatial,
+            animate: spatial,
             phase_generation,
             offset_report: Some(offset_feedback),
             finished_report: finished_feedback,
@@ -1209,8 +1215,11 @@ pub fn rise_fade_y(
     let travel = phase_spatial_spring(tokens, tier, MotionPhase::Enter, target).from(from);
     // Hover freezes only a fresh-arrival slide-up: a recalled row (relative or
     // absolute) must finish returning to its parking position even while the
-    // pointer rests on it, or the row stays stranded mid-air.
-    let travel = if paused && !recalled && (0.0..=1.0).contains(&from) {
+    // pointer rests on it, or the row stays stranded mid-air. A hovered row is
+    // itself the pointer target, so the stack clears its hold floor and the
+    // fallback enter starts from 0; no `from` range gate is needed.
+    let is_fresh_arrival = !recalled;
+    let travel = if paused && is_fresh_arrival {
         travel.playback(SpringPlayback::Paused)
     } else {
         travel
@@ -1397,7 +1406,7 @@ pub fn horizontal_reveal(
     expanded_width: f32,
     expanded: bool,
 ) -> AnyElement {
-    let spatial = tokens.motion.spatial_enabled;
+    let spatial = spatial_motion_enabled(tokens);
     let target = if expanded { 1.0 } else { 0.0 };
     let phase = if expanded {
         MotionPhase::Enter
@@ -1430,7 +1439,7 @@ pub fn vertical_reveal(
     expanded_height: f32,
     expanded: bool,
 ) -> AnyElement {
-    let spatial = tokens.motion.spatial_enabled;
+    let spatial = spatial_motion_enabled(tokens);
     let target = if expanded { 1.0 } else { 0.0 };
     let phase = if expanded {
         MotionPhase::Enter
@@ -1458,7 +1467,7 @@ pub fn animated_checkmark(
     icon: Svg,
     checked: bool,
 ) -> AnyElement {
-    let spatial = tokens.motion.spatial_enabled;
+    let spatial = spatial_motion_enabled(tokens);
     icon.with_spring(
         id,
         spring(
@@ -1502,7 +1511,7 @@ pub fn animated_chevron(
 }
 
 pub fn animated_spinner(tokens: &ThemeTokens, id: impl Into<ElementId>, icon: Svg) -> AnyElement {
-    if !tokens.motion.enabled || !tokens.motion.spatial_enabled {
+    if !spatial_motion_enabled(tokens) {
         return icon.into_any_element();
     }
     icon.with_animation(

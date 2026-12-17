@@ -10,7 +10,7 @@ use oxideterm_theme::ThemeTokens;
 
 use crate::motion::{
     EXIT_FADE_BAND_PX, ExitPhase, MotionDuration, MotionPhase, RecallDescent, RiseFadeY,
-    phase_duration, reflow_blend, rise_fade_y, surface_opacity,
+    phase_duration, reflow_blend, rise_fade_y, spatial_motion_enabled, surface_opacity,
 };
 
 const ENTER_OFFSET_Y: f32 = 14.0;
@@ -136,7 +136,10 @@ pub struct RisingNoticeView {
     /// bottom edge; runs the overflow squeeze before the row itself can settle,
     /// so the freed slot is ready by the time it arrives.
     pub on_reach_pile: Option<Rc<dyn Fn(&mut App)>>,
-    /// Host hover hook so the owner can persist the hovered state.
+    /// Host hover lifecycle hook. The UI reports `true` only after real
+    /// pointer movement over the pill, reports `false` on pointer exit, and
+    /// queues a release when a flow/dock remount disarms the gate; the host
+    /// must own the persisted hover authority and clear it for drained ids.
     pub on_hover: Option<Box<dyn Fn(&bool, &mut gpui::Window, &mut gpui::App)>>,
 }
 
@@ -161,6 +164,62 @@ struct RecallAnchor {
     generation: u64,
     start_top: f32,
     from_dock: bool,
+}
+
+/// Which stack owns the pill's current element mount. Transitioning between
+/// stacks remounts the pill, so the row state migrates once in
+/// [`RisingNoticeMotion::enter_stage`].
+#[derive(Clone, Copy)]
+enum NoticeStage {
+    Flow,
+    Dock,
+}
+
+/// Per-mount hover activation gate shared by the pill's GPUI hover and mouse
+/// move listeners. Named lifecycle operations make the host contract explicit:
+/// `engage` reports entry after real pointer movement, `release` reports exit
+/// or disarms a remount.
+#[derive(Default)]
+struct HoverGate {
+    active: Cell<bool>,
+}
+
+impl HoverGate {
+    fn engage(&self) -> bool {
+        !self.active.replace(true)
+    }
+
+    fn release(&self) -> bool {
+        self.active.replace(false)
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.get()
+    }
+}
+
+/// All per-row motion handles needed to render one pill, cloned out under a
+/// single row-map borrow.
+struct RowHandles {
+    flow: Rc<RowGeometry>,
+    dock: Rc<RowGeometry>,
+    exit_offset: Rc<Cell<f32>>,
+    finished: Rc<Cell<(u64, bool)>>,
+    dock_alpha: Rc<Cell<f32>>,
+    hover_gate: Rc<HoverGate>,
+}
+
+impl RowHandles {
+    fn from_row(row: &RowMotion) -> Self {
+        Self {
+            flow: row.flow.clone(),
+            dock: row.dock.clone(),
+            exit_offset: row.exit_offset.clone(),
+            finished: row.finished.clone(),
+            dock_alpha: row.dock_alpha.clone(),
+            hover_gate: row.hover_gate.clone(),
+        }
+    }
 }
 
 /// Every per-row motion cell, grouped so one map owns a row's whole motion
@@ -209,7 +268,7 @@ struct RowMotion {
     /// stationary cursor; treating that as user intent would pause a fresh
     /// notice invisible at its enter start and freeze its lifecycle forever.
     /// Only a MouseMove while over the pill may engage the freeze.
-    hover_gate: Rc<Cell<bool>>,
+    hover_gate: Rc<HoverGate>,
 }
 
 impl Default for RowMotion {
@@ -226,7 +285,7 @@ impl Default for RowMotion {
             held: false,
             in_dock: false,
             recall_anchor: None,
-            hover_gate: Rc::new(Cell::new(false)),
+            hover_gate: Rc::new(HoverGate::default()),
         }
     }
 }
@@ -238,6 +297,11 @@ impl Default for RowMotion {
 #[derive(Clone, Default)]
 pub struct RisingNoticeMotion {
     rows: Rc<RefCell<std::collections::HashMap<u64, RowMotion>>>,
+    /// Stage transitions that disarmed an active hover gate, queued for the
+    /// host to clear its hover authority after the render pass. Kept next to
+    /// the gate so a remount can never reset the UI side without releasing
+    /// the host side.
+    hover_releases: Rc<RefCell<Vec<u64>>>,
 }
 
 impl RisingNoticeMotion {
@@ -261,10 +325,6 @@ impl RisingNoticeMotion {
         self.with_row(id, |row| row.exit_offset.clone())
     }
 
-    fn exit_finished(&self, id: u64) -> Rc<Cell<(u64, bool)>> {
-        self.with_row(id, |row| row.finished.clone())
-    }
-
     fn held_entry(&self, id: u64) -> bool {
         self.rows.borrow().get(&id).is_some_and(|row| row.held)
     }
@@ -279,31 +339,62 @@ impl RisingNoticeMotion {
         }
     }
 
-    /// Per-row hover activation gate shared by the pill's GPUI hover and mouse
-    /// move listeners.
-    fn hover_gate(&self, id: u64) -> Rc<Cell<bool>> {
-        self.with_row(id, |row| row.hover_gate.clone())
+    /// Disarms a row's hover gate for a remount and queues the matching host
+    /// release. Single entry so clearing the gate cannot forget to tell the
+    /// host, which would leave `hovered_at` stuck on the old mount.
+    fn disarm_hover(&self, id: u64, gate: &HoverGate) {
+        if gate.release() {
+            self.hover_releases.borrow_mut().push(id);
+        }
     }
 
-    /// Record that this row rendered in the dock stack this frame; any pending
-    /// recall anchor belongs to a previous flow visit and must not leak into
-    /// the new dock stage. Entering the dock remounts the pill under a new
-    /// element path, so hover must start disarmed until the pointer moves over
-    /// the new mount.
-    fn mark_dock_stage(&self, id: u64) {
+    /// Hands the host every release queued by stage transitions during the
+    /// last render so it can clear shell hover authority for those rows.
+    pub fn drain_hover_releases(&self) -> Vec<u64> {
+        self.hover_releases.borrow_mut().drain(..).collect()
+    }
+
+    /// Enter the row's render stage, migrate its recall anchor and hover gate
+    /// on stack switches, and return every handle the pill needs under one
+    /// row-map borrow.
+    fn enter_stage(&self, id: u64, stage: NoticeStage, phase_generation: u64) -> RowHandles {
         let mut rows = self.rows.borrow_mut();
         let row = rows.entry(id).or_default();
-        if !row.in_dock {
-            row.hover_gate.set(false);
+        match stage {
+            NoticeStage::Dock => {
+                if !row.in_dock {
+                    // Entering the dock remounts the pill under a new element
+                    // path; any pending recall anchor belongs to the previous
+                    // flow visit and must not leak into the dock stage.
+                    self.disarm_hover(id, &row.hover_gate);
+                }
+                row.in_dock = true;
+                row.recall_anchor = None;
+            }
+            NoticeStage::Flow => {
+                if row.in_dock {
+                    row.in_dock = false;
+                    // Leaving the dock mounts the pill back in the flow stack;
+                    // the old dock hover gate does not belong to this mount,
+                    // and the dock probe still holds the last painted top for
+                    // the reopen generation.
+                    self.disarm_hover(id, &row.hover_gate);
+                    let top = row.dock.top.get();
+                    row.recall_anchor = (top.is_finite() && top > 0.0).then_some(RecallAnchor {
+                        generation: phase_generation,
+                        start_top: top,
+                        from_dock: true,
+                    });
+                }
+            }
         }
-        row.in_dock = true;
-        row.recall_anchor = None;
+        RowHandles::from_row(row)
     }
 
     /// Absolute window-space top where the current reopen generation started,
     /// captured once per generation. Both modes share it:
-    /// - on the first flow frame after dock stage, the dock probe still holds
-    ///   the painted dock top while the flow probe and offset cell are stale;
+    /// - on the first flow frame after dock stage, [`Self::enter_stage`]
+    ///   captured the dock probe before the dock element is gone;
     /// - a flow-row reopen captures the painted `row_top + last_offset` pair,
     ///   which stays fixed while the RowGlide slot can still be moving.
     ///
@@ -317,18 +408,6 @@ impl RisingNoticeMotion {
     ) -> Option<RecallAnchor> {
         let mut rows = self.rows.borrow_mut();
         let row = rows.entry(id).or_default();
-        if row.in_dock {
-            row.in_dock = false;
-            // Leaving the dock mounts the pill back in the flow stack; the
-            // old dock hover gate does not belong to this mount.
-            row.hover_gate.set(false);
-            let top = row.dock.top.get();
-            row.recall_anchor = (top.is_finite() && top > 0.0).then_some(RecallAnchor {
-                generation: phase_generation,
-                start_top: top,
-                from_dock: true,
-            });
-        }
         if let Some(anchor) = row.recall_anchor {
             if anchor.generation == phase_generation {
                 return Some(anchor);
@@ -352,27 +431,11 @@ impl RisingNoticeMotion {
         row.recall_anchor
     }
 
-    /// Flow geometry, exit offset, and exit completion cells fetched together
-    /// so one render does not borrow the row map three separate times.
-    fn flow_handles(&self, id: u64) -> (Rc<RowGeometry>, Rc<Cell<f32>>, Rc<Cell<(u64, bool)>>) {
-        self.with_row(id, |row| {
-            (
-                row.flow.clone(),
-                row.exit_offset.clone(),
-                row.finished.clone(),
-            )
-        })
-    }
-
     /// Painted geometry of a dock-stack row, for the same host-side recall
     /// classification: docked, climbing, and backlog-hold rows all measure
     /// here instead of the stale flow probe.
     pub fn dock_row_geometry(&self, id: u64) -> Rc<RowGeometry> {
         self.with_row(id, |row| row.dock.clone())
-    }
-
-    fn dock_alpha(&self, id: u64) -> Rc<Cell<f32>> {
-        self.with_row(id, |row| row.dock_alpha.clone())
     }
 
     /// Whether the exit flight `generation` of row `id` has painted its fade
@@ -528,6 +591,15 @@ fn rising_notice(
         pinned,
         dock,
     } = plan;
+    let dock_stage = is_docked_notice(view.persistent, view.phase);
+    let stage = if dock_stage {
+        NoticeStage::Dock
+    } else {
+        NoticeStage::Flow
+    };
+    // Fetch every motion handle under one map borrow; the stage entry also
+    // migrates the recall anchor and queues any hover release a remount needs.
+    let handles = motion.enter_stage(view.id, stage, view.phase_generation);
     let border_color = match view.kind {
         RisingNoticeKind::Info => rgb(tokens.ui.border),
         RisingNoticeKind::Error => rgba((tokens.ui.error << 8) | 0x80),
@@ -694,25 +766,25 @@ fn rising_notice(
         .when_some(view.on_hover, |body, on_hover| {
             let on_hover: Rc<dyn Fn(&bool, &mut gpui::Window, &mut gpui::App)> =
                 Rc::from(on_hover);
-            let hover_gate = motion.hover_gate(view.id);
+            let hover_gate = handles.hover_gate.clone();
             let hover_exit = on_hover.clone();
             let gate_for_exit = hover_gate.clone();
             body.on_hover(move |hovered, window, cx| {
                 // A layout appearing under a stationary cursor also reports
                 // hovered=true; only movement may engage the freeze, so ignore
                 // entry here and disarm/forward on exit.
-                if !hovered && gate_for_exit.replace(false) {
+                if !hovered && gate_for_exit.release() {
                     hover_exit(&false, window, cx);
                 }
             })
             .on_mouse_move(move |_, window, cx| {
-                if !hover_gate.replace(true) {
+                if hover_gate.engage() {
                     on_hover(&true, window, cx);
                 }
             })
         });
     let pill = div().child(body);
-    if is_docked_notice(view.persistent, view.phase) {
+    if dock_stage {
         let dock = dock.unwrap_or_default();
         // The notice lives in the dock stack; its travel is a bounds-aware
         // opaque rise that starts where it left the flow stack and lands on
@@ -723,12 +795,11 @@ fn rising_notice(
         // The probe records the painted geometry so the pile's bottom edge is
         // measured per row, and the row behind it can trigger the depth-cap
         // squeeze exactly when it reaches that edge.
-        motion.mark_dock_stage(view.id);
         return DockRiseElement {
             id: gpui::ElementId::Name(format!("rising-notice-dock-{}", view.id).into()),
             child: Some(
                 GeometryProbe {
-                    geometry: motion.dock_row_geometry(view.id),
+                    geometry: handles.dock,
                     child: Some(pill.into_any_element()),
                 }
                 .into_any_element(),
@@ -736,8 +807,8 @@ fn rising_notice(
             gap: tokens.spacing.two,
             base_seconds: phase_duration(tokens, MotionDuration::Drift, MotionPhase::Exit)
                 .as_secs_f32(),
-            animate: tokens.motion.enabled && tokens.motion.spatial_enabled,
-            rise_from_y: motion.row_geometry(view.id),
+            animate: spatial_motion_enabled(tokens),
+            rise_from_y: handles.flow,
             on_completed: view.on_dock_complete.clone(),
             // Hover freeze applies to a row still climbing (not yet in the
             // pile): the pointer catches it mid-rise and the queue piles up
@@ -752,8 +823,8 @@ fn rising_notice(
             queue_index: dock.queue_index,
             evicted: view.dock_evicted,
             generation: view.phase_generation,
-            finished_cell: motion.exit_finished(view.id),
-            fade_alpha: motion.dock_alpha(view.id),
+            finished_cell: handles.finished,
+            fade_alpha: handles.dock_alpha,
             pile_bottom_cell: dock.pile_bottom_cell,
         }
         .into_any_element();
@@ -768,7 +839,9 @@ fn rising_notice(
     // way back into the pile. The absolute anchor drives the spatial descent
     // in window space; `park_offset` is the relative fallback used when
     // reduced motion keeps the row at its slot or no anchor is available.
-    let (geometry, offset_cell, finished_cell) = motion.flow_handles(view.id);
+    let geometry = handles.flow;
+    let offset_cell = handles.exit_offset;
+    let finished_cell = handles.finished;
     let row_top = geometry.top.get();
     let recall_descent = if !visible {
         None
@@ -791,7 +864,8 @@ fn rising_notice(
                 )
             })
     };
-    let uses_absolute_descent = tokens.motion.spatial_enabled && recall_descent.is_some();
+    let uses_absolute_descent =
+        spatial_motion_enabled(tokens) && recall_descent.is_some();
     let park_offset = if uses_absolute_descent {
         None
     } else {
@@ -1768,7 +1842,7 @@ mod tests {
         let dock = motion.dock_row_geometry(7);
         dock.top.set(dock_top);
         dock.height.set(34.0);
-        motion.mark_dock_stage(7);
+        motion.enter_stage(7, NoticeStage::Dock, 1);
 
         let render_motion = motion.clone();
         let (_view, cx) = cx.add_window_view(move |_, _| DockRecallHarness {
@@ -1792,14 +1866,17 @@ mod tests {
         let dock = motion.dock_row_geometry(9);
         dock.top.set(120.0);
         dock.height.set(34.0);
-        motion.mark_dock_stage(9);
-        let hover_gate = motion.hover_gate(9);
-        hover_gate.set(true);
+        let handles = motion.enter_stage(9, NoticeStage::Dock, 0);
+        let hover_gate = handles.hover_gate.clone();
+        assert!(motion.drain_hover_releases().is_empty());
+        assert!(hover_gate.engage());
+        // Leaving the dock mounts the pill back in the flow stack; hover must
+        // start disarmed and the host must receive the matching release.
+        motion.enter_stage(9, NoticeStage::Flow, 1);
+        assert!(!hover_gate.is_active());
+        assert_eq!(motion.drain_hover_releases(), vec![9]);
         let from_dock = motion.recall_start(9, 1, 0.0, 0.0).unwrap();
         assert_eq!((from_dock.start_top, from_dock.from_dock), (120.0, true));
-        // Leaving the dock remounts the pill in the flow stack; hover must
-        // start disarmed until the pointer moves over the new mount.
-        assert!(!hover_gate.get());
         // A reopen within the flow stack bumps the generation, drops the stale
         // dock anchor, and captures the flow painted start once for the new
         // generation.
@@ -1807,11 +1884,14 @@ mod tests {
         assert_eq!((from_flow.start_top, from_flow.from_dock), (170.0, false));
         let repeated = motion.recall_start(9, 2, 0.0, 0.0).unwrap();
         assert_eq!(repeated.start_top, 170.0);
-        // Re-entering the dock clears the anchor and captures the new top.
+        // Re-entering the dock clears the anchor and disarms hover; the next
+        // flow stage captures the latest dock top.
         dock.top.set(90.0);
-        hover_gate.set(true);
-        motion.mark_dock_stage(9);
-        assert!(!hover_gate.get());
+        assert!(hover_gate.engage());
+        motion.enter_stage(9, NoticeStage::Dock, 2);
+        assert!(!hover_gate.is_active());
+        assert_eq!(motion.drain_hover_releases(), vec![9]);
+        motion.enter_stage(9, NoticeStage::Flow, 3);
         let reentered = motion.recall_start(9, 3, 0.0, 0.0).unwrap();
         assert_eq!((reentered.start_top, reentered.from_dock), (90.0, true));
     }
@@ -1986,5 +2066,12 @@ mod tests {
         );
         cx.run_until_parked();
         assert_eq!(*hover_events.borrow(), vec![true, false]);
+
+        // Re-entering from outside the pill is real movement too; GPUI's
+        // hover-in and our mouse-move listener arrive in the same dispatch and
+        // must report exactly one entry.
+        cx.simulate_mouse_move(over_pill, None, gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(*hover_events.borrow(), vec![true, false, true]);
     }
 }
