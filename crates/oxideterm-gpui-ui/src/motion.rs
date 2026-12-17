@@ -426,8 +426,8 @@ struct VisualSlideSurface {
     /// the live bounds origin so a fresh flow slot or column reflow cannot
     /// shift an anchored descent.
     absolute_top: bool,
-    /// Reports the final relative vertical offset after prepaint rebasing, for
-    /// callers whose spring output is anchored in window space.
+    /// Reports the final relative vertical offset used for painting, after
+    /// prepaint rebasing when `absolute_top` is set.
     offset_report: Option<Rc<Cell<f32>>>,
 }
 
@@ -988,13 +988,26 @@ pub fn slide_fade_y(
 /// against the live layout at prepaint instead of chasing the gliding slot.
 #[derive(Clone, Copy, Debug)]
 pub struct RecallDescent {
-    /// Painted top of the row when the recall started.
-    pub start_top: f32,
-    /// Window-space top of the departure line where the descent parks.
-    pub park_top: f32,
-    /// Optional absolute floor (larger y = lower) from a hover-held chain the
-    /// recalled row still queues behind. `None` when no flow hold applies.
-    pub floor_top: Option<f32>,
+    start_top: f32,
+    park_top: f32,
+    floor_top: Option<f32>,
+}
+
+impl RecallDescent {
+    /// Validates the absolute descent endpoints once at construction so the
+    /// render closure never interpolates non-finite coordinates. A non-finite
+    /// floor is dropped rather than rejecting the whole descent: the row still
+    /// returns to the departure line without the optional chain-tail clamp.
+    pub fn new(start_top: f32, park_top: f32, floor_top: Option<f32>) -> Option<Self> {
+        if !start_top.is_finite() || !park_top.is_finite() {
+            return None;
+        }
+        Some(Self {
+            start_top,
+            park_top,
+            floor_top: floor_top.filter(|floor| floor.is_finite()),
+        })
+    }
 }
 
 /// Motion parameters for [`rise_fade_y`], keeping call sites readable instead
@@ -1011,8 +1024,8 @@ pub struct RiseFadeY {
     pub visible: bool,
     /// Freezes the motion in place; the caller resumes it by re-rendering with
     /// `false`, so hovering a notice keeps it readable instead of drifting on.
-    /// Exit-only: the stack passes the G2 freeze — the hovered row and every
-    /// row behind it — so the exit only pauses there.
+    /// Visible rows pass the pointer's own hover state; exits pass the G2
+    /// freeze (the hovered row and every row behind it).
     pub paused: bool,
     /// Exit-only: this row's own landing offset (painted displacement at which
     /// its bottom edge sits on the dock line). The exit's follow phase runs
@@ -1039,14 +1052,15 @@ pub struct RiseFadeY {
     /// no pin applies.
     pub vis_pin: Option<f32>,
     /// Enter-only: painted displacement of the departure line relative to this
-    /// row's slot. A recalled row (descending from above the line) parks there
-    /// instead of sliding all the way back into the pile, so its next
-    /// departure starts from the line.
+    /// row's slot. Used as the recalled-row parking target when no spatial
+    /// absolute descent applies (reduced motion or an unavailable anchor), so
+    /// the next departure starts from where the row is drawn.
     pub park_offset: Option<f32>,
     /// Enter-only: absolute descent endpoints for a recalled row returning to
-    /// the departure line. Takes precedence over the relative offset resume so
-    /// the descent stays anchored when the flow slot glides under it or the
-    /// dock element never wrote the flow offset cell.
+    /// the departure line. When spatial motion is enabled it takes precedence
+    /// over the relative offset resume so the descent stays anchored when the
+    /// flow slot glides under it or the dock element never wrote the flow
+    /// offset cell; reduced motion ignores it and keeps the row at its slot.
     pub recall_descent: Option<RecallDescent>,
     /// Exit-only: presence generation of this flight; a change resets the
     /// flight state so a recalled notice starts fresh.
@@ -1132,55 +1146,57 @@ pub fn rise_fade_y(
         }
         .into_any_element();
     }
-    // A re-entering surface resumes from the offset the exit left behind: the
-    // enter maps progress -> `enter_offset * (1 - progress)`, so resuming at
-    // `last` px means starting the spring at `1 - last/enter_offset` (a value
-    // above 1 for an offset carried above the resting row).
-    let last = offset_feedback.get();
-    // Unclamped: the resume start must map back to the exact painted offset
-    // (`enter_offset * (1 - from) == last`) for both signs. A row frozen below
-    // its slot by a hold floor carries a positive `last`; clamping it to 0
-    // would misread the recall as a fresh arrival and slide the row up to its
-    // slot instead of down to the departure line.
-    let from = if spatial && last.is_finite() && last != 0.0 {
-        1.0 - last / enter_offset
-    } else {
-        // A row mounting behind a hold-frozen or gliding chain must not paint
-        // at its slot first and jump down to the chain tail on the next frame
-        // (the per-frame floor clamp would slam it there): start the slide-up
-        // from the tail itself. `start_offset` stays at the enter offset when
-        // the floor is inert or below it, leaving the fresh-arrival start
-        // unchanged.
-        let start_offset = if spatial {
-            vis_hold_offset.unwrap_or(0.0).max(enter_offset)
-        } else {
-            0.0
-        };
-        1.0 - start_offset / enter_offset
-    };
-    // A recall descent always parks on the departure line, no matter how far
-    // the climb had progressed when the duplicate arrived: a tail row recalled
-    // mid-climb still sits far above a deep slot, and sliding back to that
-    // slot re-crosses the departure position the user just watched it leave —
-    // reading as an oversized overshoot below it. Parking on the line keeps
-    // the next departure starting from where the user last saw the row. The
-    // gate is the presence generation, not the resumed offset's sign: a
-    // reopen pushes the generation to at least 1 — from a visible hold (0->1)
-    // or from a flight (even, >=2) — while a fresh arrival is 0; the offset
-    // feedback alone cannot tell them apart because the enter spring
-    // publishes into the same cell it resumes from. The 1px
-    // tolerance keeps the decision stable once the spring settles onto the
-    // park line: an exact-equality check flips back to the slot target and
-    // the row would slide down a second time.
-    let recalled = params.phase_generation >= 1 && last.is_finite() && last != 0.0;
-    let dock_recall = recall_descent
-        .filter(|descent| descent.start_top.is_finite() && descent.park_top.is_finite());
-    let (from, target, recalled) = if dock_recall.is_some() {
-        // The dock-recall descent runs as a normal 0..=1 enter spring; the
-        // closure maps travel onto the absolute top interval instead of the
-        // relative enter offset.
+    // Reduced motion keeps every surface at its layout slot; an absolute
+    // window-space descent is itself spatial motion and must not apply there.
+    // Endpoints were validated once in `RecallDescent::new`.
+    let absolute_descent = if spatial { recall_descent } else { None };
+    let (from, target, recalled) = if absolute_descent.is_some() {
+        // An absolute recall descent runs as a normal 0..=1 enter spring; the
+        // closure maps travel onto the absolute window-space top interval
+        // instead of a displacement relative to the slot.
         (0.0, 1.0, true)
     } else {
+        // A re-entering surface resumes from the offset the exit left behind:
+        // the enter maps progress -> `enter_offset * (1 - progress)`, so
+        // resuming at `last` px means starting the spring at
+        // `1 - last/enter_offset` (a value above 1 for an offset carried above
+        // the resting row).
+        let last = offset_feedback.get();
+        // Unclamped: the resume start must map back to the exact painted
+        // offset (`enter_offset * (1 - from) == last`) for both signs. A row
+        // frozen below its slot by a hold floor carries a positive `last`;
+        // clamping it to 0 would misread the recall as a fresh arrival and
+        // slide the row up to its slot instead of down to the departure line.
+        let from = if spatial && last.is_finite() && last != 0.0 {
+            1.0 - last / enter_offset
+        } else {
+            // A row mounting behind a hold-frozen or gliding chain must not
+            // paint at its slot first and jump down to the chain tail on the
+            // next frame (the per-frame floor clamp would slam it there):
+            // start the slide-up from the tail itself. `start_offset` stays at
+            // the enter offset when the floor is inert or below it, leaving the
+            // fresh-arrival start unchanged.
+            let start_offset = if spatial {
+                vis_hold_offset.unwrap_or(0.0).max(enter_offset)
+            } else {
+                0.0
+            };
+            1.0 - start_offset / enter_offset
+        };
+        // A recall descent always parks on the departure line, no matter how
+        // far the climb had progressed when the duplicate arrived: a tail row
+        // recalled mid-climb still sits far above a deep slot, and sliding back
+        // to that slot re-crosses the departure position the user just watched
+        // it leave — reading as an oversized overshoot below it. Parking on
+        // the line keeps the next departure starting from where the user last
+        // saw the row. The gate is the presence generation, not the resumed
+        // offset's sign: a reopen pushes the generation to at least 1 — from a
+        // visible hold (0->1) or from a flight (even, >=2) — while a fresh
+        // arrival is 0; the offset feedback alone cannot tell them apart
+        // because the enter spring publishes into the same cell it resumes
+        // from. A zero offset has no carried position to resume, so it stays
+        // on the fresh-arrival path.
+        let recalled = params.phase_generation >= 1 && last.is_finite() && last != 0.0;
         (
             from,
             match park_offset {
@@ -1191,11 +1207,10 @@ pub fn rise_fade_y(
         )
     };
     let travel = phase_spatial_spring(tokens, tier, MotionPhase::Enter, target).from(from);
-    // Hover freezes only the fresh-arrival slide-up (0..=1): a recall descent
-    // (outside that range) must return to the departure position even while
-    // the pointer rests on the row, or the row stays stranded mid-air. A dock
-    // recall always returns to the line for the same reason.
-    let travel = if dock_recall.is_none() && paused && (0.0..=1.0).contains(&from) {
+    // Hover freezes only a fresh-arrival slide-up: a recalled row (relative or
+    // absolute) must finish returning to its parking position even while the
+    // pointer rests on it, or the row stays stranded mid-air.
+    let travel = if paused && !recalled && (0.0..=1.0).contains(&from) {
         travel.playback(SpringPlayback::Paused)
     } else {
         travel
@@ -1226,12 +1241,9 @@ pub fn rise_fade_y(
         // offset may not rise above the chain tail's slot. The clamp also
         // feeds the offset report, so the exit that eventually starts picks
         // up from the clamped position instead of the unclamped slot.
-        let mut y = if let Some(descent) = dock_recall {
-            let mut top = if spatial {
-                descent.park_top + (descent.start_top - descent.park_top) * (1.0 - travel)
-            } else {
-                descent.park_top
-            };
+        let mut y = if let Some(descent) = absolute_descent {
+            let mut top =
+                descent.park_top + (descent.start_top - descent.park_top) * (1.0 - travel);
             if let Some(floor) = descent.floor_top {
                 top = top.max(floor);
             }
@@ -1250,18 +1262,15 @@ pub fn rise_fade_y(
             // Reduced motion keeps the surface in place and only fades it.
             0.0
         };
-        if let Some(floor) = vis_hold_offset {
-            if dock_recall.is_none() {
-                y = y.max(floor);
-            }
+        if absolute_descent.is_none()
+            && let Some(floor) = vis_hold_offset
+        {
+            y = y.max(floor);
         }
         surface.offset = point(px(0.0), px(y));
         surface.opacity = progress;
-        surface.absolute_top = dock_recall.is_some();
-        surface.offset_report = dock_recall.map(|_| offset_feedback.clone());
-        if dock_recall.is_none() {
-            offset_feedback.set(y);
-        }
+        surface.absolute_top = absolute_descent.is_some();
+        surface.offset_report = Some(offset_feedback.clone());
         surface
     })
     .into_any_element()
