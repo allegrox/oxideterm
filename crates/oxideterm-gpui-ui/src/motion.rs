@@ -461,6 +461,13 @@ struct TimeExitState {
     last_seen: Option<std::time::Instant>,
     finished_reported: bool,
     phase_generation: u64,
+    /// Speed inherited from the row ahead once this row attaches to its floor.
+    /// Retained after that row leaves the queue so the new head keeps the
+    /// formation speed instead of accelerating from its lower curve position.
+    inherited_speed: Option<f32>,
+    /// Floor observed on the previous frame, used to measure the row ahead's
+    /// speed from the floor delta. `None` outside the formation chain.
+    last_floor: Option<f32>,
 }
 
 impl Default for TimeExitState {
@@ -472,7 +479,105 @@ impl Default for TimeExitState {
             last_seen: None,
             finished_reported: false,
             phase_generation: 0,
+            inherited_speed: None,
+            last_floor: None,
         }
+    }
+}
+
+/// Advances one exit row by `dt` seconds under the formation speed contract:
+/// - a free head follows its own position curve;
+/// - a row catching or resting on the floor of the row ahead inherits that
+///   row's speed (a stationary predecessor holds it still);
+/// - after the row ahead leaves the queue the row keeps the inherited speed
+///   as the new head, so the queue speed stays continuous across handoffs;
+/// - a stopped row drops its speed, and once released resumes at the speed of
+///   its own current position curve.
+fn advance_time_exit(
+    state: &mut TimeExitState,
+    dt: f32,
+    zone: f32,
+    duration_seconds: f32,
+    follow_speed: f32,
+    hold_floor: Option<f32>,
+    paused: bool,
+) {
+    if paused {
+        // A stopped row owns no speed: the next free flight reads its own
+        // current curve position instead of an inherited or stale speed.
+        state.inherited_speed = None;
+        state.last_floor = None;
+        return;
+    }
+    // The floor moves with the row ahead in remaining-distance coordinates;
+    // clamping keeps layout/reflow jumps from being mistaken for queue speed.
+    let floor_speed = hold_floor.and_then(|floor| {
+        state.last_floor.and_then(|prev_floor| {
+            (dt > 0.0).then(|| ((prev_floor - floor) / dt).clamp(0.0, follow_speed))
+        })
+    });
+    state.last_floor = hold_floor;
+    if dt <= 0.0 {
+        return;
+    }
+    let advance_free = |state: &mut TimeExitState| {
+        if state.remaining > zone {
+            let next = (state.remaining - follow_speed * dt).max(0.0);
+            state.remaining = next;
+            if next <= zone && zone > 0.0 {
+                state.curve_elapsed = duration_seconds * (1.0 - (next / zone).cbrt());
+            }
+        } else if zone > 0.0 {
+            state.curve_elapsed += dt;
+            let s = (state.curve_elapsed / duration_seconds).clamp(0.0, 1.0);
+            state.remaining = zone * (1.0 - s).powi(3);
+        }
+    };
+    if let Some(floor) = hold_floor {
+        if state.remaining < floor {
+            // Above the formation slot: descend at the queue's own pace until
+            // touching the floor, which attaches this row to the row ahead.
+            let descended = state.remaining + follow_speed * dt;
+            state.remaining = descended.min(floor);
+            if descended >= floor {
+                state.inherited_speed = floor_speed;
+                state.curve_elapsed = aligned_curve_elapsed(floor, zone, duration_seconds);
+            } else {
+                state.inherited_speed = None;
+            }
+        } else {
+            advance_free(state);
+            if state.remaining <= floor {
+                // Attached: pin the position and adopt the predecessor's speed
+                // so this row can never overtake or drift from the row ahead.
+                state.remaining = floor;
+                state.inherited_speed = floor_speed;
+                state.curve_elapsed = aligned_curve_elapsed(floor, zone, duration_seconds);
+            } else {
+                // Still catching up, so no inherited speed applies yet.
+                state.inherited_speed = None;
+            }
+        }
+    } else if let Some(speed) = state.inherited_speed.filter(|speed| *speed > 0.0) {
+        // Head handoff: keep the speed handed down by the departed row ahead.
+        // A zero inherited speed means the departed row was stationary (for
+        // example hovered then dismissed); resuming the own curve prevents
+        // the new head from being frozen forever.
+        state.remaining = (state.remaining - speed * dt).max(0.0);
+    } else {
+        state.inherited_speed = None;
+        advance_free(state);
+    }
+}
+
+/// Curve clock matching a remaining distance inside the ease-out zone. Rows
+/// pinned onto a moving floor keep the clock aligned so a later free flight
+/// resumes from the same position without a teleport.
+fn aligned_curve_elapsed(remaining: f32, zone: f32, duration_seconds: f32) -> f32 {
+    if zone > 0.0 && remaining <= zone {
+        duration_seconds * (1.0 - (remaining / zone).cbrt())
+    } else {
+        0.0
     }
 }
 
@@ -499,7 +604,9 @@ struct TimeExit {
     /// Floor on the remaining distance while a row behind a hover-frozen row
     /// catches up: the row advances until its painted top reaches one pitch
     /// below the frozen row's, then holds there (queueing behind it) until the
-    /// hover releases. `None` when no hold applies.
+    /// hover releases. The moving floor also carries the row ahead's speed,
+    /// which this row inherits and keeps after that row leaves the queue.
+    /// `None` when no hold applies.
     hold_floor: Option<f32>,
     /// The theme allows the motion; `App::reduce_motion` wins at run time.
     animate: bool,
@@ -610,69 +717,20 @@ impl Element for TimeExit {
                                 duration_seconds * (1.0 - (state.remaining / zone).cbrt());
                         }
                     }
-                    // The follow step, clamped by the spacing floor: a row
-                    // advances within the frame only as far as its formation
-                    // slot allows, so a slower row ahead (decelerating inside
-                    // the curve zone) is never overlapped and the queue gaps
-                    // converge to one pitch. Clamping back to the floor also
-                    // means a frozen span is not billed as travel: the
-                    // remaining distance simply stops moving.
-                    let advance = |state: &mut TimeExitState, dt: f32| {
-                        if state.remaining > zone {
-                            let next = (state.remaining - follow_speed * dt).max(0.0);
-                            state.remaining = next;
-                            if next <= zone && zone > 0.0 {
-                                // Enter the ease-out zone with the curve clock
-                                // aligned to the current remaining distance so
-                                // the trajectory stays continuous across the
-                                // phase switch.
-                                state.curve_elapsed =
-                                    duration_seconds * (1.0 - (next / zone).cbrt());
-                            }
-                        } else if zone > 0.0 {
-                            state.curve_elapsed += dt;
-                            let s = (state.curve_elapsed / duration_seconds).clamp(0.0, 1.0);
-                            state.remaining = zone * (1.0 - s).powi(3);
-                        }
-                    };
-                    if animate && dt > 0.0 {
-                        if let Some(floor) = self.hold_floor {
-                            if state.remaining < floor {
-                                // Below the formation slot: descend at the
-                                // queue's own pace. Running the upward advance
-                                // in the same frame would cancel the pull
-                                // exactly (same speed) and strand the row
-                                // above the chain forever.
-                                state.remaining = (state.remaining + follow_speed * dt).min(floor);
-                                if zone > 0.0 && floor <= zone {
-                                    state.curve_elapsed =
-                                        duration_seconds * (1.0 - (floor / zone).cbrt());
-                                }
-                            } else {
-                                advance(&mut state, dt);
-                                if state.remaining < floor {
-                                    state.remaining = floor;
-                                    // The floor must pin the curve clock too:
-                                    // the zone branch above recomputes
-                                    // `remaining` from `curve_elapsed`, so a
-                                    // held row's clock would keep running
-                                    // behind the clamp and on release teleport
-                                    // the row to that stale position — yanking
-                                    // the formation, or worse reporting
-                                    // `landed` while the pill is still visibly
-                                    // mid-queue (the host unmounts it at
-                                    // once). Above the zone the follow phase
-                                    // has no clock, so only re-align inside
-                                    // it.
-                                    if zone > 0.0 && floor <= zone {
-                                        state.curve_elapsed =
-                                            duration_seconds * (1.0 - (floor / zone).cbrt());
-                                    }
-                                }
-                            }
-                        } else {
-                            advance(&mut state, dt);
-                        }
+                    // The queue speed always belongs to the head: attached rows
+                    // inherit the speed of the row ahead through the moving
+                    // floor, and keep it when that row leaves the queue, so a
+                    // head handoff cannot bump the formation speed.
+                    if animate {
+                        advance_time_exit(
+                            &mut state,
+                            dt,
+                            zone,
+                            duration_seconds,
+                            follow_speed,
+                            self.hold_floor,
+                            self.paused,
+                        );
                     }
                     let landed = state.remaining <= EXIT_FADE_LAND_PX;
                     let offset_y = if animate {
@@ -1532,6 +1590,43 @@ pub fn animated_spinner(tokens: &ThemeTokens, id: impl Into<ElementId>, icon: Sv
 mod tests {
     use super::*;
 
+    const TEST_ZONE: f32 = 200.0;
+    const TEST_DURATION: f32 = 1.0;
+    const TEST_DT: f32 = 1.0 / 60.0;
+    const TEST_FOLLOW_SPEED: f32 = 3.0 * TEST_ZONE / TEST_DURATION;
+
+    fn exit_state_at(remaining: f32) -> TimeExitState {
+        TimeExitState {
+            remaining,
+            curve_elapsed: aligned_curve_elapsed(remaining, TEST_ZONE, TEST_DURATION),
+            ..TimeExitState::default()
+        }
+    }
+
+    fn step_exit(state: &mut TimeExitState, floor: Option<f32>) {
+        advance_time_exit(
+            state,
+            TEST_DT,
+            TEST_ZONE,
+            TEST_DURATION,
+            TEST_FOLLOW_SPEED,
+            floor,
+            false,
+        );
+    }
+
+    fn step_paused_exit(state: &mut TimeExitState) {
+        advance_time_exit(
+            state,
+            TEST_DT,
+            TEST_ZONE,
+            TEST_DURATION,
+            TEST_FOLLOW_SPEED,
+            None,
+            true,
+        );
+    }
+
     #[test]
     fn exit_presence_rejects_stale_completion_after_reopen() {
         let mut presence = ExitPresence::visible();
@@ -1540,5 +1635,201 @@ mod tests {
         presence.reopen();
         assert_eq!(presence.phase(), ExitPhase::Visible);
         assert!(!presence.finish_exit(generation));
+    }
+
+    #[test]
+    fn free_head_follows_its_position_curve() {
+        let mut state = TimeExitState {
+            remaining: 260.0,
+            ..TimeExitState::default()
+        };
+        step_exit(&mut state, None);
+        let expected_follow = 260.0 - TEST_FOLLOW_SPEED * TEST_DT;
+        assert!(
+            (state.remaining - expected_follow).abs() < 1e-3,
+            "free head below the zone must advance at the follow speed: expected {expected_follow}, got {}",
+            state.remaining
+        );
+
+        let mut state = exit_state_at(TEST_ZONE);
+        step_exit(&mut state, None);
+        let expected_curve = TEST_ZONE * (1.0 - TEST_DT / TEST_DURATION).powi(3);
+        assert!(
+            (state.remaining - expected_curve).abs() < 1e-3,
+            "free head inside the zone must stay on the cubic curve: expected {expected_curve}, got {}",
+            state.remaining
+        );
+    }
+
+    #[test]
+    fn follower_catches_a_stationary_predecessor_and_stops() {
+        let floor = 70.0;
+        let mut state = exit_state_at(floor + 15.0);
+        let mut reached = false;
+        for frame in 0..30 {
+            step_exit(&mut state, Some(floor));
+            assert!(
+                state.remaining >= floor - 1e-3,
+                "follower must never overtake the formation floor: frame {frame}, remaining {}",
+                state.remaining
+            );
+            if (state.remaining - floor).abs() < 1e-3 {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "follower must catch the stationary floor");
+        for frame in 0..10 {
+            let before = state.remaining;
+            step_exit(&mut state, Some(floor));
+            assert!(
+                (state.remaining - before).abs() < 1e-4,
+                "attached follower must stay still behind a stationary predecessor: frame {frame}, moved {}",
+                before - state.remaining
+            );
+        }
+    }
+
+    #[test]
+    fn follower_adopts_a_moving_predecessors_speed() {
+        let mut floor = 100.0;
+        let leader_step = 4.0;
+        let mut state = exit_state_at(floor);
+        for frame in 0..6 {
+            if frame > 0 {
+                floor -= leader_step;
+            }
+            let before = state.remaining;
+            step_exit(&mut state, Some(floor));
+            if frame > 0 {
+                assert!(
+                    (state.remaining - floor).abs() < 1e-3,
+                    "follower must stay attached to the moving floor: frame {frame}, expected {floor}, got {}",
+                    state.remaining
+                );
+                let moved = before - state.remaining;
+                assert!(
+                    (moved - leader_step).abs() < 1e-2,
+                    "attached follower must move at the leader's speed: frame {frame}, moved {moved}, leader moved {leader_step}"
+                );
+            }
+        }
+    }
+
+    /// The queue speed is owned by the head: rows hand off at the departed
+    /// head's final speed and keep it through every following handoff instead
+    /// of re-reading their own lower curve position (which would bump the
+    /// whole formation on each removal).
+    #[test]
+    fn head_handoff_keeps_the_queue_speed_constant() {
+        const PITCH: f32 = 40.0;
+        const LAND_PX: f32 = 28.0;
+        let mut rows: Vec<(usize, TimeExitState)> = [60.0, 100.0, 140.0]
+            .into_iter()
+            .enumerate()
+            .map(|(id, remaining)| (id, exit_state_at(remaining)))
+            .collect();
+        let mut deltas: Vec<Vec<f32>> = vec![Vec::new(); 3];
+        let mut first_handoff: Option<usize> = None;
+        for frame in 0..40 {
+            let previous = rows
+                .iter()
+                .map(|(_, state)| state.remaining)
+                .collect::<Vec<_>>();
+            for (index, (_, state)) in rows.iter_mut().enumerate() {
+                let floor = (index > 0).then(|| previous[index - 1] + PITCH);
+                step_exit(state, floor);
+            }
+            for (index, (id, state)) in rows.iter().enumerate() {
+                deltas[*id].push(previous[index] - state.remaining);
+            }
+            let head_landed = rows[0].1.remaining <= LAND_PX;
+            if head_landed {
+                first_handoff.get_or_insert(frame);
+                rows.remove(0);
+            }
+            if rows.is_empty() {
+                break;
+            }
+        }
+        let handoff_frame = first_handoff.expect("the head must reach its landing point");
+        let reference = deltas[1][handoff_frame];
+        assert!(
+            reference > 0.0,
+            "the head must hand off a positive queue speed, got {reference}"
+        );
+        // The new head's first moved frame after handoff must already equal
+        // its pre-handoff speed; the old per-row curve would jump upward.
+        assert!(
+            (deltas[1][handoff_frame + 1] - reference).abs() < 1e-2,
+            "new head speed must stay continuous across handoff: before {reference}, after {}",
+            deltas[1][handoff_frame + 1]
+        );
+        for id in [1, 2] {
+            for (offset, delta) in deltas[id].iter().enumerate().skip(handoff_frame + 1) {
+                assert!(
+                    (delta - reference).abs() < 1e-2,
+                    "row {id} must keep the final queue speed after handoff: frame {offset}, expected {reference}, got {delta}"
+                );
+            }
+        }
+    }
+
+    /// A row held while the head keeps moving loses its speed; after the head
+    /// leaves and the hold releases, the new head picks up the speed of its
+    /// own current position curve instead of the stale inherited speed.
+    #[test]
+    fn released_stopped_row_uses_its_current_curve_speed() {
+        let mut floor = 100.0;
+        let leader_step = 4.0;
+        let mut state = exit_state_at(floor);
+        for frame in 0..3 {
+            if frame > 0 {
+                floor -= leader_step;
+            }
+            step_exit(&mut state, Some(floor));
+        }
+        let held_remaining = state.remaining;
+        assert!((held_remaining - floor).abs() < 1e-3);
+        for frame in 0..3 {
+            step_paused_exit(&mut state);
+            assert!(
+                (state.remaining - held_remaining).abs() < 1e-4,
+                "a stopped row must have zero speed: frame {frame}, remaining {}",
+                state.remaining
+            );
+        }
+        // The predecessor left while the row was held; release as new head.
+        let before = state.remaining;
+        step_exit(&mut state, None);
+        let moved = before - state.remaining;
+        let s = 1.0 - (before / TEST_ZONE).cbrt();
+        let expected_remaining = TEST_ZONE * (1.0 - (s + TEST_DT / TEST_DURATION)).powi(3);
+        let expected_moved = before - expected_remaining;
+        assert!(
+            (moved - expected_moved).abs() < 1e-2,
+            "released row must take its current position curve speed: expected {expected_moved}, got {moved}"
+        );
+        assert!(
+            (moved - leader_step).abs() > 1e-2,
+            "released row must not reuse the inherited speed {leader_step}, got {moved}"
+        );
+    }
+
+    #[test]
+    fn follower_resumes_its_curve_when_a_stationary_predecessor_leaves() {
+        let floor = 70.0;
+        let mut state = exit_state_at(floor);
+        for _ in 0..5 {
+            step_exit(&mut state, Some(floor));
+        }
+        assert!((state.remaining - floor).abs() < 1e-3);
+        let before = state.remaining;
+        step_exit(&mut state, None);
+        assert!(
+            before - state.remaining > 1e-3,
+            "a new head must resume its own curve when a stationary predecessor leaves instead of freezing at zero inherited speed: moved {}",
+            before - state.remaining
+        );
     }
 }
