@@ -1,158 +1,292 @@
 [workspace]
 members = [
-  "crates/oxideterm-image-decoder",
-  "crates/oxideterm-background-media",
-  "crates/oxideterm-docker",
-  "crates/oxideterm-gpui-background",
+  "crates/ai/oxideterm-acp-host-tools",
+  "crates/ai/oxideterm-ai",
+  "crates/ai/oxideterm-ai-tasks",
+  "crates/ai/oxideterm-gpui-ai",
+  "crates/ai/oxideterm-gpui-public-mcp",
+  "crates/ai/oxideterm-public-mcp",
+  "crates/ai/oxideterm-public-mcp-host",
+  "crates/ai/oxideterm-skills",
+
+  "crates/app/oxideterm-cli",
+  "crates/app/oxideterm-desktop-presence",
+  "crates/app/oxideterm-gpui-app",
+  "crates/app/oxideterm-gpui-web",
+  "crates/app/oxideterm-portable-runtime",
+  "crates/app/oxideterm-update",
+
+  "crates/connection/oxideterm-ble",
+  "crates/connection/oxideterm-connection-monitor",
+  "crates/connection/oxideterm-connections",
+  "crates/connection/oxideterm-discovery",
+  "crates/connection/oxideterm-docker",
+  "crates/connection/oxideterm-et",
+  "crates/connection/oxideterm-et-engine",
+  "crates/connection/oxideterm-forwarding",
+  "crates/connection/oxideterm-gpui-connections",
+  "crates/connection/oxideterm-gpui-forwards",
+  "crates/connection/oxideterm-gpui-host-tools",
+  "crates/connection/oxideterm-gpui-ssh-runtime",
+  "crates/connection/oxideterm-local-command",
+  "crates/connection/oxideterm-mosh",
+  "crates/connection/oxideterm-network-proxy",
+  "crates/connection/oxideterm-session-adapter",
+  "crates/connection/oxideterm-ssh",
+  "crates/connection/oxideterm-ssh-launch",
+  "crates/connection/oxideterm-topology",
+  "crates/connection/oxideterm-x11-forwarding",
+
+  "crates/desktop/oxideterm-gpui-remote-desktop",
+  "crates/desktop/oxideterm-remote-desktop",
+
+  "crates/editor/oxideterm-editor-core",
+  "crates/editor/oxideterm-editor-syntax",
+  "crates/editor/oxideterm-gpui-editor",
+  "crates/editor/oxideterm-gpui-ide",
+  "crates/editor/oxideterm-ide-core",
+  "crates/editor/oxideterm-ide-fs",
+
   "crates/fernomade/crypto",
   "crates/fernomade/predict",
   "crates/fernomade/runtime",
   "crates/fernomade/session",
   "crates/fernomade/state",
   "crates/fernomade/wire",
-  "crates/oxideterm-mosh",
-  "crates/oxideterm-et",
-  "crates/oxideterm-et-engine",
-  "crates/oxideterm-atomic-file",
-  "crates/oxideterm-app-lock",
-  "crates/oxideterm-ble",
-  "crates/oxideterm-gpui-markdown",
-  "crates/oxideterm-gpui-ai",
-  "crates/oxideterm-cli",
-  "crates/oxideterm-pcm-audio",
-  "crates/oxideterm-gpui-cloud-sync",
-  "crates/oxideterm-gpui-connections",
-  "crates/oxideterm-gpui-forwards",
-  "crates/oxideterm-gpui-host-tools",
-  "crates/oxideterm-gpui-onboarding",
-  "crates/oxideterm-gpui-quick-commands",
-  "crates/oxideterm-gpui-command-sender",
-  "crates/oxideterm-gpui-file-manager",
-  "crates/oxideterm-gpui-sftp",
-  "crates/oxideterm-gpui-remote-desktop",
-  "crates/oxideterm-gpui-platform",
-  "crates/oxideterm-gpui-settings-view",
-  "crates/oxideterm-gpui-terminal",
-  "crates/oxideterm-gpui-terminal-view",
-  "crates/oxideterm-gpui-ui",
-  "crates/oxideterm-gpui-shell",
-  "crates/oxideterm-gpui-web",
-  "crates/oxideterm-environment",
-  "crates/oxideterm-local-command",
-  "crates/oxideterm-plugin-host-api",
-  "crates/oxideterm-plugin-manifest",
-  "crates/oxideterm-plugin-protocol",
-  "crates/oxideterm-plugin-registry",
-  "crates/oxideterm-plugin-wasm-runtime",
-  "crates/oxideterm-ai",
-  "crates/oxideterm-ai-tasks",
-  "crates/oxideterm-skills",
-  "crates/oxideterm-acp-host-tools",
-  "crates/oxideterm-public-mcp",
-  "crates/oxideterm-public-mcp-host",
-  "crates/oxideterm-editor-core",
-  "crates/oxideterm-editor-syntax",
-  "crates/oxideterm-gpui-editor",
-  "crates/oxideterm-gpui-ide",
-  "crates/oxideterm-connections",
-  "crates/oxideterm-discovery",
-  "crates/oxideterm-desktop-presence",
-  "crates/oxideterm-quick-commands",
-  "crates/oxideterm-connection-monitor",
-  "crates/oxideterm-notification-center",
-  "crates/oxideterm-audit",
-  "crates/oxideterm-network-proxy",
-  "crates/oxideterm-topology",
-  "crates/oxideterm-backend-classification",
-  "crates/oxideterm-cloud-sync",
-  "crates/oxideterm-ide-core",
-  "crates/oxideterm-ide-fs",
-  "crates/oxideterm-forwarding",
-  "crates/oxideterm-preview",
-  "crates/oxideterm-portable-runtime",
-  "crates/oxideterm-secret-store",
-  "crates/oxideterm-update",
-  "crates/oxideterm-i18n",
-  "crates/oxideterm-local-files",
-  "crates/oxideterm-modem-transfer",
-  "crates/oxideterm-wsl-graphics",
-  "crates/oxideterm-gpui-app",
-  "crates/oxideterm-gpui-audit",
-  "crates/oxideterm-render-policy",
-  "crates/oxideterm-remote-desktop",
-  "crates/oxideterm-settings",
-  "crates/oxideterm-settings-model",
-  "crates/oxideterm-session-adapter",
-  "crates/oxideterm-sftp",
-  "crates/oxideterm-sftp-console",
-  "crates/oxideterm-ftp",
-  "crates/oxideterm-ssh-launch",
-  "crates/oxideterm-ssh",
-  "crates/oxideterm-security-key",
-  "crates/oxideterm-terminal",
-  "crates/oxideterm-terminal-emulator",
-  "crates/oxideterm-terminal-recording",
-  "crates/oxideterm-terminal-triggers",
-  "crates/oxideterm-terminal-encoding",
-  "crates/oxideterm-terminal-graphics",
-  "crates/oxideterm-terminal-model",
-  "crates/oxideterm-terminal-semantic",
-  "crates/oxideterm-terminal-unicode",
-  "crates/oxideterm-theme",
-  "crates/oxideterm-tmux",
-  "crates/oxideterm-trzsz",
-  "crates/oxideterm-workspace",
-  "crates/oxideterm-x11-forwarding",
-  "crates/alacritty-terminal",
-  "crates/vte",
-  "crates/gpui-pre/gpui",
-  "crates/gpui-pre/gpui_apple",
-  "crates/gpui-pre/gpui_linux",
-  "crates/gpui-pre/gpui_macos",
-  "crates/gpui-pre/gpui_web",
-  "crates/gpui-pre/gpui_wgpu",
-  "crates/gpui-pre/gpui_windows",
-  "crates/gpui-pre/gpui_d3d11",
-  "crates/gpui-pre/xim-ctext",
-  "crates/gpui-pre/zed-xim",
-  "crates/russh-sftp",
+
+  "crates/foundation/oxideterm-atomic-file",
+  "crates/foundation/oxideterm-backend-classification",
+  "crates/foundation/oxideterm-environment",
+  "crates/foundation/oxideterm-i18n",
+  "crates/foundation/oxideterm-notification-center",
+  "crates/foundation/oxideterm-workspace",
+
+  "crates/gpui/gpui",
+  "crates/gpui/gpui_apple",
+  "crates/gpui/gpui_d3d11",
+  "crates/gpui/gpui_linux",
+  "crates/gpui/gpui_macos",
+  "crates/gpui/gpui_web",
+  "crates/gpui/gpui_wgpu",
+  "crates/gpui/gpui_windows",
+  "crates/gpui/xim-ctext",
+  "crates/gpui/xim-parser",
+  "crates/gpui/zed-xim",
+
+  "crates/media/oxideterm-background-media",
+  "crates/media/oxideterm-gpui-background",
+  "crates/media/oxideterm-image-decoder",
+  "crates/media/oxideterm-pcm-audio",
+
+  "crates/plugin/oxideterm-gpui-plugins",
+  "crates/plugin/oxideterm-plugin-host-api",
+  "crates/plugin/oxideterm-plugin-manifest",
+  "crates/plugin/oxideterm-plugin-protocol",
+  "crates/plugin/oxideterm-plugin-registry",
+  "crates/plugin/oxideterm-plugin-wasm-runtime",
+
+  "crates/security/oxideterm-app-lock",
+  "crates/security/oxideterm-audit",
+  "crates/security/oxideterm-gpui-audit",
+  "crates/security/oxideterm-secret-store",
+  "crates/security/oxideterm-security-key",
+
+  "crates/settings/oxideterm-cloud-sync",
+  "crates/settings/oxideterm-gpui-cloud-sync",
+  "crates/settings/oxideterm-gpui-settings-view",
+  "crates/settings/oxideterm-settings",
+  "crates/settings/oxideterm-settings-model",
+
+  "crates/terminal/oxideterm-gpui-command-sender",
+  "crates/terminal/oxideterm-gpui-quick-commands",
+  "crates/terminal/oxideterm-gpui-terminal",
+  "crates/terminal/oxideterm-gpui-terminal-tools",
+  "crates/terminal/oxideterm-gpui-terminal-view",
+  "crates/terminal/oxideterm-quick-commands",
+  "crates/terminal/oxideterm-terminal",
+  "crates/terminal/oxideterm-terminal-emulator",
+  "crates/terminal/oxideterm-terminal-encoding",
+  "crates/terminal/oxideterm-pty",
+  "crates/terminal/oxideterm-terminal-engine/attributes",
+  "crates/terminal/oxideterm-terminal-engine",
+  "crates/terminal/oxideterm-terminal-engine/core",
+  "crates/terminal/oxideterm-terminal-graphics",
+  "crates/terminal/oxideterm-terminal-model",
+  "crates/terminal/oxideterm-terminal-recording",
+  "crates/terminal/oxideterm-terminal-semantic",
+  "crates/terminal/oxideterm-terminal-tools",
+  "crates/terminal/oxideterm-terminal-triggers",
+  "crates/terminal/oxideterm-terminal-unicode",
+  "crates/terminal/oxideterm-tmux",
+  "crates/terminal/oxideterm-wsl-graphics",
+
+  "crates/transfer/oxideterm-ftp",
+  "crates/transfer/oxideterm-gpui-file-manager",
+  "crates/transfer/oxideterm-gpui-sftp",
+  "crates/transfer/oxideterm-local-files",
+  "crates/transfer/oxideterm-modem-transfer",
+  "crates/transfer/oxideterm-preview",
+  "crates/transfer/oxideterm-sftp",
+  "crates/transfer/oxideterm-sftp-console",
+  "crates/transfer/oxideterm-trzsz",
+
+  "crates/ui/oxideterm-gpui-markdown",
+  "crates/ui/oxideterm-gpui-onboarding",
+  "crates/ui/oxideterm-gpui-palette",
+  "crates/ui/oxideterm-gpui-platform",
+  "crates/ui/oxideterm-gpui-shell",
+  "crates/ui/oxideterm-gpui-ui",
+  "crates/ui/oxideterm-render-policy",
+  "crates/ui/oxideterm-theme",
+
+  "crates/vendor/russh-sftp",
 ]
-default-members = ["crates/oxideterm-gpui-app"]
+# Keep suppaftp's Docker-based upstream tests outside the application workspace.
+exclude = ["crates/vendor/suppaftp"]
+default-members = ["crates/app/oxideterm-gpui-app"]
 resolver = "2"
 
 [patch.crates-io]
-xim-ctext = { path = "crates/gpui-pre/xim-ctext" }
-zed-xim = { path = "crates/gpui-pre/zed-xim" }
-alacritty_terminal = { path = "crates/alacritty-terminal" }
-gpui-pre = { path = "crates/gpui-pre/gpui" }
-gpui-pre-apple = { path = "crates/gpui-pre/gpui_apple" }
-gpui-pre-macos = { path = "crates/gpui-pre/gpui_macos" }
-gpui-pre-d3d11 = { path = "crates/gpui-pre/gpui_d3d11" }
-gpui-pre-windows = { path = "crates/gpui-pre/gpui_windows" }
-gpui-pre-linux = { path = "crates/gpui-pre/gpui_linux" }
-gpui-pre-web = { path = "crates/gpui-pre/gpui_web" }
-gpui-pre-wgpu = { path = "crates/gpui-pre/gpui_wgpu" }
+zed-xim-ctext = { path = "crates/gpui/xim-ctext" }
+zed-xim-parser = { path = "crates/gpui/xim-parser" }
+zed-xim = { path = "crates/gpui/zed-xim" }
+gpui = { path = "crates/gpui/gpui" }
+gpui_platform_apple = { path = "crates/gpui/gpui_apple" }
+gpui_platform_macos = { path = "crates/gpui/gpui_macos" }
+gpui_renderer_d3d11 = { path = "crates/gpui/gpui_d3d11" }
+gpui_platform_windows = { path = "crates/gpui/gpui_windows" }
+gpui_platform_linux = { path = "crates/gpui/gpui_linux" }
+gpui_platform_web = { path = "crates/gpui/gpui_web" }
+gpui_renderer_wgpu = { path = "crates/gpui/gpui_wgpu" }
 # Keep the SSH protocol fork independent from application lint and test targets.
 russh = { git = "https://github.com/AnalyseDeCircuit/russh", rev = "d35ab25f6e4123347cfc47fd8fd1a19dde4a0f61" }
 ssh-key = { git = "https://github.com/AnalyseDeCircuit/SSH", rev = "b75c7a5de65e6a974af7cf06980266fce9d494b9" }
 # `serialport` pins nix 0.26, which predates loongarch64 ioctl constants.
 nix = { git = "https://github.com/AnalyseDeCircuit/nix", rev = "429ae9ae96ddecfca671848dc73207835801b067" }
-russh-sftp = { path = "crates/russh-sftp" }
-vte = { path = "crates/vte" }
+russh-sftp = { path = "crates/vendor/russh-sftp" }
+suppaftp = { path = "crates/vendor/suppaftp" }
 
 [workspace.package]
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
-version = "2.5.4"
+version = "2.5.7"
 
 [workspace.dependencies]
-oxideterm-sftp-console = { path = "crates/oxideterm-sftp-console" }
-accesskit = { version = "0.25.2", features = ["enumn"] }
+# Local packages. Opt into defaults at the call site for dependencies shared
+# by native and reduced-feature builds.
+fernomade-predict = { path = "crates/fernomade/predict" }
+gpui_apple = { package = "gpui_platform_apple", path = "crates/gpui/gpui_apple" }
+oxideterm-acp-host-tools = { path = "crates/ai/oxideterm-acp-host-tools" }
+oxideterm-ai = { path = "crates/ai/oxideterm-ai" }
+oxideterm-ai-tasks = { path = "crates/ai/oxideterm-ai-tasks" }
+oxideterm-app-lock = { path = "crates/security/oxideterm-app-lock" }
+oxideterm-atomic-file = { path = "crates/foundation/oxideterm-atomic-file" }
+oxideterm-audit = { path = "crates/security/oxideterm-audit" }
+oxideterm-backend-classification = { path = "crates/foundation/oxideterm-backend-classification" }
+oxideterm-background-media = { path = "crates/media/oxideterm-background-media" }
+oxideterm-ble = { path = "crates/connection/oxideterm-ble" }
+oxideterm-cloud-sync = { path = "crates/settings/oxideterm-cloud-sync", default-features = false }
+oxideterm-connection-monitor = { path = "crates/connection/oxideterm-connection-monitor" }
+oxideterm-connections = { path = "crates/connection/oxideterm-connections" }
+oxideterm-desktop-presence = { path = "crates/app/oxideterm-desktop-presence" }
+oxideterm-discovery = { path = "crates/connection/oxideterm-discovery" }
+oxideterm-docker = { path = "crates/connection/oxideterm-docker" }
+oxideterm-editor-core = { path = "crates/editor/oxideterm-editor-core" }
+oxideterm-editor-syntax = { path = "crates/editor/oxideterm-editor-syntax" }
+oxideterm-environment = { path = "crates/foundation/oxideterm-environment" }
+oxideterm-et = { path = "crates/connection/oxideterm-et", default-features = false }
+oxideterm-forwarding = { path = "crates/connection/oxideterm-forwarding", default-features = false }
+oxideterm-ftp = { path = "crates/transfer/oxideterm-ftp" }
+oxideterm-gpui-ai = { path = "crates/ai/oxideterm-gpui-ai" }
+oxideterm-gpui-audit = { path = "crates/security/oxideterm-gpui-audit" }
+oxideterm-gpui-background = { path = "crates/media/oxideterm-gpui-background" }
+oxideterm-gpui-cloud-sync = { path = "crates/settings/oxideterm-gpui-cloud-sync" }
+oxideterm-gpui-command-sender = { path = "crates/terminal/oxideterm-gpui-command-sender" }
+oxideterm-gpui-connections = { path = "crates/connection/oxideterm-gpui-connections" }
+oxideterm-gpui-editor = { path = "crates/editor/oxideterm-gpui-editor" }
+oxideterm-gpui-file-manager = { path = "crates/transfer/oxideterm-gpui-file-manager" }
+oxideterm-gpui-forwards = { path = "crates/connection/oxideterm-gpui-forwards" }
+oxideterm-gpui-host-tools = { path = "crates/connection/oxideterm-gpui-host-tools" }
+oxideterm-gpui-ide = { path = "crates/editor/oxideterm-gpui-ide" }
+oxideterm-gpui-markdown = { path = "crates/ui/oxideterm-gpui-markdown" }
+oxideterm-gpui-onboarding = { path = "crates/ui/oxideterm-gpui-onboarding" }
+oxideterm-gpui-palette = { path = "crates/ui/oxideterm-gpui-palette" }
+oxideterm-gpui-platform = { path = "crates/ui/oxideterm-gpui-platform" }
+oxideterm-gpui-plugins = { path = "crates/plugin/oxideterm-gpui-plugins" }
+oxideterm-gpui-public-mcp = { path = "crates/ai/oxideterm-gpui-public-mcp" }
+oxideterm-gpui-quick-commands = { path = "crates/terminal/oxideterm-gpui-quick-commands" }
+oxideterm-gpui-remote-desktop = { path = "crates/desktop/oxideterm-gpui-remote-desktop" }
+oxideterm-gpui-settings-view = { path = "crates/settings/oxideterm-gpui-settings-view" }
+oxideterm-gpui-sftp = { path = "crates/transfer/oxideterm-gpui-sftp" }
+oxideterm-gpui-shell = { path = "crates/ui/oxideterm-gpui-shell" }
+oxideterm-gpui-ssh-runtime = { path = "crates/connection/oxideterm-gpui-ssh-runtime" }
+oxideterm-gpui-terminal = { path = "crates/terminal/oxideterm-gpui-terminal" }
+oxideterm-gpui-terminal-tools = { path = "crates/terminal/oxideterm-gpui-terminal-tools" }
+oxideterm-gpui-terminal-view = { path = "crates/terminal/oxideterm-gpui-terminal-view" }
+oxideterm-gpui-ui = { path = "crates/ui/oxideterm-gpui-ui" }
+oxideterm-i18n = { path = "crates/foundation/oxideterm-i18n" }
+oxideterm-ide-core = { path = "crates/editor/oxideterm-ide-core" }
+oxideterm-ide-fs = { path = "crates/editor/oxideterm-ide-fs" }
+oxideterm-image-decoder = { path = "crates/media/oxideterm-image-decoder" }
+oxideterm-local-command = { path = "crates/connection/oxideterm-local-command" }
+oxideterm-local-files = { path = "crates/transfer/oxideterm-local-files" }
+oxideterm-modem-transfer = { path = "crates/transfer/oxideterm-modem-transfer" }
+oxideterm-mosh = { path = "crates/connection/oxideterm-mosh" }
+oxideterm-network-proxy = { path = "crates/connection/oxideterm-network-proxy" }
+oxideterm-notification-center = { path = "crates/foundation/oxideterm-notification-center" }
+oxideterm-pcm-audio = { path = "crates/media/oxideterm-pcm-audio", default-features = false }
+oxideterm-plugin-host-api = { path = "crates/plugin/oxideterm-plugin-host-api" }
+oxideterm-plugin-manifest = { path = "crates/plugin/oxideterm-plugin-manifest" }
+oxideterm-plugin-protocol = { path = "crates/plugin/oxideterm-plugin-protocol" }
+oxideterm-plugin-registry = { path = "crates/plugin/oxideterm-plugin-registry" }
+oxideterm-plugin-wasm-runtime = { path = "crates/plugin/oxideterm-plugin-wasm-runtime" }
+oxideterm-portable-runtime = { path = "crates/app/oxideterm-portable-runtime" }
+oxideterm-preview = { path = "crates/transfer/oxideterm-preview" }
+oxideterm-public-mcp = { path = "crates/ai/oxideterm-public-mcp" }
+oxideterm-public-mcp-host = { path = "crates/ai/oxideterm-public-mcp-host" }
+oxideterm-quick-commands = { path = "crates/terminal/oxideterm-quick-commands" }
+oxideterm-remote-desktop = { path = "crates/desktop/oxideterm-remote-desktop" }
+oxideterm-render-policy = { path = "crates/ui/oxideterm-render-policy" }
+oxideterm-secret-store = { path = "crates/security/oxideterm-secret-store" }
+oxideterm-security-key = { path = "crates/security/oxideterm-security-key" }
+oxideterm-session-adapter = { path = "crates/connection/oxideterm-session-adapter" }
+oxideterm-settings = { path = "crates/settings/oxideterm-settings" }
+oxideterm-settings-model = { path = "crates/settings/oxideterm-settings-model" }
+oxideterm-sftp = { path = "crates/transfer/oxideterm-sftp" }
+oxideterm-sftp-console = { path = "crates/transfer/oxideterm-sftp-console" }
+oxideterm-skills = { path = "crates/ai/oxideterm-skills" }
+oxideterm-ssh = { path = "crates/connection/oxideterm-ssh" }
+oxideterm-ssh-launch = { path = "crates/connection/oxideterm-ssh-launch" }
+oxideterm-terminal = { path = "crates/terminal/oxideterm-terminal" }
+oxideterm-terminal-emulator = { path = "crates/terminal/oxideterm-terminal-emulator" }
+oxideterm-terminal-encoding = { path = "crates/terminal/oxideterm-terminal-encoding" }
+oxideterm-terminal-engine = { path = "crates/terminal/oxideterm-terminal-engine" }
+oxideterm-terminal-engine-core = { path = "crates/terminal/oxideterm-terminal-engine/core", default-features = false }
+oxideterm-terminal-graphics = { path = "crates/terminal/oxideterm-terminal-graphics" }
+oxideterm-terminal-model = { path = "crates/terminal/oxideterm-terminal-model" }
+oxideterm-terminal-recording = { path = "crates/terminal/oxideterm-terminal-recording" }
+oxideterm-terminal-semantic = { path = "crates/terminal/oxideterm-terminal-semantic", default-features = false }
+oxideterm-terminal-tools = { path = "crates/terminal/oxideterm-terminal-tools" }
+oxideterm-terminal-triggers = { path = "crates/terminal/oxideterm-terminal-triggers" }
+oxideterm-terminal-unicode = { path = "crates/terminal/oxideterm-terminal-unicode" }
+oxideterm-theme = { path = "crates/ui/oxideterm-theme" }
+oxideterm-tmux = { path = "crates/terminal/oxideterm-tmux" }
+oxideterm-topology = { path = "crates/connection/oxideterm-topology" }
+oxideterm-trzsz = { path = "crates/transfer/oxideterm-trzsz" }
+oxideterm-update = { path = "crates/app/oxideterm-update" }
+oxideterm-workspace = { path = "crates/foundation/oxideterm-workspace", default-features = false }
+oxideterm-wsl-graphics = { path = "crates/terminal/oxideterm-wsl-graphics" }
+oxideterm-x11-forwarding = { path = "crates/connection/oxideterm-x11-forwarding" }
+russh-sftp = { path = "crates/vendor/russh-sftp" }
+
+# External dependencies
+accesskit = { version = "0.24.0", features = ["enumn"] }
 accesskit_macos = "0.26.0"
 accesskit_unix = "0.22.0"
-accesskit_windows = "0.32.1"
-alacritty_terminal = "0.26.0"
+accesskit_windows = "0.34"
+oxideterm-pty = { path = "crates/terminal/oxideterm-pty" }
+oxideterm-terminal-attributes = { path = "crates/terminal/oxideterm-terminal-engine/attributes", default-features = false }
 agent-client-protocol = { version = "=2.0.0", features = ["unstable"] }
 anyhow = "1.0"
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "notification", "open_uri", "file_chooser", "settings", "trash"] }
@@ -189,6 +323,7 @@ dbus = "0.9"
 derive_more = { version = "2.1.1", features = ["add", "add_assign", "deref", "deref_mut", "display", "from_str", "mul", "mul_assign", "not"] }
 dirs = "5"
 dunce = "1.0"
+embed-resource = "3.0.9"
 encoding_rs = "0.8"
 env_logger = "0.11"
 etagere = "0.2"
@@ -199,8 +334,8 @@ futures-concurrency = "7.7.1"
 fs2 = "0.4"
 flate2 = { version = "1.1.9", default-features = false, features = ["zlib-rs"] }
 foldhash = "0.2"
-gpui = { package = "gpui-pre", version = "=0.3.16" }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit", "wayland", "x11"] }
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
 hdrhistogram = "7"
 heapless = "0.9.2"
 heck = "0.5"
@@ -303,8 +438,6 @@ unicode-normalization = "0.1"
 unicode-segmentation = "1.12"
 unicode-width = "0.2.2"
 url = "2.2"
-vt100 = "0.16.2"
-vte = "0.15.0"
 uuid = { version = "1.23", features = ["v4", "v5", "v7", "serde"] }
 wasm-bindgen = "0.2.120"
 wasm-bindgen-futures = "0.4"
@@ -379,7 +512,7 @@ windows = { version = "0.61", features = [
 ] }
 windows-core = "0.61"
 web-time = "1.1.0"
-wgpu = "30.0.1"
+wgpu = "=31.0.1"
 whoami = "1.6"
 zeroize = { version = "1.8", features = ["serde"] }
 zip = { version = "2.0", default-features = false, features = ["deflate", "time"] }
@@ -414,10 +547,12 @@ opt-level = "s"
 
 [profile.release.package]
 # Terminal parsing, grid state, unicode/encoding, triggers, and paint hot paths
-vte = { opt-level = 3 }
-alacritty_terminal = { opt-level = 3 }
+oxideterm-pty = { opt-level = 3 }
+oxideterm-terminal-attributes = { opt-level = 3 }
 oxideterm-terminal = { opt-level = 3 }
 oxideterm-terminal-emulator = { opt-level = 3 }
+oxideterm-terminal-engine = { opt-level = 3 }
+oxideterm-terminal-engine-core = { opt-level = 3 }
 oxideterm-terminal-model = { opt-level = 3 }
 oxideterm-terminal-unicode = { opt-level = 3 }
 oxideterm-terminal-encoding = { opt-level = 3 }
@@ -430,16 +565,18 @@ regex-automata = { opt-level = 3 }
 memchr = { opt-level = 3 }
 aho-corasick = { opt-level = 3 }
 unicode-width = { opt-level = 3 }
+unicode-segmentation = { opt-level = 3 }
+simdutf8 = { opt-level = 3 }
 icy_sixel = { opt-level = 3 }
 
 # GPUI rendering, layout solver, text shaping, and vector rasterization
-gpui-pre = { opt-level = 3 }
-gpui-pre-apple = { opt-level = 3 }
-gpui-pre-macos = { opt-level = 3 }
-gpui-pre-linux = { opt-level = 3 }
-gpui-pre-d3d11 = { opt-level = 3 }
-gpui-pre-windows = { opt-level = 3 }
-gpui-pre-wgpu = { opt-level = 3 }
+gpui = { opt-level = 3 }
+gpui_platform_apple = { opt-level = 3 }
+gpui_platform_macos = { opt-level = 3 }
+gpui_platform_linux = { opt-level = 3 }
+gpui_renderer_d3d11 = { opt-level = 3 }
+gpui_platform_windows = { opt-level = 3 }
+gpui_renderer_wgpu = { opt-level = 3 }
 taffy = { opt-level = 3 }
 swash = { opt-level = 3 }
 harfrust = { opt-level = 3 }
@@ -517,7 +654,7 @@ codegen-units = 16
 [profile.dev.package.oxideterm-gpui-app]
 opt-level = 1
 
-[profile.dev.package.gpui-pre]
+[profile.dev.package.gpui]
 opt-level = 2
 
 [profile.dev.package.taffy]
@@ -552,10 +689,13 @@ opt-level = 2
 
 # Terminal parsing, grid state, and regex engines run in the hot path on every output chunk
 # and rarely change; optimize them once so dev builds stay responsive without extra churn.
-[profile.dev.package.vte]
+[profile.dev.package.oxideterm-pty]
+opt-level = 3
+
+[profile.dev.package.oxideterm-terminal-attributes]
 opt-level = 2
 
-[profile.dev.package.alacritty_terminal]
+[profile.dev.package.oxideterm-terminal-engine-core]
 opt-level = 2
 
 [profile.dev.package.regex]

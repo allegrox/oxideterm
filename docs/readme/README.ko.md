@@ -32,10 +32,10 @@ OxideTerm은 macOS, Windows, Linux를 지원하는 무료 오픈 소스 네이�
 ## OxideTerm을 선택하는 이유
 
 - **호스트를 그대로 옮겨 오세요.** `~/.ssh/config`는 물론 SecureCRT, Xshell, Termius, MobaXterm, WindTerm, Electerm, FinalShell, XTerminal에서 가져올 수 있으며, 저장 전에 미리 볼 수 있습니다.
+- **어디서나 실행, 무엇이든 연결.** macOS, Windows, Linux(x64, ARM64, RISC-V, LoongArch64) 및 [iOS·Android](https://github.com/AnalyseDeCircuit/OxideTerm-mobile). SSH, SFTP, RDP/VNC/SPICE, Mosh, Eternal Terminal, Docker, 시리얼, Telnet, BLE를 지원하며, 오래된 OpenSSH 서버부터 양자 내성 KEX와 SM2/SM3/SM4(GMSSL)까지 연결합니다.
 - **꾸준한 유지보수와 정기적인 업데이트.**
 - **가벼운 메모리.** Zed의 기반인 [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)로 GPU에서 그립니다. Electron, WebView, GC가 없습니다. 스크롤백 압축과 함께 유휴 상태에서 macOS 약 81 MB, Windows 약 24 MB.
 - **취향대로.** 앱과 터미널 테마를 따로 설정하고, 내장 테마 편집기, 반투명 유리 효과, 이미지·동영상 배경, 탭당 최대 16개 분할 창을 지원합니다.
-- **어디서나 실행, 무엇이든 연결.** x64, ARM64, RISC-V, LoongArch64의 macOS, Windows, Linux. SSH, Mosh, Eternal Terminal, SFTP, Docker, 시리얼, Telnet, BLE, RDP/VNC/SPICE를 지원하며, 오래된 OpenSSH 서버부터 양자 내성 KEX와 SM2/SM3/SM4(GMSSL)까지 연결합니다.
 - **오프라인 지원, AI는 선택.** 스위치 하나 또는 `--offline` 플래그로 업데이트 확인, 버전 기록, 플러그인 마켓플레이스 요청을 끕니다. 로컬 및 인트라넷 연결은 그대로 동작하므로 폐쇄망에도 적합합니다. AI는 직접 켜기 전까지 꺼져 있습니다. 어느 경우든 계정이 필요 없고 텔레메트리도 없습니다.
 - **코딩 에이전트를 위해.** Claude Code와 Codex는 ACP로 연결되고, 다른 에이전트 CLI는 클릭 한 번으로 실행됩니다. MCP를 통해 에이전트가 열린 터미널을 읽고 호스트에 연결할 수 있으며, 권한은 언제든 철회할 수 있습니다. `SKILL.md` 스킬과 내장 원격 IDE도 제공합니다.
 
@@ -85,11 +85,11 @@ SSH 터미널, 로컬 터미널, Markdown 노트와 SFTP를 하나의 탭에 배
 
 ![SSH, 로컬 터미널, 노트와 SFTP를 조합한 4분할 작업 공간](../../docs/screenshots/mixed-workspace.png)
 
-### 세션 관리자
+### 연결 관리자
 
 저장된 연결을 그룹으로 정리하고 SSH 설정이나 다른 클라이언트에서 가져올 수 있습니다.
 
-![데모 연결을 그룹별로 표시하는 세션 관리자](../../docs/screenshots/session-manager.png)
+![데모 연결을 그룹별로 표시하는 연결 관리자](../../docs/screenshots/session-manager.png)
 
 ### 터미널
 
@@ -148,7 +148,7 @@ SSH 세션 화면입니다. 사이드바에서 이 서버의 추가 터미널, S
 
 ### 작업 공간
 
-- 저장된 연결 검색, 정렬, 그룹화, 가져오기/내보내기와 중첩 그룹, 태그, 색상, 아이콘, 메모를 제공하는 세션 관리자
+- 저장된 연결 검색, 정렬, 그룹화, 가져오기/내보내기와 중첩 그룹, 태그, 색상, 아이콘, 메모를 제공하는 연결 관리자
 - `Match` 블록, `ProxyJump` 체인, `RemoteCommand`를 포함한 `~/.ssh/config` 가져오기 및 가져온 호스트 정보 갱신
 - SecureCRT, Xshell, Termius, MobaXterm, WindTerm, Electerm, FinalShell, XTerminal (SSH)에서 저장 전 미리보기를 거쳐 가져오기
 - 전체 탭, 전역 페이지, 로컬 터미널 또는 서버별 필터; 숨겨진 세션도 계속 실행
@@ -177,7 +177,8 @@ SSH 세션 화면입니다. 사이드바에서 이 서버의 추가 터미널, S
 - 창 배치와 드래그 가능한 구분선을 갖춘 네이티브 `tmux -CC` 제어 모드
 - 여러 터미널에 입력을 보내는 동기화 그룹과 속도, 간격, 반복을 지정하는 텍스트/16진 명령 전송기
 - 빠른 명령의 그룹, 고정, 텍스트/선택/비밀 매개변수 및 호스트별 표시 규칙
-- 파일명 템플릿, 크기/보관 기간 제한, 선택적 ANSI가 있는 세션 로그; `.cast` 녹화 및 내장 재생기
+- 연결 중에도 파일에 기록되는 [세션 로그](../user-guide/en/desktop.md#session-logs). 파일 이름 템플릿, 크기 제한, 보관 기간, ANSI 제어 코드 유지 여부 설정 가능
+- `.cast` 녹화 및 내장 플레이어 재생
 - 로컬 및 지원되는 SSH 세션에서 Vim, Neovim, Emacs 선택 영역 복사, 잘라내기, 붙여넣기
 - 연결별 Backspace/Delete 시퀀스와 텍스트 인코딩
 
@@ -338,12 +339,16 @@ Bash, Zsh, Fish, PowerShell, Elvish 완성을 지원합니다. 전체 명령은 
 ### macOS
 
 ```bash
-brew install --cask AnalyseDeCircuit/tap/oxideterm
+brew install --cask oxideterm
 ```
 
 ### Windows
 
 ```powershell
+# Winget
+winget install AnalyseDeCircuit.OxideTerm
+
+# Scoop
 scoop bucket add extras
 scoop install oxideterm
 ```
@@ -357,7 +362,7 @@ scoop install oxideterm
 chmod +x OxideTerm_*_linux_*.AppImage && ./OxideTerm_*_linux_*.AppImage
 
 # Debian / Ubuntu
-sudo dpkg -i OxideTerm_*_linux_*.deb && sudo apt-get install -f
+sudo apt install ./OxideTerm_*_linux_*.deb
 
 # Fedora / RHEL-compatible
 sudo dnf install ./OxideTerm_*_linux_*.rpm
@@ -375,7 +380,7 @@ nix run github:AnalyseDeCircuit/oxideterm
 
 ### 시작하기
 
-1. **세션 관리자**에서 서버를 추가하거나 `~/.ssh/config`에서 가져옵니다.
+1. **연결 관리자**에서 서버를 추가하거나 `~/.ssh/config`에서 가져옵니다.
 2. 연결하여 터미널을 엽니다.
 3. 같은 서버에서 SFTP, 포트 포워딩 또는 IDE를 엽니다.
 4. OxideSens는 **설정**에서 AI 제공업체를 추가하면 사용할 수 있습니다.
@@ -413,7 +418,7 @@ cargo run
 ./scripts/build/build-agent.sh
 ```
 
-Nix: `nix build .#oxideterm`, `nix run .#oxideterm` 또는 `nix develop`. CLI 결과물은 `crates/oxideterm-gpui-app/resources/cli-bin/<target-triple>/oxideterm`에 놓입니다.
+Nix: `nix build .#oxideterm`, `nix run .#oxideterm` 또는 `nix develop`. CLI 결과물은 `crates/app/oxideterm-gpui-app/resources/cli-bin/<target-triple>/oxideterm`에 놓입니다.
 
 ### 전체 구조
 
@@ -437,7 +442,7 @@ crates/
 ├── oxideterm-ai/              # OxideSens: providers, MCP, RAG
 ├── oxideterm-cli/             # The oxideterm command
 ├── oxideterm-i18n/            # Locale catalogs for the 11 interface languages
-└── gpui-pre/                   # Patched copy of GPUI
+└── gpui/                      # Patched Zed GPUI and Linux XIM
 ```
 
 관련 자료(영어): [개발 안내서](../../docs/development/README.md), [crate 지도](../../docs/development/crate-map.md), [아키텍처](../../docs/user-guide/en/architecture.md).
@@ -474,7 +479,7 @@ OxideTerm은 다음 오픈 소스 프로젝트를 기반으로 합니다:
 
 - [russh](https://github.com/warp-tech/russh)와 [aws-lc-rs](https://github.com/aws/aws-lc-rs): SSH 및 암호화
 - [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui): Zed의 GPU UI 프레임워크
-- [alacritty_terminal](https://github.com/alacritty/alacritty): 터미널 에뮬레이션(VT100–VT500)
+- [Alacritty](https://github.com/alacritty/alacritty): [OxideTerm 터미널 엔진](../../crates/terminal/oxideterm-terminal-engine/UPSTREAM.md)의 화면 관리, 네이티브 PTY 및 참조 테스트의 기반
 - [portable-pty](https://github.com/wez/wezterm/tree/main/pty): 로컬 셸, Windows에서는 ConPTY
 - [Tokio](https://tokio.rs): 비동기 런타임
 - [Wasmtime](https://wasmtime.dev/): WASM 플러그인 실행

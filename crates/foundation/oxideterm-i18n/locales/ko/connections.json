@@ -1,0 +1,201 @@
+{
+  "connections": {
+    "state": {
+      "connecting": "연결 중...",
+      "active": "활성",
+      "idle": "유휴",
+      "disconnecting": "연결 종료 중...",
+      "disconnected": "연결 해제됨",
+      "error": "오류: {{error}}"
+    },
+    "events": {
+      "connection_lost_reconnecting": "연결 끊김 - 재연결 중...",
+      "connection_closed": "연결이 닫힘"
+    },
+    "time": {
+      "just_now": "방금",
+      "mins_ago": "{{count}}분 전",
+      "hrs_ago": "{{count}}시간 전"
+    },
+    "panel": {
+      "title": "백그라운드 SSH 연결",
+      "description": "활성 SSH 연결 및 keep-alive 설정 관리",
+      "refresh": "새로고침",
+      "no_connections": "활성 SSH 연결 없음",
+      "no_connections_hint": "새 연결이 여기에 표시됩니다",
+      "terminals": "{{count}} 터미널",
+      "sftp": "{{count}} SFTP",
+      "forwards": "{{count}} 포워딩",
+      "created": "생성: {{time}}",
+      "idle_hint": "유휴 - {{keepAlive}}",
+      "keep_alive_enabled": "Keep Alive",
+      "disconnect_in": "{{min}}분 후 연결 해제"
+    },
+    "keep_alive": {
+      "enable_tooltip": "Keep Alive 활성화 (자동 연결 해제 안함)",
+      "disable_tooltip": "Keep Alive 비활성화 ({{min}}분 유휴 후 연결 해제)",
+      "legend_enabled": "Keep Alive: 자동 연결 해제 안함",
+      "legend_disabled": "표준: {{min}}분 유휴 후 자동 연결 해제",
+      "global_never_tooltip": "전역 설정: 시간 초과 없음"
+    },
+    "monitor": {
+      "title": "연결 풀",
+      "loading": "통계 로딩 중...",
+      "idle_timeout": "유휴: {{min}}분",
+      "idle_timeout_immediate": "유휴: 즉시 연결 해제",
+      "idle_timeout_never": "유휴: 시간 초과 없음",
+      "active": "활성",
+      "idle": "유휴",
+      "reconnecting": "재연결 중",
+      "link_down": "연결 끊김",
+      "terminals": "터미널",
+      "sftp": "SFTP",
+      "forwards": "포워딩",
+      "summary": "총: {{total}} 연결 • 참조: {{refs}}",
+      "live": "실시간",
+      "overview_pool_usage": "풀 사용량",
+      "overview_consumers": "사용 현황",
+      "overview_attention": "주의 필요",
+      "overview_healthy": "재연결 중이거나 끊어진 연결이 없습니다",
+      "overview_error": "오류",
+      "overview_refresh_interval": "{{seconds}}초마다 업데이트",
+      "topology_nodes_edges": "Nodes: {{nodes}} • Edges: {{edges}}",
+      "topology_roots_children": "{{roots}} roots / {{children}} children",
+      "ide": "IDE"
+    },
+    "status": {
+      "reconnecting_title": "연결 재설정 중",
+      "reconnecting_wait": "연결을 복원하고 있습니다. 잠시 후 다시 시도해 주세요.",
+      "reconnect_unstable": "연결 불안정",
+      "try_again_later": "연결이 아직 안정되지 않았습니다. 나중에 다시 시도해 주세요.",
+      "connection_failed": "연결에 실패했습니다",
+      "no_connection_id": "재연결 후 연결 ID가 할당되지 않았습니다."
+    },
+    "failedFetchStats": "통계를 가져오지 못했습니다",
+    "ble": {
+      "resolve": {
+        "no_adapters": "사용 가능한 Bluetooth 어댑터가 없습니다",
+        "adapter_open_failed": "BLE 어댑터 열기 실패: {error}",
+        "device_enumeration_failed": "BLE 장치 열거 실패: {error}",
+        "scan_failed": "BLE 스캔 실패: {error}",
+        "no_device_matched": "근처에 프로필과 일치하는 BLE 장치가 없습니다({identity})",
+        "ambiguous_device": "{identity}와 일치하는 BLE 장치가 여러 개입니다. 다시 검색하여 장치를 선택하세요.",
+        "device_busy": "이 BLE 장치({device})는 이미 열려 있습니다. 다시 열기 전에 해당 터미널을 닫으세요.",
+        "cancelled": "BLE 연결이 취소되었습니다",
+        "connect_failed": "BLE 장치 연결 실패: {error}",
+        "service_discovery_failed": "서비스 검색 실패: {error}",
+        "service_mismatch": "장치가 일치하지만 대상 서비스 {uuid}를 광고하지 않습니다",
+        "direct_connect_failed": "{identity} 직접 연결 실패: {reason}. 재시도하거나 새 연결에서 장치를 스캔하세요.",
+        "invalid_service_uuid": "잘못된 서비스 UUID: {uuid}"
+      }
+    },
+    "errors": {
+      "chain_busy_desc": "다른 연결 체인이 진행 중입니다. 잠시만 기다려 주세요.",
+      "chain_busy_title": "작업 진행 중",
+      "chain_failed_desc": "노드 {{position}}/{{total}} 에서 실패했습니다: {{error}}",
+      "chain_failed_title": "연결 실패",
+      "generic_title": "연결 오류",
+      "node_connecting_desc": "이 노드는 이미 연결 중입니다.",
+      "node_connecting_title": "이미 연결 중"
+    },
+    "reconnect": {
+      "cancelled": "재연결이 취소되었습니다",
+      "completed": "연결이 복원되었습니다. {{count}}개 서비스가 복구되었습니다",
+      "failed": "재연결 실패: {{error}}",
+      "recovered": "연결 복구됨 — 세션 유지",
+      "ssh_restored": "SSH 연결이 복원되었습니다",
+      "starting": "{{name}} 재연결 중..."
+    },
+    "toast": {
+      "proxy_chain_desc": "체인 깊이 {{depth}}. 토폴로지 동기화됨.",
+      "proxy_chain_established": "프록시 체인 연결 설정됨",
+      "proxy_chain_invalid": "프록시 체인이 올바르지 않습니다",
+      "proxy_hop_auth_unsupported": "이 점프 호스트는 지원되지 않는 인증 유형을 사용합니다",
+      "proxy_hop_kbi_unsupported": "이 점프 호스트는 keyboard-interactive/2FA를 지원하지 않습니다"
+    },
+    "trace": {
+      "failure": {
+        "dns": "호스트 이름을 찾을 수 없습니다. 주소와 DNS를 확인하세요.",
+        "refused": "연결이 거부되었습니다. 포트와 SSH 서비스를 확인하세요.",
+        "unreachable": "호스트에 연결할 수 없습니다. 네트워크, VPN 및 경로를 확인하세요.",
+        "timeout": "시간이 초과되었습니다. 네트워크와 서버 응답을 확인하세요.",
+        "reset": "연결이 끊겼습니다. 네트워크와 서버 로그를 확인하세요.",
+        "algorithm": "공통 SSH 알고리즘이 없습니다. 세부 정보에서 비교하세요.",
+        "changed": "호스트 키가 변경되었습니다. 먼저 관리자에게 지문을 확인하세요.",
+        "host_key": "호스트 키 검증 실패. 서버 지문을 확인하세요.",
+        "password": "비밀번호 인증이 거부되었습니다. 사용자 이름과 비밀번호를 확인하세요.",
+        "public_key": "공개 키가 거부되었습니다. 사용자 이름과 허용된 키를 확인하세요.",
+        "interactive": "대화형 인증 실패. 서버에서 요청한 인증 정보를 확인하세요.",
+        "auth": "인증 실패. 계정과 인증 방식을 확인하세요.",
+        "key_only": "공개 키 인증만 가능합니다. 개인 키를 선택하세요.",
+        "unavailable": "서버에서 이 인증 방식을 제공하지 않습니다. 세부 정보를 확인하세요.",
+        "additional": "한 단계가 완료되었습니다. 추가 인증이 필요합니다.",
+        "key_missing": "개인 키를 사용할 수 없습니다. 경로와 형식을 확인하세요.",
+        "passphrase": "개인 키 암호가 없거나 잘못되었습니다. 다시 입력하세요.",
+        "agent": "사용 가능한 SSH 에이전트 키가 없습니다. 개인 키를 선택하세요.",
+        "pty": "터미널 할당 실패. 서버의 PTY 허용 여부를 확인하세요.",
+        "shell": "셸 시작 실패. 로그인 권한을 확인하세요.",
+        "unknown": "이 단계가 실패했습니다. 기술 정보를 확인하세요.",
+        "edit": "연결 편집",
+        "edit_hop": "{{hop}}번 홉 편집",
+        "choose_key": "개인 키 선택",
+        "algorithms": "알고리즘 설정",
+        "try_interactive": "대화형 인증 시도",
+        "collapse": "세부 정보 닫기",
+        "details": "기술 정보",
+        "copied": "복사됨",
+        "copy": "진단 복사",
+        "hop": "{{current}}/{{total}} 홉 실패: {{label}}"
+      },
+      "connected": "연결됨 · {{elapsed}}",
+      "connecting": "{{label}} 연결 중",
+      "connecting_chain": "{{current}}/{{total}} 연결 중: {{label}}",
+      "failed": "연결 실패: {{label}}",
+      "reconnecting": "{{label}} 재연결 중",
+      "reconnecting_chain": "{{current}}/{{total}} 재연결 중: {{label}}",
+      "diagnostics": {
+        "kind": {
+          "key_exchange": "키 교환",
+          "host_key": "호스트 키",
+          "cipher": "암호화",
+          "mac": "MAC",
+          "compression": "압축"
+        },
+        "summary": {
+          "key_exchange": "서버가 현재 보안 정책에서 활성화되지 않은 키 교환 알고리즘만 제공했습니다.",
+          "host_key": "서버 호스트 키 알고리즘이 현재 보안 정책과 일치하지 않습니다.",
+          "host_key_ssh_rsa": "서버가 기본적으로 비활성화된 ssh-rsa 호스트 키만 지원합니다.",
+          "cipher": "서버 암호화 목록이 현재 클라이언트 정책과 겹치지 않습니다.",
+          "cipher_legacy": "서버가 CBC 또는 3DES 같은 레거시 암호화만 제공했습니다. 서버를 업그레이드하거나 레거시 호환 모드를 명시적으로 활성화하세요.",
+          "mac": "서버 MAC 목록이 현재 클라이언트 정책과 겹치지 않습니다. 서버를 업그레이드하거나 호환되는 MAC 정책을 활성화하세요.",
+          "compression": "서버 압축 모드가 클라이언트 정책과 겹치지 않습니다."
+        },
+        "client_offered": "클라이언트 제공: {{algorithms}}",
+        "server_offered": "서버 제공: {{algorithms}}",
+        "missing_match": "일치 없음: {{reason}}",
+        "no_common": "공통 {{kind}} 알고리즘 없음"
+      },
+      "stage": {
+        "ble_opening_adapter": "Bluetooth 어댑터 여는 중",
+        "ble_direct_connect": "스캔을 건너뛰고 직접 연결",
+        "ble_scanning": "Bluetooth 장치 검색 중",
+        "ble_matching": "장치 매칭 중",
+        "ble_verifying_service": "서비스 확인 중",
+        "ble_ready": "준비 완료",
+        "authentication": "인증 중",
+        "kerberos_credentials": "Kerberos 자격 증명 확인 중",
+        "gssapi_exchange": "GSSAPI 토큰 교환 중",
+        "fallback_authentication": "대체 인증 시도 중",
+        "host_key": "호스트 키 확인 중",
+        "opening_transport": "전송 채널 여는 중",
+        "preparing": "연결 준비 중",
+        "pty": "PTY 할당 중",
+        "queued": "대기 중",
+        "ready": "준비됨",
+        "shell_ready": "셸 시작 중",
+        "ssh_handshake": "SSH 핸드셰이크"
+      },
+      "target_unknown": "대상"
+    }
+  }
+}

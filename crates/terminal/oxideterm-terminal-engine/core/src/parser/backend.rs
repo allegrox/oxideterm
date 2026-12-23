@@ -1,0 +1,102 @@
+//! Engine-owned incremental byte scanner. Only the current input slice can
+//! carry a UTF-8 proof. Incomplete scalars and control strings survive calls.
+
+mod control;
+mod ground;
+mod scan;
+mod strings;
+
+use arrayvec::ArrayVec;
+
+use super::{Apc, EventSink, ParamBuffer};
+pub use control::SgrLines;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum State {
+    #[default]
+    Ground,
+    Escape,
+    Csi(Phase),
+    Dcs(Phase),
+    DcsData,
+    Osc,
+    DiscardOsc,
+    Apc,
+    ApcEscape,
+    IgnoreString,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Entry,
+    Parameters,
+    Intermediate,
+    Ignore,
+}
+
+/// Incremental scanner for a single transport stream, independent of its screen model.
+#[derive(Default)]
+pub struct ByteParser {
+    state: State,
+    params: ParamBuffer,
+    value: u16,
+    intermediates: ArrayVec<u8, 2>,
+    ignored: bool,
+    partial: ArrayVec<u8, 4>,
+    osc: strings::Osc,
+}
+
+impl ByteParser {
+    /// Screen deltas can replace wire history only between complete controls and scalars.
+    #[inline]
+    pub fn at_boundary(&self) -> bool {
+        self.state == State::Ground && self.partial.is_empty()
+    }
+
+    /// Sync replay and stream observers consume the whole slice.
+    #[inline]
+    pub fn advance(&mut self, sink: &mut impl EventSink, bytes: &[u8]) {
+        self.consume::<false>(sink, bytes, None);
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn advance_until_terminated(&mut self, sink: &mut impl EventSink, bytes: &[u8]) -> usize {
+        self.consume::<true>(sink, bytes, None)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn advance_utf8_until_terminated(&mut self, sink: &mut impl EventSink, text: &str) -> usize {
+        self.consume::<true>(sink, text.as_bytes(), Some(text))
+    }
+
+    #[inline]
+    fn consume<const STOP: bool>(
+        &mut self, sink: &mut impl EventSink, bytes: &[u8], valid: Option<&str>,
+    ) -> usize {
+        let mut pos = 0;
+        if !self.partial.is_empty() && !(STOP && sink.terminated()) {
+            pos = self.resume_utf8(sink, bytes);
+        }
+        while pos < bytes.len() && !(STOP && sink.terminated()) {
+            let rest = &bytes[pos..];
+            // Binary controls may leave the cursor inside a valid scalar.
+            pos += match self.state {
+                State::Ground => match valid.and_then(|text| text.get(pos..)) {
+                    Some(text) => self.advance_valid_ground(sink, text),
+                    None => self.advance_ground(sink, rest),
+                },
+                State::Escape | State::ApcEscape => self.escape(sink, rest),
+                State::Csi(phase) => self.header::<false>(sink, phase, rest),
+                State::Dcs(phase) => self.header::<true>(sink, phase, rest),
+                State::Osc => self.osc_bytes(sink, rest),
+                State::DiscardOsc => self.discard_osc(sink, rest),
+                State::DcsData => self.dcs_bytes(sink, rest),
+                State::Apc => self.string_bytes::<true>(sink, rest),
+                State::IgnoreString => self.string_bytes::<false>(sink, rest),
+            };
+        }
+        pos
+    }
+}

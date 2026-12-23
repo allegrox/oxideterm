@@ -1,0 +1,404 @@
+// Copyright (C) 2026 AnalyseDeCircuit
+// SPDX-License-Identifier: GPL-3.0-only
+
+use super::*;
+use crate::workspace::root::init::{terminal_highlight_rules, terminal_preference_overrides};
+use oxideterm_gpui_terminal_tools::options::{
+    OptionsAction, OptionsMenu, TerminalOptionsPopoverPage,
+};
+use oxideterm_settings_model::TerminalSettingsPage;
+impl WorkspaceApp {
+    pub(super) fn active_terminal_highlight_override(&self, cx: &App) -> bool {
+        self.active_pane(cx).is_some_and(|pane| {
+            let pane = pane.read(cx);
+            pane.session_highlight_rule_set_id().is_some()
+                || pane.session_semantic_coloring_overridden()
+                || pane
+                    .preference_overrides_snapshot()
+                    .highlight_rule_set_id
+                    .is_some()
+        })
+    }
+
+    fn active_terminal_saved_profile_id(&self, cx: &App) -> Option<String> {
+        let session_id = self.active_terminal_session_id(cx)?;
+        if let Some(profile_id) = self.telnet_terminal_profile_ids.get(&session_id) {
+            return Some(profile_id.clone());
+        }
+        let node_id = self
+            .workspace_runtime
+            .read(cx)
+            .ssh_terminal_node_id(session_id)?;
+        self.ssh_nodes.get(&node_id)?.saved_connection_id.clone()
+    }
+
+    fn apply_active_saved_highlight_preferences(
+        &mut self,
+        saved_profile_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session_id) = self.active_terminal_session_id(cx) else {
+            return;
+        };
+        if self
+            .telnet_terminal_profile_ids
+            .get(&session_id)
+            .is_some_and(|profile_id| profile_id == saved_profile_id)
+        {
+            let Some(terminal_options) = self
+                .connection_store
+                .telnet_profiles()
+                .iter()
+                .find(|profile| profile.id == saved_profile_id)
+                .map(|profile| profile.terminal.clone())
+            else {
+                return;
+            };
+            let preference_overrides = terminal_preference_overrides(
+                terminal_options,
+                &self.settings_store.settings().terminal,
+            );
+            let Some(pane_id) = self.active_pane_id(cx) else {
+                return;
+            };
+            let Some(pane) = self.active_pane(cx) else {
+                return;
+            };
+            let application_preferences = self.terminal_preferences_for_pane(pane_id, cx);
+            pane.update(cx, |pane, cx| {
+                pane.set_preference_overrides(preference_overrides, application_preferences, cx);
+            });
+            return;
+        }
+
+        self.apply_saved_connection_terminal_preferences(saved_profile_id, cx);
+    }
+
+    fn active_highlight_source_label(&self, cx: &App) -> String {
+        let Some(pane) = self.active_pane(cx) else {
+            return self
+                .i18n
+                .t("terminal.highlight_override.source_global_base");
+        };
+        let pane = pane.read(cx);
+        if let Some(id) = pane.session_highlight_rule_set_id() {
+            let name = self.highlight_rule_set_name(id);
+            return self
+                .i18n
+                .t("terminal.highlight_override.source_session")
+                .replace("{{name}}", &name);
+        }
+        if let Some(id) = pane
+            .preference_overrides_snapshot()
+            .highlight_rule_set_id
+            .as_deref()
+        {
+            let name = self.highlight_rule_set_name(id);
+            return self
+                .i18n
+                .t("terminal.highlight_override.source_connection")
+                .replace("{{name}}", &name);
+        }
+        let name = self
+            .settings_store
+            .settings()
+            .terminal
+            .default_highlight_rule_set_name()
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                self.i18n
+                    .t("settings_view.terminal.highlight_rules.rule_set_global_base")
+            });
+        self.i18n
+            .t("terminal.highlight_override.source_global")
+            .replace("{{name}}", &name)
+    }
+
+    fn highlight_rule_set_name(&self, id: &str) -> String {
+        if id == GLOBAL_HIGHLIGHT_RULE_SET_ID {
+            return self
+                .settings_store
+                .settings()
+                .terminal
+                .default_highlight_rule_set_name()
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    self.i18n
+                        .t("settings_view.terminal.highlight_rules.rule_set_global_base")
+                });
+        }
+        self.settings_store
+            .settings()
+            .terminal
+            .highlight_rule_set(id)
+            .map(|rule_set| rule_set.name.clone())
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    fn active_highlight_rule_summary(&self, cx: &App) -> String {
+        let Some(pane) = self.active_pane(cx) else {
+            return self
+                .i18n
+                .t("settings_view.terminal.highlight_rules.rule_set_global_base");
+        };
+        let pane = pane.read(cx);
+        if let Some(id) = pane.session_highlight_rule_set_id() {
+            return self.highlight_rule_set_name(id);
+        }
+        if let Some(id) = pane
+            .preference_overrides_snapshot()
+            .highlight_rule_set_id
+            .as_deref()
+        {
+            return self.highlight_rule_set_name(id);
+        }
+        self.settings_store
+            .settings()
+            .terminal
+            .default_highlight_rule_set_name()
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                self.i18n
+                    .t("settings_view.terminal.highlight_rules.rule_set_global_base")
+            })
+    }
+
+    pub(super) fn is_terminal_options_popover_open(&self) -> bool {
+        self.terminal_options.page != TerminalOptionsPopoverPage::Closed
+    }
+
+    pub(super) fn toggle_terminal_options_popover(&mut self, cx: &mut Context<Self>) {
+        if self.is_terminal_options_popover_open() {
+            self.terminal_options.page = TerminalOptionsPopoverPage::Closed;
+        } else {
+            self.terminal_options.page = TerminalOptionsPopoverPage::Main;
+            self.blur_terminal_quick_commands_input(cx);
+            self.dismiss_terminal_recording_menu();
+            self.dismiss_terminal_broadcast_menu(cx);
+            self.close_terminal_cwd_picker(cx);
+            self.close_terminal_git_branch_picker(cx);
+            self.close_terminal_project_panel(cx);
+        }
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn dismiss_terminal_highlight_popover(&mut self) -> bool {
+        let was_open = self.is_terminal_options_popover_open();
+        self.terminal_options.page = TerminalOptionsPopoverPage::Closed;
+        was_open
+    }
+
+    fn apply_active_session_highlight_rule_set(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(pane_id) = self.active_pane_id(cx) else {
+            return;
+        };
+        let Some(pane) = self.active_pane(cx) else {
+            return;
+        };
+        let settings = self.settings_store.settings();
+        let rules = if id == GLOBAL_HIGHLIGHT_RULE_SET_ID {
+            settings.terminal.effective_highlight_rules()
+        } else {
+            let Some(rule_set) = settings.terminal.highlight_rule_set(&id) else {
+                return;
+            };
+            &rule_set.rules
+        };
+        let highlight_override = TerminalHighlightRuleSetOverride {
+            id,
+            rules: terminal_highlight_rules(rules),
+        };
+        let preferences = self.terminal_preferences_for_pane(pane_id, cx);
+        pane.update(cx, |pane, cx| {
+            pane.set_session_highlight_override(Some(highlight_override), preferences, cx);
+        });
+        cx.notify();
+    }
+
+    fn clear_active_session_highlight_override(&mut self, cx: &mut Context<Self>) {
+        let Some(pane_id) = self.active_pane_id(cx) else {
+            return;
+        };
+        let Some(pane) = self.active_pane(cx) else {
+            return;
+        };
+        let preferences = self.terminal_preferences_for_pane(pane_id, cx);
+        pane.update(cx, |pane, cx| {
+            pane.set_session_highlight_override(None, preferences, cx);
+        });
+        cx.notify();
+    }
+
+    fn toggle_active_selection_highlighting(&mut self, cx: &mut Context<Self>) {
+        let Some(pane) = self.active_pane(cx) else {
+            return;
+        };
+        let enabled = pane.read(cx).selection_highlighting_enabled();
+        pane.update(cx, |pane, cx| {
+            pane.set_selection_highlighting_override(Some(!enabled), cx)
+        });
+        cx.notify();
+    }
+
+    fn toggle_active_command_context_highlighting(&mut self, cx: &mut Context<Self>) {
+        let Some(pane) = self.active_pane(cx) else {
+            return;
+        };
+        let enabled = pane.read(cx).command_context_highlighting_enabled();
+        pane.update(cx, |pane, cx| {
+            pane.set_command_context_highlighting_enabled(!enabled, cx);
+        });
+    }
+
+    fn toggle_active_semantic_coloring(&mut self, cx: &mut Context<Self>) {
+        let Some(pane) = self.active_pane(cx) else {
+            return;
+        };
+        let enabled = pane.read(cx).semantic_coloring_enabled();
+        pane.update(cx, |pane, cx| {
+            pane.set_session_semantic_coloring_enabled(!enabled, cx);
+        });
+    }
+
+    fn save_active_highlight_override_to_connection(&mut self, cx: &mut Context<Self>) {
+        let Some(saved_profile_id) = self.active_terminal_saved_profile_id(cx) else {
+            return;
+        };
+        let Some(rule_set_id) = self.active_pane(cx).and_then(|pane| {
+            pane.read(cx)
+                .session_highlight_rule_set_id()
+                .map(str::to_string)
+        }) else {
+            return;
+        };
+        let saved_rule_set_id =
+            (rule_set_id != GLOBAL_HIGHLIGHT_RULE_SET_ID).then_some(rule_set_id);
+        match self
+            .connection_store
+            .set_terminal_highlight_rule_set(&saved_profile_id, saved_rule_set_id)
+        {
+            Ok(true) => {
+                self.queue_cloud_sync_dirty_refresh(cx);
+                self.clear_active_session_highlight_override(cx);
+                self.apply_active_saved_highlight_preferences(&saved_profile_id, cx);
+                self.send_settings_notice(
+                    self.i18n
+                        .t("terminal.highlight_override.saved_to_connection"),
+                    TerminalNoticeVariant::Success,
+                    cx,
+                );
+            }
+            Ok(false) => {}
+            Err(error) => {
+                self.send_settings_notice(error.to_string(), TerminalNoticeVariant::Error, cx)
+            }
+        }
+    }
+
+    fn reset_active_connection_highlight_override(&mut self, cx: &mut Context<Self>) {
+        let Some(saved_profile_id) = self.active_terminal_saved_profile_id(cx) else {
+            return;
+        };
+        match self
+            .connection_store
+            .set_terminal_highlight_rule_set(&saved_profile_id, None)
+        {
+            Ok(true) => {
+                self.queue_cloud_sync_dirty_refresh(cx);
+                self.clear_active_session_highlight_override(cx);
+                self.apply_active_saved_highlight_preferences(&saved_profile_id, cx);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                self.send_settings_notice(error.to_string(), TerminalNoticeVariant::Error, cx)
+            }
+        }
+    }
+
+    fn open_highlight_rule_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_options.page = TerminalOptionsPopoverPage::Closed;
+        self.settings_workspace.update(cx, |settings, cx| {
+            settings.set_active_tab(SettingsTab::Terminal, cx);
+            settings.set_terminal_page(TerminalSettingsPage::Highlight, cx);
+        });
+        self.open_settings(window, cx);
+    }
+
+    pub(super) fn render_terminal_options_popover(&self, cx: &mut Context<Self>) -> AnyElement {
+        let highlight = self.terminal_options.page == TerminalOptionsPopoverPage::Highlight;
+        let workspace = cx.weak_entity();
+        OptionsMenu {
+            tokens: self.tokens,
+            i18n: &self.i18n,
+            state: &self.terminal_options,
+            settings: &self.settings_store.settings().terminal,
+            pane: highlight.then(|| self.active_pane(cx)).flatten(),
+            pane_id: self.active_pane_id(cx),
+            anchor_right: self
+                .select_anchors
+                .get(&SelectAnchorId::TerminalHighlightRuleSet)
+                .map(|a| a.bounds.right().into()),
+            timestamps: !highlight && self.active_terminal_timestamps_enabled(cx),
+            long_line: !highlight && self.active_terminal_long_line_view_enabled(cx),
+            remote: !highlight && self.active_ssh_terminal_node_id(cx).is_some(),
+            pending: !highlight && self.remote_shell_integration_pending(cx),
+            saved: highlight && self.active_terminal_saved_profile_id(cx).is_some(),
+            summary: if highlight {
+                self.active_highlight_source_label(cx)
+            } else {
+                self.active_highlight_rule_summary(cx)
+            },
+            separator: &|| self.card_separator(),
+            dispatch: std::rc::Rc::new(move |action, window, cx| {
+                let _ = workspace.update(cx, |this, cx| {
+                    this.apply_terminal_option(action, window, cx)
+                });
+            }),
+        }
+        .render(cx)
+    }
+
+    fn apply_terminal_option(
+        &mut self,
+        action: OptionsAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            OptionsAction::Timestamps => self.toggle_active_terminal_timestamps(cx),
+            OptionsAction::LongLine => self.toggle_active_terminal_long_line_view(cx),
+            OptionsAction::Page(page) => {
+                self.terminal_options.page = page;
+                cx.notify();
+            }
+            OptionsAction::Triggers(pane_id) => {
+                self.dismiss_terminal_highlight_popover();
+                self.open_terminal_trigger_settings_for_pane(pane_id, window, cx);
+            }
+            OptionsAction::Integration => {
+                self.dismiss_terminal_highlight_popover();
+                self.open_remote_shell_integration_confirm(cx);
+            }
+            OptionsAction::InheritRules => self.clear_active_session_highlight_override(cx),
+            OptionsAction::Rules(id) => self.apply_active_session_highlight_rule_set(id, cx),
+            OptionsAction::SaveRules => self.save_active_highlight_override_to_connection(cx),
+            OptionsAction::ResetRules => self.reset_active_connection_highlight_override(cx),
+            OptionsAction::Manage => self.open_highlight_rule_settings(window, cx),
+            OptionsAction::Semantic => self.toggle_active_semantic_coloring(cx),
+            OptionsAction::Toggle(section) => {
+                self.terminal_options.toggle(section);
+                cx.notify();
+            }
+            OptionsAction::Context => self.toggle_active_command_context_highlighting(cx),
+            OptionsAction::Selection => self.toggle_active_selection_highlighting(cx),
+            OptionsAction::InheritSelection => {
+                if let Some(pane) = self.active_pane(cx) {
+                    pane.update(cx, |pane, cx| {
+                        pane.set_selection_highlighting_override(None, cx)
+                    });
+                }
+                cx.notify();
+            }
+        }
+    }
+}

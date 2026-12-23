@@ -2,21 +2,21 @@
 
 This file lists third-party Rust crates and detected licenses, including transitive dependencies.
 It is generated from `cargo deny list -f json -l crate`.
-Generated: 2026-12-15T12:16:48.178526Z
+Generated: 2026-12-22T18:18:21.245315Z
 
 ## Summary
 
-- MIT: 1026
-- Apache-2.0: 824
+- MIT: 1040
+- Apache-2.0: 831
 - Apache-2.0 WITH LLVM-exception: 58
-- Zlib: 42
+- Zlib: 45
 - BSD-3-Clause: 22
 - Unicode-3.0: 22
 - MPL-2.0: 20
+- ISC: 12
 - Unlicense: 11
 - BSD-2-Clause: 10
-- ISC: 10
-- CC0-1.0: 6
+- CC0-1.0: 7
 - MIT-0: 4
 - BSL-1.0: 3
 - LGPL-2.1-or-later: 2
@@ -46,12 +46,12 @@ This section is a review prompt for binary distribution; it does not replace leg
 |---|---:|---|---|
 | ab_glyph | 0.2.32 | Apache-2.0 | https://crates.io/crates/ab_glyph |
 | ab_glyph_rasterizer | 0.1.10 | Apache-2.0 | https://crates.io/crates/ab_glyph_rasterizer |
-| accesskit | 0.25.2 | MIT, Apache-2.0 | https://crates.io/crates/accesskit |
-| accesskit_atspi_common | 0.21.2 | MIT, Apache-2.0 | https://crates.io/crates/accesskit_atspi_common |
-| accesskit_consumer | 0.39.3 | MIT, Apache-2.0 | https://crates.io/crates/accesskit_consumer |
-| accesskit_macos | 0.27.3 | MIT, Apache-2.0 | https://crates.io/crates/accesskit_macos |
-| accesskit_unix | 0.24.2 | MIT, Apache-2.0 | https://crates.io/crates/accesskit_unix |
-| accesskit_windows | 0.35.3 | MIT, Apache-2.0 | https://crates.io/crates/accesskit_windows |
+| accesskit | 0.24.1 | MIT, Apache-2.0 | https://crates.io/crates/accesskit |
+| accesskit_atspi_common | 0.19.1 | MIT, Apache-2.0 | https://crates.io/crates/accesskit_atspi_common |
+| accesskit_consumer | 0.38.0 | MIT, Apache-2.0 | https://crates.io/crates/accesskit_consumer |
+| accesskit_macos | 0.26.3 | MIT, Apache-2.0 | https://crates.io/crates/accesskit_macos |
+| accesskit_unix | 0.22.1 | MIT, Apache-2.0 | https://crates.io/crates/accesskit_unix |
+| accesskit_windows | 0.34.0 | MIT, Apache-2.0 | https://crates.io/crates/accesskit_windows |
 | addr2line | 0.25.1 | Apache-2.0, MIT | https://crates.io/crates/addr2line |
 | adler2 | 2.0.1 | 0BSD, MIT, Apache-2.0 | https://crates.io/crates/adler2 |
 | aead | 0.5.2 | MIT, Apache-2.0 | https://crates.io/crates/aead |
@@ -64,7 +64,6 @@ This section is a review prompt for binary distribution; it does not replace leg
 | agent-client-protocol-schema | 1.5.0 | Apache-2.0 | https://crates.io/crates/agent-client-protocol-schema |
 | ahash | 0.8.12 | MIT, Apache-2.0 | https://crates.io/crates/ahash |
 | aho-corasick | 1.1.4 | Unlicense, MIT | https://crates.io/crates/aho-corasick |
-| alacritty_terminal | 0.26.0 | Apache-2.0 | vendored in repository |
 | aligned | 0.4.3 | MIT, Apache-2.0 | https://crates.io/crates/aligned |
 | aligned-vec | 0.6.4 | MIT | https://crates.io/crates/aligned-vec |
 | alloca | 0.4.0 | MIT | https://crates.io/crates/alloca |
@@ -93,6 +92,7 @@ This section is a review prompt for binary distribution; it does not replace leg
 | as-slice | 0.2.1 | MIT, Apache-2.0 | https://crates.io/crates/as-slice |
 | ash | 0.38.0+1.3.281 | MIT, Apache-2.0 | https://crates.io/crates/ash |
 | ashpd | 0.13.12 | MIT | https://crates.io/crates/ashpd |
+| ashpd | 0.14.3 | MIT | https://crates.io/crates/ashpd |
 | async-broadcast | 0.7.2 | MIT, Apache-2.0 | https://crates.io/crates/async-broadcast |
 | async-channel | 2.5.0 | Apache-2.0, MIT | https://crates.io/crates/async-channel |
 | async-executor | 1.14.0 | Apache-2.0, MIT | https://crates.io/crates/async-executor |
@@ -103,7 +103,7 @@ This section is a review prompt for binary distribution; it does not replace leg
 | async-process | 2.5.0 | Apache-2.0, MIT | https://crates.io/crates/async-process |
 | async-recursion | 1.1.1 | MIT, Apache-2.0 | https://crates.io/crates/async-recursion |
 | async-signal | 0.2.14 | Apache-2.0, MIT | https://crates.io/crates/async-signal |
-| async-task | 4.7.1 | Apache-2.0, MIT | https://crates.io/crates/async-task |
+| async-task | 4.8.0 | Apache-2.0, MIT | https://crates.io/crates/async-task |
 | async-trait | 0.1.92 | MIT, Apache-2.0 | https://crates.io/crates/async-trait |
 | atomic | 0.5.3 | Apache-2.0, MIT | https://crates.io/crates/atomic |
 | atomic-waker | 1.1.2 | Apache-2.0, MIT | https://crates.io/crates/atomic-waker |
@@ -127,10 +127,10 @@ This section is a review prompt for binary distribution; it does not replace leg
 | bcrypt-pbkdf | 0.11.0 | MIT, Apache-2.0 | https://crates.io/crates/bcrypt-pbkdf |
 | bincode | 1.3.3 | MIT | https://crates.io/crates/bincode |
 | bindgen | 0.71.1 | BSD-3-Clause | https://crates.io/crates/bindgen |
-| bit-set | 0.10.0 | Apache-2.0, MIT | https://crates.io/crates/bit-set |
+| bit-set | 0.11.1 | Apache-2.0, MIT | https://crates.io/crates/bit-set |
 | bit-set | 0.8.0 | Apache-2.0, MIT | https://crates.io/crates/bit-set |
+| bit-vec | 0.10.2 | Apache-2.0, MIT | https://crates.io/crates/bit-vec |
 | bit-vec | 0.8.0 | Apache-2.0, MIT | https://crates.io/crates/bit-vec |
-| bit-vec | 0.9.1 | Apache-2.0, MIT | https://crates.io/crates/bit-vec |
 | bit_field | 0.10.3 | Apache-2.0, MIT | https://crates.io/crates/bit_field |
 | bitflags | 1.3.2 | MIT, Apache-2.0 | https://crates.io/crates/bitflags |
 | bitflags | 2.13.2 | MIT, Apache-2.0 | https://crates.io/crates/bitflags |
@@ -210,6 +210,7 @@ This section is a review prompt for binary distribution; it does not replace leg
 | core-graphics | 0.24.0 | MIT, Apache-2.0 | https://crates.io/crates/core-graphics |
 | core-graphics-types | 0.2.0 | MIT, Apache-2.0 | https://crates.io/crates/core-graphics-types |
 | core-text | 21.0.0 | MIT, Apache-2.0 | https://crates.io/crates/core-text |
+| core_detect | 1.0.0 | MIT, Apache-2.0 | https://crates.io/crates/core_detect |
 | core_maths | 0.1.1 | MIT | https://crates.io/crates/core_maths |
 | coreaudio-rs | 0.13.0 | MIT, Apache-2.0 | https://crates.io/crates/coreaudio-rs |
 | cosmic-text | 0.19.0 | MIT, Apache-2.0 | https://crates.io/crates/cosmic-text |
@@ -272,7 +273,9 @@ This section is a review prompt for binary distribution; it does not replace leg
 | digest | 0.10.7 | MIT, Apache-2.0 | https://crates.io/crates/digest |
 | digest | 0.11.3 | MIT, Apache-2.0 | https://crates.io/crates/digest |
 | dirs | 5.0.1 | MIT, Apache-2.0 | https://crates.io/crates/dirs |
+| dirs | 6.0.0 | MIT, Apache-2.0 | https://crates.io/crates/dirs |
 | dirs-sys | 0.4.1 | MIT, Apache-2.0 | https://crates.io/crates/dirs-sys |
+| dirs-sys | 0.5.0 | MIT, Apache-2.0 | https://crates.io/crates/dirs-sys |
 | dispatch2 | 0.3.1 | Zlib, Apache-2.0, MIT | https://crates.io/crates/dispatch2 |
 | displaydoc | 0.2.5 | MIT, Apache-2.0 | https://crates.io/crates/displaydoc |
 | dlib | 0.5.3 | MIT | https://crates.io/crates/dlib |
@@ -374,29 +377,29 @@ This section is a review prompt for binary distribution; it does not replace leg
 | glib-sys | 0.21.5 | MIT | https://crates.io/crates/glib-sys |
 | glob | 0.3.3 | MIT, Apache-2.0 | https://crates.io/crates/glob |
 | gloo-timers | 0.4.0 | MIT, Apache-2.0 | https://crates.io/crates/gloo-timers |
-| glow | 0.17.0 | MIT, Apache-2.0, Zlib | https://crates.io/crates/glow |
+| glow | 0.18.0 | MIT, Apache-2.0, Zlib | https://crates.io/crates/glow |
 | glutin_wgl_sys | 0.6.1 | Apache-2.0 | https://crates.io/crates/glutin_wgl_sys |
 | gobject-sys | 0.21.5 | MIT | https://crates.io/crates/gobject-sys |
 | gpu-allocator | 0.28.0 | MIT, Apache-2.0 | https://crates.io/crates/gpu-allocator |
-| gpui-pre | 0.3.16 | Apache-2.0 | vendored in repository |
-| gpui-pre-apple | 0.3.16 | Apache-2.0 | vendored in repository |
-| gpui-pre-bench-metrics | 0.3.16 | Apache-2.0 | https://crates.io/crates/gpui-pre-bench-metrics |
-| gpui-pre-d3d11 | 0.3.16 | Apache-2.0 | vendored in repository |
-| gpui-pre-derive-refineable | 0.3.16 | Apache-2.0 | https://crates.io/crates/gpui-pre-derive-refineable |
-| gpui-pre-http-client | 0.3.16 | Apache-2.0 | https://crates.io/crates/gpui-pre-http-client |
-| gpui-pre-ios | 0.3.16 | Apache-2.0 | https://crates.io/crates/gpui-pre-ios |
-| gpui-pre-linux | 0.3.16 | Apache-2.0 | vendored in repository |
-| gpui-pre-macos | 0.3.16 | Apache-2.0 | vendored in repository |
-| gpui-pre-macros | 0.3.16 | Apache-2.0 | https://crates.io/crates/gpui-pre-macros |
-| gpui-pre-platform | 0.3.16 | Apache-2.0 | https://crates.io/crates/gpui-pre-platform |
-| gpui-pre-refineable | 0.3.16 | Apache-2.0 | https://crates.io/crates/gpui-pre-refineable |
-| gpui-pre-scheduler | 0.3.16 | Apache-2.0 | https://crates.io/crates/gpui-pre-scheduler |
-| gpui-pre-shared-string | 0.3.16 | Apache-2.0 | https://crates.io/crates/gpui-pre-shared-string |
-| gpui-pre-sum-tree | 0.3.16 | Apache-2.0 | https://crates.io/crates/gpui-pre-sum-tree |
-| gpui-pre-util | 0.3.16 | Apache-2.0 | https://crates.io/crates/gpui-pre-util |
-| gpui-pre-web | 0.3.16 | Apache-2.0 | vendored in repository |
-| gpui-pre-wgpu | 0.3.16 | Apache-2.0 | vendored in repository |
-| gpui-pre-windows | 0.3.16 | Apache-2.0 | vendored in repository |
+| gpui | 0.3.0 | Apache-2.0 | vendored in repository |
+| gpui-macros | 0.3.0 | Apache-2.0 | https://crates.io/crates/gpui-macros |
+| gpui_bench_metrics | 0.3.0 | Apache-2.0 | https://crates.io/crates/gpui_bench_metrics |
+| gpui_derive_refineable | 0.3.0 | Apache-2.0 | https://crates.io/crates/gpui_derive_refineable |
+| gpui_http_client | 0.3.0 | Apache-2.0 | https://crates.io/crates/gpui_http_client |
+| gpui_platform | 0.3.0 | Apache-2.0 | https://crates.io/crates/gpui_platform |
+| gpui_platform_apple | 0.3.0 | Apache-2.0 | vendored in repository |
+| gpui_platform_ios | 0.3.0 | Apache-2.0 | https://crates.io/crates/gpui_platform_ios |
+| gpui_platform_linux | 0.3.0 | Apache-2.0 | vendored in repository |
+| gpui_platform_macos | 0.3.0 | Apache-2.0 | vendored in repository |
+| gpui_platform_web | 0.3.0 | Apache-2.0 | vendored in repository |
+| gpui_platform_windows | 0.3.0 | Apache-2.0 | vendored in repository |
+| gpui_refineable | 0.3.0 | Apache-2.0 | https://crates.io/crates/gpui_refineable |
+| gpui_renderer_d3d11 | 0.3.0 | Apache-2.0 | vendored in repository |
+| gpui_renderer_wgpu | 0.3.0 | Apache-2.0 | vendored in repository |
+| gpui_scheduler | 0.3.0 | Apache-2.0 | https://crates.io/crates/gpui_scheduler |
+| gpui_shared_string | 0.3.0 | Apache-2.0 | https://crates.io/crates/gpui_shared_string |
+| gpui_sum_tree | 0.3.0 | Apache-2.0 | https://crates.io/crates/gpui_sum_tree |
+| gpui_util | 0.3.0 | Apache-2.0 | https://crates.io/crates/gpui_util |
 | granit-parser | 2.2.0 | MIT, Apache-2.0 | https://crates.io/crates/granit-parser |
 | group | 0.14.0 | MIT, Apache-2.0 | https://crates.io/crates/group |
 | gstreamer | 0.24.5 | MIT, Apache-2.0 | https://crates.io/crates/gstreamer |
@@ -467,6 +470,8 @@ This section is a review prompt for binary distribution; it does not replace leg
 | imagesize | 0.15.0 | MIT | https://crates.io/crates/imagesize |
 | imgref | 1.12.1 | CC0-1.0, Apache-2.0 | https://crates.io/crates/imgref |
 | indexmap | 2.14.0 | Apache-2.0, MIT | https://crates.io/crates/indexmap |
+| inotify | 0.11.5 | ISC | https://crates.io/crates/inotify |
+| inotify-sys | 0.1.8 | ISC | https://crates.io/crates/inotify-sys |
 | inout | 0.1.4 | MIT, Apache-2.0 | https://crates.io/crates/inout |
 | inout | 0.2.2 | MIT, Apache-2.0 | https://crates.io/crates/inout |
 | instant-distance | 0.6.1 | MIT, Apache-2.0 | https://crates.io/crates/instant-distance |
@@ -505,6 +510,8 @@ This section is a review prompt for binary distribution; it does not replace leg
 | keyring | 3.6.3 | MIT, Apache-2.0 | https://crates.io/crates/keyring |
 | khronos-egl | 6.0.0 | MIT, Apache-2.0 | https://crates.io/crates/khronos-egl |
 | khronos_api | 3.1.0 | Apache-2.0 | https://crates.io/crates/khronos_api |
+| kqueue | 1.2.1 | MIT | https://crates.io/crates/kqueue |
+| kqueue-sys | 1.1.2 | MIT | https://crates.io/crates/kqueue-sys |
 | kstring | 2.0.2 | MIT, Apache-2.0 | https://crates.io/crates/kstring |
 | kube | 5.1.0 | Apache-2.0 | https://crates.io/crates/kube |
 | kube-client | 5.1.0 | Apache-2.0 | https://crates.io/crates/kube-client |
@@ -516,7 +523,7 @@ This section is a review prompt for binary distribution; it does not replace leg
 | leb128 | 0.2.6 | MIT, Apache-2.0 | https://crates.io/crates/leb128 |
 | leb128fmt | 0.1.0 | MIT, Apache-2.0 | https://crates.io/crates/leb128fmt |
 | lebe | 0.5.3 | BSD-3-Clause | https://crates.io/crates/lebe |
-| libc | 0.2.186 | MIT, Apache-2.0 | https://crates.io/crates/libc |
+| libc | 0.2.191 | MIT, Apache-2.0 | https://crates.io/crates/libc |
 | libdbus-sys | 0.2.7 | Apache-2.0, MIT | https://crates.io/crates/libdbus-sys |
 | libfuzzer-sys | 0.4.12 | MIT, Apache-2.0, NCSA | https://crates.io/crates/libfuzzer-sys |
 | libgssapi | 0.11.0 | MIT | https://crates.io/crates/libgssapi |
@@ -542,6 +549,8 @@ This section is a review prompt for binary distribution; it does not replace leg
 | mach2 | 0.4.3 | BSD-2-Clause, MIT, Apache-2.0 | https://crates.io/crates/mach2 |
 | mach2 | 0.5.0 | BSD-2-Clause, MIT, Apache-2.0 | https://crates.io/crates/mach2 |
 | mach2 | 0.6.0 | BSD-2-Clause, MIT, Apache-2.0 | https://crates.io/crates/mach2 |
+| macro_rules_attribute | 0.2.2 | Apache-2.0, MIT, Zlib | https://crates.io/crates/macro_rules_attribute |
+| macro_rules_attribute-proc_macro | 0.2.2 | Apache-2.0, MIT, Zlib | https://crates.io/crates/macro_rules_attribute-proc_macro |
 | markup5ever | 0.39.0 | MIT, Apache-2.0 | https://crates.io/crates/markup5ever |
 | matchers | 0.2.0 | MIT | https://crates.io/crates/matchers |
 | maybe-owned | 0.3.4 | MIT, Apache-2.0 | https://crates.io/crates/maybe-owned |
@@ -566,8 +575,8 @@ This section is a review prompt for binary distribution; it does not replace leg
 | module-lattice | 0.2.4 | Apache-2.0, MIT | https://crates.io/crates/module-lattice |
 | moxcms | 0.8.1 | BSD-3-Clause, Apache-2.0 | https://crates.io/crates/moxcms |
 | muldiv | 1.0.1 | MIT | https://crates.io/crates/muldiv |
-| naga | 30.0.2 | MIT, Apache-2.0 | https://crates.io/crates/naga |
-| naga-types | 30.0.2 | MIT, Apache-2.0 | https://crates.io/crates/naga-types |
+| naga | 31.0.1 | MIT, Apache-2.0 | https://crates.io/crates/naga |
+| naga-types | 31.0.1 | MIT, Apache-2.0 | https://crates.io/crates/naga-types |
 | ndk | 0.9.0 | MIT, Apache-2.0 | https://crates.io/crates/ndk |
 | ndk-context | 0.1.1 | MIT, Apache-2.0 | https://crates.io/crates/ndk-context |
 | ndk-sys | 0.6.0+11769913 | MIT, Apache-2.0 | https://crates.io/crates/ndk-sys |
@@ -579,7 +588,9 @@ This section is a review prompt for binary distribution; it does not replace leg
 | nom | 7.1.3 | MIT | https://crates.io/crates/nom |
 | nom | 8.0.0 | MIT | https://crates.io/crates/nom |
 | noop_proc_macro | 0.3.0 | MIT | https://crates.io/crates/noop_proc_macro |
+| notify | 8.2.2 | CC0-1.0 | https://crates.io/crates/notify |
 | notify-rust | 4.18.0 | MIT, Apache-2.0 | https://crates.io/crates/notify-rust |
+| notify-types | 2.3.1 | MIT, Apache-2.0 | https://crates.io/crates/notify-types |
 | ntapi | 0.4.3 | Apache-2.0, MIT | https://crates.io/crates/ntapi |
 | nu-ansi-term | 0.50.3 | MIT | https://crates.io/crates/nu-ansi-term |
 | num | 0.4.3 | MIT, Apache-2.0 | https://crates.io/crates/num |
@@ -612,6 +623,7 @@ This section is a review prompt for binary distribution; it does not replace leg
 | objc2-core-graphics | 0.3.2 | Zlib, Apache-2.0, MIT | https://crates.io/crates/objc2-core-graphics |
 | objc2-core-image | 0.3.2 | Zlib, Apache-2.0, MIT | https://crates.io/crates/objc2-core-image |
 | objc2-core-media | 0.3.2 | Zlib, Apache-2.0, MIT | https://crates.io/crates/objc2-core-media |
+| objc2-core-services | 0.3.2 | Zlib, Apache-2.0, MIT | https://crates.io/crates/objc2-core-services |
 | objc2-core-text | 0.3.2 | Zlib, Apache-2.0, MIT | https://crates.io/crates/objc2-core-text |
 | objc2-core-video | 0.3.2 | Zlib, Apache-2.0, MIT | https://crates.io/crates/objc2-core-video |
 | objc2-encode | 4.1.0 | MIT | https://crates.io/crates/objc2-encode |
@@ -633,7 +645,7 @@ This section is a review prompt for binary distribution; it does not replace leg
 | once_cell_polyfill | 1.70.2 | MIT, Apache-2.0 | https://crates.io/crates/once_cell_polyfill |
 | onig | 6.5.3 | MIT | https://crates.io/crates/onig |
 | onig_sys | 69.9.3 | MIT | https://crates.io/crates/onig_sys |
-| oo7 | 0.6.0 | MIT | https://crates.io/crates/oo7 |
+| oo7 | 0.7.3 | MIT | https://crates.io/crates/oo7 |
 | oorandom | 11.1.5 | MIT | https://crates.io/crates/oorandom |
 | opaque-debug | 0.3.1 | MIT, Apache-2.0 | https://crates.io/crates/opaque-debug |
 | open | 5.3.4 | MIT | https://crates.io/crates/open |
@@ -676,17 +688,13 @@ This section is a review prompt for binary distribution; it does not replace leg
 | pest_meta | 2.9.2 | MIT, Apache-2.0 | https://crates.io/crates/pest_meta |
 | phf | 0.11.3 | MIT | https://crates.io/crates/phf |
 | phf | 0.13.1 | MIT | https://crates.io/crates/phf |
-| phf | 0.14.0 | MIT | https://crates.io/crates/phf |
 | phf_codegen | 0.13.1 | MIT | https://crates.io/crates/phf_codegen |
 | phf_generator | 0.11.3 | MIT | https://crates.io/crates/phf_generator |
 | phf_generator | 0.13.1 | MIT | https://crates.io/crates/phf_generator |
-| phf_generator | 0.14.0 | MIT | https://crates.io/crates/phf_generator |
 | phf_macros | 0.11.3 | MIT | https://crates.io/crates/phf_macros |
 | phf_macros | 0.13.1 | MIT | https://crates.io/crates/phf_macros |
-| phf_macros | 0.14.0 | MIT | https://crates.io/crates/phf_macros |
 | phf_shared | 0.11.3 | MIT | https://crates.io/crates/phf_shared |
 | phf_shared | 0.13.1 | MIT | https://crates.io/crates/phf_shared |
-| phf_shared | 0.14.0 | MIT | https://crates.io/crates/phf_shared |
 | pico-args | 0.5.0 | MIT | https://crates.io/crates/pico-args |
 | pin-project | 1.1.11 | Apache-2.0, MIT | https://crates.io/crates/pin-project |
 | pin-project-internal | 1.1.11 | Apache-2.0, MIT | https://crates.io/crates/pin-project-internal |
@@ -724,8 +732,8 @@ This section is a review prompt for binary distribution; it does not replace leg
 | proc-macro2 | 1.0.106 | MIT, Apache-2.0 | https://crates.io/crates/proc-macro2 |
 | profiling | 1.0.17 | MIT, Apache-2.0 | https://crates.io/crates/profiling |
 | profiling-procmacros | 1.0.17 | MIT, Apache-2.0 | https://crates.io/crates/profiling-procmacros |
-| proptest | 1.11.0 | MIT, Apache-2.0 | https://crates.io/crates/proptest |
-| proptest-macro | 0.5.0 | MIT, Apache-2.0 | https://crates.io/crates/proptest-macro |
+| proptest | 1.12.0 | MIT, Apache-2.0 | https://crates.io/crates/proptest |
+| proptest-macro | 0.6.0 | MIT, Apache-2.0 | https://crates.io/crates/proptest-macro |
 | prost | 0.14.4 | Apache-2.0 | https://crates.io/crates/prost |
 | prost-derive | 0.14.4 | Apache-2.0 | https://crates.io/crates/prost-derive |
 | pulldown-cmark | 0.12.2 | MIT | https://crates.io/crates/pulldown-cmark |
@@ -751,7 +759,7 @@ This section is a review prompt for binary distribution; it does not replace leg
 | rand_core | 0.10.1 | MIT, Apache-2.0 | https://crates.io/crates/rand_core |
 | rand_core | 0.6.4 | MIT, Apache-2.0 | https://crates.io/crates/rand_core |
 | rand_core | 0.9.5 | MIT, Apache-2.0 | https://crates.io/crates/rand_core |
-| rand_xorshift | 0.4.0 | MIT, Apache-2.0 | https://crates.io/crates/rand_xorshift |
+| rand_xorshift | 0.5.0 | MIT, Apache-2.0 | https://crates.io/crates/rand_xorshift |
 | rand_xoshiro | 0.7.0 | MIT, Apache-2.0 | https://crates.io/crates/rand_xoshiro |
 | range-alloc | 0.1.5 | MIT, Apache-2.0 | https://crates.io/crates/range-alloc |
 | rangemap | 1.7.1 | MIT, Apache-2.0 | https://crates.io/crates/rangemap |
@@ -775,6 +783,7 @@ This section is a review prompt for binary distribution; it does not replace leg
 | redb | 2.6.3 | MIT, Apache-2.0 | https://crates.io/crates/redb |
 | redox_syscall | 0.5.18 | MIT | https://crates.io/crates/redox_syscall |
 | redox_users | 0.4.6 | MIT | https://crates.io/crates/redox_users |
+| redox_users | 0.5.3 | MIT | https://crates.io/crates/redox_users |
 | ref-cast | 1.0.25 | MIT, Apache-2.0 | https://crates.io/crates/ref-cast |
 | ref-cast-impl | 1.0.25 | MIT, Apache-2.0 | https://crates.io/crates/ref-cast-impl |
 | regalloc2 | 0.15.2 | Apache-2.0 WITH LLVM-exception | https://crates.io/crates/regalloc2 |
@@ -889,7 +898,7 @@ This section is a review prompt for binary distribution; it does not replace leg
 | smol | 2.0.2 | Apache-2.0, MIT | https://crates.io/crates/smol |
 | smol_str | 0.3.6 | MIT, Apache-2.0 | https://crates.io/crates/smol_str |
 | sntrup-kem | 0.1.0-rc.0 | MIT, Apache-2.0 | https://crates.io/crates/sntrup-kem |
-| socket2 | 0.6.3 | MIT, Apache-2.0 | https://crates.io/crates/socket2 |
+| socket2 | 0.6.7 | MIT, Apache-2.0 | https://crates.io/crates/socket2 |
 | spin | 0.10.1 | MIT | https://crates.io/crates/spin |
 | spin | 0.9.8 | MIT | https://crates.io/crates/spin |
 | spirv | 0.4.0+sdk-1.4.341.0 | Apache-2.0 | https://crates.io/crates/spirv |
@@ -909,7 +918,7 @@ This section is a review prompt for binary distribution; it does not replace leg
 | strum | 0.28.0 | MIT | https://crates.io/crates/strum |
 | strum_macros | 0.28.0 | MIT | https://crates.io/crates/strum_macros |
 | subtle | 2.6.1 | BSD-3-Clause | https://crates.io/crates/subtle |
-| suppaftp | 12.0.0 | MIT, Apache-2.0 | https://crates.io/crates/suppaftp |
+| suppaftp | 12.0.0 | MIT, Apache-2.0 | vendored in repository |
 | svg_fmt | 0.4.5 | MIT, Apache-2.0 | https://crates.io/crates/svg_fmt |
 | svgtypes | 0.16.1 | Apache-2.0, MIT | https://crates.io/crates/svgtypes |
 | swash | 0.2.7 | Apache-2.0, MIT | https://crates.io/crates/swash |
@@ -1019,7 +1028,7 @@ This section is a review prompt for binary distribution; it does not replace leg
 | unicode-ident | 1.0.24 | MIT, Apache-2.0, Unicode-3.0 | https://crates.io/crates/unicode-ident |
 | unicode-linebreak | 0.1.5 | Apache-2.0 | https://crates.io/crates/unicode-linebreak |
 | unicode-normalization | 0.1.25 | MIT, Apache-2.0 | https://crates.io/crates/unicode-normalization |
-| unicode-properties | 0.1.4 | MIT, Apache-2.0 | https://crates.io/crates/unicode-properties |
+| unicode-properties | 0.1.3 | MIT, Apache-2.0 | https://crates.io/crates/unicode-properties |
 | unicode-script | 0.5.8 | MIT, Apache-2.0 | https://crates.io/crates/unicode-script |
 | unicode-segmentation | 1.13.2 | MIT, Apache-2.0 | https://crates.io/crates/unicode-segmentation |
 | unicode-vo | 0.1.0 | MIT, Apache-2.0 | https://crates.io/crates/unicode-vo |
@@ -1042,8 +1051,6 @@ This section is a review prompt for binary distribution; it does not replace leg
 | version_check | 0.9.5 | MIT, Apache-2.0 | https://crates.io/crates/version_check |
 | vswhom | 0.1.0 | MIT | https://crates.io/crates/vswhom |
 | vswhom-sys | 0.1.3 | MIT | https://crates.io/crates/vswhom-sys |
-| vt100 | 0.16.2 | MIT | https://crates.io/crates/vt100 |
-| vte | 0.15.0 | Apache-2.0, MIT | vendored in repository |
 | wait-timeout | 0.2.1 | MIT, Apache-2.0 | https://crates.io/crates/wait-timeout |
 | waker-fn | 1.2.0 | Apache-2.0, MIT | https://crates.io/crates/waker-fn |
 | walkdir | 2.5.0 | Unlicense, MIT | https://crates.io/crates/walkdir |
@@ -1092,15 +1099,17 @@ This section is a review prompt for binary distribution; it does not replace leg
 | web_atoms | 0.2.5 | MIT, Apache-2.0 | https://crates.io/crates/web_atoms |
 | webpki-root-certs | 1.0.12 | CDLA-Permissive-2.0 | https://crates.io/crates/webpki-root-certs |
 | weezl | 0.1.12 | MIT, Apache-2.0 | https://crates.io/crates/weezl |
-| wgpu | 30.0.2 | MIT, Apache-2.0 | https://crates.io/crates/wgpu |
-| wgpu-core | 30.0.2 | MIT, Apache-2.0 | https://crates.io/crates/wgpu-core |
-| wgpu-core-deps-apple | 30.0.2 | MIT, Apache-2.0 | https://crates.io/crates/wgpu-core-deps-apple |
-| wgpu-core-deps-emscripten | 30.0.2 | MIT, Apache-2.0 | https://crates.io/crates/wgpu-core-deps-emscripten |
-| wgpu-core-deps-wasm | 30.0.2 | MIT, Apache-2.0 | https://crates.io/crates/wgpu-core-deps-wasm |
-| wgpu-core-deps-windows-linux-android | 30.0.2 | MIT, Apache-2.0 | https://crates.io/crates/wgpu-core-deps-windows-linux-android |
-| wgpu-hal | 30.0.2 | MIT, Apache-2.0 | https://crates.io/crates/wgpu-hal |
-| wgpu-naga-bridge | 30.0.2 | MIT, Apache-2.0 | https://crates.io/crates/wgpu-naga-bridge |
-| wgpu-types | 30.0.2 | MIT, Apache-2.0 | https://crates.io/crates/wgpu-types |
+| wgpu | 31.0.1 | MIT, Apache-2.0 | https://crates.io/crates/wgpu |
+| wgpu-core | 31.0.1 | MIT, Apache-2.0 | https://crates.io/crates/wgpu-core |
+| wgpu-core-deps-apple | 31.0.1 | MIT, Apache-2.0 | https://crates.io/crates/wgpu-core-deps-apple |
+| wgpu-core-deps-emscripten | 31.0.1 | MIT, Apache-2.0 | https://crates.io/crates/wgpu-core-deps-emscripten |
+| wgpu-core-deps-linux-android-bsd | 31.0.1 | MIT, Apache-2.0 | https://crates.io/crates/wgpu-core-deps-linux-android-bsd |
+| wgpu-core-deps-wasm | 31.0.1 | MIT, Apache-2.0 | https://crates.io/crates/wgpu-core-deps-wasm |
+| wgpu-core-deps-windows | 31.0.1 | MIT, Apache-2.0 | https://crates.io/crates/wgpu-core-deps-windows |
+| wgpu-hal | 31.0.1 | MIT, Apache-2.0 | https://crates.io/crates/wgpu-hal |
+| wgpu-naga-bridge | 31.0.1 | MIT, Apache-2.0 | https://crates.io/crates/wgpu-naga-bridge |
+| wgpu-sync | 31.0.1 | MIT, Apache-2.0 | https://crates.io/crates/wgpu-sync |
+| wgpu-types | 31.0.1 | MIT, Apache-2.0 | https://crates.io/crates/wgpu-types |
 | which | 8.0.6 | MIT | https://crates.io/crates/which |
 | whoami | 1.6.1 | Apache-2.0, BSL-1.0, MIT | https://crates.io/crates/whoami |
 | wide | 0.8.3 | Zlib, Apache-2.0, MIT | https://crates.io/crates/wide |
@@ -1198,8 +1207,6 @@ This section is a review prompt for binary distribution; it does not replace leg
 | x11rb-protocol | 0.13.2 | MIT, Apache-2.0 | https://crates.io/crates/x11rb-protocol |
 | xattr | 1.6.1 | MIT, Apache-2.0 | https://crates.io/crates/xattr |
 | xcursor | 0.3.10 | MIT | https://crates.io/crates/xcursor |
-| xim-ctext | 0.3.0 | MIT | vendored in repository |
-| xim-parser | 0.2.2 | MIT | https://crates.io/crates/xim-parser |
 | xkbcommon | 0.8.0 | MIT | https://crates.io/crates/xkbcommon |
 | xkeysym | 0.2.1 | MIT, Apache-2.0, Zlib | https://crates.io/crates/xkeysym |
 | xml | 1.4.0 | MIT | https://crates.io/crates/xml |
@@ -1211,14 +1218,19 @@ This section is a review prompt for binary distribution; it does not replace leg
 | yoke | 0.8.4 | Unicode-3.0 | https://crates.io/crates/yoke |
 | yoke-derive | 0.8.4 | Unicode-3.0 | https://crates.io/crates/yoke-derive |
 | zbus | 5.19.0 | MIT | https://crates.io/crates/zbus |
+| zbus | 6.3.0 | MIT | https://crates.io/crates/zbus |
 | zbus-lockstep | 0.5.2 | MIT | https://crates.io/crates/zbus-lockstep |
 | zbus-lockstep-macros | 0.5.2 | MIT | https://crates.io/crates/zbus-lockstep-macros |
 | zbus_macros | 5.19.0 | MIT | https://crates.io/crates/zbus_macros |
+| zbus_macros | 6.7.0 | MIT | https://crates.io/crates/zbus_macros |
 | zbus_names | 4.3.4 | MIT | https://crates.io/crates/zbus_names |
+| zbus_utils | 6.2.0 | MIT | https://crates.io/crates/zbus_utils |
 | zbus_xml | 5.2.0 | MIT | https://crates.io/crates/zbus_xml |
 | zcheapstr | 1.1.0 | MIT | https://crates.io/crates/zcheapstr |
-| zed-font-kit | 0.14.1-zed | MIT, Apache-2.0 | https://crates.io/crates/zed-font-kit |
-| zed-xim | 0.4.0-zed | MIT | vendored in repository |
+| zed-font-kit | 0.3.0 | MIT, Apache-2.0 | https://crates.io/crates/zed-font-kit |
+| zed-xim | 0.3.0 | MIT | vendored in repository |
+| zed-xim-ctext | 0.3.0 | MIT | vendored in repository |
+| zed-xim-parser | 0.3.0 | MIT | vendored in repository |
 | zeno | 0.3.3 | Apache-2.0, MIT | https://crates.io/crates/zeno |
 | zerocopy | 0.8.48 | BSD-2-Clause, Apache-2.0, MIT | https://crates.io/crates/zerocopy |
 | zerocopy-derive | 0.8.48 | BSD-2-Clause, Apache-2.0, MIT | https://crates.io/crates/zerocopy-derive |
@@ -1229,10 +1241,14 @@ This section is a review prompt for binary distribution; it does not replace leg
 | zerotrie | 0.2.5 | Unicode-3.0 | https://crates.io/crates/zerotrie |
 | zerovec | 0.11.9 | Unicode-3.0 | https://crates.io/crates/zerovec |
 | zerovec-derive | 0.11.7 | Unicode-3.0 | https://crates.io/crates/zerovec-derive |
+| zgvariant | 2.0.0 | MIT | https://crates.io/crates/zgvariant |
+| zgvariant_derive | 2.0.0 | MIT | https://crates.io/crates/zgvariant_derive |
 | zip | 2.4.2 | MIT | https://crates.io/crates/zip |
 | zlib-rs | 0.6.8 | Zlib | https://crates.io/crates/zlib-rs |
 | zmij | 1.0.21 | MIT | https://crates.io/crates/zmij |
+| zocket | 0.2.1 | MIT | https://crates.io/crates/zocket |
 | zopfli | 0.8.3 | Apache-2.0 | https://crates.io/crates/zopfli |
+| zruntime | 0.2.5 | MIT | https://crates.io/crates/zruntime |
 | zstd | 0.13.6 | BSD-3-Clause | https://crates.io/crates/zstd |
 | zstd-safe | 7.4.2 | BSD-3-Clause | https://crates.io/crates/zstd-safe |
 | zstd-sys | 2.2.0+zstd.1.6.0 | BSD-3-Clause, BSD-2-Clause | https://crates.io/crates/zstd-sys |
@@ -1247,15 +1263,18 @@ This section is a review prompt for binary distribution; it does not replace leg
 
 | Component | Source Revision | License | License File |
 |---|---|---|---|
+| Alacritty (alacritty_terminal 0.26.0): terminal engine, native PTY and reference fixtures | 94e7c8874e526b1e67b349d9ba30ddf81669119e | Apache-2.0 | ALACRITTY-LICENSE-APACHE |
+| alacritty/vte 0.15.0: ANSI interpreter, terminal attributes, scanner and reference events | 3b3da71c34cc1256c7e20981cf03f8eb95e08ffc | Apache-2.0 | VTE-LICENSE-APACHE |
+| doy/vt100-rust 0.16.2: Fernomade remote screen and SSP delta encoder | eb66ffaf7d771c13303ef73b29f6f2a56fdacecf | MIT | VT100-LICENSE-MIT |
 | Microsoft Terminal text contrast and gamma correction | 1283c0f5b99a2961673249fa77c6b986efb5086c | MIT | MICROSOFT-TERMINAL-LICENSE-MIT |
 
 ## Bundled Fonts / Assets
 
 | Asset | Files | License | License File |
 |---|---:|---|---|
-| JetBrains Mono Subset | 4 | SIL Open Font License 1.1 | crates/oxideterm-gpui-app/resources/fonts/JetBrainsMono/OFL.txt |
-| Meslo Nerd Font Subset | 4 | Apache License 2.0 | crates/oxideterm-gpui-app/resources/fonts/Meslo/LICENSE.txt |
-| Maple Mono NF CN Subset | 4 | SIL Open Font License 1.1 | crates/oxideterm-gpui-app/resources/fonts/MapleMono/LICENSE.txt |
+| JetBrains Mono Subset | 4 | SIL Open Font License 1.1 | crates/app/oxideterm-gpui-app/resources/fonts/JetBrainsMono/OFL.txt |
+| Meslo Nerd Font Subset | 4 | Apache License 2.0 | crates/app/oxideterm-gpui-app/resources/fonts/Meslo/LICENSE.txt |
+| Maple Mono NF CN Subset | 4 | SIL Open Font License 1.1 | crates/app/oxideterm-gpui-app/resources/fonts/MapleMono/LICENSE.txt |
 
 ## Distribution Icon Assets
 
@@ -1285,7 +1304,7 @@ identify an Ubuntu system; OxideTerm is not affiliated with Canonical.
 - Brand and trademark policy: https://canonical.com/legal/intellectual-property-policy
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/b86d5c9a0bdd4f3f5c30898a63654dd32f39fd76/DISCLAIMER.md
 - Change: added root fill `#E95420`, the Ubuntu color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/ubuntu.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/ubuntu.svg`.
 - SHA-256: `05908333dce000b0775603cdc3d14b4a7d315d3625c9fa0b374804d6753643c3`.
 
 Simple Icons' CC0 project license is not asserted as a license to Ubuntu's mark.
@@ -1301,7 +1320,7 @@ identify an Arch Linux system; OxideTerm is not affiliated with the project.
 - Trademark policy and logo guidelines: https://terms.archlinux.org/docs/trademark-policy/
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/b86d5c9a0bdd4f3f5c30898a63654dd32f39fd76/DISCLAIMER.md
 - Change: added root fill `#1793D1`, the Arch Linux color in Simple Icons' icon metadata. The source SVG's trademark symbol remains in the path.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/archlinux.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/archlinux.svg`.
 - SHA-256: `1d45fa365b8308aa408565a649e6646232d43e4ccbc02b106021b8b2dcd65a4d`.
 
 Simple Icons' CC0 project license is not asserted as a license to Arch Linux's mark.
@@ -1317,7 +1336,7 @@ Copyright (c) 1999 Software in the Public Interest, Inc.
 - License selected from the offered alternatives: **CC BY-SA 3.0 Unported**.
 - License: https://creativecommons.org/licenses/by-sa/3.0/
 - Complete license supplied as `CC-BY-SA-3.0.txt`.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/debian.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/debian.svg`.
 - SHA-256: `89a3ca1a1bc91610edcc637457e7275a159309f4621829b2a0170e28970cac20`.
 
 This is the Open Use Logo, not Debian's separate Restricted Use Logo.
@@ -1333,7 +1352,7 @@ This is the Open Use Logo, not Debian's separate Restricted Use Logo.
 - Usage guidance: https://www.gentoo.org/inside-gentoo/foundation/name-logo-guidelines.html
 - License: **CC BY-SA 2.5 Generic**, https://creativecommons.org/licenses/by-sa/2.5/
 - Complete license supplied as `CC-BY-SA-2.5.txt`.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/gentoo.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/gentoo.svg`.
 - SHA-256: `a6ee658fe701dc7efa42fc88644b02a9d188db49aded0784c4db1940583362f8`.
 
 The name/logo usage guidelines allow service and supported-platform identification
@@ -1352,7 +1371,7 @@ revisions and is maintained by the NixOS Marketing Team.
 - Usage guidance: https://nixos.org/branding/
 - License: **CC BY 4.0 International**, https://creativecommons.org/licenses/by/4.0/
 - Complete license supplied as `CC-BY-4.0.txt`.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/nixos.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/nixos.svg`.
 - SHA-256: `e37b5a1c11e81496e9d46af04908951ada6babaa416d670aaae4934cce912eb2`.
 
 The branding repository explicitly confirms CC BY 4.0 for historical logo versions.
@@ -1370,7 +1389,7 @@ OxideTerm.
 - Usage guidance: https://github.com/rocky-linux/brand-kit#trademark-usage-policy
 - License: **CC BY-SA 4.0 International**, https://creativecommons.org/licenses/by-sa/4.0/
 - Complete license supplied as `CC-BY-SA-4.0.txt`.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/rocky.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/rocky.svg`.
 - SHA-256: `ae166824dca5ec506404d89b79683f2285572fe7ae735856f56e887748dbcbca`.
 
 ## Linux Mint
@@ -1387,7 +1406,7 @@ OxideTerm.
   or MIT license.
 - OxideTerm displays the unchanged badge solely as an operating-system identifier.
   OxideTerm is not affiliated with or endorsed by Linux Mint.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/linuxmint.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/linuxmint.svg`.
 - SHA-256: `dee702dc5e28aafa4e6c033a6f7381b178036c460c7cfe9dc32c7fde0ccf0387`.
 
 ## AlmaLinux
@@ -1402,7 +1421,7 @@ OxideTerm is not affiliated with or endorsed by the AlmaLinux OS Foundation.
 - Trademark policy: https://almalinux.org/p/the-almalinux-os-trademark-usage-policy/
 - License: **CC BY-SA 4.0 International**, https://creativecommons.org/licenses/by-sa/4.0/
 - Complete license supplied as `CC-BY-SA-4.0.txt`.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/almalinux.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/almalinux.svg`.
 - SHA-256: `106896500ec6d31b86d54d8c3ca20aeda1deab794aa1dac6a1cbc4cf635a07f9`.
 
 ## openSUSE
@@ -1417,7 +1436,7 @@ not affiliated with or endorsed by SUSE or the openSUSE project.
 - Artwork guidelines: https://en.opensuse.org/Portal:Artwork
 - License: **CC BY-SA 3.0 Unported**, https://creativecommons.org/licenses/by-sa/3.0/
 - Complete license supplied as `CC-BY-SA-3.0.txt`.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/opensuse.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/opensuse.svg`.
 - SHA-256: `7754061f5183be382cec88d7f017607c4211f86e1da7a248a98c97e8d3822621`.
 
 ## Alpine Linux
@@ -1430,7 +1449,7 @@ identify a matching Alpine Linux system; OxideTerm is not affiliated with or end
 - Original icon source listed by Simple Icons: https://alpinelinux.org
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#0D597F`, the Alpine Linux color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/alpine.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/alpine.svg`.
 - SHA-256: `bad184f006a759abe6c02f71caa0f7b157b22c48a9469ec6e931c087beb74dac`.
 
 Simple Icons' CC0 project license is not asserted as a license to Alpine Linux's mark.
@@ -1446,7 +1465,7 @@ identify a matching Fedora system; OxideTerm is not affiliated with or endorsed 
 - Brand and trademark policy: https://fedoraproject.org/wiki/Legal:Trademark_guidelines
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#51A2DA`, the Fedora color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/fedora.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/fedora.svg`.
 - SHA-256: `dafd9d19355dc0c89e8a14aac3740b224e2eb0e2fb42db050ba3832acaa7b106`.
 
 Simple Icons' CC0 project license is not asserted as a license to Fedora's mark.
@@ -1461,7 +1480,7 @@ identify a matching CentOS system; OxideTerm is not affiliated with or endorsed 
 - Original icon source listed by Simple Icons: https://wiki.centos.org/ArtWork/Brand/Logo
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#262577`, the CentOS color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/centos.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/centos.svg`.
 - SHA-256: `a0e28a0ca3a08fdd08dc42e09c8b0b5860b2afdf8f413aff708bc3195bab0368`.
 
 Simple Icons' CC0 project license is not asserted as a license to CentOS's mark.
@@ -1477,7 +1496,7 @@ identify a matching Kali Linux system; OxideTerm is not affiliated with or endor
 - Brand and trademark policy: https://www.kali.org/docs/policy/trademark/
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#557C94`, the Kali Linux color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/kali.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/kali.svg`.
 - SHA-256: `25236df8876da5d15b72283b0dcf6c752980fe9271bb7eb303d0fae9be5c8b2e`.
 
 Simple Icons' CC0 project license is not asserted as a license to Kali Linux's mark.
@@ -1492,7 +1511,7 @@ identify a matching Manjaro system; OxideTerm is not affiliated with or endorsed
 - Original icon source listed by Simple Icons: https://manjaro.org
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#35BFA4`, the Manjaro color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/manjaro.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/manjaro.svg`.
 - SHA-256: `da3aa09c0c86f777453438600d400a26a8373fc294d0391699c86960ebf55f38`.
 
 Simple Icons' CC0 project license is not asserted as a license to Manjaro's mark.
@@ -1507,7 +1526,7 @@ identify a matching EndeavourOS system; OxideTerm is not affiliated with or endo
 - Original icon source listed by Simple Icons: https://github.com/endeavouros-team/endeavouros-theming/blob/135f642c980ed8d8fc212783eb478f96226f6c72/endeavouros-logo-text.svg
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#7F7FFF`, the EndeavourOS color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/endeavouros.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/endeavouros.svg`.
 - SHA-256: `1f79ce92f028c7afb92ab8ca6a4abf10ec2cdec52cd2e2369355bd4629f04c58`.
 
 Simple Icons' CC0 project license is not asserted as a license to EndeavourOS's mark.
@@ -1522,7 +1541,7 @@ identify a matching CachyOS system; OxideTerm is not affiliated with or endorsed
 - Original icon source listed by Simple Icons: https://commons.wikimedia.org/wiki/File:CachyOS_Logo.svg
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#00AA88`, the CachyOS color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/cachyos.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/cachyos.svg`.
 - SHA-256: `a6a187aa038660013aa2b3af4635b61f9f61127bd839651b59322e202441fbe7`.
 
 Simple Icons' CC0 project license is not asserted as a license to CachyOS's mark.
@@ -1537,7 +1556,7 @@ identify a matching Void Linux system; OxideTerm is not affiliated with or endor
 - Original icon source listed by Simple Icons: https://alpha.de.repo.voidlinux.org/logos/void-dark2.svg
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#478061`, the Void Linux color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/void.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/void.svg`.
 - SHA-256: `0fd75a671d147f5a6d3869ee11d2adcc378f996605d8dab227322a6539dab84e`.
 
 Simple Icons' CC0 project license is not asserted as a license to Void Linux's mark.
@@ -1552,7 +1571,7 @@ identify a matching Deepin system; OxideTerm is not affiliated with or endorsed 
 - Original icon source listed by Simple Icons: https://commons.wikimedia.org/wiki/File:Deepin_logo.svg
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#007CFF`, the Deepin color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/deepin.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/deepin.svg`.
 - SHA-256: `37bb6c9ca32773d96d8c1e17fcd6ebc9a4574caebf10245218ec74dc1f41b077`.
 
 Simple Icons' CC0 project license is not asserted as a license to Deepin's mark.
@@ -1567,7 +1586,7 @@ identify a matching Pop!_OS system; OxideTerm is not affiliated with or endorsed
 - Original icon source listed by Simple Icons: https://github.com/system76/brand/blob/7a31740b54f929b62a165baa61dfb0b5164261e8/Pop_OS%20branding/Pop_icon.svg
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#48B9C7`, the Pop!_OS color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/popos.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/popos.svg`.
 - SHA-256: `80e90f9720ce685b10c324a90556804b5d749136af3e1b5937b1946ac7692034`.
 
 Simple Icons' CC0 project license is not asserted as a license to Pop!_OS's mark.
@@ -1582,7 +1601,7 @@ identify a matching elementary OS system; OxideTerm is not affiliated with or en
 - Original icon source listed by Simple Icons: https://elementary.io/brand
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#64BAFF`, the elementary OS color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/elementary.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/elementary.svg`.
 - SHA-256: `bda5f26b2726b180279feca2238bb35dbb616a353b3ce6696a7e17c084fc75a5`.
 
 Simple Icons' CC0 project license is not asserted as a license to elementary OS's mark.
@@ -1597,7 +1616,7 @@ identify a matching Zorin OS system; OxideTerm is not affiliated with or endorse
 - Original icon source listed by Simple Icons: https://zorin.com/press
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#15A6F0`, the Zorin OS color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/zorin.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/zorin.svg`.
 - SHA-256: `c08d061b6aad1987e3d2e031412c7eedc8f59e4cc80403f07ec6c06a20bf245c`.
 
 Simple Icons' CC0 project license is not asserted as a license to Zorin OS's mark.
@@ -1612,7 +1631,7 @@ identify a matching Artix Linux system; OxideTerm is not affiliated with or endo
 - Original icon source listed by Simple Icons: https://gitea.artixlinux.org/artix/artwork/src/commit/256432e3d06b3e9024bfd6912768e80281ea3746/icons/logo-gray.svg
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#10A0CC`, the Artix Linux color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/artix.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/artix.svg`.
 - SHA-256: `2861c69c6a41b7e03b66d35fc9a2d5cce2a75dd51ff1b75396210303f5a830ba`.
 
 Simple Icons' CC0 project license is not asserted as a license to Artix Linux's mark.
@@ -1627,7 +1646,7 @@ identify a matching FreeBSD system; OxideTerm is not affiliated with or endorsed
 - Original icon source listed by Simple Icons: https://www.freebsdfoundation.org/about/project/
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#AB2B28`, the FreeBSD color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/freebsd.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/freebsd.svg`.
 - SHA-256: `8e579ec1ae6164ba5f9284231cb465b1be0807c05cc0f5fd55d24a80f5202fb7`.
 
 Simple Icons' CC0 project license is not asserted as a license to FreeBSD's mark.
@@ -1642,7 +1661,7 @@ identify a matching OpenBSD system; OxideTerm is not affiliated with or endorsed
 - Original icon source listed by Simple Icons: https://en.wikipedia.org/wiki/OpenBSD
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#F2CA30`, the OpenBSD color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/openbsd.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/openbsd.svg`.
 - SHA-256: `0c2c06e1e612c2a1a5b58cad205f3546dfdfbd9830718cf02f0517773fcddc13`.
 
 Simple Icons' CC0 project license is not asserted as a license to OpenBSD's mark.
@@ -1658,7 +1677,7 @@ identify a matching OpenWrt system; OxideTerm is not affiliated with or endorsed
 - Brand and trademark policy: https://openwrt.org/docs/guide-graphic-designer/openwrt-logo
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#00B5E2`, the OpenWrt color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/openwrt.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/openwrt.svg`.
 - SHA-256: `4f530ba15b8fec4bc281412778a573dd0464026db5217ad000b766f27226f5c5`.
 
 Simple Icons' CC0 project license is not asserted as a license to OpenWrt's mark.
@@ -1674,7 +1693,7 @@ identify a matching Proxmox VE system; OxideTerm is not affiliated with or endor
 - Brand and trademark policy: https://www.proxmox.com/en/news/media-kit
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#E57000`, the Proxmox VE color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/proxmox.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/proxmox.svg`.
 - SHA-256: `6cac1715d1b2509dfd1506a9e63254d67792f0c1fd944cb0914396c64b9846c7`.
 
 Simple Icons' CC0 project license is not asserted as a license to Proxmox VE's mark.
@@ -1689,7 +1708,7 @@ identify a matching TrueNAS system; OxideTerm is not affiliated with or endorsed
 - Original icon source listed by Simple Icons: https://www.truenas.com
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#0095D5`, the TrueNAS color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/truenas.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/truenas.svg`.
 - SHA-256: `ba112d207955e1fe16ad3eb6a070751887a19ae4c85d975c96eecd396ecfc164`.
 
 Simple Icons' CC0 project license is not asserted as a license to TrueNAS's mark.
@@ -1704,7 +1723,7 @@ identify a matching Unraid system; OxideTerm is not affiliated with or endorsed 
 - Original icon source listed by Simple Icons: https://unraid.net
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#F15A2C`, the Unraid color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/unraid.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/unraid.svg`.
 - SHA-256: `b986f0c314a62e99fea31a7d3c5156dbba88125342fe1b4d05c04f244c24db35`.
 
 Simple Icons' CC0 project license is not asserted as a license to Unraid's mark.
@@ -1720,7 +1739,7 @@ identify a matching Raspberry Pi OS system; OxideTerm is not affiliated with or 
 - Brand and trademark policy: https://www.raspberrypi.org/trademark-rules
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#A22846`, the Raspberry Pi OS color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/raspberrypi.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/raspberrypi.svg`.
 - SHA-256: `e590634edc47b919ff6d3b101f9d6a5aee65a783f9be0f59875b70527f2e791a`.
 
 Simple Icons' CC0 project license is not asserted as a license to Raspberry Pi OS's mark.
@@ -1736,7 +1755,7 @@ identify a matching NetBSD system; OxideTerm is not affiliated with or endorsed 
 - Brand and trademark policy: https://www.netbsd.org/about/disclaimer.html
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#FF6600`, the NetBSD color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/netbsd.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/netbsd.svg`.
 - SHA-256: `1add0c6d51a6c1481673ad33a10d105398fd1453743591cda66c9fe9986a1b88`.
 
 Simple Icons' CC0 project license is not asserted as a license to NetBSD's mark.
@@ -1752,7 +1771,7 @@ identify a matching OPNsense system; OxideTerm is not affiliated with or endorse
 - License: BSD-2-Clause (upstream opnsense/core repository)
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#E44A20`, the OPNsense color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/opnsense.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/opnsense.svg`.
 - SHA-256: `0eea6982af06eabae39c35623728f437d7bce28e563fd3657d6114b02310c938`.
 
 Simple Icons' CC0 project license is not asserted as a license to OPNsense's mark.
@@ -1768,7 +1787,7 @@ identify a matching Talos Linux system; OxideTerm is not affiliated with or endo
 - License: MPL-2.0 (upstream siderolabs/talos repository)
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#FF7300`, the Talos Linux color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/talos.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/talos.svg`.
 - SHA-256: `ba7937d93193ecf87ee3fbc457d25191210ebdc3ca518cbb0e58874cbda30f53`.
 
 Simple Icons' CC0 project license is not asserted as a license to Talos Linux's mark.
@@ -1783,7 +1802,7 @@ identify a matching Parrot OS system; OxideTerm is not affiliated with or endors
 - Original icon source listed by Simple Icons: https://gitlab.com/parrotsec/project/documentation/-/blob/d1d426b9cb3ea0efd16a2b34056c1ebb21bb9af9/static/img/parrot-logo.svg
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#15E0ED`, the Parrot OS color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/parrot.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/parrot.svg`.
 - SHA-256: `6df60d3fe71509f09d8ecd718984061b8f343d6da1fef823945e223acab6dea2`.
 
 Simple Icons' CC0 project license is not asserted as a license to Parrot OS's mark.
@@ -1800,7 +1819,7 @@ identify a matching Qubes OS system; OxideTerm is not affiliated with or endorse
 - License: CC BY-SA 4.0 International (per Qubes OS Visual Style Guide; supplied as `CC-BY-SA-4.0.txt`)
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#3874D8`, the Qubes OS color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/qubesos.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/qubesos.svg`.
 - SHA-256: `793a9faab9cb2b6523593282c0d6c7afcbae28f75392c5c8e7828a52f7054e00`.
 
 Simple Icons' CC0 project license is not asserted as a license to Qubes OS's mark.
@@ -1816,7 +1835,7 @@ identify a matching Solus system; OxideTerm is not affiliated with or endorsed b
 - Brand and trademark policy: https://getsol.us/branding/
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#5294E2`, the Solus color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/solus.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/solus.svg`.
 - SHA-256: `c6baedd78edccf6e433b81a61872c8c4b7c4f1465708416e6dbd0a45a3d88e2e`.
 
 Simple Icons' CC0 project license is not asserted as a license to Solus's mark.
@@ -1832,7 +1851,7 @@ identify a matching Kubuntu system; OxideTerm is not affiliated with or endorsed
 - Brand and trademark policy: https://canonical.com/legal/intellectual-property-policy
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#0079C1`, the Kubuntu color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/kubuntu.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/kubuntu.svg`.
 - SHA-256: `86855fb6590c95b072628a1cf79e02694c53468245b677a31a95a272119746fb`.
 
 Simple Icons' CC0 project license is not asserted as a license to Kubuntu's mark.
@@ -1848,7 +1867,7 @@ identify a matching Xubuntu system; OxideTerm is not affiliated with or endorsed
 - Brand and trademark policy: https://canonical.com/legal/intellectual-property-policy
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#0044AA`, the Xubuntu color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/xubuntu.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/xubuntu.svg`.
 - SHA-256: `8243a959926ce816f7de49343db8bd84ddf38b34be8b791dbd56faeda4c5a3ef`.
 
 Simple Icons' CC0 project license is not asserted as a license to Xubuntu's mark.
@@ -1864,7 +1883,7 @@ identify a matching Lubuntu system; OxideTerm is not affiliated with or endorsed
 - Brand and trademark policy: https://canonical.com/legal/intellectual-property-policy
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#0068C8`, the Lubuntu color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/lubuntu.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/lubuntu.svg`.
 - SHA-256: `0878fe56050199da9133c6608205be193f113eb8e0a36623694ca56ac040738b`.
 
 Simple Icons' CC0 project license is not asserted as a license to Lubuntu's mark.
@@ -1881,7 +1900,7 @@ identify a matching Android system; OxideTerm is not affiliated with or endorsed
 - License: **CC BY 3.0 Unported**, https://creativecommons.org/licenses/by/3.0/ (complete license supplied as `CC-BY-3.0.txt`)
 - Simple Icons disclaimer: https://github.com/simple-icons/simple-icons/blob/190fe16760025093e7500181a188d59e2702a321/DISCLAIMER.md
 - Change: added root fill `#3DDC84`, the Android color in Simple Icons' icon metadata.
-- Bundled file: `crates/oxideterm-gpui-app/resources/distro-icons/android.svg`.
+- Bundled file: `crates/app/oxideterm-gpui-app/resources/distro-icons/android.svg`.
 - SHA-256: `51d4ae61989350eac5f8fd945b100947f9bb3426be719874794eddd0fca1535b`.
 
 The Android robot is reproduced or modified from work created and shared by Google and used according to terms described in the Creative Commons 3.0 Attribution License.
@@ -1900,4 +1919,4 @@ The CC BY-SA 4.0 text is from the Rocky Linux branding repository LICENSE at com
 - Multi-license policy: where a crate offers multiple licenses, OxideTerm uses the most permissive compatible option available.
 - License data is generated from crate metadata through cargo-deny and may include multiple licenses per crate.
 - This notice list is for attribution and compliance tracking. It does not replace upstream license texts.
-- GPUI-CE's complete Apache-2.0 text is shipped as `GPUI-CE-LICENSE-APACHE`.
+- The Apache-2.0 license for Zed GPUI and retained GPUI-CE contributions is shipped as `GPUI-LICENSE-APACHE`.

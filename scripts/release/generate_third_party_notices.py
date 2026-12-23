@@ -27,19 +27,20 @@ PERMISSIVE_LICENSES = {
 }
 
 VENDORED_WORKSPACE_PACKAGES = {
-    "alacritty_terminal",
-    "gpui-pre",
-    "gpui-pre-apple",
-    "gpui-pre-d3d11",
-    "gpui-pre-linux",
-    "gpui-pre-macos",
-    "gpui-pre-web",
-    "gpui-pre-wgpu",
-    "gpui-pre-windows",
-    "vte",
-    "xim-ctext",
+    "gpui",
+    "gpui_platform_apple",
+    "gpui_renderer_d3d11",
+    "gpui_platform_linux",
+    "gpui_platform_macos",
+    "gpui_platform_web",
+    "gpui_renderer_wgpu",
+    "gpui_platform_windows",
+    "suppaftp",
+    "zed-xim-ctext",
+    "zed-xim-parser",
     "zed-xim",
 }
+ALACRITTY_TERMINAL_REVISION = "94e7c8874e526b1e67b349d9ba30ddf81669119e"
 MICROSOFT_TERMINAL_REVISION = "1283c0f5b99a2961673249fa77c6b986efb5086c"
 
 
@@ -101,7 +102,7 @@ def cargo_deny_license_data(cwd: Path) -> dict[str, dict[str, list[str]]]:
 def workspace_package_names(cwd: Path) -> set[str]:
     # `cargo deny list` includes local workspace packages. Third-party notices
     # should describe external/vendor obligations, not OxideTerm's own GPL
-    # crates. Keep vendored workspace packages such as alacritty_terminal:
+    # crates. Keep vendored workspace packages such as GPUI:
     # those are local paths, but still third-party attribution obligations.
     completed = subprocess.run(
         ["cargo", "metadata", "--no-deps", "--format-version", "1"],
@@ -170,7 +171,7 @@ def crate_table(crates: list[CrateNotice]) -> str:
 def bundled_asset_notices(cwd: Path) -> list[BundledAssetNotice]:
     # The native app embeds decompressed terminal font subsets. Keep asset
     # notices here so binary distributions do not omit their attribution.
-    fonts_dir = cwd / "crates" / "oxideterm-gpui-app" / "resources" / "fonts"
+    fonts_dir = cwd / "crates" / "app" / "oxideterm-gpui-app" / "resources" / "fonts"
     candidates = [
         (
             "JetBrains Mono Subset",
@@ -209,6 +210,24 @@ def bundled_asset_notices(cwd: Path) -> list[BundledAssetNotice]:
 def adapted_source_notices(cwd: Path) -> list[AdaptedSourceNotice]:
     """Describe source-derived code that cargo metadata cannot attribute."""
     sources = [
+        AdaptedSourceNotice(
+            component="Alacritty (alacritty_terminal 0.26.0): terminal engine, native PTY and reference fixtures",
+            source_revision=ALACRITTY_TERMINAL_REVISION,
+            license_name="Apache-2.0",
+            license_file="ALACRITTY-LICENSE-APACHE",
+        ),
+        AdaptedSourceNotice(
+            component="alacritty/vte 0.15.0: ANSI interpreter, terminal attributes, scanner and reference events",
+            source_revision="3b3da71c34cc1256c7e20981cf03f8eb95e08ffc",
+            license_name="Apache-2.0",
+            license_file="VTE-LICENSE-APACHE",
+        ),
+        AdaptedSourceNotice(
+            component="doy/vt100-rust 0.16.2: Fernomade remote screen and SSP delta encoder",
+            source_revision="eb66ffaf7d771c13303ef73b29f6f2a56fdacecf",
+            license_name="MIT",
+            license_file="VT100-LICENSE-MIT",
+        ),
         AdaptedSourceNotice(
             component="Microsoft Terminal text contrast and gamma correction",
             source_revision=MICROSOFT_TERMINAL_REVISION,
@@ -342,7 +361,7 @@ def build_notices(args: argparse.Namespace) -> tuple[str, int, int]:
     output += "- Multi-license policy: where a crate offers multiple licenses, OxideTerm uses the most permissive compatible option available.\n"
     output += "- License data is generated from crate metadata through cargo-deny and may include multiple licenses per crate.\n"
     output += "- This notice list is for attribution and compliance tracking. It does not replace upstream license texts.\n"
-    output += "- GPUI-CE's complete Apache-2.0 text is shipped as `GPUI-CE-LICENSE-APACHE`.\n"
+    output += "- The Apache-2.0 license for Zed GPUI and retained GPUI-CE contributions is shipped as `GPUI-LICENSE-APACHE`.\n"
 
     return output, len(crates), len(copyleft_strict) + len(copyleft_with_permissive)
 

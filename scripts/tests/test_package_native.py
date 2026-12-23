@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
 
 import package_native
 import verify_background_package
+import verify_native_package
 
 
 class RuntimeResourceTests(unittest.TestCase):
@@ -121,6 +122,8 @@ class WindowsInstallerScriptTests(unittest.TestCase):
         self.assertIn("WriteUninstaller", script)
         self.assertIn("WriteRegStr HKCU", script)
         self.assertIn('VIProductVersion "1.2.0.0"', script)
+        self.assertIn('"ProductName" "OxideTerm"', script)
+        self.assertIn('"CompanyName" "AnalyseDeCircuit"', script)
         self.assertIn('"FileVersion" "1.2.0-gpui-preview.2"', script)
         self.assertIn('"FileDescription" "OxideTerm GPUI Preview Installer"', script)
         self.assertIn('"LegalCopyright" "Copyright (C) 2026 AnalyseDeCircuit"', script)
@@ -238,6 +241,10 @@ class WindowsInstallerScriptTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(installer.read_bytes()[:2], b"MZ")
+            if any(shutil.which(tool) for tool in ("7z", "7zz", "7za")):
+                verify_native_package.verify_windows_version_info(
+                    installer, "2.0.31", verify_native_package.windows_seven_zip()
+                )
 
     def test_update_mode_stages_files_and_installs_helper_directly(self) -> None:
         script = package_native.windows_installer_script(
@@ -575,7 +582,7 @@ class ReleaseDocumentTests(unittest.TestCase):
                 "android",
             ],
         )
-        asset_directory = package_native.ROOT_DIR / "crates/oxideterm-gpui-app/resources/distro-icons"
+        asset_directory = package_native.ROOT_DIR / "crates/app/oxideterm-gpui-app/resources/distro-icons"
         self.assertEqual({Path(path).name for path, _ in assets}, {path.name for path in asset_directory.glob("*.svg")})
         for path, expected_hash in assets:
             with self.subTest(asset=path):
@@ -590,10 +597,15 @@ class ReleaseDocumentTests(unittest.TestCase):
                 {path.name for path in destination.iterdir()},
                 {
                     "BACKGROUND-ASSETS-LICENSE.md",
-                    "GPUI-CE-LICENSE-APACHE",
+                    "ALACRITTY-LICENSE-APACHE",
+                    "GPUI-LICENSE-APACHE",
                     "LICENSE",
                     "MATERIAL-ICON-THEME-LICENSE-MIT",
                     "MICROSOFT-TERMINAL-LICENSE-MIT",
+                    "SUPPAFTP-LICENSE-MIT",
+                    "VTE-LICENSE-APACHE",
+                    "VTE-LICENSE-MIT",
+                    "VT100-LICENSE-MIT",
                     "NOTICE",
                     "DISTRO-ICONS-NOTICE.md",
                     "CC-BY-SA-3.0.txt",
@@ -606,6 +618,22 @@ class ReleaseDocumentTests(unittest.TestCase):
                 },
             )
             self.assertGreater((destination / "THIRD_PARTY_NOTICES.md").stat().st_size, 0)
+            self.assertIn(
+                "Copyright 2020 The Alacritty Project",
+                (destination / "ALACRITTY-LICENSE-APACHE").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                "Copyright (c) 2015 The rust-ftp Developers",
+                (destination / "SUPPAFTP-LICENSE-MIT").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                "Copyright (c) 2016 Joe Wilm",
+                (destination / "VTE-LICENSE-MIT").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                "Copyright (c) 2016 Jesse Luehrs",
+                (destination / "VT100-LICENSE-MIT").read_text(encoding="utf-8"),
+            )
             background_license = (
                 destination / "BACKGROUND-ASSETS-LICENSE.md"
             ).read_text(encoding="utf-8")
@@ -669,6 +697,38 @@ class ReleaseVersionTests(unittest.TestCase):
 
 
 class LinuxDesktopEntryTests(unittest.TestCase):
+    @unittest.skipUnless(
+        sys.platform == "linux" and shutil.which("dpkg-deb") and shutil.which("dpkg-shlibdeps"),
+        "Debian packaging tools are required",
+    )
+    def test_deb_launcher_keeps_theme_lookup_and_provides_a_pixmaps_fallback(self) -> None:
+        target = "x86_64-unknown-linux-gnu"
+        identity = package_native.release_identity("v2.5.4", "2.5.4")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                patch.object(package_native, "DIST_DIR", root),
+                patch.object(package_native, "host_triple", return_value=target),
+                patch.object(package_native, "copy_runtime_resources"),
+                patch.object(package_native, "RELEASE_DOCUMENTS", []),
+            ):
+                package_native.create_linux_deb(
+                    Path("/bin/true"), target, "2.5.4", "linux_x64", identity
+                )
+
+            installed = root / "installed"
+            subprocess.run(["dpkg-deb", "-x", next(root.glob("*.deb")), installed], check=True)
+            desktop = installed / "usr/share/applications/com.oxideterm.app.desktop"
+            main_entry = desktop.read_text(encoding="utf-8").split("\n\n", 1)[0]
+            self.assertIn("Icon=com.oxideterm.app", main_entry.splitlines())
+            fallback = installed / "usr/share/pixmaps/com.oxideterm.app.png"
+            themed = installed / "usr/share/icons/hicolor/512x512/apps/com.oxideterm.app.png"
+            self.assertEqual(fallback.resolve(strict=True), themed)
+            self.assertEqual(
+                fallback.read_bytes(),
+                (package_native.RESOURCE_DIR / "icons/icon.png").read_bytes(),
+            )
+
     def test_desktop_entry_registers_safe_render_action_and_window_class(self) -> None:
         identity = package_native.release_identity("v2.0.0", "2.0.0")
         with tempfile.TemporaryDirectory() as directory:
@@ -684,6 +744,7 @@ class LinuxDesktopEntryTests(unittest.TestCase):
                 self.assertIn(f"x-scheme-handler/{scheme}", desktop_entry)
             main_entry, safe_render_action = desktop_entry.split("\n\n")
             self.assertIn("Icon=com.oxideterm.app", main_entry.splitlines())
+            self.assertIn("StartupNotify=false", main_entry.splitlines())
             self.assertIn("Actions=safe-render;", main_entry.splitlines())
             self.assertEqual(
                 safe_render_action.splitlines(),
@@ -1011,9 +1072,13 @@ class LinuxPackagingTests(unittest.TestCase):
 
             release_documents = []
             for name in (
-                "GPUI-CE-LICENSE-APACHE",
+                "ALACRITTY-LICENSE-APACHE",
+                "GPUI-LICENSE-APACHE",
                 "LICENSE",
                 "MICROSOFT-TERMINAL-LICENSE-MIT",
+                "VTE-LICENSE-APACHE",
+                "VTE-LICENSE-MIT",
+                "VT100-LICENSE-MIT",
                 "NOTICE",
                 "README.md",
                 "THIRD_PARTY_NOTICES.md",

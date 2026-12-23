@@ -1,0 +1,181 @@
+use super::*;
+use oxideterm_gpui_settings_view::knowledge_page::{KnowledgeSection, KnowledgeSettingsRequest};
+
+impl WorkspaceApp {
+    pub(in crate::workspace::settings) fn prepare_knowledge_settings(
+        &mut self,
+        section: SettingsSectionId,
+        cx: &mut Context<Self>,
+    ) -> KnowledgeSection {
+        if section == SettingsSectionId::KnowledgeEmbeddingConfig {
+            self.ensure_ai_provider_key_statuses(cx);
+        }
+        self.knowledge_settings(cx).prepare(section, cx)
+    }
+    pub(in crate::workspace::settings) fn knowledge_settings_page_data<'a>(
+        &'a self,
+        owner: gpui::WeakEntity<Self>,
+        cx: &'a App,
+    ) -> oxideterm_gpui_settings_view::surface::KnowledgePageData<'a> {
+        use oxideterm_gpui_settings_view::surface::KnowledgePageData;
+        KnowledgePageData {
+            frame: self.knowledge_settings(cx).frame(
+                KNOWLEDGE_WORKSPACE_SECTION_ESTIMATED_HEIGHT,
+                self.background_surface_active("knowledge"),
+                cx,
+            ),
+            provider_has_key: Rc::new({
+                let owner = owner.clone();
+                move |id, cx| {
+                    owner
+                        .upgrade()
+                        .is_some_and(|app| app.read(cx).ai_provider_has_key_cached(id, cx))
+                }
+            }),
+            selected: Rc::new({
+                let view = self.knowledge_workspace.view.downgrade();
+                move |id, cx| {
+                    view.upgrade()
+                        .is_some_and(|view| view.read(cx).is_knowledge_document_selected(id, cx))
+                }
+            }),
+            cut: Rc::new({
+                let view = self.knowledge_workspace.view.downgrade();
+                move |id, cx| {
+                    view.upgrade()
+                        .is_some_and(|view| view.read(cx).knowledge_note_is_cut(id, cx))
+                }
+            }),
+            chevron: Rc::new(move |expanded, cx| {
+                let Some(owner) = owner.upgrade() else {
+                    return div().into_any_element();
+                };
+                let app = owner.read(cx);
+                app.render_animated_chevron(
+                    ("knowledge-embedding-chevron", expanded as usize),
+                    expanded,
+                    14.0,
+                    rgb(app.tokens.ui.text_muted),
+                )
+                .into_any_element()
+            }),
+        }
+    }
+
+    pub(in crate::workspace::settings) fn handle_knowledge_settings_request(
+        &mut self,
+        request: KnowledgeSettingsRequest,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match request {
+            KnowledgeSettingsRequest::CreateCollection => {
+                self.open_knowledge_create_dialog(cx);
+                self.reset_standard_confirm_focus();
+            }
+            KnowledgeSettingsRequest::ImportFiles(import_collection_id) => {
+                self.knowledge_import_files(import_collection_id, window, cx);
+            }
+            KnowledgeSettingsRequest::NewDocument(create_document_collection_id) => {
+                self.open_knowledge_document_dialog(
+                    create_document_collection_id,
+                    false,
+                    window,
+                    cx,
+                );
+                self.reset_standard_confirm_focus();
+            }
+            KnowledgeSettingsRequest::Generate(embedding_collection_id) => {
+                self.knowledge_settings(cx)
+                    .knowledge_generate_embeddings(embedding_collection_id, cx);
+            }
+            KnowledgeSettingsRequest::ToggleReindex(reindex_collection_id) => {
+                if self
+                    .knowledge_page(cx)
+                    .read(cx)
+                    .knowledge_reindex_progress()
+                    .is_some()
+                {
+                    self.knowledge_settings(cx).knowledge_cancel_reindex(cx);
+                } else {
+                    self.knowledge_settings(cx)
+                        .knowledge_reindex(reindex_collection_id, cx);
+                }
+            }
+            KnowledgeSettingsRequest::ShowPage(collection, page) => {
+                self.show_knowledge_document_page(collection, page, cx);
+            }
+            KnowledgeSettingsRequest::SelectCollection(collection_id) => {
+                self.knowledge_page(cx).update(cx, |entity, cx| {
+                    entity.select_knowledge_collection(collection_id.clone());
+                    cx.notify();
+                });
+                self.knowledge_workspace.view.update(cx, |view, cx| {
+                    view.refresh_knowledge_navigator(true, cx);
+                });
+                self.settings_views.surface.update(cx, |_, cx| cx.notify());
+            }
+            KnowledgeSettingsRequest::DeleteCollection(delete_id, delete_name) => {
+                self.knowledge_page(cx).update(cx, |entity, cx| {
+                    entity.request_delete_knowledge_collection(
+                        delete_id.clone(),
+                        delete_name.clone(),
+                    );
+                    cx.notify();
+                });
+                self.reset_standard_confirm_focus();
+                self.settings_views.surface.update(cx, |_, cx| cx.notify());
+            }
+            KnowledgeSettingsRequest::SyncExternal => {
+                self.knowledge_sync_external_edit(true, cx);
+            }
+            KnowledgeSettingsRequest::OpenExternal(edit_id) => {
+                self.knowledge_settings(cx)
+                    .knowledge_open_external(edit_id, cx);
+                cx.notify();
+            }
+            KnowledgeSettingsRequest::DeleteDocument(delete_id, delete_name) => {
+                self.knowledge_page(cx).update(cx, |entity, cx| {
+                    entity
+                        .request_delete_knowledge_document(delete_id.clone(), delete_name.clone());
+                    cx.notify();
+                });
+                self.reset_standard_confirm_focus();
+                self.settings_views.surface.update(cx, |_, cx| cx.notify());
+            }
+            KnowledgeSettingsRequest::NoteMenu(menu_document) => {
+                self.knowledge_workspace.view.update(cx, |view, cx| {
+                    view.open_knowledge_note_menu(menu_document, position, window, cx);
+                });
+            }
+            KnowledgeSettingsRequest::OpenInWorkspace(open_id) => {
+                self.open_knowledge_workspace_tab(window, cx);
+                self.knowledge_workspace.view.update(cx, |view, cx| {
+                    view.select_knowledge_document(open_id, cx);
+                });
+            }
+            KnowledgeSettingsRequest::ToggleEmbedding => {
+                self.knowledge_page(cx).update(cx, |entity, cx| {
+                    entity.toggle_knowledge_embedding_config();
+                    cx.notify();
+                });
+                self.settings_views.surface.update(cx, |_, cx| cx.notify());
+            }
+        }
+    }
+
+    pub(in crate::workspace) fn knowledge_document_format_label(
+        &self,
+        cx: &Context<Self>,
+    ) -> String {
+        match self
+            .knowledge_page(cx)
+            .read(cx)
+            .knowledge_new_document_format()
+        {
+            "plaintext" => self.i18n.t("settings_view.knowledge.format_plain_text"),
+            _ => self.i18n.t("settings_view.knowledge.format_markdown"),
+        }
+    }
+}

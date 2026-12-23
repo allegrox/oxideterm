@@ -5,9 +5,9 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     paths:
-      - 'crates/oxideterm-background-media/**'
-      - 'crates/oxideterm-gpui-background/**'
-      - 'crates/gpui-pre/**'
+      - 'crates/media/oxideterm-background-media/**'
+      - 'crates/media/oxideterm-gpui-background/**'
+      - 'crates/gpui/**'
       - 'Cargo.lock'
       - 'Cargo.toml'
       - '.github/workflows/background-media.yml'
@@ -46,9 +46,10 @@ jobs:
         if: steps.scope.outputs.rust == 'true'
         with:
           toolchain: 1.100.1
-      - uses: swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.scope.outputs.rust == 'true'
         with:
+          prefix-key: v1-rust
           key: background-media-${{ matrix.platform }}
           cache-on-failure: false
       - name: Install Linux decoding dependencies
@@ -65,10 +66,10 @@ jobs:
         run: cargo test -p oxideterm-gpui-background --locked
       - name: Verify actual Metal uploads
         if: steps.scope.outputs.rust == 'true' && runner.os == 'macOS'
-        run: cargo test -p gpui-pre-apple --features test-support stream_upload_completion --locked
+        run: cargo test -p gpui_platform_apple --features test-support stream_upload_completion --locked
       - name: Compile Windows native surface shaders
         if: steps.scope.outputs.rust == 'true' && runner.os == 'Windows'
-        run: cargo test -p gpui-pre-d3d11 native_surface_shaders_compile_for_d3d11 --locked
+        run: cargo test -p gpui_renderer_d3d11 native_surface_shaders_compile_for_d3d11 --locked
       - name: Check Linux GPU completion
         if: steps.scope.outputs.rust == 'true' && runner.os == 'Linux'
-        run: cargo check -p gpui-pre-wgpu --locked
+        run: cargo check -p gpui_renderer_wgpu --locked

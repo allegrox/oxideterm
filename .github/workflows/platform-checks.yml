@@ -48,34 +48,39 @@ jobs:
 
       - name: Rust cache
         if: steps.scope.outputs.rust == 'true'
-        uses: swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: v1-rust
           key: native-check-windows-x64
           cache-on-failure: false
 
       - name: Check Windows GPUI backend
         if: steps.scope.outputs.rust == 'true'
-        run: cargo check -p gpui-pre-windows
+        run: cargo check -p gpui_platform_windows
 
       - name: Check Windows precompiled release shaders
         if: steps.scope.outputs.rust == 'true'
-        run: cargo check --release -p gpui-pre-windows
+        run: cargo check --release -p gpui_platform_windows
 
       - name: Test Windows frame and quit message handling
         if: steps.scope.outputs.rust == 'true'
-        run: cargo test -p gpui-pre-windows --lib windows_message_
+        run: cargo test -p gpui_platform_windows --lib windows_message_
 
       - name: Test Windows text fallback identity
         if: steps.scope.outputs.rust == 'true'
-        run: cargo test -p gpui-pre-windows --lib windows_text_
+        run: cargo test -p gpui_platform_windows --lib windows_text_
 
       - name: Test Windows ACP batch entry and stdio
         if: steps.scope.outputs.rust == 'true'
         run: cargo test -p oxideterm-ai --lib windows_acp_batch_entry_round_trips_stdio
 
-      - name: Test Windows terminal pipe readiness and EOF
+      - name: Test Windows terminal pipes
         if: steps.scope.outputs.rust == 'true'
-        run: cargo test -p alacritty_terminal --lib tty::windows::blocking::tests
+        run: cargo test -p oxideterm-pty --lib -- tty::windows::blocking::tests
+
+      - name: Test Windows engine SIMD and wide text batches
+        if: steps.scope.outputs.rust == 'true'
+        run: cargo test -p oxideterm-terminal-engine-core --lib -- unicode::wide::tests batch_utf8_lines_match_scalar
 
       - name: Test negotiated Windows key encoding
         if: steps.scope.outputs.rust == 'true'
@@ -112,14 +117,15 @@ jobs:
 
       - name: Rust cache
         if: steps.scope.outputs.rust == 'true'
-        uses: swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: v1-rust
           key: native-check-macos-arm64
           cache-on-failure: false
 
       - name: Check macOS GPUI backend
         if: steps.scope.outputs.rust == 'true'
-        run: cargo check -p gpui-pre-macos
+        run: cargo check -p gpui_platform_macos
 
       - name: Check macOS application
         if: steps.scope.outputs.rust == 'true'

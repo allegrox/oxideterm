@@ -6,6 +6,183 @@ Stable releases are listed newest first. The release workflow combines each vers
 section with `stable-changelog.zh.md` as the bilingual changelog attached to the
 corresponding GitHub Release.
 
+## 2.5.7
+
+#### ✨ Key Highlights
+
+- **Edit remote files directly**: Open a file in the built-in editor or an external app, upload changes on save, and review conflicts if the remote copy has changed.
+- **Elevate one pane and edit permissions in bulk**: Use `sudo` to browse restricted directories in a single SFTP pane, or update POSIX permissions on multiple files at once.
+- **Spend less time waiting for directories**: SFTP reuses browsing channels, shows recent listings from cache, and starts new navigation without waiting for the previous directory to finish loading.
+- **Batch terminal output**: The new terminal engine reuses line boundaries and character widths to reduce repeated work on mixed-width text, colored logs, and frequent screen updates.
+- **Review commands before approving**: Built-in AI and external MCP approvals show pending terminal input and whether Enter will be sent.
+
+#### 📂 SFTP editing and permissions
+
+- **Choose an editor**: Right-click a file in the sidebar or dual-pane browser and choose **Edit** to skip the preview. Configure a default editor, launch arguments, and file extensions in SFTP settings. Extension matches take precedence, and **Open with External Editor** lets you choose an app for a single edit. ([#929](https://github.com/AnalyseDeCircuit/oxideterm/issues/929))
+- **Upload on save**: External editing defaults to automatic uploads. You can pause uploads or sync manually. If the remote file changes while you edit, the default policy asks whether to overwrite it, reload it, or keep your local copy and pause uploads.
+- **Elevate with sudo**: Choose a target user from the pane menu or permission-denied prompt. Use passwordless sudo, enter a password, or reuse a saved elevation credential. The host must allow sudo to run a standalone `sftp-server` without a TTY. Hosts limited to `internal-sftp` or enforcing `requiretty` are not supported. ([#983](https://github.com/AnalyseDeCircuit/oxideterm/issues/983))
+- **Keep elevation local**: A status strip shows the elevated account and lets you exit. Other panes, the console, AI, MCP, and plugins do not inherit elevation. Reconnecting requires fresh authorization. Elevated transfers use SFTP only, with no SCP or tar fallback.
+- **Edit permissions**: Right-click one or more items in the sidebar, dual-pane browser, or directory tree. Checkboxes and octal input stay in sync, and you can change only selected bits across files. SetUID, SetGID, and Sticky bits are supported. Unknown permissions no longer appear as `000`. ([#986](https://github.com/AnalyseDeCircuit/oxideterm/issues/986))
+
+#### ⚡ SFTP browsing and transfers
+
+- **Channel reuse**: Directory navigation, tree expansion, and path completion reuse the browsing channel. Transfers still follow the connection’s configured policy. Directories with many symlinks now use up to eight concurrent target lookups.
+- **Rapid navigation**: A new request can start immediately. The previous request stops reading after its current reply and closes its directory handle. The list stays visible, with a loading indicator in the footer only after 150 ms.
+- **Revisit recent directories**: Each pane caches up to eight directories for 30 seconds, with a combined limit of 4,096 entries and a 2 MiB data budget. Caches are isolated by session. Previous and cached listings remain read-only until the server confirms the new listing.
+- **Large files and batches**: Subsequent files on the same SSH connection can reuse recent transfer windows, tracked separately for uploads and downloads. Out-of-order data now counts toward the download buffer budget. Upload buffers respect negotiated write limits, and directory downloads no longer calculate latency percentiles for every chunk.
+- **Timeouts and cancellation**: Timeouts now cover waits for data, queue capacity, and final write acknowledgments. Cancellation interrupts transfer and rate-limit waits without disconnecting the shared SSH connection.
+- **Download conflicts**: Conflict checks now inspect the local filesystem instead of relying on the visible list. **Keep Both** rechecks the new filename. If another program creates the target before the download starts, SFTP and SCP prompt again. ([#994](https://github.com/AnalyseDeCircuit/oxideterm/issues/994))
+- **SFTP access guide**: The user guide explains how to control the panel globally or per connection, and why remote shell integration may still use SFTP in the background when the panel stays closed. (PR [#998](https://github.com/AnalyseDeCircuit/oxideterm/pull/998))
+
+#### 🔐 SSH, FTP, and FTPS
+
+- **Batch SSH logins**: Connections that share a TOTP credential now queue before authentication. Waiting for a fresh code no longer counts against the interactive prompt timeout. **Prevent code reuse** is on by default and can be changed per credential. (PR [#1000](https://github.com/AnalyseDeCircuit/oxideterm/pull/1000))
+- **Connection Manager**: Renamed Session Manager to Connection Manager. Manage saved connections under **Connections** in the sidebar and see running sessions under **Active Sessions**.
+- **SSH system icons**: With automatic detection enabled, saved connections and active sessions now show the same OS icon once OxideTerm identifies the remote system. OxideTerm remembers the result locally and leaves manually selected icons unchanged.
+- **FTPS login compatibility**: Fixed `530` errors on servers that require login before data channel protection is negotiated. Explicit FTPS still verifies the certificate and hostname before sending credentials and stops if the server refuses encrypted data transfers.
+- **FTP connection diagnostics**: Initial connections, directory reconnects, and new transfer connections now distinguish negotiation failures before login, login failures, and setup failures after login, even when the server returns `530` for all three.
+- **Saved FTP passwords**: If OxideTerm cannot read a saved credential or its reference has changed, it asks you to re-enter the password before connecting instead of trying a blank password. Intentionally empty passwords still work.
+
+#### 🖥️ Terminal engine and performance
+
+- **One terminal engine**: Local PTYs, SSH, serial, Telnet, Mosh, ET, and tmux now share `oxideterm-terminal-engine`. OxideTerm maintains the Alacritty-derived screen and history code and handles ANSI commands in the engine. VTE still parses the byte stream.
+- **Screen and history updates**: Parsing, screen writes, and history storage reuse validated UTF-8, line boundaries, and column widths. Mixed-width lines reuse runs of double-width characters, with SIMD acceleration on supported ARM64 and x86-64 processors.
+- **Colored logs and inline graphics**: Batched common color and style sequences and reduced duplicate OSC parsing between shell integration and the terminal. Synchronized updates preserve text and graphics order with fewer temporary copies. Large OSC buffers are released after use.
+- **Terminal images**: Kitty images are decoded as chunks arrive and displayed after the final chunk, reducing temporary copies for large images.
+- **Cursor movement and blinking**: The cursor now draws independently of text layout. Blinking alone no longer rebuilds the terminal view, and moving the cursor reuses the layout of unchanged rows.
+- **Selection, search, and link hover**: Dragging a selection, stepping through matches, or hovering over a link updates the affected highlights and reuses drawing commands for unchanged rows. Search also reuses position mappings for long lines and folded regions.
+- **Busy and idle sessions**: During sustained output, the focused pane gets priority when retrying screen updates. Idle sessions release unused reader resources. Fixed a missing final frame at the end of recording playback.
+
+**OxideTerm 2.5.7 plain-text benchmark:** the `plain` workload processes **16 MiB**, with **1 warm-up and 3 measured runs**. The table reports the median elapsed time and median throughput. Run time: **2026-12-22 15:55:05 UTC**.
+
+| Workload | Median elapsed time (ms) | Median throughput (MiB/s) |
+| --- | ---: | ---: |
+| Plain text (`plain`) | 53.740 | 297.729 |
+
+The chart places this `plain` result alongside the previously recorded benchmarks, with 2.5.7 highlighted in deep blue. These measurements cover process-to-PTY throughput, not frame rate or GPU presentation.
+
+![OxideTerm plain text terminal throughput comparison through 2.5.7](https://raw.githubusercontent.com/AnalyseDeCircuit/oxideterm/main/.github/release-notes/assets/terminal-performance-2.5.7-comparison.png)
+
+#### ⌨️ Terminal input and shortcuts
+
+- **Shortcut priority**: Choose **Terminal first** in **Settings → Keybindings** to use `Ctrl+W` in Bash to delete the previous word instead of closing the tab. **App first** remains the default. Choose **Custom** to decide which `Ctrl + letter` shortcuts go to the terminal when it has focus. ([#991](https://github.com/AnalyseDeCircuit/oxideterm/issues/991))
+- **Shift+Enter**: Added xterm `modifyOtherKeys` support and corrected the Kitty keyboard encoding so applications using these protocols can distinguish `Shift+Enter` from Enter. Legacy input stays unchanged when neither protocol is enabled. ([#991](https://github.com/AnalyseDeCircuit/oxideterm/issues/991))
+- **Windows paste**: **Paste with Ctrl+V** now shares its binding with the shortcut settings, including conflict detection and support for `Win+V` clipboard history. Free Type Mode respects custom bindings. Turning off the option leaves `Ctrl+Shift+V` and `Shift+Insert` available by default. ([#1001](https://github.com/AnalyseDeCircuit/oxideterm/issues/1001))
+- **Command suggestions and history**: Turning off **Read Local Shell History** now excludes local shell history from both terminal suggestions and the bottom command bar. Commands entered in the current session remain available.
+- **Command sender**: Hide the input row without hiding the bottom command bar. The toolbar toggle and **Show Command Sender** setting stay in sync across restarts. ([#926](https://github.com/AnalyseDeCircuit/oxideterm/issues/926))
+
+#### 🛡️ Host Tools, AI, and MCP
+
+- **Per-provider AI proxies**: Each provider can follow the app’s network settings, connect directly, or use a system, shared, or custom proxy. Custom proxies support HTTP, HTTPS, SOCKS5, and authentication. Passwords stay in the credential store, and matching configurations reuse connections without changing how other requests are routed.
+- **Background MCP connections**: Set `background: true` on `nodes_connect` and use the returned `operation_ref` to check progress or cancel a pending connection. Cancellation leaves shared connections in use by terminals, SFTP, or port forwarding intact. (PR [#1000](https://github.com/AnalyseDeCircuit/oxideterm/pull/1000))
+- **Per-connection Host Tools**: The new **Enable Host Tools** switch defaults to on. Turning it off disables host monitoring, snapshots, and management tools for that connection, including Host Tools requests from AI, MCP, and plugins. Hidden monitoring panels stop their page-specific sampling, and repeated failures trigger longer retry intervals.
+- **Approval previews**: Built-in AI tool cards show pending commands even when arguments are collapsed. **View Details** expands the current external MCP request. Terminal previews distinguish control keys and an appended Enter. Fixed mouse-wheel scrolling in floating approvals so you can read long commands without dragging the scrollbar. ([#996](https://github.com/AnalyseDeCircuit/oxideterm/issues/996))
+- **Tool limits and continuation**: Separate messages explain when a run hits the round limit or requests too many calls in one round. Completed tool calls and their matching results carry over after a round limit, transient streaming error, or cancellation. The maximum round setting can now exceed 30; the default remains 25. ([#995](https://github.com/AnalyseDeCircuit/oxideterm/issues/995))
+- **Nested scrolling in AI settings**: In **Provider Settings** and **Model context capacity (advanced)**, the list under the pointer scrolls first. The surrounding page takes over at the boundary instead of moving at the same time.
+
+#### 🛠️ Desktop compatibility
+
+- **Windows**: Fixed a taskbar icon that could stay unchanged after the system tray icon had already switched.
+- **Ubuntu**: Fixed missing Dock highlighting for the focused window on first launch under X11 and XWayland.
+- **Nix**: Fixed a build failure caused by a source hash that did not match the locked `russh` revision. (PR [#1000](https://github.com/AnalyseDeCircuit/oxideterm/pull/1000))
+
+#### 👥 Contributors
+
+Special thanks to:
+
+- @TrustAsia: Documented SFTP panel settings and background access when opening SSH connections (PR [#998](https://github.com/AnalyseDeCircuit/oxideterm/pull/998)).
+- @BilityLeu: Improved batch SSH logins with shared TOTP credentials and added cancellable background connections for MCP (PR [#1000](https://github.com/AnalyseDeCircuit/oxideterm/pull/1000)).
+
+## 2.5.6
+
+#### ✨ Key Highlights
+
+- **Streamlined chrome, cascading menus & Quick Commands**: Converged the terminal command bar (including Git, CWD, and Project popovers), SFTP toolbars, tab titles, and 2-level right-click menus, and rebuilt Quick Commands into a compact launcher drawer with 28 built-in ops commands.
+- **27 app icons & full-bleed Windows icons**: Added 15 dark, styled, and special-edition app icons organized into 4 groups in Appearance settings, plus full-bleed 32-bit Windows icons with DPI-aware big/small handles.
+- **Actionable SSH failure diagnostics**: Identifies the failing jump hop and transport/auth/PTY stage with redacted diagnostic reports and one-off keyboard-interactive (2FA) retries.
+- **GPUI 0.3.0 / WGPU 31.0.1 & lower idle overhead**: Migrated the rendering stack, replaced background polling with event-driven updates, localized UI repaints across panes and toolbars, and eliminated nested frosted-glass blur passes.
+- **Zero-footprint log Off mode & transfer hardening**: Added **Off / Standard / Debug** diagnostics logging with zero disk writes in **Off** mode, bounded SFTP RPC timeouts with `uid/gid` preservation, and per-credential TOTP replay serialization.
+
+#### 🎨 Interface refinement & ergonomics
+
+- **Terminal command bar & popovers**: Consolidated secondary controls into a single **View & Rules** popover with in-popover Highlight Rules switching, merged the active broadcast pill into one clickable button, removed duplicate recording controls and decorative local/remote indicators, exposed Long-Line View exit only while active, and removed the top accent border on compact sender focus. Redesigned the Git popover with one-click header **Fetch / Pull / Push** actions and 3 tabs (**Changes / Branches / More**, hiding the commit composer on clean worktrees and warning-tinting destructive actions); updated the CWD popover to compact single-line rows with single-click browsing, `←`/`→` navigation, search-safe sorting, and non-overlapping chip tooltips.
+- **Streamlined SFTP sidebar & dual-pane headers**: Reduced the embedded SFTP sidebar header from 12–13 wrapped icons to 5 icons on two non-wrapping rows with a unified pane action menu (including single-layer in-popover bookmarks and an active corner indicator for terminal follow / server pin). Reduced dual-pane SFTP headers to 3 local and 4 remote icons, moved **Up** left of the path bar, enabled single-click path editing on the breadcrumb trailing space, fixed the local root `/` icon, and surfaced synchronized browsing only while enabled.
+- **Shorter tabs & cascading right-click menus**: Dropped redundant type prefixes from SFTP, IDE, and Port Forwards tabs (keeping full type-qualified hover tooltips), unified Simplified Chinese `SFTP` labeling, and refined tab font size (13px) and horizontal padding. Grouped both the tab context menu (18 items → 7) and terminal context menu (18–22 items → 9) into clean 2-level cascading submenus with edge-flipping placement.
+- **15 new app icons & grouped picker**: Expanded App Icon choices to 27 variants—adding 9 dark/styled designs (Obsidian Oxide, Stealth Mono, Dark Verdigris, Brushed Titanium, CRT Phosphor, Amber CRT, Cyber Synth, Pixel 8-Bit, Terminal Window) and 6 special editions (Solar Eclipse, Mechanical Keycap, LED Dot Matrix, Neon Glass Tube, Aperture, Gold PCB Via)—grouped under **Light / Solid / Dark & Styled / Special Editions**, and aligned the `.oxide` document icon with the main brand mark.
+- **Quick Commands, Settings & connection form polish**: Rebuilt Quick Commands as a compact 2-line categorized launcher drawer with monospace command text and 28 built-in system, network, disk, and Docker commands; switched Settings sub-page switchers to full-width underline tabs; distinguished **Not Installed / Disabled / Unavailable / Ready** states for RDP, VNC, and SPICE plugins in connection forms with direct install/enable actions; fixed inflated sidebar minimum widths on 4K/ultrawide displays; refreshed GPUI toast borders and surfaces for consistent readability.
+
+#### 🔗 SSH diagnostics, SFTP & authentication
+
+- **SSH failure diagnostics & guided recovery**: Classifies network, handshake, host-key, authentication, private-key, agent, PTY, and shell failures, pinpoints the failing hop in multi-hop jump chains, offers targeted recovery actions (edit connection, pick key, adjust algorithms, edit hop, or run a one-off keyboard-interactive retry without altering saved auth settings), and copies an allowlist-redacted report free of raw logs or credentials. Unified keyboard-interactive auth wording across connection forms.
+- **SFTP timeouts & ownership preservation**: Added explicit timeouts for SFTP channel open, subsystem startup, metadata (`stat`/`symlink_stat`), and directory RPCs so half-open dead SSH links return clear errors instead of hanging indefinitely. Regular remote file saves now preserve `uid/gid` on a best-effort basis with `chown` applied before `chmod` so `setuid`/`setgid` bits survive saves, gracefully falling back to permission-only updates on restricted servers.
+- **Concurrent TOTP anti-replay waiting**: Serializes TOTP code consumption per `totp_credential_id` so concurrent logins to the same bastion wait cleanly for the next time-step (with cancellation support) instead of failing with replayed codes.
+
+#### ⚡ Rendering engine, performance & platform
+
+- **Zed GPUI 0.3.0 & WGPU 31.0.1 migration**: Migrated the vendored UI stack to Zed GPUI 0.3.0 and WGPU 31.0.1 with OxideTerm patches, invalidated stale DPI-scaled glyph caches, rejected failed GPU texture uploads cleanly, honored synchronous XIM commit flags for combined X11 text input, and streamed desktop HTTP asset responses.
+- **Terminal scheduling & frosted-glass GPU reduction**: Coalesced SSH terminal wakeups, scheduled background parsing by pane visibility, reclaimed hidden view caches, moved scrollback search matching off the UI thread, and prioritized focused panes under split contention. Kept the sticky AI prompt header solidly opaque with no nested `backdrop_blur` (exempted from sidebar tint clamping so scrolled text never bleeds through) and consolidated the bottom command bar + sender into a single blur pass.
+- **Idle wakeup reduction & on-demand sampling**: Replaced periodic polling with file notifications for settings/connections and window/focus events for plugin overlays, and slowed idle Git/project checks until commands finish. Hidden latency indicators no longer probe (concurrent samples share one request while health checks still probe fresh), and hiding or locking the window pauses recording timer/playback updates until you return.
+- **Localized workspace & terminal updates**: Reused Active Sessions lists per refresh and shared common terminal preferences across batch pane updates; localized compact command-sender typing updates and collected quick-command broadcast targets in a single pass; shared compiled trigger regexes across sessions (with compilation error reporting); indexed text fragments during cross-paragraph drag-selection; and scoped plugin toolbar updates and translated labels per pane.
+- **Windows icons, metadata & package managers**: Re-exported `icon.ico` and all 27 variant `.ico` files as 100% full-bleed 32-bit RGBA icons (16–256px, removing macOS outer padding and legacy 8-bit small-size halos) with separate DPI-sized `SM_CXICON` (big) and `SM_CXSMICON` (small/tray) Win32 handles; embedded verified Windows product version metadata in release executables; updated all 11 README translations with official Homebrew Cask (`brew install --cask oxideterm`) and Windows Winget (`winget install AnalyseDeCircuit.OxideTerm`) commands.
+
+#### 🛠️ Diagnostics privacy & reliability fixes
+
+- **Three-mode diagnostics logging (`Off / Standard / Debug`)**: Replaced the boolean debug-logging toggle in **Settings → Help** with an **Off / Standard / Debug** dropdown while keeping backward compatibility with `diagnostics.debugLogging`. In **Off** mode, OxideTerm creates no runtime or crash log files, skips starting the background non-blocking log queue, clears the in-memory flight recorder, and skips snapshot dumps on **Open Logs**, activating lazily if re-enabled mid-session.
+- **Plugin compatibility messages**: When a plugin’s version requirement isn’t met, the message now shows the running OxideTerm version rather than the version of the plugin manager’s UI component.
+- **Windows startup on mixed-DPI displays**: Fixed a crash when restoring a window that filled the width or height of a monitor’s work area at fractional scaling while preserving valid negative coordinates on secondary monitors. ([#990](https://github.com/AnalyseDeCircuit/oxideterm/issues/990))
+- **Debian / Ubuntu installation**: Updated READMEs and release notes to use `sudo apt install ./OxideTerm_*_linux_*.deb` so APT resolves missing dependencies in one step (run `sudo apt --fix-broken install` if a prior install left the package unconfigured). ([#989](https://github.com/AnalyseDeCircuit/oxideterm/issues/989))
+- **AI prompt tracking & Help settings reliability**: Prevented AI command prompt tracking from deadlocking on common prompts or full scrollback buffers, persisted draft AI safety mode choices before the first conversation is created, and moved external Help URL/path launches off the UI thread so Windows `ShellExecuteW` cannot pump a nested message loop during input dispatch. ([#987](https://github.com/AnalyseDeCircuit/oxideterm/issues/987))
+
+## 2.5.5
+
+#### ✨ Key Highlights
+
+- **Native Windows X11 forwarding**: Loopback X11 with SECURITY negotiation (no `xauth`), optional managed VcXsrv plugin, and auto-discovery for system VcXsrv / Xming.
+- **Live-switchable Linux system titlebars**: Toggle between OxideTerm's custom titlebar and native desktop window decorations on the fly without restarting.
+- **Unified floating approval bar**: Approve or deny live AI tool runs and external Public MCP requests in place with a scrollable preview from the bottom-right corner.
+- **One-step terminal duplication**: Duplicate the active SSH, Local, or WSL terminal (`Cmd/Ctrl+Shift+N`) while keeping its current working directory.
+- **High-impact reliability fixes**: Eliminated Windows large-selection context-menu freezes, Linux automount file-manager stalls, empty Unix FTP root listings, and WSL directory jumps.
+
+#### 🖥️ Windows, Linux & platform experience
+
+- **Native Windows X11 forwarding**: Added native X11 forwarding on Windows over loopback with X11 SECURITY negotiation (no local `xauth` required), an optional managed VcXsrv runtime plugin shared across SSH sessions on x64 and ARM64, automatic discovery and launch of system-installed VcXsrv / Xming, and live X11 runtime status with plugin setup actions in the connection form.
+- **Linux system titlebar**: Added a **Use system titlebar** option under Appearance on Linux with live switching between OxideTerm's custom titlebar and native desktop window decorations without restarting. ([#977](https://github.com/AnalyseDeCircuit/oxideterm/issues/977))
+- **Linux DEB launcher icons**: Aligned packaged icons with the desktop ID, refreshed the icon cache on install, and added a theme-aware `/usr/share/pixmaps` fallback for Qt and dock launchers. ([#978](https://github.com/AnalyseDeCircuit/oxideterm/issues/978))
+- **WSL terminal directories in File Manager**: Opening a WSL terminal directory in the file manager now resolves the active distribution, maps standard drive mounts to Windows paths, and preserves UNC share roots in breadcrumbs and parent navigation. ([#980](https://github.com/AnalyseDeCircuit/oxideterm/issues/980))
+- **Custom Git Bash discovery on Windows**: Detects custom Git for Windows installs via registry, `PATH`, and standard install roots without mistaking unrelated Bash shells for Git Bash. (PR [#971](https://github.com/AnalyseDeCircuit/oxideterm/pull/971))
+- **Windows CLI `--cwd` paths**: Simplified canonicalized working directories with `dunce` so `oxideterm terminal --cwd` no longer passes verbatim `\\?\` prefixes into `cmd.exe`, PowerShell, or default shell prompts. ([#985](https://github.com/AnalyseDeCircuit/oxideterm/issues/985))
+
+#### ⌨️ Terminal & workspace
+
+- **Duplicate active terminal**: Added a configurable shortcut (`Cmd+Shift+N` / `Ctrl+Shift+N`) and tab context menu action to duplicate the current SSH, Local, or WSL terminal while preserving its working directory. ([#972](https://github.com/AnalyseDeCircuit/oxideterm/issues/972))
+- **Context menu responsiveness & Windows clipboard**: Fixed a UI freeze when opening the terminal context menu with large or folded selections by checking Free-Type guards before extracting scrollback, and streamlined Windows clipboard UTF-16/CRLF encoding to avoid multiple full-buffer copies.
+- **Frosted glass controls & background loading**: Separated frosted glass blur strength from background opacity (skipping blur at zero strength) and streamed PNG and JPEG background posters with bounded memory buffers.
+- **Kermit settings & command palette**: Moved Kermit transfer options out of the SSH right-click menu into persistent **Settings → Terminal → Transfer** preferences alongside XMODEM, and added manual Kermit upload/receive actions to the Command Palette for active SSH and serial panes.
+- **Password visibility buttons**: Centered the password reveal eye icon across connection forms and saved-password fields across compact, comfortable, and spacious UI densities.
+
+#### 🤖 AI assistant & MCP
+
+- **Unified floating approval bar**: Live AI tool approvals now stay directly actionable (**Deny / Allow once**) with a scrollable preview instead of requiring a switch back to the AI panel for long or multiline commands. External Public MCP pending actions now appear in the same bottom-right floating bar with direct **Approve / Reject** buttons and quick navigation to MCP settings, hiding automatically when the MCP settings page is already open.
+- **Older MCP HTTP gateways**: Negotiates supported legacy MCP protocol versions when older HTTP gateways return method-not-found during initialization. (PR [#970](https://github.com/AnalyseDeCircuit/oxideterm/pull/970))
+
+#### 🔗 SSH, forwarding, files & cloud sync
+
+- **Single-hop SSH host key preflight**: Direct (non-jump) connections opened from the session tree now preflight unknown host keys and show the trust dialog instead of failing immediately at transport start. (PR [#976](https://github.com/AnalyseDeCircuit/oxideterm/pull/976))
+- **Remote listening port ownership & instant baseline**: Distinguished OxideTerm's own remote forwards, other SSH tunnels, and remote services with dedicated filter chips ([#975](https://github.com/AnalyseDeCircuit/oxideterm/issues/975)), and surfaced remote port detection on the first sample without waiting for a later poll. (PR [#974](https://github.com/AnalyseDeCircuit/oxideterm/pull/974))
+- **FTP root directory listing**: Fixed empty root listings on Unix FTP servers by supporting RFC 3659 `OS.unix=symlink` / `slink:` facts, 5-digit `UNIX.mode`, POSIX ACL markers (`+`/`.`/`@`), and `CWD` + bare `MLSD`/`LIST` fallback.
+- **Non-blocking local file loading on Linux**: Avoided probing Linux automount paths during capacity checks and moved drive discovery and local directory reads off the UI thread so unresponsive mounts no longer stall the file manager or SFTP pane. ([#981](https://github.com/AnalyseDeCircuit/oxideterm/issues/981))
+- **Cloud Sync export review**: Lists unselected SSH connections that own forwarding rules and asks for explicit confirmation before omitting orphaned rules during local export.
+- **Host Tools container probing**: Failed automatic container probes on hosts without a container engine now stay silent and stop retrying on every lifecycle tick until manually refreshed or the session reconnects; closing, reconnecting, switching hosts, or disabling container monitoring resets container state and discards stale in-flight captures. (PR [#984](https://github.com/AnalyseDeCircuit/oxideterm/pull/984))
+- **Plugin authorization & recording compatibility**: Scoped plugin device-authorization progress reports to the requesting process and normalized legacy recorded grid heights during replay.
+
+#### 👥 Contributors
+
+Thank you to the contributors to this release:
+
+- @samchaolau: Immediate remote port detection baseline and single-hop SSH host key preflight (PR [#974](https://github.com/AnalyseDeCircuit/oxideterm/pull/974), PR [#976](https://github.com/AnalyseDeCircuit/oxideterm/pull/976)).
+- @sichunqin: Legacy MCP HTTP gateway negotiation and custom Git Bash discovery on Windows (PR [#970](https://github.com/AnalyseDeCircuit/oxideterm/pull/970), PR [#971](https://github.com/AnalyseDeCircuit/oxideterm/pull/971)).
+- @moro-s: Quiet one-shot container discovery failures and session-scoped container state resets in Host Tools (PR [#984](https://github.com/AnalyseDeCircuit/oxideterm/pull/984)).
+
 ## 2.5.4
 
 OxideTerm 2.5.4 lets you keep two independent tab groups side by side. Watch production logs on the left while switching between test hosts on the right. Resizing terminals with long scrollback now takes less work, and multiple sessions share more resources.

@@ -32,10 +32,10 @@ OxideTerm 是一款免费开源的原生 SSH 客户端，支持 macOS、Windows 
 ## 为什么选择 OxideTerm
 
 - **老工具一键迁移。** 支持导入 `~/.ssh/config`，以及 SecureCRT、Xshell、Termius、MobaXterm、WindTerm、Electerm、FinalShell 和 XTerminal 的会话，保存前可预览。
+- **全平台，全协议。** macOS、Windows 和 Linux（覆盖 x64、ARM64、RISC-V 和 LoongArch64），以及 [iOS 和 Android](https://github.com/AnalyseDeCircuit/OxideTerm-mobile)。支持 SSH、SFTP、RDP/VNC/SPICE、Mosh、Eternal Terminal、Docker、串口、Telnet 和 BLE，从老旧 OpenSSH 服务器到后量子密钥交换和 SM2/SM3/SM4 国密算法都能连。
 - **持续维护，不断更新。**
 - **省内存。** 基于 [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)（Zed 编辑器背后的框架）在 GPU 上绘制，无 Electron、无 WebView、无 GC。配合终端回滚压缩，空闲时 macOS 约 81 MB、Windows 约 24 MB。
 - **随心定制。** 应用与终端主题分开设置，内置主题编辑器，支持毛玻璃、图片与视频背景，单个标签页最多 16 个分屏。
-- **全平台，全协议。** macOS、Windows 和 Linux，覆盖 x64、ARM64、RISC-V 和 LoongArch64。支持 SSH、Mosh、Eternal Terminal、SFTP、Docker、串口、Telnet、BLE 和 RDP/VNC/SPICE，从老旧 OpenSSH 服务器到后量子密钥交换和 SM2/SM3/SM4 国密算法都能连。
 - **能离线，AI 可选。** 一个开关（或 `--offline` 参数）关掉更新检查、在线历史版本和插件市场请求，本地和内网连接照常工作，适合隔离网络。AI 默认关闭，不手动打开就完全不会用到。无论哪种情况，都不需要账号，也没有任何遥测。
 - **为编程 Agent 而生。** Claude Code 和 Codex 通过 ACP 接入，其他 Agent CLI 一键启动；通过 MCP，Agent 可以读取已打开的终端并连接主机，权限随时可撤回。另附 `SKILL.md` 技能和内置远程 IDE。
 
@@ -85,11 +85,11 @@ OxideTerm 是一款免费开源的原生 SSH 客户端，支持 macOS、Windows 
 
 ![组合 SSH、本地终端、笔记和 SFTP 的四窗格工作区](../../docs/screenshots/mixed-workspace.png)
 
-### 会话管理器
+### 连接管理器
 
 按分组整理已保存的连接，也可以从 SSH 配置或其他客户端导入。
 
-![按分组展示演示连接的会话管理器](../../docs/screenshots/session-manager.png)
+![连接管理器中的演示主机分组](../../docs/screenshots/session-manager.png)
 
 ### 终端
 
@@ -148,7 +148,7 @@ OxideTerm 会列出服务器上正在监听的端口。点一下就能转发其�
 
 ### 工作区
 
-- 会话管理器：搜索、排序、分组、导入和导出已保存的连接，支持嵌套分组、标签、颜色、图标和备注
+- 连接管理器：搜索、排序、分组、导入和导出已保存的连接，支持嵌套分组、标签、颜色、图标和备注
 - 从 `~/.ssh/config` 导入，支持 `Match` 块、`ProxyJump` 链和 `RemoteCommand`，导入的主机会随配置文件保持更新
 - 从 SecureCRT、Xshell、Termius、MobaXterm、WindTerm、Electerm、FinalShell 和 XTerminal（SSH）导入，保存前可预览
 - 标签页范围：只显示全部标签页、全局页面、本地终端或某一台服务器，隐藏的会话照常运行
@@ -177,7 +177,8 @@ OxideTerm 会列出服务器上正在监听的端口。点一下就能转发其�
 - 原生 `tmux -CC` 控制模式，支持窗格布局和可拖动的分隔线
 - 同步组可以把你的输入同时发到多个终端；命令发送器能按节奏、间隔和重复次数发送文本或十六进制数据
 - 快捷命令支持分组、置顶、文本/选项/保密参数，以及控制在哪些主机上显示的规则
-- 会话日志支持文件名模板、大小和保留期限以及可选的 ANSI 控制码；另有 `.cast` 录制和内置播放器
+- [会话日志](../user-guide/zh-Hans/desktop.md#会话日志)在连接期间自动写入文件，支持文件名模板、大小上限和保留期限，可选保留 ANSI 控制码
+- 支持 `.cast` 录制和内置播放器回放
 - 复制、剪切和粘贴可以直接作用于 Vim、Neovim 或 Emacs 中的选区，本地和受支持的 SSH 会话都能用
 - 按连接设置 Backspace 和 Delete 键发送的序列以及文本编码
 
@@ -338,12 +339,16 @@ oxideterm oxide export ./profile.oxide --connection prod --password-stdin
 ### macOS
 
 ```bash
-brew install --cask AnalyseDeCircuit/tap/oxideterm
+brew install --cask oxideterm
 ```
 
 ### Windows
 
 ```powershell
+# Winget
+winget install AnalyseDeCircuit.OxideTerm
+
+# Scoop
 scoop bucket add extras
 scoop install oxideterm
 ```
@@ -357,7 +362,7 @@ scoop install oxideterm
 chmod +x OxideTerm_*_linux_*.AppImage && ./OxideTerm_*_linux_*.AppImage
 
 # Debian / Ubuntu
-sudo dpkg -i OxideTerm_*_linux_*.deb && sudo apt-get install -f
+sudo apt install ./OxideTerm_*_linux_*.deb
 
 # Fedora / RHEL-compatible
 sudo dnf install ./OxideTerm_*_linux_*.rpm
@@ -375,7 +380,7 @@ nix run github:AnalyseDeCircuit/oxideterm
 
 ### 快速上手
 
-1. 打开 **会话管理器** 添加服务器，或从 `~/.ssh/config` 导入主机。
+1. 打开 **连接管理器** 添加服务器，或从 `~/.ssh/config` 导入主机。
 2. 连接服务器，打开终端。
 3. 在同一台服务器上打开 SFTP、端口转发或 IDE。
 4. 如需使用 OxideSens，请在 **设置** 中添加 AI 服务商。
@@ -413,7 +418,7 @@ cargo run
 ./scripts/build/build-agent.sh
 ```
 
-使用 Nix 时，可以运行 `nix build .#oxideterm`、`nix run .#oxideterm` 或 `nix develop`。CLI 的构建产物位于 `crates/oxideterm-gpui-app/resources/cli-bin/<target-triple>/oxideterm`。
+使用 Nix 时，可以运行 `nix build .#oxideterm`、`nix run .#oxideterm` 或 `nix develop`。CLI 的构建产物位于 `crates/app/oxideterm-gpui-app/resources/cli-bin/<target-triple>/oxideterm`。
 
 ### 整体结构
 
@@ -437,7 +442,7 @@ crates/
 ├── oxideterm-ai/              # OxideSens: providers, MCP, RAG
 ├── oxideterm-cli/             # The oxideterm command
 ├── oxideterm-i18n/            # Locale catalogs for the 11 interface languages
-└── gpui-pre/                   # Patched copy of GPUI
+└── gpui/                      # Patched Zed GPUI and Linux XIM
 ```
 
 继续阅读：[开发指南](../../docs/development/zh-Hans/README.md)、[crate 地图](../../docs/development/zh-Hans/crate-map.md)和[架构概览](../../docs/user-guide/zh-Hans/architecture.md)。
@@ -474,7 +479,7 @@ OxideTerm 基于以下开源项目构建：
 
 - [russh](https://github.com/warp-tech/russh) 和 [aws-lc-rs](https://github.com/aws/aws-lc-rs)：SSH 协议与加密
 - [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)：来自 Zed 编辑器的 GPU 加速界面框架
-- [alacritty_terminal](https://github.com/alacritty/alacritty)：终端模拟（VT100–VT500）
+- [Alacritty](https://github.com/alacritty/alacritty)：[OxideTerm 终端引擎](../../crates/terminal/oxideterm-terminal-engine/UPSTREAM.md)的屏幕、原生 PTY 和参考测试源自该项目
 - [portable-pty](https://github.com/wez/wezterm/tree/main/pty)：本地 Shell，在 Windows 上使用 ConPTY
 - [Tokio](https://tokio.rs)：异步运行时
 - [Wasmtime](https://wasmtime.dev/)：运行 WASM 插件

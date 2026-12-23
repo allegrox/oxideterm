@@ -1,0 +1,22 @@
+[package]
+name = "zed-xim-ctext"
+description = "Compound Text encoder and decoder with CJK support"
+version = "0.3.0"
+authors = ["Riey <creeper844@gmail.com>"]
+repository = "https://github.com/Riey/xim-rs"
+edition = "2018"
+license = "MIT"
+
+[lib]
+name = "xim_ctext"
+
+[dependencies]
+encoding_rs = "0.8.28"
+
+[features]
+default = ["std"]
+std = []
+
+# Vendored third-party crate; explicitly opt out of workspace lints to silence
+# Cargo's missing_lints_inheritance warning without enforcing workspace rules on 2018-edition code.
+[lints]

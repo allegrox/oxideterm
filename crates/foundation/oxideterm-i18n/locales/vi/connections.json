@@ -1,0 +1,201 @@
+{
+  "connections": {
+    "state": {
+      "connecting": "Đang kết nối...",
+      "active": "Hoạt động",
+      "idle": "Rảnh",
+      "disconnecting": "Đang ngắt kết nối...",
+      "disconnected": "Đã ngắt kết nối",
+      "error": "Lỗi: {{error}}"
+    },
+    "events": {
+      "connection_lost_reconnecting": "Mất kết nối - đang kết nối lại...",
+      "connection_closed": "Kết nối đã đóng"
+    },
+    "time": {
+      "just_now": "Vừa xong",
+      "mins_ago": "{{count}} phút trước",
+      "hrs_ago": "{{count}} giờ trước"
+    },
+    "panel": {
+      "title": "Kết nối SSH nền",
+      "description": "Quản lý kết nối SSH hoạt động và cài đặt keep-alive",
+      "refresh": "Làm mới",
+      "no_connections": "Không có kết nối SSH hoạt động",
+      "no_connections_hint": "Kết nối mới sẽ xuất hiện ở đây",
+      "terminals": "{{count}} Terminal",
+      "sftp": "{{count}} SFTP",
+      "forwards": "{{count}} Chuyển tiếp",
+      "created": "Tạo lúc: {{time}}",
+      "idle_hint": "Rảnh - {{keepAlive}}",
+      "keep_alive_enabled": "Keep Alive",
+      "disconnect_in": "Ngắt kết nối sau {{min}} phút"
+    },
+    "keep_alive": {
+      "enable_tooltip": "Bật Keep Alive (Không bao giờ ngắt kết nối)",
+      "disable_tooltip": "Tắt Keep Alive (Ngắt kết nối sau {{min}} phút rảnh)",
+      "legend_enabled": "Keep Alive: Không tự động ngắt kết nối",
+      "legend_disabled": "Tiêu chuẩn: Tự động ngắt kết nối sau {{min}} phút rảnh",
+      "global_never_tooltip": "Cài đặt toàn cầu: không giới hạn thời gian"
+    },
+    "monitor": {
+      "title": "Nhóm kết nối",
+      "loading": "Đang tải thống kê...",
+      "idle_timeout": "Rảnh: {{min}} phút",
+      "idle_timeout_immediate": "Rảnh: ngắt kết nối ngay",
+      "idle_timeout_never": "Rảnh: không giới hạn",
+      "active": "Hoạt động",
+      "idle": "Rảnh",
+      "reconnecting": "Đang kết nối lại",
+      "link_down": "Mất kết nối",
+      "terminals": "Terminal",
+      "sftp": "SFTP",
+      "forwards": "Chuyển tiếp",
+      "summary": "Tổng: {{total}} kết nối • Tham chiếu: {{refs}}",
+      "live": "Trực tiếp",
+      "overview_pool_usage": "Mức sử dụng nhóm",
+      "overview_consumers": "Thành phần sử dụng",
+      "overview_attention": "Cần chú ý",
+      "overview_healthy": "Không có kết nối nào đang kết nối lại hoặc bị gián đoạn",
+      "overview_error": "Lỗi",
+      "overview_refresh_interval": "Cập nhật mỗi {{seconds}} giây",
+      "topology_nodes_edges": "Nodes: {{nodes}} • Edges: {{edges}}",
+      "topology_roots_children": "{{roots}} roots / {{children}} children",
+      "ide": "IDE"
+    },
+    "status": {
+      "reconnecting_title": "Đang kết nối lại",
+      "reconnecting_wait": "Kết nối đang được khôi phục. Vui lòng đợi và thử lại.",
+      "reconnect_unstable": "Kết nối không ổn định",
+      "try_again_later": "Kết nối chưa ổn định. Vui lòng thử lại sau.",
+      "connection_failed": "Kết nối thất bại",
+      "no_connection_id": "Không có ID kết nối nào được gán sau khi kết nối lại."
+    },
+    "failedFetchStats": "Không thể lấy thống kê",
+    "ble": {
+      "resolve": {
+        "no_adapters": "Không có bộ chuyển đổi Bluetooth khả dụng",
+        "adapter_open_failed": "Mở bộ chuyển đổi BLE thất bại: {error}",
+        "device_enumeration_failed": "Liệt kê thiết bị BLE thất bại: {error}",
+        "scan_failed": "Quét BLE thất bại: {error}",
+        "no_device_matched": "Không có thiết bị BLE trong phạm vi khớp với hồ sơ ({identity})",
+        "ambiguous_device": "Nhiều thiết bị BLE khớp với {identity}; hãy quét lại và chọn một thiết bị.",
+        "device_busy": "Thiết bị BLE ({device}) đã được mở; hãy đóng terminal của thiết bị trước khi mở lại.",
+        "cancelled": "Đã hủy kết nối BLE",
+        "connect_failed": "Kết nối thiết bị BLE thất bại: {error}",
+        "service_discovery_failed": "Khám phá dịch vụ thất bại: {error}",
+        "service_mismatch": "Thiết bị khớp nhưng không quảng bá dịch vụ đích {uuid}",
+        "direct_connect_failed": "Kết nối trực tiếp tới {identity} thất bại: {reason}. Thử lại hoặc quét thiết bị qua kết nối mới.",
+        "invalid_service_uuid": "UUID dịch vụ không hợp lệ: {uuid}"
+      }
+    },
+    "errors": {
+      "chain_busy_desc": "Một chuỗi kết nối khác đang được thực hiện. Vui lòng chờ.",
+      "chain_busy_title": "Thao tác đang diễn ra",
+      "chain_failed_desc": "Thất bại tại nút {{position}}/{{total}}: {{error}}",
+      "chain_failed_title": "Kết nối thất bại",
+      "generic_title": "Lỗi kết nối",
+      "node_connecting_desc": "Nút này đã đang được kết nối.",
+      "node_connecting_title": "Đang kết nối"
+    },
+    "reconnect": {
+      "cancelled": "Đã hủy kết nối lại",
+      "completed": "Kết nối đã được khôi phục, {{count}} dịch vụ đã phục hồi",
+      "failed": "Kết nối lại thất bại: {{error}}",
+      "recovered": "Kết nối đã phục hồi — phiên được giữ nguyên",
+      "ssh_restored": "Kết nối SSH đã được khôi phục",
+      "starting": "{{name}} đang kết nối lại..."
+    },
+    "toast": {
+      "proxy_chain_desc": "Độ sâu chuỗi {{depth}}. Đã đồng bộ topology.",
+      "proxy_chain_established": "Đã thiết lập chuỗi proxy",
+      "proxy_chain_invalid": "Chuỗi proxy không hợp lệ",
+      "proxy_hop_auth_unsupported": "Jump host này dùng kiểu xác thực không được hỗ trợ",
+      "proxy_hop_kbi_unsupported": "Jump host này không hỗ trợ keyboard-interactive/2FA"
+    },
+    "trace": {
+      "failure": {
+        "dns": "Không phân giải được tên máy chủ. Kiểm tra địa chỉ và DNS.",
+        "refused": "Kết nối bị từ chối. Kiểm tra cổng và dịch vụ SSH.",
+        "unreachable": "Không thể đến máy chủ. Kiểm tra mạng, VPN và tuyến đường.",
+        "timeout": "Đã hết thời gian. Kiểm tra mạng và phản hồi máy chủ.",
+        "reset": "Kết nối bị ngắt. Kiểm tra mạng và nhật ký máy chủ.",
+        "algorithm": "Không có thuật toán SSH chung. Mở chi tiết để so sánh.",
+        "changed": "Khóa máy chủ đã thay đổi. Hãy xác minh dấu vân tay với quản trị viên trước.",
+        "host_key": "Không thể xác minh khóa máy chủ. Kiểm tra dấu vân tay.",
+        "password": "Máy chủ từ chối xác thực bằng mật khẩu. Kiểm tra tên người dùng và mật khẩu.",
+        "public_key": "Khóa công khai bị từ chối. Kiểm tra tên người dùng và khóa được phép.",
+        "interactive": "Xác thực tương tác thất bại. Kiểm tra thông tin được yêu cầu.",
+        "auth": "Xác thực thất bại. Kiểm tra tài khoản và phương thức.",
+        "key_only": "Máy chủ chỉ hỗ trợ khóa công khai. Hãy chọn khóa riêng.",
+        "unavailable": "Máy chủ không cung cấp cách xác thực này. Xem chi tiết.",
+        "additional": "Đã qua một bước xác thực. Cần xác minh thêm.",
+        "key_missing": "Không dùng được khóa riêng. Kiểm tra đường dẫn và định dạng.",
+        "passphrase": "Thiếu hoặc sai mật khẩu khóa riêng. Hãy nhập lại.",
+        "agent": "SSH Agent không có khóa khả dụng. Kiểm tra agent hoặc chọn khóa riêng.",
+        "pty": "Không thể cấp phát thiết bị đầu cuối. Kiểm tra quyền PTY.",
+        "shell": "Không thể khởi động shell. Kiểm tra quyền đăng nhập.",
+        "unknown": "Bước này thất bại. Xem chi tiết kỹ thuật.",
+        "edit": "Sửa kết nối",
+        "edit_hop": "Sửa chặng {{hop}}",
+        "choose_key": "Chọn khóa riêng",
+        "algorithms": "Thuật toán",
+        "try_interactive": "Thử xác thực tương tác",
+        "collapse": "Thu gọn",
+        "details": "Chi tiết kỹ thuật",
+        "copied": "Đã sao chép",
+        "copy": "Sao chép chẩn đoán",
+        "hop": "Chặng {{current}}/{{total}} thất bại: {{label}}"
+      },
+      "connected": "Đã kết nối · {{elapsed}}",
+      "connecting": "Đang kết nối {{label}}",
+      "connecting_chain": "Đang kết nối {{current}}/{{total}}: {{label}}",
+      "failed": "Kết nối thất bại: {{label}}",
+      "reconnecting": "Đang kết nối lại {{label}}",
+      "reconnecting_chain": "Đang kết nối lại {{current}}/{{total}}: {{label}}",
+      "diagnostics": {
+        "kind": {
+          "key_exchange": "trao đổi khóa",
+          "host_key": "khóa host",
+          "cipher": "mã hóa",
+          "mac": "MAC",
+          "compression": "nén"
+        },
+        "summary": {
+          "key_exchange": "Máy chủ chỉ cung cấp các thuật toán trao đổi khóa chưa được bật trong chính sách bảo mật hiện tại.",
+          "host_key": "Thuật toán khóa host của máy chủ không khớp với chính sách bảo mật hiện tại.",
+          "host_key_ssh_rsa": "Máy chủ chỉ hỗ trợ khóa host ssh-rsa, vốn bị tắt theo mặc định.",
+          "cipher": "Danh sách mã hóa của máy chủ không giao nhau với chính sách hiện tại của client.",
+          "cipher_legacy": "Máy chủ chỉ cung cấp mã hóa cũ như CBC hoặc 3DES. Hãy nâng cấp máy chủ hoặc bật rõ chế độ tương thích legacy.",
+          "mac": "Danh sách MAC của máy chủ không giao nhau với chính sách hiện tại của client. Hãy nâng cấp máy chủ hoặc bật chính sách MAC tương thích.",
+          "compression": "Chế độ nén của máy chủ không giao nhau với chính sách client."
+        },
+        "client_offered": "Client cung cấp: {{algorithms}}",
+        "server_offered": "Máy chủ cung cấp: {{algorithms}}",
+        "missing_match": "Thiếu điểm chung: {{reason}}",
+        "no_common": "không có thuật toán {{kind}} chung"
+      },
+      "stage": {
+        "ble_opening_adapter": "Đang mở bộ điều hợp Bluetooth",
+        "ble_direct_connect": "Kết nối trực tiếp (bỏ qua quét)",
+        "ble_scanning": "Đang quét thiết bị Bluetooth",
+        "ble_matching": "Đang khớp thiết bị",
+        "ble_verifying_service": "Đang xác minh dịch vụ",
+        "ble_ready": "Sẵn sàng",
+        "authentication": "Đang xác thực",
+        "kerberos_credentials": "Đang kiểm tra thông tin Kerberos",
+        "gssapi_exchange": "Đang trao đổi token GSSAPI",
+        "fallback_authentication": "Đang thử xác thực dự phòng",
+        "host_key": "Đang kiểm tra khóa host",
+        "opening_transport": "Đang mở kênh truyền",
+        "preparing": "Đang chuẩn bị kết nối",
+        "pty": "Đang cấp phát PTY",
+        "queued": "Đã xếp hàng",
+        "ready": "Sẵn sàng",
+        "shell_ready": "Đang khởi động shell",
+        "ssh_handshake": "Bắt tay SSH"
+      },
+      "target_unknown": "đích"
+    }
+  }
+}

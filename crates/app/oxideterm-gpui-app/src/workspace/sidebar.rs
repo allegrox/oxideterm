@@ -1,0 +1,63 @@
+use super::*;
+use oxideterm_gpui_ui::IconButtonOptions;
+use oxideterm_gpui_ui::button::ButtonRadius;
+
+use oxideterm_gpui_shell::activity::PRIMARY_SIDEBAR_CONTENT_TOP_INSET;
+use oxideterm_gpui_shell::sessions as session_view;
+// Tauri EventLogPanel rows use `min-h-[24px]` with `px-3 py-1`; keep the
+// native estimate next to the shared virtual-list call so scroll-to-index and
+// sticky-bottom behavior stay browser-like.
+const EMBEDDED_SFTP_MIN_SESSION_FRACTION: f32 = 0.2;
+const EMBEDDED_SFTP_MAX_SESSION_FRACTION: f32 = 0.75;
+use oxideterm_gpui_shell::chrome::{context_rail_icon_button_options, context_rail_icon_color_hex};
+
+pub(super) use oxideterm_gpui_host_tools::ContextSidebarTool;
+pub(super) use oxideterm_gpui_shell::{ContextSidebarPanel, SidebarSection};
+
+use oxideterm_gpui_connections::active_sessions::ActiveSessionSidebarViewMode;
+
+impl WorkspaceApp {
+    pub(in crate::workspace) fn effective_sidebar_panel_section(&self) -> SidebarSection {
+        self.rails.section.panel()
+    }
+}
+
+mod activity;
+mod ai;
+mod ai_header;
+mod ai_model_picker;
+mod ai_transcript;
+mod helpers;
+mod region;
+mod sessions;
+
+mod state;
+mod titlebar;
+mod tools;
+pub(in crate::workspace) use titlebar::{
+    client_titlebar_button_layout, handle_window_drag_mouse_down,
+};
+
+pub(in crate::workspace) use ai::{
+    AiChatPromptKeyAction, ai_chat_prompt_key_action, ai_input_line_index_for_offset,
+    ai_input_visual_lines,
+};
+use helpers::*;
+pub(in crate::workspace) use oxideterm_gpui_shell::clamp_responsive_sidebar_width;
+
+#[cfg(test)]
+mod sidebar_persistence_tests {
+    use super::SidebarSection;
+
+    #[test]
+    fn retired_sidebar_keys_restore_supported_sections() {
+        for (key, expected) in [
+            ("connections", SidebarSection::Sessions),
+            ("saved", SidebarSection::Sessions),
+            ("sftp", SidebarSection::Sessions),
+            ("monitor", SidebarSection::HostTools),
+        ] {
+            assert_eq!(SidebarSection::from_settings_key(key), expected, "{key}");
+        }
+    }
+}

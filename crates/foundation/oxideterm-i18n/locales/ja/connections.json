@@ -1,0 +1,201 @@
+{
+  "connections": {
+    "state": {
+      "connecting": "接続中...",
+      "active": "アクティブ",
+      "idle": "アイドル",
+      "disconnecting": "切断中...",
+      "disconnected": "切断済み",
+      "error": "エラー: {{error}}"
+    },
+    "events": {
+      "connection_lost_reconnecting": "接続が切断されました - 再接続中...",
+      "connection_closed": "接続が閉じられました"
+    },
+    "time": {
+      "just_now": "たった今",
+      "mins_ago": "{{count}}分前",
+      "hrs_ago": "{{count}}時間前"
+    },
+    "panel": {
+      "title": "バックグラウンド SSH 接続",
+      "description": "アクティブなSSH接続とキープアライブ設定を管理",
+      "refresh": "更新",
+      "no_connections": "アクティブなSSH接続がありません",
+      "no_connections_hint": "新しい接続はここに表示されます",
+      "terminals": "{{count}}個のターミナル",
+      "sftp": "{{count}}個のSFTP",
+      "forwards": "{{count}}個の転送",
+      "created": "作成: {{time}}",
+      "idle_hint": "アイドル - {{keepAlive}}",
+      "keep_alive_enabled": "キープアライブ",
+      "disconnect_in": "{{min}}分後に切断"
+    },
+    "keep_alive": {
+      "enable_tooltip": "キープアライブを有効にする（切断しない）",
+      "disable_tooltip": "キープアライブを無効にする（{{min}}分のアイドル後に切断）",
+      "legend_enabled": "キープアライブ: 自動切断なし",
+      "legend_disabled": "標準: {{min}}分のアイドル後に自動切断",
+      "global_never_tooltip": "グローバル設定: タイムアウトなし"
+    },
+    "monitor": {
+      "title": "接続プール",
+      "loading": "統計を読み込み中...",
+      "idle_timeout": "アイドル: {{min}}分",
+      "idle_timeout_immediate": "アイドル: すぐに切断",
+      "idle_timeout_never": "アイドル: タイムアウトなし",
+      "active": "アクティブ",
+      "idle": "アイドル",
+      "reconnecting": "再接続中",
+      "link_down": "リンクダウン",
+      "terminals": "ターミナル",
+      "sftp": "SFTP",
+      "forwards": "転送",
+      "summary": "合計: {{total}}接続 • 参照: {{refs}}",
+      "live": "ライブ",
+      "overview_pool_usage": "プール使用状況",
+      "overview_consumers": "利用状況",
+      "overview_attention": "要確認",
+      "overview_healthy": "再接続中または切断された接続はありません",
+      "overview_error": "エラー",
+      "overview_refresh_interval": "{{seconds}}秒ごとに更新",
+      "topology_nodes_edges": "Nodes: {{nodes}} • Edges: {{edges}}",
+      "topology_roots_children": "{{roots}} roots / {{children}} children",
+      "ide": "IDE"
+    },
+    "status": {
+      "reconnecting_title": "接続を再確立中",
+      "reconnecting_wait": "接続を復元しています。しばらくお待ちいただいてから再試行してください。",
+      "reconnect_unstable": "接続が不安定",
+      "try_again_later": "接続がまだ安定していません。しばらくしてから再試行してください。",
+      "connection_failed": "接続に失敗しました",
+      "no_connection_id": "再接続後に接続 ID が割り当てられませんでした。"
+    },
+    "failedFetchStats": "統計情報の取得に失敗しました",
+    "ble": {
+      "resolve": {
+        "no_adapters": "利用可能なBluetoothアダプターがありません",
+        "adapter_open_failed": "BLEアダプターのオープンに失敗しました：{error}",
+        "device_enumeration_failed": "BLEデバイスの列挙に失敗しました：{error}",
+        "scan_failed": "BLEスキャンに失敗しました：{error}",
+        "no_device_matched": "付近にプロファイルに一致するBLEデバイスがありません（{identity}）",
+        "ambiguous_device": "{identity} に一致する BLE デバイスが複数あります。再スキャンしてデバイスを選択してください。",
+        "device_busy": "この BLE デバイス ({device}) はすでに開かれています。再度開く前にそのターミナルを閉じてください。",
+        "cancelled": "BLE 接続をキャンセルしました",
+        "connect_failed": "BLEデバイスへの接続に失敗しました：{error}",
+        "service_discovery_failed": "サービス探索に失敗しました：{error}",
+        "service_mismatch": "デバイスは一致しましたが、対象サービス {uuid} をアドバタイズしていません",
+        "direct_connect_failed": "{identity} への直接接続に失敗しました：{reason}。再試行するか、新規接続からデバイスをスキャンしてください。",
+        "invalid_service_uuid": "サービスUUIDが無効です：{uuid}"
+      }
+    },
+    "errors": {
+      "chain_busy_desc": "別の接続チェーンが進行中です。しばらくお待ちください。",
+      "chain_busy_title": "処理中です",
+      "chain_failed_desc": "ノード {{position}}/{{total}} で失敗しました: {{error}}",
+      "chain_failed_title": "接続に失敗しました",
+      "generic_title": "接続エラー",
+      "node_connecting_desc": "このノードはすでに接続処理中です。",
+      "node_connecting_title": "接続中です"
+    },
+    "reconnect": {
+      "cancelled": "再接続がキャンセルされました",
+      "completed": "接続が復元されました。{{count}} 個のサービスが回復しました",
+      "failed": "再接続に失敗しました: {{error}}",
+      "recovered": "接続が回復しました — セッション保持",
+      "ssh_restored": "SSH 接続が復元されました",
+      "starting": "{{name}} を再接続中..."
+    },
+    "toast": {
+      "proxy_chain_desc": "チェーン深度{{depth}}。トポロジが同期されました。",
+      "proxy_chain_established": "プロキシチェーン接続が確立されました",
+      "proxy_chain_invalid": "プロキシチェーンが無効です",
+      "proxy_hop_auth_unsupported": "このジャンプホストは未対応の認証方式を使用しています",
+      "proxy_hop_kbi_unsupported": "このジャンプホストは keyboard-interactive/2FA をサポートしていません"
+    },
+    "trace": {
+      "failure": {
+        "dns": "ホスト名を解決できません。アドレスと DNS を確認してください。",
+        "refused": "接続が拒否されました。ポートと SSH サービスを確認してください。",
+        "unreachable": "到達できません。ネットワーク、VPN、経路を確認してください。",
+        "timeout": "タイムアウトしました。通信とサーバーの応答を確認してください。",
+        "reset": "接続が切れました。通信とサーバーログを確認してください。",
+        "algorithm": "共通の SSH アルゴリズムがありません。詳細で比較してください。",
+        "changed": "ホスト鍵が変更されました。まず管理者に指紋を確認してください。",
+        "host_key": "ホスト鍵の検証に失敗しました。指紋を確認してください。",
+        "password": "パスワード認証が拒否されました。ユーザー名とパスワードを確認してください。",
+        "public_key": "公開鍵が拒否されました。ユーザー名と許可された鍵を確認してください。",
+        "interactive": "対話式認証に失敗しました。求められた認証情報を確認してください。",
+        "auth": "認証失敗。アカウントと認証方式を確認してください。",
+        "key_only": "公開鍵認証のみ利用できます。秘密鍵を選択してください。",
+        "unavailable": "この認証方式は提示されませんでした。詳細を確認してください。",
+        "additional": "最初の認証に成功しました。追加の認証が必要です。",
+        "key_missing": "秘密鍵を使用できません。パスと形式を確認してください。",
+        "passphrase": "秘密鍵のパスフレーズを再入力してください。",
+        "agent": "SSH エージェントに使用可能な鍵がありません。秘密鍵を選択してください。",
+        "pty": "端末を割り当てられません。サーバーの PTY 設定を確認してください。",
+        "shell": "シェルを起動できません。ログイン権限を確認してください。",
+        "unknown": "この手順に失敗しました。技術情報を確認してください。",
+        "edit": "接続を編集",
+        "edit_hop": "ホップ {{hop}} を編集",
+        "choose_key": "秘密鍵を選択",
+        "algorithms": "アルゴリズム設定",
+        "try_interactive": "対話式認証を試す",
+        "collapse": "詳細を閉じる",
+        "details": "技術情報",
+        "copied": "コピー済み",
+        "copy": "診断をコピー",
+        "hop": "ホップ {{current}}/{{total}} で失敗：{{label}}"
+      },
+      "connected": "接続済み · {{elapsed}}",
+      "connecting": "{{label}} に接続中",
+      "connecting_chain": "{{current}}/{{total}} に接続中: {{label}}",
+      "failed": "接続に失敗しました: {{label}}",
+      "reconnecting": "{{label}} に再接続中",
+      "reconnecting_chain": "{{current}}/{{total}} に再接続中: {{label}}",
+      "diagnostics": {
+        "kind": {
+          "key_exchange": "鍵交換",
+          "host_key": "ホスト鍵",
+          "cipher": "暗号",
+          "mac": "MAC",
+          "compression": "圧縮"
+        },
+        "summary": {
+          "key_exchange": "サーバーは現在のセキュリティポリシーで有効になっていない鍵交換アルゴリズムのみを提示しました。",
+          "host_key": "サーバーのホスト鍵アルゴリズムが現在のセキュリティポリシーと一致しません。",
+          "host_key_ssh_rsa": "サーバーは ssh-rsa ホスト鍵のみをサポートしていますが、これは既定で無効です。",
+          "cipher": "サーバーの暗号リストは現在のクライアントポリシーと共通部分がありません。",
+          "cipher_legacy": "サーバーは CBC や 3DES などの古い暗号のみを提示しました。サーバーを更新するか、明示的にレガシー互換モードを有効にしてください。",
+          "mac": "サーバーの MAC リストは現在のクライアントポリシーと共通部分がありません。サーバーを更新するか、互換性のある MAC ポリシーを有効にしてください。",
+          "compression": "サーバーの圧縮モードはクライアントポリシーと共通部分がありません。"
+        },
+        "client_offered": "クライアント提示: {{algorithms}}",
+        "server_offered": "サーバー提示: {{algorithms}}",
+        "missing_match": "一致なし: {{reason}}",
+        "no_common": "共通の{{kind}}アルゴリズムがありません"
+      },
+      "stage": {
+        "ble_opening_adapter": "Bluetooth アダプターを開いています",
+        "ble_direct_connect": "スキャンをスキップして直接接続",
+        "ble_scanning": "Bluetooth デバイスをスキャン中",
+        "ble_matching": "デバイスを照合中",
+        "ble_verifying_service": "サービスを確認中",
+        "ble_ready": "準備完了",
+        "authentication": "認証中",
+        "kerberos_credentials": "Kerberos 資格情報を確認中",
+        "gssapi_exchange": "GSSAPI トークンを交換中",
+        "fallback_authentication": "代替認証を試行中",
+        "host_key": "ホスト鍵を確認中",
+        "opening_transport": "トランスポートを開いています",
+        "preparing": "接続を準備中",
+        "pty": "PTY を割り当て中",
+        "queued": "キュー済み",
+        "ready": "準備完了",
+        "shell_ready": "シェルを開始中",
+        "ssh_handshake": "SSH ハンドシェイク"
+      },
+      "target_unknown": "ターゲット"
+    }
+  }
+}

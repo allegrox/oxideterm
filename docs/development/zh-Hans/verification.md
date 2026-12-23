@@ -14,7 +14,7 @@
 | 改动范围 | 重点验证内容 |
 | --- | --- |
 | 文档 | 检查相对路径和章节锚点，再对改过的文档运行 `git diff --check`。不编译 Rust。 |
-| 翻译键或新增翻译调用 | 更新[全部 11 个语言包](../../../crates/oxideterm-i18n/locales/)，再运行一次 [`python3 scripts/quality/audit_i18n.py`](../../../scripts/quality/audit_i18n.py)。文案、占位符或排版发生变化时，检查实际渲染的字符串。只校验语言包不需要构建 crate。 |
+| 翻译键或新增翻译调用 | 更新[全部 11 个语言包](../../../crates/foundation/oxideterm-i18n/locales/)，再运行一次 [`python3 scripts/quality/audit_i18n.py`](../../../scripts/quality/audit_i18n.py)。文案、占位符或排版发生变化时，检查实际渲染的字符串。只校验语言包不需要构建 crate。 |
 | 新增或修改 Rust 测试 | 运行一次 [`python3 scripts/quality/audit_tests.py`](../../../scripts/quality/audit_tests.py)，再运行相应测试或测试组，确认实际匹配到用例。 |
 | 功能界面、设置、IDE 或主机工具 | 从负责该功能的 `oxideterm-gpui-*` crate 入手，检查实际操作、选中项和结果。IDE 改动要操作受影响的本地、SFTP 或 Agent 文件后端。主机工具要确认操作绑定到选定的主机和运行时。只有桌面外壳的集成发生变化时才测试外壳。 |
 | 终端行为或图形 | 视图布局、选区或绘制用 `oxideterm-gpui-terminal-view`；会话和传输集成用 `oxideterm-gpui-terminal`；字节语义用负责解析或模型的 crate。操作受影响的 Shell、TUI 或图形夹具。 |
@@ -22,7 +22,7 @@
 | 远程桌面与音频 | 协议和帧队列用 `oxideterm-remote-desktop`；会话、查看器或输入用 `oxideterm-gpui-remote-desktop`；PCM 路由用 `oxideterm-pcm-audio`。功能需要协商时，用原生查看器测试受影响的辅助插件和服务端。 |
 | Public MCP 或插件 | 验证实际派发边界：Public MCP 要检查获准的请求和预期目标；插件要检查兼容包的发现或真实宿主能力。使用负责该行为的运行时或适配器测试，不要只重复测试辅助函数。 |
 | 浏览器 / Wasm | `cargo check -p oxideterm-gpui-web --target wasm32-unknown-unknown`；按[本地浏览器环境配置](local-development.md#浏览器wasm)验证受影响的浏览器路径。原生构建不检查此目标。 |
-| 框架或原生集成 | 在目标宿主上检查受影响的后端，见 [GPUI 维护](gpui-pre.md)。实际操作发生变化的原生窗口、输入、合成器或渲染器路径。 |
+| 框架或原生集成 | 在目标宿主上检查受影响的后端，见 [GPUI 维护](gpui.md)。实际操作发生变化的原生窗口、输入、合成器或渲染器路径。 |
 | 仓库脚本和打包 | 在 [`scripts/tests/`](../../../scripts/tests/) 或 [`scripts/quality/tests/`](../../../scripts/quality/tests/) 中运行对应测试；flake、Nix 或 Git 依赖改动按 [Nix 打包流程](../../../nix/README.md#package-verification)验证。 |
 
 运行时性能改动要在同一机器、环境和负载下对比改动前后的结果。参见[性能与基准测试](performance-and-benchmarking.md)。

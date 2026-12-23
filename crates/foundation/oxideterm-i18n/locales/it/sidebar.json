@@ -1,0 +1,1226 @@
+{
+  "sidebar": {
+    "background_tasks": {
+      "summary": "Attività in background: {{count}}",
+      "search": "Cerca attività in background…",
+      "transferring": "Trasferimento in corso",
+      "reconnecting": "Riconnessione in corso"
+    },
+    "tab_scope": {
+      "show_all": "Mostra tutto",
+      "count_all": "· {{total}}",
+      "count_filtered": "· {{visible}}/{{total}}",
+      "all_tooltip": "Mostra tutte le {{total}} schede di questa finestra.",
+      "filtered_tooltip": "Sono visibili solo le schede di «{{scope}}» ({{visible}}/{{total}}). Le altre restano aperte.",
+      "all": "Tutte le schede",
+      "global": "Pagine globali",
+      "local": "Terminali locali",
+      "connection": "Connessione",
+      "empty": "Nessuna scheda in questo ambito",
+      "search": "Cerca ambiti delle schede…",
+      "categories": "Categorie",
+      "connections": "Connessioni",
+      "hint": "↑↓ Seleziona · Invio Applica · Esc Annulla"
+    },
+    "search": {
+      "title": "Cerca sessioni",
+      "placeholder": "Cerca sessioni…",
+      "empty": "Nessuna sessione corrispondente"
+    },
+    "sort": {
+      "title": "Ordina sessioni",
+      "default": "Ordine predefinito",
+      "name_ascending": "Nome: A–Z",
+      "name_descending": "Nome: Z–A",
+      "connected_first": "Connesse per prime"
+    },
+    "actions": {
+      "swap_sides": "Scambia le barre laterali",
+      "enter_zen": "Attiva modalità Zen",
+      "expand": "Espandi Barra Laterale",
+      "collapse": "Comprimi Barra Laterale",
+      "new_local_terminal": "Nuovo Terminale Locale",
+      "open_pylance_guide": "Apri Guida Pylance"
+    },
+    "panels": {
+      "sessions": "Sessioni Attive",
+      "sessions_header": "Sessioni",
+      "connections_header": "Connessioni",
+      "saved": "Connessioni Salvate",
+      "saved_title": "Connessioni Salvate",
+      "sftp": "SFTP",
+      "sftp_sessions": "Sessioni SFTP",
+      "files": "Gestione File",
+      "forwards": "Port Forwarding",
+      "forwards_title": "Port Forwarding",
+      "runtime": "Dashboard",
+      "runtime_description": "Monitora l'utilizzo delle connessioni e la topologia",
+      "runtime_overview": "Panoramica",
+      "connection_pool": "Pool Connessioni",
+      "connection_matrix": "Matrice Connessioni",
+      "ai": "OxideSens",
+      "ai_assistant": "OxideSens (Prossimamente)",
+      "settings": "Impostazioni",
+      "no_saved_connections": "Nessuna connessione salvata",
+      "no_active_sessions": "Nessuna sessione attiva",
+      "no_connected_sessions": "Nessuna sessione connessa",
+      "import_tooltip": "Importa da file .oxide",
+      "export_tooltip": "Esporta in file .oxide",
+      "host_tools": "Strumenti host",
+      "more_tools": "Altri strumenti",
+      "knowledge": "Base di conoscenza",
+      "host_monitor": "Monitoraggio",
+      "gpu": "GPU / NPU",
+      "processes": "Processi",
+      "services": "Servizi",
+      "logs": "Log",
+      "tmux": "Multiplexer di terminale",
+      "tmux_management": "Multiplexer di terminale",
+      "session_manager": "Gestore connessioni",
+      "open_session_manager": "Apri gestore connessioni",
+      "plugins": "Plugin",
+      "activity": "Attività",
+      "event_log": "Audit",
+      "notifications": "Notifiche e audit",
+      "saved_connections": "Connessioni salvate",
+      "forwarding": "Inoltro porte",
+      "ports": "Porte",
+      "schedules": "Attività pianificate",
+      "filesystems": "Dischi",
+      "packages": "Pacchetti",
+      "redis": "Redis",
+      "container": "Contenitore"
+    },
+    "tooltips": {
+      "switch_to_light": "Passa al tema chiaro",
+      "switch_to_dark": "Passa al tema scuro",
+      "settings": "Impostazioni",
+      "ai_hint": "OxideSens",
+      "ai_disabled": "OxideSens (disabilitato — clicca per le istruzioni)",
+      "host_tool_local_target": "{{tool}} ({{target}})",
+      "switch_tree": "Vista ad albero",
+      "switch_host": "Vista per host",
+      "new_connection": "Nuova connessione",
+      "open_in_tab": "Apri in una scheda",
+      "sort": "Ordina",
+      "lock_app": "Blocca OxideTerm",
+      "setup_app_lock": "Configura blocco applicazione",
+      "collapse": "Comprimi",
+      "privacy_mode_enable": "Attiva modalità privacy (nascondi indirizzi host)",
+      "privacy_mode_disable": "Disattiva modalità privacy (mostra indirizzi host)"
+    },
+    "active_sessions": "Sessioni attive",
+    "session_removed_count": "Eliminate: {{count}}",
+    "session_removed_count_skipped": "Eliminate: {{removed}} · Ignorate: {{skipped}}",
+    "no_sessions": "Nessuna sessione",
+    "add_new_connection": "Clicca + per aggiungere una connessione",
+    "host_connection": {
+      "local_machine": "Questo computer"
+    },
+    "host_monitor": {
+      "sampling": {
+        "interval": "{{seconds}} s",
+        "interval_tooltip": "Aggiorna il monitor di sistema ogni {{seconds}} secondi. Fai clic per cambiare."
+      }
+    },
+    "host_gpu": {
+      "count_suffix": "acceleratori",
+      "sampling": {
+        "loading": "Lettura dei dispositivi GPU / NPU...",
+        "interval": "{{seconds}} s",
+        "interval_tooltip": "GPU / NPU: aggiornamento ogni {{seconds}} s. Fai clic per cambiare intervallo."
+      },
+      "unavailable": "Su questo host non è stato trovato uno strumento supportato per il monitoraggio GPU / NPU.",
+      "unsupported": "Il monitoraggio GPU / NPU non è supportato su questo sistema operativo.",
+      "no_devices": "Nessun dispositivo GPU / NPU supportato trovato.",
+      "error": "Query GPU / NPU non riuscita: {{error}}",
+      "actions": {
+        "refresh": "Aggiorna dati GPU / NPU"
+      },
+      "summary": {
+        "utilization": "Utilizzo medio",
+        "memory": "Memoria del dispositivo",
+        "shared_memory": "Memoria condivisa in uso",
+        "temperature": "Temperatura massima",
+        "power": "Potenza totale"
+      },
+      "columns": {
+        "device": "Dispositivo",
+        "utilization": "Utilizzo",
+        "memory": "Memoria"
+      },
+      "details": {
+        "uuid": "UUID",
+        "driver": "Driver",
+        "performance_state": "Prestazioni",
+        "health": "Stato",
+        "temperature": "Temperatura",
+        "power": "Potenza",
+        "fan": "Ventola"
+      },
+      "processes": {
+        "unavailable": "I dati dei processi non sono disponibili per questo dispositivo.",
+        "title": "Processi di calcolo",
+        "empty": "Nessun processo di calcolo usa questo dispositivo."
+      }
+    },
+    "host_processes": {
+      "search_placeholder": "Cerca processi...",
+      "count_suffix": "processi",
+      "sampling": "Campionamento processi...",
+      "empty": "Nessun processo corrispondente",
+      "unknown": "Sconosciuto",
+      "elapsed": "Tempo",
+      "filters": {
+        "all": "Tutti",
+        "running": "In esecuzione",
+        "high_cpu": "CPU alta",
+        "high_memory": "Memoria alta"
+      },
+      "sort": {
+        "cpu": "CPU",
+        "memory": "Memoria",
+        "pid": "PID",
+        "command": "Comando",
+        "user": "Utente"
+      },
+      "states": {
+        "running": "In esecuzione",
+        "sleeping": "In sospensione",
+        "waiting": "In attesa",
+        "stopped": "Fermato",
+        "zombie": "Zombie",
+        "idle": "Inattivo",
+        "unknown": "Sconosciuto"
+      },
+      "actions": {
+        "column": "Azioni",
+        "term": "Termina",
+        "kill": "Forza",
+        "stop": "Pausa",
+        "cont": "Riprendi",
+        "renice": "Priorità",
+        "apply": "Imposta",
+        "renice_placeholder": "nice"
+      },
+      "confirm": {
+        "title": "Conferma azione processo",
+        "cancel": "Annulla",
+        "term_desc": "Inviare TERM al PID {{pid}} ({{command}})?",
+        "kill_desc": "Forzare il PID {{pid}} ({{command}}) con KILL. L’azione non può essere annullata.",
+        "stop_desc": "Mettere in pausa il PID {{pid}} ({{command}}) con STOP?",
+        "cont_desc": "Riprendere il PID {{pid}} ({{command}}) con CONT?",
+        "renice_desc": "Cambiare la priorità del PID {{pid}} ({{command}})?"
+      },
+      "toast": {
+        "action_already_running": "Un’azione processo è già in corso.",
+        "invalid_nice": "Inserisci un valore nice tra -20 e 19.",
+        "connection_missing": "La connessione selezionata non è più disponibile.",
+        "action_failed": "Azione processo non riuscita.",
+        "action_succeeded": "Azione del processo per il PID {{pid}} completata.",
+        "partial_support": "La gestione processi è parziale su {{os}}."
+      },
+      "sampling_interval": "{{seconds}} s",
+      "sampling_interval_tooltip": "Aggiorna i processi ogni {{seconds}} secondi. Fai clic per cambiare."
+    },
+    "host_docker": {
+      "toast": {
+        "action_already_running": "Un’azione Docker è già in corso.",
+        "connection_missing": "La connessione selezionata non è più disponibile.",
+        "action_failed": "Azione Docker non riuscita.",
+        "action_succeeded": "Azione Docker per {{name}} completata."
+      }
+    },
+    "host_container": {
+      "sampling": {
+        "interval": "{{seconds}} s",
+        "interval_tooltip": "Aggiorna i container ogni {{seconds}} secondi. Clicca per cambiare."
+      },
+      "engines": {
+        "docker": "Docker",
+        "nerdctl": "nerdctl",
+        "podman": "Podman",
+        "wslc": "wslc"
+      },
+      "transports": {
+        "socket": "Socket",
+        "tcp": "TCP",
+        "cli": "CLI"
+      },
+      "tabs": {
+        "containers": "Contenitori",
+        "images": "Immagini",
+        "volumes": "Volumi",
+        "networks": "Reti",
+        "pods": "Pod",
+        "registries": "Registri"
+      },
+      "search_placeholder": "Cerca",
+      "loading": "Caricamento…",
+      "unavailable": "Nessun motore container raggiungibile.",
+      "unavailable_detail": "Nessun motore container raggiungibile. {{detail}}",
+      "error": "Comando container non riuscito. {{error}}",
+      "counts": {
+        "containers": "contenitori",
+        "images": "immagini",
+        "volumes": "volumi",
+        "networks": "reti",
+        "pods": "pod",
+        "registries": "registri"
+      },
+      "pod_containers": "{{count}} container",
+      "empty": {
+        "discovery_failed": "Rilevamento dei motori non riuscito: {{error}}",
+        "containers": "Nessun contenitore",
+        "images": "Nessuna immagine",
+        "volumes": "Nessun volume",
+        "networks": "Nessuna rete",
+        "pods": "Nessun pod",
+        "no_engine": "Nessun motore container rilevato",
+        "registries": "Nessun registro autenticato"
+      },
+      "states": {
+        "running": "In esecuzione",
+        "exited": "Arrestato",
+        "created": "Creato",
+        "paused": "In pausa",
+        "restarting": "Riavvio",
+        "removing": "Rimozione",
+        "stopped": "Arrestato",
+        "dead": "Guasto",
+        "degraded": "Degradato",
+        "unknown": "Sconosciuto"
+      },
+      "actions": {
+        "kill": "Terminazione forzata",
+        "prune_containers": "Rimuovi i container fermi",
+        "disk_usage": "Utilizzo del disco",
+        "start": "Avvia",
+        "stop": "Arresta",
+        "restart": "Riavvia",
+        "pause": "Sospendi",
+        "unpause": "Riprendi",
+        "remove": "Rimuovi",
+        "prune": "Pulisci",
+        "inspect": "Ispeziona",
+        "logs": "Log",
+        "follow_logs": "Segui i log",
+        "exec": "Shell",
+        "refresh": "Aggiorna",
+        "history": "Cronologia",
+        "run": "Esegui",
+        "pull": "Pull",
+        "push": "Push",
+        "build": "Build",
+        "login": "Accedi",
+        "create": "Crea",
+        "tag": "Etichetta",
+        "save": "Salva",
+        "usage": "Usato da",
+        "rename": "Rinomina",
+        "attach": "Collega",
+        "prune_unused": "Pulisci inutilizzate",
+        "load": "Carica",
+        "import": "Importa",
+        "export": "Esporta",
+        "copy": "Copia",
+        "copy_id": "Copia ID",
+        "manifest": "Manifest"
+      },
+      "sort": {
+        "cpu": "CPU",
+        "memory": "Memoria",
+        "size": "Dimensione",
+        "time": "Ora"
+      },
+      "confirm": {
+        "title": "Conferma azione",
+        "cancel": "Annulla"
+      },
+      "confirms": {
+        "kill": "Terminare forzatamente {{name}}? I dati non salvati andranno persi.",
+        "prune_containers": "Rimuovere tutti i container fermi?",
+        "start": "Avviare {{name}}?",
+        "stop": "Arrestare {{name}}?",
+        "restart": "Riavviare {{name}}?",
+        "pause": "Sospendere {{name}}?",
+        "unpause": "Riprendere {{name}}?",
+        "remove": "Rimuovere {{name}}? L'operazione non può essere annullata.",
+        "remove_image": "Rimuovere l'immagine {{name}}? L'operazione non può essere annullata.",
+        "prune_images": "Rimuovere tutte le immagini non referenziate?",
+        "prune_all_images": "Rimuovere tutte le immagini inutilizzate?",
+        "remove_volume": "Rimuovere il volume {{name}}? I dati salvati verranno eliminati.",
+        "prune_volumes": "Rimuovere tutti i volumi inutilizzati?",
+        "remove_network": "Rimuovere la rete {{name}}?",
+        "prune_networks": "Rimuovere tutte le reti inutilizzate?",
+        "pod_start": "Avviare il pod {{name}}?",
+        "pod_stop": "Arrestare il pod {{name}}?",
+        "pod_restart": "Riavviare il pod {{name}}?",
+        "pod_remove": "Rimuovere il pod {{name}}? L'operazione non può essere annullata.",
+        "pod_pause": "Sospendere il pod {{name}}?",
+        "pod_unpause": "Riprendere il pod {{name}}?"
+      },
+      "captures": {
+        "failed": "Comando del container non riuscito.",
+        "loading": "Caricamento…",
+        "close": "Chiudi",
+        "empty": "Niente da mostrare.",
+        "truncated": "Altre {{count}} righe sono nascoste."
+      },
+      "toast": {
+        "action_succeeded": "{{name}} completato.",
+        "action_failed": "Azione sul container non riuscita.",
+        "action_already_running": "Un'altra azione sul container è ancora in corso.",
+        "connection_missing": "La connessione non è più disponibile.",
+        "capture_failed": "Comando container non riuscito.",
+        "terminal_opened": "Terminale aperto.",
+        "terminal_missing": "La connessione non è più disponibile.",
+        "copied": "Copiato: {{name}}"
+      },
+      "columns": {
+        "pid": "PID",
+        "name": "Nome",
+        "cpu": "CPU",
+        "memory": "Memoria"
+      },
+      "inputs": {
+        "run_name_placeholder": "Nome del container (opzionale)",
+        "run_ports_placeholder": "Porte (una per riga): 8080:80",
+        "run_volumes_placeholder": "Volume (uno per riga): /host:/ctr:ro",
+        "run_command_placeholder": "Comando: /bin/sh",
+        "run_detached": "-d in background",
+        "run_interactive": "-it TTY interattivo",
+        "run_auto_remove": "--rm rimuovi all’uscita",
+        "run_title": "Esegui container",
+        "run_placeholder": "immagine [comando]",
+        "pull_title": "Scarica immagine",
+        "registry_placeholder": "Registro (predefinito: docker.io)",
+        "pull_placeholder": "nginx:alpine",
+        "push_title": "Carica immagine",
+        "push_placeholder": "my-app:latest",
+        "build_title": "Crea immagine",
+        "build_placeholder": "-t name:tag .",
+        "tag_title": "Etichetta immagine",
+        "tag_placeholder": "registry/image:tag",
+        "save_title": "Salva immagine",
+        "save_placeholder": "/path/image.tar",
+        "load_title": "Carica immagine da file",
+        "load_placeholder": "/path/image.tar",
+        "import_title": "Importa immagine",
+        "import_placeholder": "/path/rootfs.tar name:tag",
+        "export_title": "Esporta container",
+        "export_placeholder": "/path/rootfs.tar",
+        "copy_title": "Copia file",
+        "copy_placeholder": "/src /dest",
+        "volume_title": "Crea volume",
+        "volume_placeholder": "nome",
+        "network_title": "Crea rete",
+        "network_placeholder": "nome [driver]",
+        "pod_title": "Crea pod",
+        "pod_placeholder": "nome",
+        "rename_title": "Rinomina container",
+        "rename_placeholder": "nuovo nome",
+        "login_title": "Accedi al registro",
+        "login_placeholder": "registro"
+      },
+      "sources": {
+        "docker": "Docker",
+        "podman": "Podman"
+      }
+    },
+    "host_redis": {
+      "loading": "Verifica di Redis…",
+      "unavailable": "redis-cli non è presente su questo host e non è in esecuzione alcun container Redis.",
+      "no_endpoint": "Nessun server o container Redis in esecuzione.",
+      "auth_required": "Questo server Redis richiede l'autenticazione. Inserisci la password per sfogliare le chiavi.",
+      "password_placeholder": "Password (facoltativa)",
+      "search_placeholder": "Cerca chiavi",
+      "keys_empty": "Nessuna chiave trovata.",
+      "key_count": "{{count}} chiavi",
+      "endpoint_hint": "Endpoint",
+      "browse_unsupported": "La navigazione delle chiavi richiede una shell POSIX sull'host.",
+      "tree_current": "{current}",
+      "filter_all_databases": "Mostra tutti i database",
+      "filter_only_with_keys": "Mostra solo i database con chiavi",
+      "value": {
+        "confirm": "OK",
+        "cancel": "Annulla",
+        "ttl_placeholder": "Secondi",
+        "ttl_never_action": "Mai",
+        "truncated": "Mostrate le prime {{count}} righe.",
+        "edit_conflict": "Il valore è cambiato sul server. Ricarica prima di salvare.",
+        "edit_unsupported": "Questo valore contiene byte o interruzioni di riga non modificabili in sicurezza.",
+        "type": "Tipo",
+        "size": "Dimensione",
+        "ttl": "TTL",
+        "ttl_never": "Non scade",
+        "ttl_missing": "La chiave non esiste più",
+        "ttl_seconds": "{{seconds}} s",
+        "loading": "Caricamento del valore…",
+        "empty": "Valore vuoto",
+        "unsupported": "I valori di tipo {{type}} non vengono mostrati.",
+        "view_text": "Testo",
+        "view_json": "JSON",
+        "edit_capped": "Collezione troppo grande per una modifica sicura"
+      },
+      "rename": {
+        "placeholder": "Nuovo nome della chiave",
+        "invalid": "Inserisci un nome di chiave diverso."
+      },
+      "set_value": {
+        "format_json": "Formatta",
+        "key": "{{db}} · {{key}}",
+        "json_hint": "Vista JSON: il valore deve essere JSON valido.",
+        "text_hint": "Vista testo: qualsiasi valore è accettato.",
+        "confirm": "Imposta",
+        "invalid_json": "JSON non valido: {{error}}"
+      },
+      "create_key": {
+        "ttl": "TTL",
+        "ttl_expires": "Scadenza",
+        "member_placeholder": "Membro",
+        "score_placeholder": "Punteggio",
+        "invalid_score": "Inserisci un punteggio numerico.",
+        "title": "Nuova chiave",
+        "name_placeholder": "new:key:name",
+        "type": "Tipo",
+        "types": {
+          "string": "string",
+          "hash": "hash",
+          "list": "list",
+          "set": "set",
+          "sorted_set": "sorted set",
+          "json": "json"
+        },
+        "ttl_never": "Non scade",
+        "ttl_placeholder": "TTL in secondi",
+        "value_placeholder": "Valore",
+        "value_hint": "Il valore viene scritto così com'è.",
+        "json_hint": "Il valore deve essere JSON valido.",
+        "field_placeholder": "Campo",
+        "element_placeholder": "Valore / elemento",
+        "add_entry": "Aggiungi",
+        "remove_entry": "Rimuovi",
+        "entries_empty": "Nessun elemento.",
+        "hash_hint": "Ogni voce viene scritta con HSET campo valore.",
+        "list_hint": "Ogni voce viene aggiunta con RPUSH.",
+        "set_hint": "Ogni voce viene aggiunta con SADD.",
+        "zset_hint": "Ogni membro viene aggiunto con ZADD member score.",
+        "confirm": "Crea",
+        "cancel": "Annulla",
+        "invalid_name": "Inserisci un nome di chiave valido.",
+        "invalid_ttl": "Inserisci un TTL in secondi interi maggiore di 0.",
+        "invalid_field": "Inserisci un nome di campo senza tabulazioni.",
+        "empty_entries": "Aggiungi almeno una voce.",
+        "exists": "Questa chiave esiste già."
+      },
+      "delete": {
+        "loaded_only": "Vengono eliminate solo le {{loaded}} chiavi caricate qui; il database contiene {{total}} chiavi in totale.",
+        "title": "Elimina chiave",
+        "description": "Eliminare {{key}}? L'operazione non è reversibile.",
+        "confirm": "Elimina",
+        "cancel": "Annulla",
+        "prefix_description": "Eliminare tutte le {{count}} chiavi sotto {{prefix}}?",
+        "more": "+{{count}} altre"
+      },
+      "error": "Verifica di Redis non riuscita: {{error}}",
+      "actions": {
+        "refresh": "Verifica Redis",
+        "new_key": "Crea chiave",
+        "copy_key": "Copia chiave",
+        "copy_value": "Copia valore",
+        "rename": "Rinomina chiave",
+        "set_value": "Imposta valore",
+        "delete": "Elimina chiave",
+        "close": "Chiudi",
+        "delete_prefix": "Elimina sottoalbero"
+      },
+      "toast": {
+        "ttl_updated": "TTL aggiornato: {{key}}",
+        "action_failed": "Azione Redis non riuscita.",
+        "connection_missing": "La connessione selezionata non è più disponibile.",
+        "probe_failed": "Impossibile verificare Redis.",
+        "key_copied": "Chiave copiata: {{key}}",
+        "value_copied": "Valore copiato: {{key}}",
+        "value_copy_failed": "Impossibile copiare il valore di {{key}}.",
+        "value_set": "Valore impostato: {{key}}",
+        "key_deleted": "Chiave eliminata: {{key}}",
+        "key_renamed": "Chiave rinominata in {{key}}",
+        "key_created": "Chiave creata: {{key}}",
+        "key_action_failed": "Azione Redis non riuscita: {{message}}",
+        "prefix_delete_incomplete": "L’elenco delle chiavi è incompleto; il sottoalbero non è stato eliminato."
+      }
+    },
+    "host_services": {
+      "search_placeholder": "Cerca servizi...",
+      "count_suffix": "servizi",
+      "sampling": "Campionamento dei servizi...",
+      "empty": "Nessun servizio corrispondente",
+      "unavailable": "Il gestore dei servizi non è disponibile su questo host.",
+      "error": "Comando del servizio non riuscito: {{error}}",
+      "capability": {
+        "full": "Supporto completo",
+        "partial": "Supporto parziale",
+        "unknown": "Supporto sconosciuto"
+      },
+      "columns": {
+        "service": "Servizio",
+        "state": "Stato",
+        "enabled": "Abilitato",
+        "pid": "PID",
+        "description": "Descrizione",
+        "load": "Caricamento",
+        "sub_state": "Sottostato"
+      },
+      "states": {
+        "running": "In esecuzione",
+        "stopped": "Fermato",
+        "failed": "Non riuscito",
+        "activating": "Attivazione",
+        "deactivating": "Disattivazione",
+        "reloading": "Ricaricamento",
+        "unknown": "Sconosciuto"
+      },
+      "enabled": {
+        "enabled": "Abilitato",
+        "disabled": "Disabilitato",
+        "masked": "Mascherato",
+        "static": "Statico",
+        "unknown": "Sconosciuto"
+      },
+      "actions": {
+        "refresh": "Aggiorna servizi",
+        "logs": "Visualizza log",
+        "follow_logs": "Segui log",
+        "start": "Avvia",
+        "stop": "Ferma",
+        "restart": "Riavvia",
+        "reload": "Ricarica",
+        "enable": "Abilita",
+        "disable": "Disabilita"
+      },
+      "follow_title": "Log del servizio: {{name}}",
+      "logs": {
+        "title": "Log: {{name}}",
+        "loading": "Caricamento log...",
+        "empty": "Nessun log recente.",
+        "close": "Chiudi log"
+      },
+      "confirm": {
+        "title": "Conferma azione servizio",
+        "cancel": "Annulla",
+        "start_desc": "Avviare il servizio {{id}} ({{name}})?",
+        "stop_desc": "Fermare il servizio {{id}} ({{name}})? Il lavoro in esecuzione potrebbe interrompersi.",
+        "restart_desc": "Riavviare il servizio {{id}} ({{name}})? Il lavoro in esecuzione verrà interrotto.",
+        "reload_desc": "Ricaricare il servizio {{id}} ({{name}})?",
+        "enable_desc": "Abilitare il servizio {{id}} ({{name}}) all'avvio?",
+        "disable_desc": "Disabilitare il servizio {{id}} ({{name}}) all'avvio?"
+      },
+      "toast": {
+        "action_already_running": "È già in corso un'azione sul servizio.",
+        "logs_already_running": "I log del servizio sono già in caricamento.",
+        "logs_failed": "Impossibile caricare i log del servizio.",
+        "exec_terminal_missing": "Nessuna route terminale SSH attiva disponibile per questo servizio.",
+        "follow_opened": "Segui log per {{name}}.",
+        "connection_missing": "La connessione selezionata non è più disponibile.",
+        "action_failed": "Azione servizio non riuscita.",
+        "action_succeeded": "Azione del servizio per {{name}} completata.",
+        "partial_support": "La gestione dei servizi è parziale su {{os}}."
+      }
+    },
+    "host_logs": {
+      "search_placeholder": "Cerca log...",
+      "count_suffix": "log",
+      "loading": "Caricamento log...",
+      "empty": "Nessun log corrispondente",
+      "unavailable": "I log host non sono disponibili su questo host.",
+      "error": "Comando log non riuscito: {{error}}",
+      "capability": {
+        "full": "Supporto completo",
+        "partial": "Supporto parziale",
+        "unknown": "Supporto sconosciuto"
+      },
+      "presets": {
+        "all": "Tutti",
+        "errors": "Errori",
+        "auth": "SSH/Auth",
+        "kernel": "Kernel",
+        "system": "Sistema"
+      },
+      "columns": {
+        "time": "Ora",
+        "level": "Livello",
+        "source": "Origine",
+        "unit": "Unità",
+        "message": "Messaggio"
+      },
+      "levels": {
+        "error": "Errore",
+        "warning": "Avviso",
+        "info": "Info",
+        "debug": "Debug",
+        "unknown": "Sconosciuto"
+      },
+      "actions": {
+        "refresh": "Aggiorna log",
+        "follow": "Segui log"
+      },
+      "follow_title": "Log host: {{preset}}",
+      "toast": {
+        "snapshot_already_running": "Uno snapshot dei log è già in esecuzione.",
+        "snapshot_loaded": "{{count}} voci di log caricate.",
+        "snapshot_failed": "Impossibile caricare i log: {{reason}}",
+        "unavailable": "I log host non sono disponibili su questo host.",
+        "connection_missing": "La connessione selezionata non è più disponibile.",
+        "exec_terminal_missing": "Nessuna route terminale SSH attiva è disponibile per i log host.",
+        "follow_opened": "Seguendo i log {{preset}}.",
+        "partial_support": "I log host sono parziali su {{os}}.",
+        "unknown_error": "Errore sconosciuto"
+      }
+    },
+    "multiplexer": {
+      "refresh": "Aggiorna sessioni",
+      "open": "Apri terminale",
+      "focus": "Attiva",
+      "new_workspace": "Nuova area di lavoro",
+      "new_tab": "Nuova scheda",
+      "split": "Dividi riquadro",
+      "loading": "Caricamento…",
+      "empty": "Nessuna sessione corrispondente",
+      "unavailable": "Questo multiplexer non è installato sul computer selezionato.",
+      "failed": "Comando non riuscito. Controlla la versione installata e lo stato della sessione.",
+      "server_not_running": "Il server del multiplexer non è in esecuzione. Avvialo con il pulsante di collegamento.",
+      "sampling": "Caricamento delle sessioni del multiplexer…",
+      "error": "Il comando del multiplexer non è riuscito: {{error}}",
+      "sessions_title": "Sessioni",
+      "search_empty": "Nessuna corrispondenza",
+      "search_child_empty": "Nessun oggetto corrispondente in questa sessione",
+      "workspace_empty": "Nessuna area di lavoro in questa sessione",
+      "last_refreshed": "Aggiornato",
+      "attach_title": "Multiplexer",
+      "focused": "attivo",
+      "restore_error": "errore di ripristino",
+      "orphan_agent": "agente non collegato",
+      "row_space": "area di lavoro",
+      "row_tab": "scheda",
+      "row_pane": "riquadro",
+      "tabs_suffix": "schede",
+      "tabs_suffix_one": "scheda",
+      "panes_suffix": "riquadri",
+      "panes_suffix_one": "riquadro",
+      "status": {
+        "working": "in lavoro",
+        "blocked": "bloccato",
+        "idle": "inattivo",
+        "done": "completato",
+        "unknown": "sconosciuto"
+      },
+      "actions": {
+        "refresh": "Aggiorna",
+        "agent_attach": "Collegati all'agente",
+        "session_attach": "Collegati alla sessione",
+        "session_stop": "Fermare la sessione",
+        "session_delete": "Elimina la sessione",
+        "new_session": "Nuova sessione",
+        "new_workspace": "Nuova area di lavoro",
+        "rename": "Rinomina",
+        "close": "Chiudi",
+        "send": "Esegui comando",
+        "read": "Leggi output"
+      },
+      "confirm": {
+        "title": "Conferma azione del multiplexer",
+        "cancel": "Annulla",
+        "run": "Conferma",
+        "close_workspace": "Chiudere l’area di lavoro {{name}} ({{target}}) nella sessione {{session}}? Tutte le schede e i riquadri al suo interno verranno arrestati.",
+        "close_tab": "Chiudere la scheda {{name}} ({{target}}) nella sessione {{session}}? Tutti i riquadri al suo interno verranno arrestati.",
+        "close_pane": "Chiudere il riquadro {{name}} ({{target}}) nella sessione {{session}}? Il lavoro al suo interno verrà arrestato.",
+        "stop_session": "Arrestare la sessione {{name}}? Tutte le aree di lavoro e gli agenti della sessione verranno arrestati.",
+        "delete_session": "Eliminare la sessione ferma {{name}}? Il suo stato salvato viene rimosso."
+      },
+      "inputs": {
+        "new_session": "Nuova sessione",
+        "new_session_hint": "Nome della sessione",
+        "new_workspace": "Nuova area di lavoro",
+        "new_workspace_hint": "nome [/percorso/remoto]",
+        "rename_workspace": "Rinomina area di lavoro",
+        "rename_tab": "Rinomina scheda",
+        "rename_pane": "Rinomina riquadro",
+        "rename_hint": "Nuovo nome",
+        "run_pane": "Esegui comando nel riquadro",
+        "run_pane_hint": "Comando da digitare nel riquadro",
+        "error_required": "Inserisci prima un valore.",
+        "error_rejected": "Il multiplexer ha rifiutato questo valore."
+      },
+      "read": {
+        "title": "Output di {{pane}}",
+        "loading": "Caricamento output…",
+        "empty": "Nessun output.",
+        "close": "Chiudi"
+      },
+      "toast": {
+        "snapshot_already_running": "Uno snapshot del multiplexer è già in caricamento.",
+        "connection_missing": "La connessione selezionata non è più disponibile.",
+        "action_already_running": "Un'azione del multiplexer è già in corso.",
+        "action_failed": "Azione del multiplexer non riuscita.",
+        "action_succeeded": "Azione del multiplexer completata per {{target}}.",
+        "read_already_running": "L’output del riquadro è già in caricamento.",
+        "read_failed": "Impossibile leggere l'output del riquadro.",
+        "attach_opened": "Multiplexer aperto in una finestra di terminale."
+      }
+    },
+    "host_tmux": {
+      "search_placeholder": "Cerca sessioni…",
+      "count_suffix": "sessioni",
+      "loading": "Caricamento sessioni tmux...",
+      "empty": "Nessuna sessione tmux corrispondente",
+      "unavailable": "tmux non è disponibile su questo host.",
+      "error": "Comando tmux non riuscito: {{error}}",
+      "capability": {
+        "full": "Supporto completo",
+        "partial": "Supporto parziale",
+        "unknown": "Supporto sconosciuto"
+      },
+      "columns": {
+        "session": "Sessione",
+        "attached": "Collegata",
+        "windows": "Finestre",
+        "panes": "Pane",
+        "activity": "Attività",
+        "created": "Creata"
+      },
+      "attached": {
+        "yes": "Collegata",
+        "no": "Scollegata"
+      },
+      "actions": {
+        "new_session": "Nuova sessione",
+        "refresh": "Aggiorna tmux",
+        "attach": "Collega",
+        "kill_session": "Termina sessione",
+        "rename_session": "Rinomina sessione",
+        "rename_window": "Rinomina finestra",
+        "kill_window": "Termina finestra",
+        "kill_pane": "Termina pane",
+        "send_command": "Invia comando"
+      },
+      "active_window": "Attiva #{{index}} {{name}}",
+      "no_active_window": "Nessuna finestra attiva",
+      "attach_title": "tmux: {{name}}",
+      "new_session_title": "Nuova sessione tmux",
+      "new_session_name": "nuova sessione",
+      "confirm": {
+        "title": "Conferma azione tmux",
+        "cancel": "Annulla",
+        "kill_session_desc": "Terminare la sessione tmux {{id}} ({{name}})? Tutte le finestre e i pane in questa sessione verranno terminati.",
+        "kill_window_desc": "Terminare la finestra tmux {{target}} nella sessione {{name}}? Tutti i pane in questa finestra verranno terminati.",
+        "kill_pane_desc": "Terminare il pane tmux {{target}} nella sessione {{name}}? Il comando in esecuzione verrà terminato.",
+        "action_desc": "Eseguire l’azione tmux su {{target}} nella sessione {{name}}?"
+      },
+      "toast": {
+        "snapshot_already_running": "Uno snapshot tmux è già in esecuzione.",
+        "snapshot_loaded": "{{count}} sessioni tmux caricate.",
+        "snapshot_failed": "Impossibile caricare le sessioni tmux: {{reason}}",
+        "unavailable": "tmux non è disponibile su questo host.",
+        "connection_missing": "La connessione selezionata non è più disponibile.",
+        "exec_terminal_missing": "Nessuna route terminale SSH attiva è disponibile per tmux.",
+        "attach_opened": "Collegamento a {{name}}.",
+        "new_session_opened": "Apertura di {{name}}.",
+        "action_already_running": "Un'azione tmux è già in esecuzione.",
+        "action_failed": "Azione tmux non riuscita.",
+        "action_succeeded": "Azione tmux per {{target}} completata.",
+        "unknown_error": "Errore sconosciuto",
+        "input_required": "Inserisci un valore prima di continuare."
+      },
+      "input": {
+        "rename_session_title": "Rinomina sessione",
+        "rename_window_title": "Rinomina finestra",
+        "send_command_title": "Invia comando al pane",
+        "rename_session_desc": "Imposta un nuovo nome per la sessione {{target}}.",
+        "rename_window_desc": "Imposta un nuovo nome per la finestra {{target}} nella sessione {{name}}.",
+        "send_command_desc": "Invia un comando seguito da Enter al pane {{target}} nella sessione {{name}}.",
+        "rename_session_placeholder": "Nome sessione",
+        "rename_window_placeholder": "Nome finestra",
+        "send_command_placeholder": "Comando da inviare"
+      }
+    },
+    "host_schedules": {
+      "search_placeholder": "Search attività pianificatas...",
+      "count_suffix": "tasks",
+      "loading": "Scanning attività pianificatas...",
+      "empty": "No attività pianificatas match",
+      "unavailable": "Attività pianificate tools are not available on this host.",
+      "error": "Attività pianificate command failed: {{error}}",
+      "capability": {
+        "full": "Supporto completo",
+        "partial": "Supporto parziale",
+        "unknown": "Supporto sconosciuto"
+      },
+      "filters": {
+        "all": "Tutte",
+        "enabled": "Abilitate",
+        "disabled": "Disabilitate",
+        "systemd": "systemd",
+        "cron": "cron",
+        "launchd": "launchd",
+        "windows": "Windows",
+        "failed": "Non riuscite"
+      },
+      "sources": {
+        "systemd": "systemd",
+        "cron": "cron",
+        "anacron": "anacron",
+        "at": "at",
+        "launchd": "launchd",
+        "windows": "Windows",
+        "unknown": "Unknown"
+      },
+      "enabled": {
+        "enabled": "Enabled",
+        "disabled": "Disabled",
+        "static": "Static",
+        "masked": "Masked",
+        "unknown": "Unknown"
+      },
+      "active": {
+        "active": "Active",
+        "inactive": "Inactive",
+        "failed": "Failed",
+        "unknown": "Unknown"
+      },
+      "columns": {
+        "task": "Attività",
+        "source": "Origine",
+        "state": "Stato",
+        "enabled": "Abilitata",
+        "next": "Prossima",
+        "last": "Ultima",
+        "user": "Utente",
+        "schedule": "Pianificazione",
+        "command": "Comando",
+        "result": "Risultato",
+        "description": "Descrizione",
+        "unit": "Unit"
+      },
+      "actions": {
+        "refresh": "Aggiorna attività",
+        "diagnostic": "Apri terminale diagnostico",
+        "logs": "Vedi log",
+        "follow_logs": "Segui log",
+        "enable": "Abilita",
+        "disable": "Disabilita",
+        "run_now": "Esegui ora"
+      },
+      "diagnostic_title": "Attività pianificate diagnostics",
+      "follow_title": "Attività pianificate logs: {{name}}",
+      "logs": {
+        "title": "Logs: {{name}}",
+        "loading": "Loading logs...",
+        "empty": "No recent logs.",
+        "close": "Close logs"
+      },
+      "confirm": {
+        "title": "Confirm attività pianificata action",
+        "cancel": "Annulla",
+        "enable_desc": "Abilitare l’attività pianificata {{name}}? Unit: {{unit}}.",
+        "disable_desc": "Disabilitare l’attività pianificata {{name}}? Le esecuzioni future potrebbero fermarsi. Unit: {{unit}}.",
+        "run_now_desc": "Run attività pianificata {{name}} now? Unit: {{unit}}."
+      },
+      "toast": {
+        "snapshot_already_running": "Schedule scan is already running.",
+        "snapshot_loaded": "Loaded {{count}} scheduled tasks.",
+        "snapshot_failed": "Failed to scan scheduled tasks: {{reason}}",
+        "unavailable": "Scheduled task tools are not available on this host.",
+        "connection_missing": "The selected connection is no longer available.",
+        "exec_terminal_missing": "No live SSH terminal route is available for diagnostics.",
+        "diagnostic_opened": "Opened schedule diagnostics.",
+        "follow_opened": "Opened schedule log follow for {{name}}.",
+        "logs_already_running": "Schedule logs are already loading.",
+        "logs_failed": "Failed to load schedule logs.",
+        "action_already_running": "A scheduled task action is already running.",
+        "action_failed": "Scheduled task action failed.",
+        "enable_succeeded": "{{name}} abilitata.",
+        "disable_succeeded": "{{name}} disabilitata.",
+        "run_now_started": "Started {{name}}.",
+        "partial_support": "Scheduled task support is partial on {{os}}.",
+        "unknown_error": "Unknown scheduled task error."
+      }
+    },
+    "host_ports": {
+      "search_placeholder": "Cerca porte...",
+      "count_suffix": "porte",
+      "loading": "Scansione porte...",
+      "empty": "Nessuna porta corrispondente",
+      "unavailable": "Gli strumenti per le porte non sono disponibili su questo host.",
+      "error": "Comando porte non riuscito: {{error}}",
+      "capability": {
+        "full": "Supporto completo",
+        "partial": "Supporto parziale",
+        "unknown": "Supporto sconosciuto"
+      },
+      "filters": {
+        "all": "Tutte",
+        "listening": "In ascolto",
+        "connected": "Connesse",
+        "tcp": "TCP",
+        "udp": "UDP",
+        "risky": "Alto rischio"
+      },
+      "columns": {
+        "local": "Indirizzo locale",
+        "protocol": "Protocollo",
+        "state": "Stato",
+        "pid": "PID",
+        "process": "Processo",
+        "remote": "Indirizzo remoto",
+        "user": "Utente",
+        "command": "Comando",
+        "source": "Origine",
+        "inode": "Inode"
+      },
+      "states": {
+        "listening": "In ascolto",
+        "established": "Stabilita",
+        "open": "Aperta",
+        "time_wait": "TIME_WAIT",
+        "close_wait": "CLOSE_WAIT",
+        "unknown": "Sconosciuto"
+      },
+      "actions": {
+        "refresh": "Aggiorna porte",
+        "diagnostic": "Apri terminale diagnostico",
+        "kill_process": "Termina processo",
+        "copy_kill_command": "Copia comando di arresto",
+        "copy_endpoint": "Copia indirizzo",
+        "jump_process": "Trova processo"
+      },
+      "diagnostic_title": "Diagnostica porte",
+      "toast": {
+        "snapshot_already_running": "La scansione porte è già in esecuzione.",
+        "snapshot_loaded": "Caricate {{count}} porte.",
+        "snapshot_failed": "Scansione porte non riuscita: {{reason}}",
+        "unavailable": "Gli strumenti per le porte non sono disponibili su questo host.",
+        "connection_missing": "La connessione selezionata non è più disponibile.",
+        "exec_terminal_missing": "Nessuna route terminale SSH attiva per la diagnostica.",
+        "diagnostic_opened": "Diagnostica porte aperta.",
+        "copied_endpoint": "{{endpoint}} copiato.",
+        "kill_command_copied": "Copiato: {{command}}",
+        "partial_support": "L’ispezione porte è parziale su {{os}}.",
+        "unknown_error": "Errore sconosciuto nella scansione porte."
+      }
+    },
+    "host_filesystems": {
+      "search_placeholder": "Cerca file system...",
+      "count_suffix": "elementi",
+      "loading": "Scansione dischi...",
+      "empty": "Nessuna voce del file system corrispondente",
+      "unavailable": "Gli strumenti del file system non sono disponibili su questo host.",
+      "error": "Comando del file system non riuscito: {{error}}",
+      "capability": {
+        "full": "Supporto completo",
+        "partial": "Supporto parziale",
+        "unknown": "Supporto sconosciuto"
+      },
+      "filters": {
+        "all": "Tutti",
+        "mounts": "Mount",
+        "read_only": "Sola lettura",
+        "high_usage": "Uso elevato",
+        "inode_pressure": "Pressione inode",
+        "large_items": "Elementi grandi",
+        "blocks": "Blocchi",
+        "attention": "Da controllare",
+        "inode_hotspots": "Inode / numero file"
+      },
+      "columns": {
+        "path": "Percorso",
+        "kind": "Tipo",
+        "usage": "Uso",
+        "inode": "Inode",
+        "fs": "FS",
+        "size": "Dimensione",
+        "read_only": "RO",
+        "device": "Dispositivo",
+        "used_available": "Usato / disponibile",
+        "source": "Origine",
+        "detail": "Dettaglio",
+        "options": "Opzioni",
+        "attention": "Da controllare"
+      },
+      "kinds": {
+        "mount": "Mount",
+        "large_dir": "Directory grande",
+        "large_file": "File grande",
+        "block": "Dispositivo a blocchi",
+        "unknown": "Sconosciuto",
+        "inode_dir": "Hotspot inode",
+        "count_dir": "Hotspot conteggio file"
+      },
+      "read_only": {
+        "yes": "Sì",
+        "no": "No"
+      },
+      "actions": {
+        "refresh": "Aggiorna dischi",
+        "diagnostic": "Apri terminale diagnostico",
+        "copy_path": "Copia percorso"
+      },
+      "diagnostic_title": "Diagnostica dischi",
+      "toast": {
+        "snapshot_already_running": "La scansione dei dischi è già in corso.",
+        "snapshot_loaded": "Caricate {{count}} voci del file system.",
+        "snapshot_failed": "Scansione dischi non riuscita: {{reason}}",
+        "unavailable": "Gli strumenti del file system non sono disponibili su questo host.",
+        "connection_missing": "La connessione selezionata non è più disponibile.",
+        "exec_terminal_missing": "Nessuna route terminale SSH attiva disponibile per la diagnostica.",
+        "diagnostic_opened": "Diagnostica dischi aperta.",
+        "copied_path": "{{path}} copiato.",
+        "partial_support": "L’ispezione del file system è parziale su {{os}}.",
+        "unknown_error": "Errore sconosciuto nella scansione del file system."
+      },
+      "attention": {
+        "critical_usage": "Uso critico",
+        "high_usage": "Uso elevato",
+        "critical_inode": "Inode critici",
+        "inode_pressure": "Pressione inode",
+        "low_free_space": "Poco spazio libero",
+        "read_only": "Sola lettura",
+        "large_item": "Elemento grande",
+        "inode_hotspot": "Hotspot inode",
+        "file_count_hotspot": "Hotspot conteggio file"
+      },
+      "values": {
+        "inode_count": "{{count}} inode",
+        "file_count": "{{count}} file"
+      }
+    },
+    "host_packages": {
+      "search_placeholder": "Cerca pacchetti...",
+      "count_suffix": "pacchetti",
+      "loading": "Scansione pacchetti...",
+      "empty": "Nessun pacchetto corrispondente",
+      "unavailable": "Nessuno strumento di pacchetti disponibile su questo host.",
+      "error": "Comando pacchetti non riuscito: {{error}}",
+      "capability": {
+        "full": "Supporto completo",
+        "partial": "Supporto in sola lettura",
+        "unknown": "Supporto sconosciuto"
+      },
+      "filters": {
+        "all": "Tutti",
+        "upgradable": "Aggiornabili",
+        "installed": "Installati",
+        "services": "Servizi",
+        "apt": "apt",
+        "dnf": "dnf",
+        "yum": "yum",
+        "pacman": "pacman",
+        "brew": "Homebrew",
+        "winget": "winget"
+      },
+      "columns": {
+        "package": "Pacchetto",
+        "status": "Stato",
+        "installed": "Installato",
+        "candidate": "Candidato",
+        "manager": "Gestore",
+        "service": "Servizio",
+        "arch": "Architettura",
+        "repository": "Repository",
+        "summary": "Riepilogo",
+        "source": "Origine",
+        "owner_paths": "Percorsi proprietari"
+      },
+      "status": {
+        "upgradable": "Aggiornabile",
+        "installed": "Installato",
+        "unknown": "Sconosciuto"
+      },
+      "actions": {
+        "refresh": "Aggiorna pacchetti",
+        "uninstall": "Disinstalla pacchetto",
+        "upgrade": "Aggiorna pacchetto",
+        "inspect": "Apri dettagli pacchetto",
+        "copy_id": "Copia ID pacchetto",
+        "copy_name": "Copia nome pacchetto"
+      },
+      "confirm": {
+        "uninstall_title": "Disinstalla pacchetto",
+        "uninstall_description": "Disinstallare {{name}}? winget lo rimuove da questo host.",
+        "uninstall": "Disinstalla"
+      },
+      "inspect_title": "Dettagli pacchetto",
+      "toast": {
+        "snapshot_already_running": "La scansione dei pacchetti è già in corso.",
+        "snapshot_loaded": "{{count}} pacchetti caricati.",
+        "snapshot_failed": "Impossibile analizzare i pacchetti: {{reason}}",
+        "unavailable": "Nessuno strumento di pacchetti disponibile su questo host.",
+        "connection_missing": "La connessione selezionata non è più disponibile.",
+        "exec_terminal_missing": "Nessun percorso terminale SSH attivo disponibile per i dettagli del pacchetto.",
+        "inspect_unsupported": "I dettagli dei pacchetti non sono ancora supportati per {{manager}}.",
+        "inspect_opened": "Dettagli aperti per {{name}}.",
+        "copied_name": "{{name}} copiato.",
+        "copied_id": "{{id}} copiato.",
+        "uninstall_opened": "Disinstallazione di {{name}} in un terminale.",
+        "uninstall_unsupported": "La disinstallazione tramite {{manager}} non è supportata.",
+        "upgrade_opened": "Aggiornamento di {{name}}.",
+        "upgrade_unsupported": "L’aggiornamento dei pacchetti {{manager}} non è ancora supportato.",
+        "partial_support": "L'ispezione dei pacchetti su {{os}} è in sola lettura.",
+        "unknown_error": "Errore sconosciuto durante la scansione dei pacchetti."
+      }
+    },
+    "session_footer_counts": "Attive: {{active}} · Selezionate: {{selected}}",
+    "host_tools_polling": {
+      "manual": "Manuale",
+      "interval": "{{seconds}} s",
+      "manual_tooltip": "Solo aggiornamento manuale. Fai clic per attivare il polling automatico.",
+      "interval_tooltip": "Aggiornamento automatico ogni {{seconds}} secondi. Fai clic per cambiare."
+    }
+  },
+  "sessions": {
+    "tree": {
+      "terminal": "Terminale #{{number}}",
+      "no_sessions": "Nessuna sessione",
+      "click_to_add": "Clicca + per aggiungere una connessione",
+      "actions": {
+        "open_session": "Apri sessione",
+        "new_terminal": "Nuovo terminale",
+        "sftp": "SFTP",
+        "sftp_console": "Console SFTP",
+        "disconnect": "Disconnetti",
+        "reconnect": "Riconnetti",
+        "edit_and_reconnect": "Modifica e riconnetti",
+        "remove_session": "Rimuovi sessione",
+        "remove_selected": "Elimina selezione",
+        "cancel_reconnect": "Annulla riconnessione",
+        "port_forwarding": "Port Forwarding",
+        "drill_in": "Prossimo hop",
+        "saved_next_hop": "Prossimo hop salvato...",
+        "connect": "Connetti",
+        "save_as_connection": "Salva connessione"
+      }
+    },
+    "actions": {
+      "connect": "Connetti",
+      "new_terminal": "Nuovo Terminale",
+      "sftp_explorer": "Esplora SFTP",
+      "port_forwarding": "Port Forwarding",
+      "disconnect": "Disconnetti",
+      "reconnect": "Riconnetti",
+      "drill_in": "Prossimo hop",
+      "saved_next_hop": "Prossimo hop salvato...",
+      "save_as_connection": "Salva connessione"
+    },
+    "saved_next_hop": {
+      "title": "Usa connessione salvata come prossimo hop",
+      "description": "Scegli una connessione salvata da collegare sotto {{host}}.",
+      "empty": "Nessuna connessione salvata disponibile.",
+      "cancel": "Annulla",
+      "proxy_chain_badge": "{{count}} hop",
+      "parent_not_ready": "Connetti prima il nodo padre prima di aggiungere un prossimo hop salvato.",
+      "not_found": "Connessione salvata non trovata.",
+      "missing_credentials": "Questa connessione salvata non contiene le credenziali necessarie.",
+      "materialize_failed": "Impossibile aggiungere la connessione salvata all'albero delle sessioni."
+    }
+  }
+}

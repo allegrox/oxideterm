@@ -795,9 +795,9 @@ regions and retain the original document's byte coordinates across edits. Embedd
 do not register independent file associations or require separately installed child packages.
 Each document owns its embedded parser state and cancellation.
 
-See the [manifest types](../../../crates/oxideterm-plugin-manifest/src/manifest.rs),
-[file matching](../../../crates/oxideterm-gpui-editor/src/languages.rs), and
-[verified grammar loader](../../../crates/oxideterm-editor-syntax/src/plugin.rs).
+See the [manifest types](../../../crates/plugin/oxideterm-plugin-manifest/src/manifest.rs),
+[file matching](../../../crates/editor/oxideterm-gpui-editor/src/languages.rs), and
+[verified grammar loader](../../../crates/editor/oxideterm-editor-syntax/src/plugin.rs).
 
 
 ## Process Runtime Plugin
@@ -948,7 +948,7 @@ A registration must use the same plugin id as the plugin that emitted it. Dispos
 ## Connection providers
 
 Process plugins can declare connection types in `contributes.connections`. They appear in
-the existing New Connection dialog and Session Manager, including search, editing,
+the existing New Connection dialog and Connection Manager, including search, editing,
 deletion, batch selection and groups. Each opening creates an independent instance even
 when it uses the same saved profile. This API requires OxideTerm 2.2.5 or later; exclude
 older hosts in `engines.oxideterm` and request `ui.write`.
@@ -982,7 +982,7 @@ its secret store, with references in the connection profile. Blank password edit
 saved values; “Clear saved credentials” removes them before applying newly entered ones.
 Drafts are not sent to the plugin. Saved profiles remain available when a provider is
 disabled or removed; their metadata can still be edited and deleted. Profiles are stored
-in the connection manager and included in the connections scope of cloud sync and in
+in Connection Manager and included in the connections scope of cloud sync and in
 `.oxide` selection, previews and conflict handling. Sync identifies a provider by
 `plugin_id` and `type_id`; importing metadata does not require the provider to be installed.
 Unknown configuration fields remain in storage and subsequent exports, but `connection.open`
@@ -1805,7 +1805,7 @@ Choose the narrowest operation needed. A dashboard showing counts does not need 
 | `terminal.writeLocal` | `terminal.write` | Displays `text` in the specified `terminalId`, or the active terminal if omitted. Nothing is sent to the transport or session log. |
 | `toolbar.reportActionState` | `ui.write` | Reports the resolved `stateId` for an `actionId` and numeric `paneId`. |
 
-The [host API catalog](../../../crates/oxideterm-plugin-host-api/src/catalog.rs) lists the access tier and capability for each direct call.
+The [host API catalog](../../../crates/plugin/oxideterm-plugin-host-api/src/catalog.rs) lists the access tier and capability for each direct call.
 
 All host APIs use:
 

@@ -15,7 +15,7 @@ Start on the device where the problem occurs. Keep the saved connection: the pro
 
 ## First checks in the app
 
-1. In **Sessions**, check the saved host, port, account, and authentication. For a jump route, check the hop named in connection progress, not just the final host.
+1. In **Connection Manager**, check the saved host, port, account, and authentication. For a jump route, check the hop named in connection progress, not just the final host.
 2. In **Connection Monitor**, check whether the node is connected, connecting, stale, reconnecting, or unavailable. An open terminal tab does not establish that its node is live. If only one pane has stopped responding, first check whether its shell is busy or a prompt is waiting for input.
 3. Check the selected host, endpoint, or pane in the tool that failed, then read its error and recent **Notifications**. For missing files, confirm that you are in SFTP rather than the local File Manager; for Host Tools, refresh the panel after verifying the host.
 4. If the problem began with a settings change, revert the smallest relevant change and retry the original profile or action. Before a restore, import, sync apply, or manual file repair, [create or verify a backup](cloud-sync-and-backups.md#create-a-backup).
@@ -56,7 +56,16 @@ For Kerberos, check the current OS credentials, the service identity for aliases
 2. With **Key** authentication, select the matching OpenSSH key file (without `.pub`) or managed key and plug in its matching device. A file passphrase unlocks the file; **Security-key PIN** is a separate device prompt. Touch the key or complete verification on the device when **Security key** appears.
 3. If the device is found but the credential is missing, check that the connected key matches the selected file. If the server refuses authentication, check that the corresponding public key or certificate is authorized for that account. Follow the vendor's recovery instructions for a blocked PIN; after a cancellation or timeout, start a fresh connection. See [FIDO2 setup](connections-and-forwards.md#fido2-security-keys).
 
+### SSH connects on Windows but X11 windows do not open
+
+1. Enable X11 forwarding in the SSH connection options. Prefer untrusted forwarding, turn off single-channel server compatibility and open a new terminal.
+2. For the **VcXsrv X11 Runtime** plugin, install the x64 or ARM64 package matching OxideTerm, approve native execution and enable it. Leave local `DISPLAY` unset when starting OxideTerm. The shared server starts on demand and listens only on `127.0.0.1`. Disabling or updating the plugin closes its windows.
+3. For an external X server, check that it accepts local TCP connections. Set `DISPLAY` before starting OxideTerm. For example, `:0` selects `127.0.0.1:6000`. An explicit address takes precedence over the plugin. If you set `XAUTHORITY`, the file must contain a matching authorization record. Untrusted mode requires the SECURITY extension. Keep access control enabled.
+4. Run `echo "$DISPLAY"` on the remote host. If it is empty, check the terminal's forwarding notice, the remote sshd `X11Forwarding` setting and the remote `xauth` installation. If a display was assigned, try `xdpyinfo`. Keep the remote display value assigned by sshd.
+
 ### SFTP, SCP, and interrupted transfers
+
+**Why does the server log SFTP requests when I only opened an SSH terminal?** OxideTerm may be checking the remote Shell integration in the background. Review the [SFTP panel and remote Shell integration settings](desktop.md#sftp-access-when-opening-an-ssh-terminal).
 
 1. **The terminal works but SFTP cannot list files:** check that the selected SSH node in **Connection Monitor** is still live, that the server allows the SFTP subsystem, and that the account can list the requested directory. For standalone or server-to-server transfer profiles, check each endpoint separately. Try an accessible directory and refresh before concluding the channel cannot open.
 2. **The server has no SFTP subsystem:** **Settings → File Transfer → Default Transfer Protocol → Auto (prefer SFTP)** falls back to legacy SCP only when that subsystem is unavailable and the host supports SCP. It does not switch protocols to recover from directory permissions or a broken connection. If browsing cannot supply a selection but you know the file path, enter its full remote path in the address bar and use **Download path with SCP**, when offered. SCP does not provide SFTP browsing, previews, or IDE features.
@@ -175,6 +184,7 @@ See [AI and MCP](ai-and-mcp.md) for setup and [safety modes and approvals](ai-an
 - **Missing tabs:** choose **All tabs** in the top-bar scope. A filtered tab remains open.
 - **Theme button does not switch, or terminal glyphs are wrong:** configure both light and dark application/terminal schemes in **Appearance**. The icon shows the current mode and its hint describes the action. For glyph problems, check font availability and use a known available monospace font in the preview; an installed bitmap font does not establish that its file format can be rendered.
 - **Background missing, or a full-screen program leaves stale image blocks:** verify that the background is enabled for the surface, the intended material is selected, and opacity is visible. Try a static image to separate media playback from display. If a full-screen TUI leaves old blocks, try `clear` or reopen the pane; record the program name (for example `yazi`) and media format if reproducible, and note whether rapidly changing backgrounds triggers the issue.
+- **The [session log](desktop.md#session-logs) looks empty or stops updating.** Check that logging is active in the right pane, then produce some new output. Choose **Open Current Log** to flush the buffer and confirm the file path. If your editor shows an older copy, reload it or use `tail -f` in another terminal. You can keep the connection open.
 - **No audit recording:** check both **Enable audit** and **Record terminal output**. Both start off, and output from before activation cannot be replayed. See [session recordings](desktop.md#audit-and-session-recordings).
 - **The app does not open at macOS login:** open system **Login Items** from the startup setting and check the OxideTerm entry. This does not require changing how you verify the app's signature.
 

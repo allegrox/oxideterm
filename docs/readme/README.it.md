@@ -32,10 +32,10 @@ OxideTerm è un client SSH nativo, gratuito e open source per macOS, Windows e L
 ## Perché scegliere OxideTerm
 
 - **Porta con te i tuoi host.** Importa da `~/.ssh/config` oppure da SecureCRT, Xshell, Termius, MobaXterm, WindTerm, Electerm, FinalShell e XTerminal, con anteprima prima del salvataggio.
+- **Funziona ovunque, si collega a tutto.** macOS, Windows e Linux (x64, ARM64, RISC-V, LoongArch64), oltre a [iOS e Android](https://github.com/AnalyseDeCircuit/OxideTerm-mobile). SSH, SFTP, RDP/VNC/SPICE, Mosh, Eternal Terminal, Docker, seriale, Telnet e BLE, dai vecchi server OpenSSH al KEX post-quantistico e a SM2/SM3/SM4 (GMSSL).
 - **Manutenzione attiva e aggiornamenti regolari.**
 - **Leggero sulla memoria.** Disegnato sulla GPU con [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), il framework alla base di Zed. Niente Electron, niente WebView, niente GC. Circa 81 MB a riposo su macOS e 24 MB su Windows, con scrollback compresso.
 - **Su misura per te.** Temi separati per app e terminale, editor di temi integrato, effetto vetro smerigliato, sfondi immagine e video e fino a 16 riquadri divisi per scheda.
-- **Funziona ovunque, si collega a tutto.** macOS, Windows e Linux su x64, ARM64, RISC-V e LoongArch64. SSH, Mosh, Eternal Terminal, SFTP, Docker, seriale, Telnet, BLE e RDP/VNC/SPICE, dai vecchi server OpenSSH al KEX post-quantistico e a SM2/SM3/SM4 (GMSSL).
 - **Pronto per l’offline, IA facoltativa.** Un interruttore, o l’opzione `--offline`, disattiva i controlli degli aggiornamenti, la cronologia delle versioni e le richieste al marketplace dei plugin, mentre le connessioni locali e intranet continuano a funzionare: ideale per reti isolate. L’IA resta disattivata finché non la attivi. Nessun account e nessuna telemetria, in ogni caso.
 - **Pensato per gli agenti di programmazione.** Claude Code e Codex si collegano tramite ACP, le altre CLI per agenti si avviano con un clic e, tramite MCP, gli agenti possono leggere i terminali aperti e collegarsi agli host con permessi revocabili. Inclusi skill `SKILL.md` e un IDE remoto integrato.
 
@@ -85,11 +85,11 @@ Un terminale SSH, un terminale locale, note Markdown e SFTP nella stessa scheda.
 
 ![Area di lavoro a quattro pannelli con SSH, un terminale locale, note e SFTP](../../docs/screenshots/mixed-workspace.png)
 
-### Gestore delle sessioni
+### Gestore connessioni
 
 Organizza le connessioni salvate in gruppi e importale dalla configurazione SSH o da altri client.
 
-![Gestore delle sessioni con connessioni dimostrative raggruppate](../../docs/screenshots/session-manager.png)
+![Gruppi di host di esempio nel gestore connessioni](../../docs/screenshots/session-manager.png)
 
 ### Terminale
 
@@ -148,7 +148,7 @@ Le voci segnate *(plugin)* si installano dal marketplace dei plugin nell’app.
 
 ### Spazio di lavoro
 
-- Gestore sessioni con ricerca, ordinamento, gruppi, importazione/esportazione, gruppi annidati, etichette, colori, icone e note
+- Gestore connessioni con ricerca, ordinamento, gruppi, importazione/esportazione, gruppi annidati, etichette, colori, icone e note
 - Importazione da `~/.ssh/config` con blocchi `Match`, catene `ProxyJump` e `RemoteCommand`; host importati mantenuti aggiornati
 - Importazione da SecureCRT, Xshell, Termius, MobaXterm, WindTerm, Electerm, FinalShell e XTerminal (SSH), con anteprima prima del salvataggio
 - Filtri delle schede: tutte, pagine globali, terminali locali o un server; le sessioni nascoste restano attive
@@ -177,7 +177,8 @@ Le voci segnate *(plugin)* si installano dal marketplace dei plugin nell’app.
 - Controllo nativo `tmux -CC` con disposizione dei pannelli e separatori trascinabili
 - Gruppi di input sincronizzato e invio di testo o esadecimale con ritmo, intervalli e ripetizioni
 - Comandi rapidi con gruppi, elementi fissati, parametri testuali, a scelta o segreti e regole di visibilità per host
-- Log di sessione con modelli di nomi, limiti di dimensione e conservazione, ANSI opzionale; registrazioni `.cast` con lettore integrato
+- [Log di sessione](../user-guide/en/desktop.md#session-logs) aggiornati durante la connessione, con modelli per i nomi dei file, limiti di dimensione e conservazione e codici ANSI facoltativi
+- Registrazioni `.cast` con lettore integrato
 - Copia, taglia e incolla sulle selezioni di Vim, Neovim o Emacs, localmente e nelle sessioni SSH supportate
 - Sequenze Backspace/Delete e codifiche del testo per connessione
 
@@ -338,12 +339,16 @@ La pagina della versione include archivi portatili, firme e `sha256sums.txt` per
 ### macOS
 
 ```bash
-brew install --cask AnalyseDeCircuit/tap/oxideterm
+brew install --cask oxideterm
 ```
 
 ### Windows
 
 ```powershell
+# Winget
+winget install AnalyseDeCircuit.OxideTerm
+
+# Scoop
 scoop bucket add extras
 scoop install oxideterm
 ```
@@ -357,7 +362,7 @@ Se avvii manualmente il programma di installazione `.exe` e SmartScreen mostra u
 chmod +x OxideTerm_*_linux_*.AppImage && ./OxideTerm_*_linux_*.AppImage
 
 # Debian / Ubuntu
-sudo dpkg -i OxideTerm_*_linux_*.deb && sudo apt-get install -f
+sudo apt install ./OxideTerm_*_linux_*.deb
 
 # Fedora / RHEL-compatible
 sudo dnf install ./OxideTerm_*_linux_*.rpm
@@ -375,7 +380,7 @@ Imposta `OXIDETERM_RENDER_PROFILE=compatibility` nell’ambiente e riavvia Oxide
 
 ### Primi passi
 
-1. Apri il **gestore sessioni** e aggiungi un server, o importa host da `~/.ssh/config`.
+1. Apri il **gestore connessioni** e aggiungi un server, o importa host da `~/.ssh/config`.
 2. Connettiti per aprire un terminale.
 3. Dallo stesso server, apri SFTP, inoltri o IDE.
 4. Per OxideSens, aggiungi un fornitore IA nelle **Impostazioni**.
@@ -413,7 +418,7 @@ cargo run
 ./scripts/build/build-agent.sh
 ```
 
-Con Nix: `nix build .#oxideterm`, `nix run .#oxideterm` o `nix develop`. La CLI viene preparata in `crates/oxideterm-gpui-app/resources/cli-bin/<target-triple>/oxideterm`.
+Con Nix: `nix build .#oxideterm`, `nix run .#oxideterm` o `nix develop`. La CLI viene preparata in `crates/app/oxideterm-gpui-app/resources/cli-bin/<target-triple>/oxideterm`.
 
 ### Architettura
 
@@ -437,7 +442,7 @@ crates/
 ├── oxideterm-ai/              # OxideSens: providers, MCP, RAG
 ├── oxideterm-cli/             # The oxideterm command
 ├── oxideterm-i18n/            # Locale catalogs for the 11 interface languages
-└── gpui-pre/                   # Patched copy of GPUI
+└── gpui/                      # Patched Zed GPUI and Linux XIM
 ```
 
 Approfondimenti (inglese): [sviluppo](../../docs/development/README.md), [mappa dei crate](../../docs/development/crate-map.md) e [architettura](../../docs/user-guide/en/architecture.md).
@@ -474,7 +479,7 @@ OxideTerm si basa su questi progetti open source:
 
 - [russh](https://github.com/warp-tech/russh) e [aws-lc-rs](https://github.com/aws/aws-lc-rs): SSH e crittografia
 - [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui): framework grafico GPU di Zed
-- [alacritty_terminal](https://github.com/alacritty/alacritty): emulazione terminale (VT100–VT500)
+- [Alacritty](https://github.com/alacritty/alacritty): base per la gestione dello schermo, la PTY nativa e i test di riferimento del [motore di terminale di OxideTerm](../../crates/terminal/oxideterm-terminal-engine/UPSTREAM.md)
 - [portable-pty](https://github.com/wez/wezterm/tree/main/pty): shell locali con ConPTY su Windows
 - [Tokio](https://tokio.rs): runtime asincrono
 - [Wasmtime](https://wasmtime.dev/): esecuzione di plugin WASM

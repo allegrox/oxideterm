@@ -33,6 +33,10 @@
   pkg-config,
   vulkan-loader,
   wayland,
+  aws-lc,
+  zstd,
+  oniguruma,
+  sqlite,
 }:
 
 assert lib.assertMsg stdenv.hostPlatform.isLinux
@@ -104,6 +108,10 @@ let
     udev
     vulkan-loader
     wayland
+    aws-lc
+    zstd
+    oniguruma
+    sqlite
   ];
 in
 rustPlatform.buildRustPackage {
@@ -125,7 +133,7 @@ rustPlatform.buildRustPackage {
     # 4. Run `nix flake check -L` to ensure package checks pass.
     outputHashes = {
       "nix-0.26.4" = "sha256-4tNa0Vz4ks4Z5mVfGaPCx6rVS6FHPDq7lhgkGlEk454=";
-      "russh-0.66.1" = "sha256-gAlCgxwYlKSomqzl0+hQdbCtLilYsoKKwweLx8z0+5k=";
+      "russh-0.66.1" = "sha256-C9Iq3i0/u6FtcVobk7CDT4FOQZxU5/Qv5FkpjECTlcI=";
       "ssh-key-0.7.0-rc.13" = "sha256-o7UgccdXGTBL5ETrIpjTXQW421flMCiuwFJ7lELEiwk=";
     };
   };
@@ -167,8 +175,8 @@ rustPlatform.buildRustPackage {
     install -d "$resource_root/icons"
     install -d "$resource_root/cli-bin/$target_triple"
 
-    cp -R crates/oxideterm-gpui-app/resources/agents/. "$resource_root/agents/"
-    cp -R crates/oxideterm-gpui-app/resources/icons/. "$resource_root/icons/"
+    cp -R crates/app/oxideterm-gpui-app/resources/agents/. "$resource_root/agents/"
+    cp -R crates/app/oxideterm-gpui-app/resources/icons/. "$resource_root/icons/"
 
     printf 'nix\n' > "$out/bin/PACKAGE_KIND"
     install -Dm644 LICENSE "$out/share/licenses/oxideterm/LICENSE"
@@ -176,13 +184,13 @@ rustPlatform.buildRustPackage {
     install -Dm644 THIRD_PARTY_NOTICES.md "$out/share/licenses/oxideterm/THIRD_PARTY_NOTICES.md"
     install -Dm644 README.md "$out/share/doc/oxideterm/README.md"
 
-    install -Dm644 crates/oxideterm-gpui-app/resources/icons/32x32.png \
+    install -Dm644 crates/app/oxideterm-gpui-app/resources/icons/32x32.png \
       "$out/share/icons/hicolor/32x32/apps/oxideterm.png"
-    install -Dm644 crates/oxideterm-gpui-app/resources/icons/64x64.png \
+    install -Dm644 crates/app/oxideterm-gpui-app/resources/icons/64x64.png \
       "$out/share/icons/hicolor/64x64/apps/oxideterm.png"
-    install -Dm644 crates/oxideterm-gpui-app/resources/icons/128x128.png \
+    install -Dm644 crates/app/oxideterm-gpui-app/resources/icons/128x128.png \
       "$out/share/icons/hicolor/128x128/apps/oxideterm.png"
-    install -Dm644 crates/oxideterm-gpui-app/resources/icons/128x128@2x.png \
+    install -Dm644 crates/app/oxideterm-gpui-app/resources/icons/128x128@2x.png \
       "$out/share/icons/hicolor/256x256/apps/oxideterm.png"
 
     wrapProgram "$out/bin/oxideterm" \
@@ -193,7 +201,9 @@ rustPlatform.buildRustPackage {
       --set OXIDETERM_CLI_BIN "$out/bin/oxideterm" \
       --run ${lib.escapeShellArg sslCertSetup} \
       --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath runtimeLibs}" \
-      --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" gstPlugins}"
+      --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${
+        lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" gstPlugins
+      }"
 
     ln -s "$out/bin/oxideterm" "$resource_root/cli-bin/$target_triple/oxideterm"
   '';

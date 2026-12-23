@@ -1,0 +1,201 @@
+{
+  "connections": {
+    "state": {
+      "connecting": "Conectando...",
+      "active": "Activo",
+      "idle": "Inactivo",
+      "disconnecting": "Desconectando...",
+      "disconnected": "Desconectado",
+      "error": "Error: {{error}}"
+    },
+    "events": {
+      "connection_lost_reconnecting": "Conexión perdida - Reconectando...",
+      "connection_closed": "Conexión cerrada"
+    },
+    "time": {
+      "just_now": "Ahora mismo",
+      "mins_ago": "hace {{count}} min",
+      "hrs_ago": "hace {{count}} h"
+    },
+    "panel": {
+      "title": "Conexiones SSH en segundo plano",
+      "description": "Gestionar conexiones SSH activas y configuración de keep-alive",
+      "refresh": "Actualizar",
+      "no_connections": "No hay conexiones SSH activas",
+      "no_connections_hint": "Las nuevas conexiones aparecerán aquí",
+      "terminals": "{{count}} terminales",
+      "sftp": "{{count}} SFTP",
+      "forwards": "{{count}} reenvíos",
+      "created": "Creada: {{time}}",
+      "idle_hint": "Inactivo - {{keepAlive}}",
+      "keep_alive_enabled": "Keep-alive",
+      "disconnect_in": "Desconectar en {{min}} min"
+    },
+    "keep_alive": {
+      "enable_tooltip": "Habilitar keep-alive (nunca desconectar)",
+      "disable_tooltip": "Deshabilitar keep-alive (desconectar después de {{min}} min inactivo)",
+      "legend_enabled": "Keep-alive: sin desconexión automática",
+      "legend_disabled": "Estándar: desconexión automática después de {{min}} min inactivo",
+      "global_never_tooltip": "Configuración global: sin tiempo de espera"
+    },
+    "monitor": {
+      "title": "Pool de conexiones",
+      "loading": "Cargando estadísticas...",
+      "idle_timeout": "Inactivo: {{min}} min",
+      "idle_timeout_immediate": "Inactivo: desconectar de inmediato",
+      "idle_timeout_never": "Inactivo: sin límite",
+      "active": "Activo",
+      "idle": "Inactivo",
+      "reconnecting": "Reconectando",
+      "link_down": "Enlace caído",
+      "terminals": "Terminales",
+      "sftp": "SFTP",
+      "forwards": "Reenvíos",
+      "summary": "Total: {{total}} conexiones • Referencias: {{refs}}",
+      "live": "EN VIVO",
+      "overview_pool_usage": "Uso del pool",
+      "overview_consumers": "Consumidores",
+      "overview_attention": "Requiere atención",
+      "overview_healthy": "No hay conexiones reconectando ni interrumpidas",
+      "overview_error": "Error",
+      "overview_refresh_interval": "Se actualiza cada {{seconds}} segundos",
+      "topology_nodes_edges": "Nodes: {{nodes}} • Edges: {{edges}}",
+      "topology_roots_children": "{{roots}} roots / {{children}} children",
+      "ide": "IDE"
+    },
+    "status": {
+      "reconnecting_title": "Reconectando conexión",
+      "reconnecting_wait": "La conexión se está restaurando. Por favor espere e intente de nuevo.",
+      "reconnect_unstable": "Conexión inestable",
+      "try_again_later": "La conexión aún no se ha estabilizado. Por favor intente más tarde.",
+      "connection_failed": "Conexión fallida",
+      "no_connection_id": "No se asignó un ID de conexión después de reconectar."
+    },
+    "failedFetchStats": "Error al obtener estadísticas",
+    "ble": {
+      "resolve": {
+        "no_adapters": "No hay adaptadores Bluetooth disponibles",
+        "adapter_open_failed": "Error al abrir el adaptador BLE: {error}",
+        "device_enumeration_failed": "Error al enumerar dispositivos BLE: {error}",
+        "scan_failed": "Error al escanear BLE: {error}",
+        "no_device_matched": "Ningún dispositivo BLE en rango coincide con el perfil ({identity})",
+        "ambiguous_device": "Varios dispositivos BLE coinciden con {identity}; vuelve a buscar y selecciona un dispositivo.",
+        "device_busy": "Este dispositivo BLE ({device}) ya está abierto; cierra su terminal antes de abrirlo de nuevo.",
+        "cancelled": "Conexión BLE cancelada",
+        "connect_failed": "Error al conectar el dispositivo BLE: {error}",
+        "service_discovery_failed": "Error al descubrir servicios: {error}",
+        "service_mismatch": "El dispositivo coincide pero no anuncia el servicio de destino {uuid}",
+        "direct_connect_failed": "Conexión directa a {identity} fallida: {reason}. Reintente o busque el dispositivo mediante una nueva conexión.",
+        "invalid_service_uuid": "UUID de servicio no válido: {uuid}"
+      }
+    },
+    "errors": {
+      "chain_busy_desc": "Otra cadena de conexión está en progreso. Espera un momento.",
+      "chain_busy_title": "Operación en curso",
+      "chain_failed_desc": "Falló en el nodo {{position}}/{{total}}: {{error}}",
+      "chain_failed_title": "Conexión fallida",
+      "generic_title": "Error de conexión",
+      "node_connecting_desc": "Este nodo ya se está conectando.",
+      "node_connecting_title": "Ya se está conectando"
+    },
+    "reconnect": {
+      "cancelled": "Reconexión cancelada",
+      "completed": "Conexión restaurada, {{count}} servicio(s) recuperado(s)",
+      "failed": "Error de reconexión: {{error}}",
+      "recovered": "Conexión recuperada — sesión preservada",
+      "ssh_restored": "Conexión SSH restaurada",
+      "starting": "{{name}} se está reconectando..."
+    },
+    "toast": {
+      "proxy_chain_desc": "Profundidad de cadena {{depth}}. Topología sincronizada.",
+      "proxy_chain_established": "Conexión de cadena proxy establecida",
+      "proxy_chain_invalid": "Cadena proxy no válida",
+      "proxy_hop_auth_unsupported": "Este host intermedio usa un tipo de autenticación no compatible",
+      "proxy_hop_kbi_unsupported": "Este host intermedio no admite keyboard-interactive/2FA"
+    },
+    "trace": {
+      "failure": {
+        "dns": "No se pudo resolver el nombre. Revisa la dirección y el DNS.",
+        "refused": "Conexión rechazada. Revisa el puerto y el servicio SSH.",
+        "unreachable": "Host inaccesible. Revisa la red, la VPN y la ruta.",
+        "timeout": "Tiempo agotado. Revisa la red y la respuesta del servidor.",
+        "reset": "Conexión interrumpida. Revisa la red y los registros del servidor.",
+        "algorithm": "No hay algoritmos SSH comunes. Compara las listas en los detalles.",
+        "changed": "Cambió la clave del host. Verifica primero la huella con el administrador.",
+        "host_key": "No se pudo verificar la clave del host. Comprueba la huella.",
+        "password": "Autenticación por contraseña rechazada. Revisa el usuario y la contraseña.",
+        "public_key": "Clave pública rechazada. Revisa el usuario y las claves autorizadas.",
+        "interactive": "Falló la autenticación interactiva. Revisa las credenciales solicitadas.",
+        "auth": "Falló la autenticación. Revisa la cuenta y el método.",
+        "key_only": "Solo se admite autenticación por clave pública. Elige una clave privada.",
+        "unavailable": "El servidor no ofrece este método. Consulta los detalles.",
+        "additional": "Un paso se completó. Se requiere otra verificación.",
+        "key_missing": "Clave privada no disponible. Revisa la ruta y el formato.",
+        "passphrase": "Frase de contraseña ausente o incorrecta. Introdúcela de nuevo.",
+        "agent": "El agente SSH no tiene claves utilizables. Revisa el agente o elige una clave.",
+        "pty": "No se pudo asignar una terminal. Revisa si el servidor permite PTY.",
+        "shell": "No se pudo iniciar el shell. Revisa los permisos de acceso.",
+        "unknown": "Falló este paso. Consulta los detalles técnicos.",
+        "edit": "Editar conexión",
+        "edit_hop": "Editar salto {{hop}}",
+        "choose_key": "Elegir clave privada",
+        "algorithms": "Algoritmos",
+        "try_interactive": "Probar modo interactivo",
+        "collapse": "Ocultar detalles",
+        "details": "Detalles técnicos",
+        "copied": "Copiado",
+        "copy": "Copiar diagnóstico",
+        "hop": "Falló el salto {{current}}/{{total}}: {{label}}"
+      },
+      "connected": "Conectado · {{elapsed}}",
+      "connecting": "Conectando {{label}}",
+      "connecting_chain": "Conectando {{current}}/{{total}}: {{label}}",
+      "failed": "Conexión fallida: {{label}}",
+      "reconnecting": "Reconectando {{label}}",
+      "reconnecting_chain": "Reconectando {{current}}/{{total}}: {{label}}",
+      "diagnostics": {
+        "kind": {
+          "key_exchange": "intercambio de claves",
+          "host_key": "clave de host",
+          "cipher": "cifrado",
+          "mac": "MAC",
+          "compression": "compresión"
+        },
+        "summary": {
+          "key_exchange": "El servidor solo ofreció algoritmos de intercambio de claves que no están habilitados por la política de seguridad actual.",
+          "host_key": "Los algoritmos de clave de host del servidor no coinciden con la política de seguridad actual.",
+          "host_key_ssh_rsa": "El servidor solo admite claves de host ssh-rsa, que están deshabilitadas de forma predeterminada.",
+          "cipher": "La lista de cifrados del servidor no tiene intersección con la política actual del cliente.",
+          "cipher_legacy": "El servidor solo ofreció cifrados antiguos como CBC o 3DES. Actualiza el servidor o habilita explícitamente un modo de compatibilidad heredado.",
+          "mac": "La lista de MAC del servidor no tiene intersección con la política actual del cliente. Actualiza el servidor o habilita una política MAC compatible.",
+          "compression": "Los modos de compresión del servidor no coinciden con la política del cliente."
+        },
+        "client_offered": "Cliente ofreció: {{algorithms}}",
+        "server_offered": "Servidor ofreció: {{algorithms}}",
+        "missing_match": "Sin coincidencia: {{reason}}",
+        "no_common": "no hay algoritmo de {{kind}} común"
+      },
+      "stage": {
+        "ble_opening_adapter": "Abriendo adaptador Bluetooth",
+        "ble_direct_connect": "Conexión directa (escaneo omitido)",
+        "ble_scanning": "Buscando dispositivos Bluetooth",
+        "ble_matching": "Identificando dispositivo",
+        "ble_verifying_service": "Verificando servicio",
+        "ble_ready": "Listo",
+        "authentication": "Autenticando",
+        "kerberos_credentials": "Comprobando credenciales Kerberos",
+        "gssapi_exchange": "Intercambiando tokens GSSAPI",
+        "fallback_authentication": "Probando la autenticación alternativa",
+        "host_key": "Verificando clave de host",
+        "opening_transport": "Abriendo transporte",
+        "preparing": "Preparando conexión",
+        "pty": "Asignando PTY",
+        "queued": "En cola",
+        "ready": "Listo",
+        "shell_ready": "Iniciando shell",
+        "ssh_handshake": "Handshake SSH"
+      },
+      "target_unknown": "destino"
+    }
+  }
+}

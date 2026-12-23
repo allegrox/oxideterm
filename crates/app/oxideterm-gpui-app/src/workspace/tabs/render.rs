@@ -1,0 +1,725 @@
+use super::helpers::{WelcomeRecentTarget, effective_shortcut_label, welcome_recent_connections};
+use super::*;
+use oxideterm_gpui_shell::tabs::{
+    geometry::{TabStripItemKind, TabStripState},
+    strip::{TabStripFrame, TabVisual},
+};
+use oxideterm_gpui_shell::welcome::{
+    BrandIcon, RECENT_CONNECTION_LIMIT, RecentConnection, TerminalLaunch, WELCOME_BRAND_BADGE_SIZE,
+    WelcomeActions, WelcomeHost, WelcomePage,
+};
+
+use gpui::StatefulInteractiveElement;
+
+const TAB_RECONNECT_PHASES: [ReconnectPhase; 8] = [
+    ReconnectPhase::Snapshot,
+    ReconnectPhase::GracePeriod,
+    ReconnectPhase::SshConnect,
+    ReconnectPhase::AwaitTerminal,
+    ReconnectPhase::RestoreForwards,
+    ReconnectPhase::ResumeTransfers,
+    ReconnectPhase::RestoreIde,
+    ReconnectPhase::Verify,
+];
+
+fn tab_reconnect_phase_text(job: &ReconnectProgress) -> String {
+    let label = reconnect_phase_label(&job.status);
+    if job.attempt > 1 {
+        format!("{label} {}/{}", job.attempt, job.max_attempts)
+    } else {
+        label.to_string()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WelcomeToolAction {
+    NewConnection,
+    LocalTerminal,
+    ImportConnections,
+    SessionManager,
+    CloudSync,
+}
+
+fn tab_kind_icon(
+    workspace: &WorkspaceApp,
+    kind: &TabKind,
+    cx: &Context<WorkspaceApp>,
+) -> LucideIcon {
+    match kind {
+        TabKind::Plugin { plugin_id, tab_id } => workspace
+            .plugin_entity
+            .read(cx)
+            .registry()
+            .contributions()
+            .tab_contribution(plugin_id, tab_id)
+            .map(|contribution| LucideIcon::from_plugin_name(&contribution.definition.icon))
+            .unwrap_or(LucideIcon::Puzzle),
+        _ => oxideterm_gpui_shell::chrome::tab_icon(kind),
+    }
+}
+
+impl WorkspaceApp {
+    fn render_tab_bar_icon(
+        &self,
+        kind: &TabKind,
+        icon_color: Rgba,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let size = self.tokens.metrics.tab_icon_size;
+        if *kind == TabKind::Onboarding {
+            let icon_source = crate::app_icon::app_icon_trimmed_source_sized(
+                self.settings_store.settings().appearance.app_icon,
+                size,
+            );
+            let radius = (size * 0.22).round().max(2.5);
+            return div()
+                .size(px(size))
+                .relative()
+                .flex_none()
+                .rounded(px(radius))
+                .overflow_hidden()
+                .child(
+                    gpui::img(icon_source)
+                        .size(px(size))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(radius))
+                        .border_1()
+                        .border_color(rgba((self.tokens.ui.border << 8) | 0x66)),
+                )
+                .into_any_element();
+        }
+        Self::render_lucide_icon(tab_kind_icon(self, kind, cx), size, icon_color)
+    }
+
+    pub(super) fn tab_reconnect_controls_width(
+        &self,
+        state: &TabStripState,
+        job: &ReconnectProgress,
+        window: &Window,
+    ) -> f32 {
+        let phases_width =
+            TAB_RECONNECT_PHASES.len() as f32 * 4.0 + (TAB_RECONNECT_PHASES.len() - 1) as f32 * 2.0;
+        12.0 + phases_width
+            + state.text_width(
+                &tab_reconnect_phase_text(job),
+                self.tokens.metrics.ui_text_2xs,
+                settings_ui_font_family(&self.settings_store.settings().appearance.ui_font_family),
+                window,
+            )
+            + self.tokens.metrics.tab_close_button_size
+            + 3.0 * 4.0
+    }
+
+    fn render_skip_future_ssh_close_confirmations(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .child(
+                checkbox(
+                    &self.tokens,
+                    "skip-ssh-close-confirmation",
+                    self.i18n.t("common.actions.do_not_ask_again"),
+                    self.skip_future_ssh_close_confirmations,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| {
+                        this.toggle_skip_future_ssh_close_confirmations(cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            )
+            .into_any_element()
+    }
+
+    pub(in crate::workspace) fn tab_strip_frame(
+        &mut self,
+        right: bool,
+        state: &TabStripState,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> TabStripFrame {
+        let layout = self.measure_tab_strip(right, state, window, cx);
+        let active = self.tab_host.read(cx).group_selection(right);
+        let theme = self.tokens.ui;
+        let host = self.tab_host.read(cx);
+        let bells = host.bell_highlighted_tab_ids();
+        let unread = host.unread_terminal_output_tab_ids();
+        let locked = self.onboarding_disclaimer_locked();
+        let visuals = layout
+            .items
+            .iter()
+            .map(|item| {
+                if let TabStripItemKind::Exiting(index) = item.kind {
+                    let exit = &state.exiting_tabs[index];
+                    return TabVisual {
+                        title: exit.title.clone(),
+                        tooltip: None,
+                        icon: self.render_tab_bar_icon(
+                            &exit.kind,
+                            TabVisual::color(&self.tokens, exit.was_active, false, false),
+                            cx,
+                        ),
+                        status: None,
+                        bell: false,
+                        unread: false,
+                        closeable: false,
+                        draggable: false,
+                        detachable: false,
+                    };
+                }
+                let tab = self
+                    .tab_by_id(item.tab_id, cx)
+                    .expect("measured live or returning tab");
+                let title = self.tab_display_title(tab);
+                let tooltip = self.tab_tooltip_title(tab);
+                let bell = bells.contains(&tab.id);
+                let unread = unread.contains(&tab.id);
+                let color = if item.kind == TabStripItemKind::Returning {
+                    rgba((theme.accent << 8) | 0xcc)
+                } else {
+                    TabVisual::color(&self.tokens, Some(tab.id) == active, bell, unread)
+                };
+                let icon = self.render_tab_bar_icon(&tab.kind, color, cx);
+                let onboarding = tab.kind == TabKind::Onboarding;
+                let status = self
+                    .reconnect_node_id_for_tab(tab, cx)
+                    .and_then(|node| {
+                        self.workspace_runtime
+                            .read(cx)
+                            .reconnect_active_progress(&node)
+                            .map(|job| (node, job))
+                    })
+                    .map(|(node, job)| self.render_tab_reconnect_indicator(&job, node, cx));
+                TabVisual {
+                    title,
+                    tooltip: Some(tooltip),
+                    icon,
+                    status,
+                    bell,
+                    unread,
+                    closeable: !onboarding || !locked,
+                    draggable: !locked && !onboarding,
+                    detachable: !onboarding,
+                }
+            })
+            .collect();
+        let zen = !right && self.settings_store.settings().sidebar_ui.zen_mode;
+        let quick_actions = zen.then(|| {
+            let label = self.i18n.t("zen_mode.exit");
+            let shortcut = effective_shortcut_label(
+                "app.zenMode",
+                &self.settings_store.settings().keybindings.overrides,
+            );
+            let tokens = self.tokens;
+            let workspace = cx.entity().downgrade();
+            oxideterm_gpui_ui::button::icon_button(
+                &tokens,
+                Self::render_lucide_icon(
+                    LucideIcon::Eye,
+                    tokens.metrics.sidebar_action_icon_size,
+                    rgb(theme.text_muted),
+                ),
+                oxideterm_gpui_ui::IconButtonOptions::compact(self.zen_exit_tabbar_width()),
+            )
+            .id("zen-exit-tabbar-button")
+            .debug_selector(|| "zen-exit-tabbar-button".into())
+            .flex_none()
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
+            .on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
+                let _ = workspace.update(cx, |this, cx| this.toggle_zen_mode(cx));
+            })
+            .tooltip(move |_, cx| {
+                oxideterm_gpui_ui::tooltip::tooltip_view(
+                    tokens,
+                    label.clone(),
+                    shortcut.clone(),
+                    cx,
+                )
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_zen_mode(cx)))
+            .into_any_element()
+        });
+        let translucent = self.window_background_preferences().is_some()
+            || oxideterm_gpui_ui::in_app_frosted_glass_enabled();
+        TabStripFrame {
+            tokens: self.tokens,
+            layout,
+            visuals,
+            active,
+            supports_detach: true,
+            background: self.workspace_chrome_background(theme.shell_bg()),
+            divider: self.workspace_chrome_divider(),
+            active_background: self.workspace_tab_background(true),
+            idle_background: self.workspace_tab_background(false),
+            translucent,
+            leading_margin: if zen { self.tabbar_left_x(window) } else { 0. },
+            filler: Some(
+                self.render_window_drag_region("workspace-tabbar-drag-region", cx)
+                    .on_mouse_down(MouseButton::Right, Self::chrome_menu_listener(cx))
+                    .into_any_element(),
+            ),
+            quick_actions,
+            quick_actions_width: if right {
+                0.
+            } else {
+                self.zen_exit_tabbar_width()
+            },
+        }
+    }
+    fn workspace_tab_background(&self, active: bool) -> Rgba {
+        if !active
+            && (self.window_background_preferences().is_some()
+                || oxideterm_gpui_ui::in_app_frosted_glass_enabled())
+        {
+            // The strip owns the idle fill; only the selected tab adds a surface.
+            rgba(0x00000000)
+        } else {
+            self.workspace_chrome_background(if active {
+                self.tokens.ui.shell_active_tab_bg()
+            } else {
+                self.tokens.ui.shell_bg()
+            })
+        }
+    }
+
+    pub(in crate::workspace) fn render_node_disconnect_confirm_dialog(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(snapshot) = self.overlay.read(cx).confirm_snapshot() else {
+            return div().into_any_element();
+        };
+        let WorkspaceOverlayConfirmKind::NodeDisconnect { display_name, .. } = &snapshot.kind
+        else {
+            return div().into_any_element();
+        };
+        let title = self
+            .i18n
+            .t("common.confirm.disconnect_node")
+            .replace("{{name}}", display_name);
+        oxideterm_gpui_ui::confirm::confirm_dialog_with_focus_motion(
+            &self.tokens,
+            "node-disconnect-confirm-motion",
+            snapshot.phase,
+            ConfirmDialogView {
+                variant: ConfirmDialogVariant::Danger,
+                title: div().child(title).into_any_element(),
+                description: Some(self.render_skip_future_ssh_close_confirmations(cx)),
+                cancel_label: div()
+                    .child(self.i18n.t("common.actions.cancel"))
+                    .into_any_element(),
+                confirm_label: div()
+                    .child(self.i18n.t("common.actions.confirm"))
+                    .into_any_element(),
+            },
+            snapshot.focused_action,
+            cx.listener(|this, _event, _window, cx| {
+                this.cancel_node_disconnect_confirm(cx);
+                cx.stop_propagation();
+            }),
+            cx.listener(|this, _event, window, cx| {
+                this.confirm_node_disconnect_confirm(window, cx);
+                cx.stop_propagation();
+            }),
+        )
+    }
+
+    pub(in crate::workspace) fn render_tab_close_confirm_dialog(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(snapshot) = self.tab_host.read(cx).close_confirm_snapshot() else {
+            return div().into_any_element();
+        };
+        let (title_key, description_key, other_tab_count) = match &snapshot.confirm {
+            TabCloseConfirm::ApplicationQuit => ("menu.quit", Some("menu.confirm_quit"), None),
+            TabCloseConfirm::Single { .. } | TabCloseConfirm::SshPane { .. } => (
+                "tabbar.confirm_close_terminal_title",
+                Some("tabbar.confirm_close_terminal_desc"),
+                None,
+            ),
+            TabCloseConfirm::LocalChildPane { .. }
+            | TabCloseConfirm::LocalChildProcess { .. }
+            | TabCloseConfirm::LocalChildProcessBatch { .. } => {
+                ("tabbar.child_process_warning", None, None)
+            }
+            TabCloseConfirm::Other { tab_ids } => (
+                "tabbar.confirm_close_other_title",
+                Some("tabbar.confirm_close_other_desc"),
+                Some(tab_ids.len()),
+            ),
+        };
+        let description = match (description_key, other_tab_count) {
+            (Some(key), Some(count)) => self.i18n.t(key).replace("{{count}}", &count.to_string()),
+            (Some(key), None) => self.i18n.t(key),
+            (None, _) => String::new(),
+        };
+        let is_ssh_confirmation = matches!(
+            &snapshot.confirm,
+            TabCloseConfirm::Single { .. }
+                | TabCloseConfirm::SshPane { .. }
+                | TabCloseConfirm::Other { .. }
+        );
+        let description = if is_ssh_confirmation {
+            Some(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .when(!description.is_empty(), |body| body.child(description))
+                    .child(self.render_skip_future_ssh_close_confirmations(cx))
+                    .into_any_element(),
+            )
+        } else {
+            (!description.is_empty()).then(|| div().child(description).into_any_element())
+        };
+        oxideterm_gpui_ui::confirm::confirm_dialog_with_focus_motion(
+            &self.tokens,
+            "tab-close-confirm-motion",
+            snapshot.phase,
+            ConfirmDialogView {
+                variant: ConfirmDialogVariant::Danger,
+                title: div().child(self.i18n.t(title_key)).into_any_element(),
+                description,
+                cancel_label: div()
+                    .child(self.i18n.t("common.actions.cancel"))
+                    .into_any_element(),
+                confirm_label: div()
+                    .child(self.i18n.t("common.actions.confirm"))
+                    .into_any_element(),
+            },
+            snapshot.focused_action,
+            cx.listener(|this, _event, _window, cx| {
+                this.cancel_tab_close_confirm(cx);
+                cx.stop_propagation();
+            }),
+            cx.listener(|this, _event, window, cx| {
+                this.confirm_tab_close_confirm(window, cx);
+                cx.stop_propagation();
+            }),
+        )
+    }
+
+    pub(super) fn reconnect_node_id_for_tab(&self, tab: &Tab, cx: &App) -> Option<NodeId> {
+        match tab.kind {
+            TabKind::SshTerminal | TabKind::LocalTerminal => {
+                if let Some(active_pane_id) = tab.active_pane_id
+                    && let Some(session_id) = tab
+                        .root_pane
+                        .as_ref()
+                        .and_then(|root| root.session_id_for_pane(active_pane_id))
+                    && let Some(node_id) = self
+                        .workspace_runtime
+                        .read(cx)
+                        .ssh_terminal_node_id(session_id)
+                {
+                    return Some(node_id);
+                }
+                let mut session_ids = Vec::new();
+                if let Some(root) = tab.root_pane.as_ref() {
+                    root.collect_session_ids(&mut session_ids);
+                }
+                session_ids
+                    .into_iter()
+                    .filter_map(|session_id| {
+                        self.workspace_runtime
+                            .read(cx)
+                            .ssh_terminal_node_id(session_id)
+                    })
+                    .find(|node_id| self.has_active_reconnect_job(node_id, cx))
+                    .or_else(|| {
+                        tab.root_pane.as_ref().and_then(|root| {
+                            let mut session_ids = Vec::new();
+                            root.collect_session_ids(&mut session_ids);
+                            session_ids.first().and_then(|session_id| {
+                                self.workspace_runtime
+                                    .read(cx)
+                                    .ssh_terminal_node_id(*session_id)
+                            })
+                        })
+                    })
+            }
+            TabKind::Sftp => self
+                .sftp_tab_nodes
+                .get(&tab.id)
+                .cloned()
+                .filter(|node_id| self.has_active_reconnect_job(node_id, cx)),
+            TabKind::Forwards => self
+                .forwarding
+                .read(cx)
+                .node_for_tab(tab.id)
+                .filter(|node_id| self.has_active_reconnect_job(node_id, cx)),
+            TabKind::Ide => self
+                .ide_workspace
+                .read(cx)
+                .node_for_tab(tab.id)
+                .cloned()
+                .filter(|node_id| self.has_active_reconnect_job(node_id, cx)),
+            _ => None,
+        }
+    }
+
+    fn render_tab_reconnect_indicator(
+        &self,
+        job: &ReconnectProgress,
+        node_id: NodeId,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.tokens.ui;
+        let phase_text = tab_reconnect_phase_text(job);
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.0))
+            .text_size(px(self.tokens.metrics.ui_text_2xs))
+            .text_color(rgb(theme.warning))
+            .child(Self::render_lucide_icon(
+                LucideIcon::RefreshCw,
+                12.0,
+                rgb(theme.warning),
+            ))
+            .child(self.render_reconnect_phase_strip(job))
+            .child(div().whitespace_nowrap().child(phase_text))
+            .child(
+                div()
+                    .id((
+                        gpui::ElementId::from("tabbar-cancel-reconnect"),
+                        node_id.0.clone(),
+                    ))
+                    .size(px(self.tokens.metrics.tab_close_button_size))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(self.tokens.radii.sm))
+                    .cursor_pointer()
+                    .hover(move |button| button.bg(rgb(theme.bg_hover)))
+                    .child(Self::render_lucide_icon(
+                        LucideIcon::X,
+                        self.tokens.metrics.tab_close_icon_size,
+                        rgb(theme.warning),
+                    ))
+                    .on_mouse_move(cx.listener({
+                        let label = self.i18n.t("sessions.tree.actions.cancel_reconnect");
+                        move |this, event: &MouseMoveEvent, _window, cx| {
+                            this.queue_workspace_tooltip(
+                                "tabbar-cancel-reconnect",
+                                label.clone(),
+                                f32::from(event.position.x) + 12.0,
+                                f32::from(event.position.y) + 16.0,
+                                cx,
+                            );
+                        }
+                    }))
+                    .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                        if !*hovered {
+                            // The reconnect tooltip is mounted at the workspace
+                            // root, so the tab button owns the explicit leave
+                            // clear just like a browser TooltipTrigger.
+                            this.clear_workspace_tooltip("tabbar-cancel-reconnect", cx);
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.cancel_reconnect_for_node(&node_id, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_reconnect_phase_strip(&self, job: &ReconnectProgress) -> AnyElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .children(TAB_RECONNECT_PHASES.into_iter().map(|phase| {
+                let result = job
+                    .phase_history
+                    .iter()
+                    .rev()
+                    .find(|event| event.phase == phase)
+                    .map(|event| event.result);
+                let color = match result {
+                    Some(PhaseResult::Ok) => self.tokens.ui.success,
+                    Some(PhaseResult::Failed) => self.tokens.ui.error,
+                    Some(PhaseResult::Skipped) => self.tokens.ui.text_muted,
+                    Some(PhaseResult::Running) => self.tokens.ui.warning,
+                    None => self.tokens.ui.border,
+                };
+                div()
+                    .size(px(4.0))
+                    .rounded_full()
+                    .bg(rgb(color))
+                    .into_any_element()
+            }))
+            .into_any_element()
+    }
+
+    pub(in crate::workspace) fn render_empty_workspace(
+        &self,
+        available_width: f32,
+        has_background: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let settings = self.settings_store.settings();
+        let recent = welcome_recent_connections(&self.connection_store, RECENT_CONNECTION_LIMIT);
+        let saved_count = self.connection_store.connections().len()
+            + self.connection_store.serial_profiles().len()
+            + self.connection_store.telnet_profiles().len()
+            + self.connection_store.mosh_profiles().len()
+            + self.connection_store.et_profiles().len()
+            + self.connection_store.remote_desktop_profiles().len();
+
+        let icon = crate::app_icon::app_icon_trimmed_source_sized(
+            settings.appearance.app_icon,
+            WELCOME_BRAND_BADGE_SIZE,
+        );
+        WelcomePage {
+            host: self,
+            tokens: &self.tokens,
+            i18n: &self.i18n,
+            ui_font: Some(&settings.appearance.ui_font_family),
+            mono_font: settings_mono_font_family(settings),
+            privacy_mode: self.privacy_mode,
+            saved_count,
+            actions: WelcomeActions {
+                new_connection: Some(WelcomeToolAction::NewConnection),
+                terminal: Some(TerminalLaunch::Local(WelcomeToolAction::LocalTerminal)),
+                import: Some((
+                    WelcomeToolAction::ImportConnections,
+                    "layout.empty.import_connections_hint",
+                )),
+                session_manager: Some(WelcomeToolAction::SessionManager),
+                cloud_sync: Some((WelcomeToolAction::CloudSync, "layout.empty.cloud_sync_hint")),
+                bluetooth: None,
+            },
+        }
+        .render(
+            available_width,
+            has_background,
+            BrandIcon::Trimmed(icon),
+            recent.into_iter().map(|row| RecentConnection {
+                target: row.target,
+                name: row.name,
+                subtitle: row.subtitle,
+                kind: row.kind,
+                element_id: None,
+            }),
+            cx,
+        )
+    }
+
+    pub(in crate::workspace) fn welcome_main_content_width(&self, window: &Window, _: &App) -> f32 {
+        let settings = self.settings_store.settings();
+        let mut available_width = f32::from(window.viewport_size().width);
+        if !settings.sidebar_ui.zen_mode {
+            available_width -= self.tokens.metrics.activity_bar_width;
+            if !self.rails.left.collapsed() {
+                available_width -= self.sidebar_panel_width();
+            }
+            available_width -= self.context_sidebar_occupied_width();
+        }
+        available_width.max(self.tokens.metrics.min_main_width)
+    }
+}
+
+impl WelcomeHost for WorkspaceApp {
+    type Action = WelcomeToolAction;
+    type Target = WelcomeRecentTarget;
+
+    fn welcome_shortcut(&self, id: &str, _: &App) -> Option<String> {
+        effective_shortcut_label(id, &self.settings_store.settings().keybindings.overrides)
+    }
+
+    fn open_welcome_recent_target(
+        &mut self,
+        target: &WelcomeRecentTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            WelcomeRecentTarget::Ssh(id) => self.open_saved_connection(id, window, cx),
+            WelcomeRecentTarget::Serial(id) => self.open_saved_serial_profile(id, window, cx),
+            WelcomeRecentTarget::Telnet(id) => self.open_saved_telnet_profile(id, window, cx),
+            WelcomeRecentTarget::Mosh(id) => self.open_saved_mosh_profile(id, window, cx),
+            WelcomeRecentTarget::Et(id) => self.open_saved_et_profile(id, window, cx),
+            WelcomeRecentTarget::RemoteDesktop(id) => {
+                self.open_saved_remote_desktop_profile(id, window, cx)
+            }
+        }
+    }
+
+    fn run_welcome_action(
+        &mut self,
+        action: WelcomeToolAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            WelcomeToolAction::NewConnection => self.open_new_connection_form(window, cx),
+            WelcomeToolAction::LocalTerminal => {
+                let _ = self.create_local_terminal_tab(window, cx);
+            }
+            WelcomeToolAction::ImportConnections => {
+                self.open_connection_importers_settings(window, cx)
+            }
+            WelcomeToolAction::SessionManager => self.open_session_manager_tab(window, cx),
+            WelcomeToolAction::CloudSync => self.open_cloud_sync_tab(window, cx),
+        }
+    }
+
+    fn bind_welcome_action(
+        &self,
+        element: gpui::Div,
+        title_key: &str,
+        description: String,
+        action: WelcomeToolAction,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let tooltip_id = format!("welcome-action-{title_key}");
+        element
+            .id(tooltip_id.clone())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener({
+                    let tooltip_id = tooltip_id.clone();
+                    move |this, _event, window, cx| {
+                        this.clear_workspace_tooltip(&tooltip_id, cx);
+                        this.run_welcome_action(action, window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener({
+                let tooltip_id = tooltip_id.clone();
+                move |this, event: &MouseMoveEvent, _window, cx| {
+                    this.queue_workspace_tooltip(
+                        tooltip_id.clone(),
+                        description.clone(),
+                        f32::from(event.position.x) + 12.0,
+                        f32::from(event.position.y) + 16.0,
+                        cx,
+                    );
+                }
+            }))
+            .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                if !*hovered {
+                    this.clear_workspace_tooltip(&tooltip_id, cx);
+                }
+            }))
+            .into_any_element()
+    }
+}

@@ -32,10 +32,10 @@ OxideTerm là một trình khách SSH gốc, miễn phí và mã nguồn mở ch
 ## Vì sao chọn OxideTerm
 
 - **Mang theo máy chủ của bạn.** Nhập từ `~/.ssh/config` hoặc từ SecureCRT, Xshell, Termius, MobaXterm, WindTerm, Electerm, FinalShell và XTerminal, có xem trước trước khi lưu.
+- **Chạy mọi nơi, kết nối mọi thứ.** macOS, Windows và Linux (x64, ARM64, RISC-V, LoongArch64), cùng [iOS & Android](https://github.com/AnalyseDeCircuit/OxideTerm-mobile). SSH, SFTP, RDP/VNC/SPICE, Mosh, Eternal Terminal, Docker, cổng nối tiếp, Telnet và BLE, từ máy chủ OpenSSH đời cũ đến KEX hậu lượng tử và SM2/SM3/SM4 (GMSSL).
 - **Bảo trì liên tục và cập nhật thường xuyên.**
 - **Nhẹ bộ nhớ.** Vẽ trên GPU bằng [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), framework đứng sau Zed. Không Electron, không WebView, không GC. Khoảng 81 MB khi rảnh trên macOS và 24 MB trên Windows, kèm nén lịch sử cuộn.
 - **Theo ý bạn.** Chủ đề riêng cho ứng dụng và terminal, trình chỉnh sửa chủ đề tích hợp, kính mờ, hình nền ảnh và video, và tối đa 16 ngăn chia trong một thẻ.
-- **Chạy mọi nơi, kết nối mọi thứ.** macOS, Windows và Linux trên x64, ARM64, RISC-V và LoongArch64. SSH, Mosh, Eternal Terminal, SFTP, Docker, cổng nối tiếp, Telnet, BLE và RDP/VNC/SPICE, từ máy chủ OpenSSH đời cũ đến KEX hậu lượng tử và SM2/SM3/SM4 (GMSSL).
 - **Dùng được ngoại tuyến, AI tùy chọn.** Một công tắc, hoặc cờ `--offline`, tắt kiểm tra cập nhật, lịch sử phiên bản và yêu cầu tới kho plugin, trong khi kết nối cục bộ và mạng nội bộ vẫn hoạt động, phù hợp với mạng cách ly. AI luôn tắt cho đến khi bạn tự bật. Dù thế nào cũng không cần tài khoản và không có telemetry.
 - **Dành cho tác nhân lập trình.** Claude Code và Codex kết nối qua ACP, các CLI tác nhân khác mở bằng một cú nhấp, và qua MCP các tác nhân có thể đọc terminal đang mở và kết nối máy chủ, với quyền có thể thu hồi. Kèm kỹ năng `SKILL.md` và IDE từ xa tích hợp.
 
@@ -85,11 +85,11 @@ Mở lại một kết nối đã lưu, mở terminal cục bộ hoặc nhập k
 
 ![Không gian làm việc bốn ngăn kết hợp SSH, terminal cục bộ, ghi chú và SFTP](../../docs/screenshots/mixed-workspace.png)
 
-### Quản lý phiên
+### Trình quản lý kết nối
 
 Sắp xếp các kết nối đã lưu theo nhóm và nhập từ cấu hình SSH hoặc các ứng dụng khách khác.
 
-![Trình quản lý phiên với các kết nối minh họa được chia nhóm](../../docs/screenshots/session-manager.png)
+![Các nhóm máy chủ mẫu trong Trình quản lý kết nối](../../docs/screenshots/session-manager.png)
 
 ### Terminal
 
@@ -148,7 +148,7 @@ Các mục đánh dấu *(plugin)* được cài từ chợ plugin trong ứng d
 
 ### Không gian làm việc
 
-- Quản lý phiên: tìm, sắp xếp, nhóm, nhập/xuất kết nối đã lưu, nhóm lồng nhau, thẻ, màu, biểu tượng và ghi chú
+- Trình quản lý kết nối: tìm, sắp xếp, nhóm, nhập/xuất kết nối đã lưu, nhóm lồng nhau, thẻ, màu, biểu tượng và ghi chú
 - Nhập `~/.ssh/config` gồm khối `Match`, chuỗi `ProxyJump` và `RemoteCommand`; cập nhật các máy đã nhập theo cấu hình
 - Nhập từ SecureCRT, Xshell, Termius, MobaXterm, WindTerm, Electerm, FinalShell và XTerminal (SSH), có thể xem trước khi lưu
 - Lọc thẻ: tất cả, trang toàn cục, terminal cục bộ hoặc một máy chủ; phiên ẩn vẫn chạy
@@ -177,7 +177,8 @@ Các mục đánh dấu *(plugin)* được cài từ chợ plugin trong ứng d
 - Điều khiển `tmux -CC` gốc với bố cục ngăn và đường phân cách kéo được
 - Nhóm đồng bộ đầu vào và bộ gửi lệnh văn bản/hex với tốc độ, khoảng nghỉ và lặp
 - Lệnh nhanh với nhóm, ghim, tham số văn bản/lựa chọn/bí mật và quy tắc hiển thị theo máy
-- Nhật ký phiên với mẫu tên, giới hạn kích thước và thời gian lưu, ANSI tùy chọn; ghi `.cast` và trình phát tích hợp
+- [Nhật ký phiên](../user-guide/en/desktop.md#session-logs) được cập nhật trong khi kết nối, hỗ trợ mẫu tên tệp, giới hạn kích thước, thời gian lưu và tùy chọn giữ lại mã ANSI
+- Ghi phiên ở định dạng `.cast` và phát lại bằng trình phát tích hợp
 - Sao chép, cắt, dán vào vùng chọn Vim, Neovim, Emacs, cục bộ và trong phiên SSH được hỗ trợ
 - Chuỗi Backspace/Delete và bảng mã theo kết nối
 
@@ -338,12 +339,16 @@ Trang phát hành còn có bản nén di động, chữ ký và `sha256sums.txt`
 ### macOS
 
 ```bash
-brew install --cask AnalyseDeCircuit/tap/oxideterm
+brew install --cask oxideterm
 ```
 
 ### Windows
 
 ```powershell
+# Winget
+winget install AnalyseDeCircuit.OxideTerm
+
+# Scoop
 scoop bucket add extras
 scoop install oxideterm
 ```
@@ -357,7 +362,7 @@ Nếu bạn chạy trình cài đặt `.exe` thủ công và SmartScreen hiển 
 chmod +x OxideTerm_*_linux_*.AppImage && ./OxideTerm_*_linux_*.AppImage
 
 # Debian / Ubuntu
-sudo dpkg -i OxideTerm_*_linux_*.deb && sudo apt-get install -f
+sudo apt install ./OxideTerm_*_linux_*.deb
 
 # Fedora / RHEL-compatible
 sudo dnf install ./OxideTerm_*_linux_*.rpm
@@ -375,7 +380,7 @@ nix run github:AnalyseDeCircuit/oxideterm
 
 ### Bước đầu
 
-1. Mở **quản lý phiên**, thêm máy chủ hoặc nhập từ `~/.ssh/config`.
+1. Mở **Trình quản lý kết nối**, thêm máy chủ hoặc nhập từ `~/.ssh/config`.
 2. Kết nối để mở terminal.
 3. Từ cùng máy chủ, mở SFTP, chuyển tiếp cổng hoặc IDE.
 4. Để dùng OxideSens, thêm nhà cung cấp AI trong **Cài đặt**.
@@ -413,7 +418,7 @@ cargo run
 ./scripts/build/build-agent.sh
 ```
 
-Với Nix: `nix build .#oxideterm`, `nix run .#oxideterm` hoặc `nix develop`. CLI được đặt ở `crates/oxideterm-gpui-app/resources/cli-bin/<target-triple>/oxideterm`.
+Với Nix: `nix build .#oxideterm`, `nix run .#oxideterm` hoặc `nix develop`. CLI được đặt ở `crates/app/oxideterm-gpui-app/resources/cli-bin/<target-triple>/oxideterm`.
 
 ### Kiến trúc tổng thể
 
@@ -437,7 +442,7 @@ crates/
 ├── oxideterm-ai/              # OxideSens: providers, MCP, RAG
 ├── oxideterm-cli/             # The oxideterm command
 ├── oxideterm-i18n/            # Locale catalogs for the 11 interface languages
-└── gpui-pre/                   # Patched copy of GPUI
+└── gpui/                      # Patched Zed GPUI and Linux XIM
 ```
 
 Đọc thêm (tiếng Anh): [phát triển](../../docs/development/README.md), [bản đồ crate](../../docs/development/crate-map.md), [kiến trúc](../../docs/user-guide/en/architecture.md).
@@ -474,7 +479,7 @@ OxideTerm sử dụng các dự án mã nguồn mở sau:
 
 - [russh](https://github.com/warp-tech/russh) và [aws-lc-rs](https://github.com/aws/aws-lc-rs): SSH và mật mã
 - [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui): framework giao diện GPU của Zed
-- [alacritty_terminal](https://github.com/alacritty/alacritty): mô phỏng terminal (VT100–VT500)
+- [Alacritty](https://github.com/alacritty/alacritty): nguồn mã quản lý màn hình, PTY gốc và các bài kiểm thử tham chiếu của [bộ máy terminal OxideTerm](../../crates/terminal/oxideterm-terminal-engine/UPSTREAM.md)
 - [portable-pty](https://github.com/wez/wezterm/tree/main/pty): shell cục bộ, dùng ConPTY trên Windows
 - [Tokio](https://tokio.rs): runtime bất đồng bộ
 - [Wasmtime](https://wasmtime.dev/): chạy plugin WASM

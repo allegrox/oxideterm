@@ -1,8 +1,0 @@
-pub mod geometry;
-pub mod menu;
-mod model;
-pub mod scope;
-pub mod strip;
-pub use model::{
-    GroupClose, RemovedTab, TabContent, TabLayout, TabMountId, TabScope, tab_is_renamable,
-};

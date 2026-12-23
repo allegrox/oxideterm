@@ -22,7 +22,7 @@ from conpty_runtime import stage_runtime as stage_conpty_runtime
 
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
-RESOURCE_DIR = ROOT_DIR / "crates" / "oxideterm-gpui-app" / "resources"
+RESOURCE_DIR = ROOT_DIR / "crates" / "app" / "oxideterm-gpui-app" / "resources"
 MACOS_INFO_PLIST_EXTENSION_DIR = RESOURCE_DIR / "info"
 MACOS_ENTITLEMENTS = RESOURCE_DIR / "OxideTerm.entitlements"
 MACOS_DEPLOYMENT_TARGET = "13.0"
@@ -67,6 +67,8 @@ PORTABLE_UPDATE_MANIFEST_FILENAME = "portable-update.json"
 PORTABLE_UPDATE_MANIFEST_FORMAT = 1
 PACKAGE_VERSION_FILENAME = "VERSION"
 LINUX_PACKAGE_KIND_FILENAME = "PACKAGE_KIND"
+LINUX_HICOLOR_DIR = Path("usr/share/icons/hicolor")
+LINUX_LARGE_ICON_SIZE = "512x512"
 THIRD_PARTY_LICENSE_DIR = ROOT_DIR / "licenses" / "third-party"
 LINUX_DEB_GRAPHICS_RECOMMENDS = ("libegl1", "libvulkan1")
 LINUX_RPM_GRAPHICS_RECOMMENDS = ("libglvnd-egl", "vulkan-loader")
@@ -134,13 +136,21 @@ RELEASE_DOCUMENTS = (
         "BACKGROUND-ASSETS-LICENSE.md",
     ),
     (
-        THIRD_PARTY_LICENSE_DIR / "GPUI-CE-LICENSE-APACHE",
-        "GPUI-CE-LICENSE-APACHE",
+        THIRD_PARTY_LICENSE_DIR / "ALACRITTY-LICENSE-APACHE",
+        "ALACRITTY-LICENSE-APACHE",
+    ),
+    (
+        THIRD_PARTY_LICENSE_DIR / "GPUI-LICENSE-APACHE",
+        "GPUI-LICENSE-APACHE",
     ),
     (
         THIRD_PARTY_LICENSE_DIR / "MICROSOFT-TERMINAL-LICENSE-MIT",
         "MICROSOFT-TERMINAL-LICENSE-MIT",
     ),
+    (ROOT_DIR / "crates" / "vendor" / "suppaftp" / "LICENSE-MIT", "SUPPAFTP-LICENSE-MIT"),
+    (THIRD_PARTY_LICENSE_DIR / "VTE-LICENSE-APACHE", "VTE-LICENSE-APACHE"),
+    (THIRD_PARTY_LICENSE_DIR / "VTE-LICENSE-MIT", "VTE-LICENSE-MIT"),
+    (THIRD_PARTY_LICENSE_DIR / "VT100-LICENSE-MIT", "VT100-LICENSE-MIT"),
     (ROOT_DIR / "NOTICE", "NOTICE"),
     (THIRD_PARTY_LICENSE_DIR / "DISTRO-ICONS-NOTICE.md", "DISTRO-ICONS-NOTICE.md"),
     (THIRD_PARTY_LICENSE_DIR / "CC-BY-SA-3.0.txt", "CC-BY-SA-3.0.txt"),
@@ -1345,7 +1355,7 @@ def windows_installer_languages(identity: ReleaseIdentity) -> str:
     )
     lines = []
     for locale, language in languages:
-        catalog = ROOT_DIR / "crates" / "oxideterm-i18n" / "locales" / locale / "common.json"
+        catalog = ROOT_DIR / "crates" / "foundation" / "oxideterm-i18n" / "locales" / locale / "common.json"
         messages = json.loads(catalog.read_text(encoding="utf-8"))["installer"]
         lines.append(f'!insertmacro MUI_LANGUAGE "{language}"')
         for key, name in (
@@ -1410,6 +1420,10 @@ InstallDir "{identity.windows_install_dir}"
 InstallDirRegKey HKCU "Software\\{identity.windows_registry_key}" "InstallDir"
 BrandingText "{identity.app_name}"
 VIProductVersion "{windows_numeric_version(version)}"
+VIAddVersionKey /LANG=1033 "ProductName" "{BASE_APP_NAME}"
+VIAddVersionKey /LANG=1033 "CompanyName" "AnalyseDeCircuit"
+VIAddVersionKey /LANG=1033 "InternalName" "OxideTerm Setup"
+VIAddVersionKey /LANG=1033 "OriginalFilename" "{nsis_string(installer_path.name)}"
 VIAddVersionKey /LANG=1033 "FileVersion" "{nsis_string(version)}"
 VIAddVersionKey /LANG=1033 "FileDescription" "{nsis_string(identity.app_name)} Installer"
 VIAddVersionKey /LANG=1033 "LegalCopyright" "Copyright (C) 2026 AnalyseDeCircuit"
@@ -1738,7 +1752,7 @@ def linux_deb_version(version: str) -> str:
 
 def windows_numeric_version(version: str) -> str:
     """Convert SemVer to the four numeric fields required by NSIS version info."""
-    core = version.split("-", 1)[0]
+    core = version.partition("+")[0].partition("-")[0]
     components = core.split(".")
     if len(components) != 3 or any(not part.isdigit() for part in components):
         raise RuntimeError(f"Windows package version is not SemVer: {version}")
@@ -1783,7 +1797,8 @@ def write_linux_desktop_file(path: Path, identity: ReleaseIdentity, exec_value: 
                     ]
                 )
                 + ";",
-                "StartupNotify=true",
+                # On X11, Ubuntu Dock can miss focus while waiting for startup notification.
+                "StartupNotify=false",
                 "Actions=safe-render;",
                 "",
                 "[Desktop Action safe-render]",
@@ -1814,10 +1829,10 @@ def copy_linux_icons(root: Path, identity: ReleaseIdentity) -> None:
         "64x64": "64x64.png",
         "128x128": "128x128.png",
         "256x256": "128x128@2x.png",
-        "512x512": "icon.png",
+        LINUX_LARGE_ICON_SIZE: "icon.png",
     }
     for size, source_name in icon_sources.items():
-        icon_dir = root / "usr" / "share" / "icons" / "hicolor" / size / "apps"
+        icon_dir = root / LINUX_HICOLOR_DIR / size / "apps"
         icon_dir.mkdir(parents=True, exist_ok=True)
         install_linux_app_icon(icon_dir, RESOURCE_DIR / "icons" / source_name, identity)
     doc_icon_sources = {
@@ -1829,7 +1844,7 @@ def copy_linux_icons(root: Path, identity: ReleaseIdentity) -> None:
     for size, source_name in doc_icon_sources.items():
         src = RESOURCE_DIR / "icons" / source_name
         if src.is_file():
-            mime_icon_dir = root / "usr" / "share" / "icons" / "hicolor" / size / "mimetypes"
+            mime_icon_dir = root / LINUX_HICOLOR_DIR / size / "mimetypes"
             mime_icon_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, mime_icon_dir / f"{OXIDE_BUNDLE_ICON_NAME}.png")
     mime_packages_dir = root / "usr" / "share" / "mime" / "packages"
@@ -2123,6 +2138,13 @@ def create_linux_deb(
         f"/opt/{identity.linux_install_dir}/{APP_BIN}",
     )
     copy_linux_icons(deb_root, identity)
+    # Qt may keep a stale hicolor index across installation. Its unthemed
+    # search runs after theme lookup, so user themes still take precedence.
+    pixmaps = deb_root / "usr/share/pixmaps"
+    pixmaps.mkdir(parents=True, exist_ok=True)
+    icon_dir = deb_root / LINUX_HICOLOR_DIR / LINUX_LARGE_ICON_SIZE / "apps"
+    icon = icon_dir / f"{identity.linux_desktop_id}.png"
+    (pixmaps / icon.name).symlink_to(os.path.relpath(icon, pixmaps))
 
     control_dir = deb_root / "DEBIAN"
     control_dir.mkdir(parents=True)

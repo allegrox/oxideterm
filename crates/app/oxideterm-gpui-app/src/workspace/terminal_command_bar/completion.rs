@@ -1,0 +1,20 @@
+use super::actions::classify_command_risk;
+use super::*;
+use oxideterm_ai::infer_ai_cwd;
+use oxideterm_terminal::TerminalShellParseResult;
+use oxideterm_terminal::command_completion::{
+    TerminalFigArgType, clear_terminal_path_request_pending, get_cached_terminal_path_entries,
+    infer_terminal_ssh_identity_from_buffer, mark_terminal_path_request_pending,
+    normalize_terminal_path_token, put_cached_terminal_path_entries,
+    read_local_terminal_path_entries, should_run_terminal_path_provider, terminal_cwd_looks_remote,
+    terminal_path_cache_key, terminal_path_entries_to_suggestions,
+};
+
+mod engine;
+mod history_provider;
+// Remote path lookup remains separate from the compact sender's Spec suggestions.
+#[allow(dead_code)]
+mod path_provider;
+mod render;
+
+use oxideterm_terminal::command_completion::{TerminalCommandContext, TerminalCommandContextType};

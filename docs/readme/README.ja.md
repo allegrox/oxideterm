@@ -32,10 +32,10 @@ OxideTerm は、macOS、Windows、Linux に対応した無料・オープンソ�
 ## OxideTerm を選ぶ理由
 
 - **ホストをそのまま移行。** `~/.ssh/config` のほか、SecureCRT、Xshell、Termius、MobaXterm、WindTerm、Electerm、FinalShell、XTerminal からインポートでき、保存前にプレビューできます。
+- **どこでも動き、何にでもつながる。** macOS、Windows、Linux（x64、ARM64、RISC-V、LoongArch64）、さらに [iOS・Android](https://github.com/AnalyseDeCircuit/OxideTerm-mobile) に対応。SSH、SFTP、RDP/VNC/SPICE、Mosh、Eternal Terminal、Docker、シリアル、Telnet、BLE をサポートし、古い OpenSSH サーバーから耐量子 KEX、SM2/SM3/SM4（GMSSL）まで接続できます。
 - **継続的なメンテナンスと定期的なアップデート。**
 - **省メモリ。** Zed の基盤でもある [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) で GPU 描画。Electron も WebView も GC もありません。スクロールバックを圧縮し、アイドル時は macOS で約 81 MB、Windows で約 24 MB。
 - **好みに合わせて。** アプリとターミナルで別々のテーマ、内蔵テーマエディター、すりガラス、画像・動画の背景、1 タブあたり最大 16 の分割ペイン。
-- **どこでも動き、何にでもつながる。** macOS、Windows、Linux の x64、ARM64、RISC-V、LoongArch64 に対応。SSH、Mosh、Eternal Terminal、SFTP、Docker、シリアル、Telnet、BLE、RDP/VNC/SPICE をサポートし、古い OpenSSH サーバーから耐量子 KEX、SM2/SM3/SM4（GMSSL）まで接続できます。
 - **オフライン対応、AI は任意。** スイッチひとつ、または `--offline` フラグで、更新チェック、バージョン履歴、プラグインマーケットプレイスへのリクエストを停止。ローカルやイントラネットへの接続はそのまま使えるので、隔離ネットワークにも向いています。AI は自分でオンにするまで無効のまま。どちらの場合もアカウント不要、テレメトリーもありません。
 - **コーディングエージェントのために。** Claude Code と Codex は ACP で接続し、その他のエージェント CLI はワンクリックで起動。MCP を通じて、エージェントは開いているターミナルを読み取り、ホストに接続できます。権限はいつでも取り消せます。`SKILL.md` スキルと内蔵リモート IDE も付属。
 
@@ -85,11 +85,11 @@ SSH ターミナル、ローカルターミナル、Markdown ノート、SFTP �
 
 ![SSH、ローカルターミナル、ノート、SFTP を組み合わせた 4 ペインのワークスペース](../../docs/screenshots/mixed-workspace.png)
 
-### セッション管理
+### 接続マネージャー
 
 保存した接続をグループで整理し、SSH 設定や他のクライアントからインポートできます。
 
-![デモ用の接続をグループで表示するセッション管理画面](../../docs/screenshots/session-manager.png)
+![デモ用の接続をグループで表示する接続マネージャー](../../docs/screenshots/session-manager.png)
 
 ### ターミナル
 
@@ -148,7 +148,7 @@ SSH セッションの画面です。サイドバーから同じサーバーの�
 
 ### ワークスペース
 
-- セッション管理：保存接続の検索、並べ替え、グループ化、インポート／エクスポート、入れ子のグループ、タグ、色、アイコン、メモ
+- 接続マネージャー：保存接続の検索、並べ替え、グループ化、インポート／エクスポート、入れ子のグループ、タグ、色、アイコン、メモ
 - `~/.ssh/config` から `Match` ブロック、`ProxyJump` チェーン、`RemoteCommand` を取り込み、取り込んだホストを最新に維持
 - SecureCRT、Xshell、Termius、MobaXterm、WindTerm、Electerm、FinalShell、XTerminal（SSH）から保存前のプレビュー付きで取り込み
 - 全タブ、グローバルページ、ローカルターミナル、サーバー単位でタブを絞り込み；非表示のセッションも実行を継続
@@ -177,7 +177,8 @@ SSH セッションの画面です。サイドバーから同じサーバーの�
 - ペイン配置とドラッグ可能な区切り線を備えたネイティブ `tmux -CC` 制御モード
 - 複数端末への同期入力グループ、速度・間隔・反復を指定できるテキスト／16 進コマンド送信
 - クイックコマンドのグループ、固定表示、テキスト／選択／秘密パラメーター、ホスト別表示ルール
-- セッションログのファイル名テンプレート、サイズ・保存期間制限、任意の ANSI；`.cast` 録画と内蔵プレーヤー
+- 接続中もファイルに書き込まれる[セッションログ](../user-guide/en/desktop.md#session-logs)。ファイル名のテンプレート、サイズ上限、保存期間、ANSI 制御コードの保持を設定可能
+- `.cast` 形式の録画と内蔵プレーヤーでの再生
 - ローカルと対応 SSH セッションで、Vim、Neovim、Emacs の選択範囲をコピー、切り取り、貼り付け
 - 接続別の Backspace／Delete シーケンスと文字エンコーディング
 
@@ -338,12 +339,16 @@ Bash、Zsh、Fish、PowerShell、Elvish の補完に対応。全コマンドは 
 ### macOS
 
 ```bash
-brew install --cask AnalyseDeCircuit/tap/oxideterm
+brew install --cask oxideterm
 ```
 
 ### Windows
 
 ```powershell
+# Winget
+winget install AnalyseDeCircuit.OxideTerm
+
+# Scoop
 scoop bucket add extras
 scoop install oxideterm
 ```
@@ -357,7 +362,7 @@ scoop install oxideterm
 chmod +x OxideTerm_*_linux_*.AppImage && ./OxideTerm_*_linux_*.AppImage
 
 # Debian / Ubuntu
-sudo dpkg -i OxideTerm_*_linux_*.deb && sudo apt-get install -f
+sudo apt install ./OxideTerm_*_linux_*.deb
 
 # Fedora / RHEL-compatible
 sudo dnf install ./OxideTerm_*_linux_*.rpm
@@ -375,7 +380,7 @@ nix run github:AnalyseDeCircuit/oxideterm
 
 ### はじめに
 
-1. **セッションマネージャー**でサーバーを追加するか、`~/.ssh/config` から取り込みます。
+1. **接続マネージャー**でサーバーを追加するか、`~/.ssh/config` から取り込みます。
 2. 接続してターミナルを開きます。
 3. 同じサーバーから SFTP、ポート転送、IDE を開きます。
 4. OxideSens を使うには、**設定**で AI プロバイダーを追加します。
@@ -413,7 +418,7 @@ cargo run
 ./scripts/build/build-agent.sh
 ```
 
-Nix では `nix build .#oxideterm`、`nix run .#oxideterm`、`nix develop` を使用します。CLI は `crates/oxideterm-gpui-app/resources/cli-bin/<target-triple>/oxideterm` に配置されます。
+Nix では `nix build .#oxideterm`、`nix run .#oxideterm`、`nix develop` を使用します。CLI は `crates/app/oxideterm-gpui-app/resources/cli-bin/<target-triple>/oxideterm` に配置されます。
 
 ### 全体の構成
 
@@ -437,7 +442,7 @@ crates/
 ├── oxideterm-ai/              # OxideSens: providers, MCP, RAG
 ├── oxideterm-cli/             # The oxideterm command
 ├── oxideterm-i18n/            # Locale catalogs for the 11 interface languages
-└── gpui-pre/                   # Patched copy of GPUI
+└── gpui/                      # Patched Zed GPUI and Linux XIM
 ```
 
 関連資料（英語）：[開発ガイド](../../docs/development/README.md)、[crate マップ](../../docs/development/crate-map.md)、[アーキテクチャー](../../docs/user-guide/en/architecture.md)。
@@ -474,7 +479,7 @@ OxideTerm は以下のオープンソースプロジェクトを利用してい�
 
 - [russh](https://github.com/warp-tech/russh) と [aws-lc-rs](https://github.com/aws/aws-lc-rs)：SSH と暗号
 - [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)：Zed の GPU UI フレームワーク
-- [alacritty_terminal](https://github.com/alacritty/alacritty)：ターミナルエミュレーション（VT100–VT500）
+- [Alacritty](https://github.com/alacritty/alacritty)：[OxideTerm のターミナルエンジン](../../crates/terminal/oxideterm-terminal-engine/UPSTREAM.md)の画面管理、ネイティブ PTY、参照テストの移植元
 - [portable-pty](https://github.com/wez/wezterm/tree/main/pty)：ローカルシェル、Windows では ConPTY
 - [Tokio](https://tokio.rs)：非同期ランタイム
 - [Wasmtime](https://wasmtime.dev/)：WASM プラグイン実行

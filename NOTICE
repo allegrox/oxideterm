@@ -11,7 +11,7 @@ Generated dependency notices are maintained separately:
 
 Regenerate them with:
 
-- python3 scripts/release/generate_third_party_notices.py --cwd . --output THIRD_PARTY_NOTICES.md --title "Third-Party Notices (Native / Rust Workspace)" --exclude-prefix oxideterm-
+- python3 scripts/release/generate_third_party_notices.py
 - python3 scripts/release/generate_third_party_notices.py --cwd agent --output THIRD_PARTY_NOTICES.md --title "Third-Party Notices (OxideTerm Agent)" --exclude-name oxideterm-agent
 
 Bundled background artwork
@@ -24,17 +24,30 @@ project artwork rather than third-party assets. Oxide Nocturne and Oxide
 Verdant were generated for the project with OpenAI image generation and then
 selected, edited, and encoded by OxideTerm contributors. Detailed provenance
 and file hashes are recorded in
-crates/oxideterm-gpui-app/resources/backgrounds/LICENSE.md and shipped as
+crates/app/oxideterm-gpui-app/resources/backgrounds/LICENSE.md and shipped as
 BACKGROUND-ASSETS-LICENSE.md.
 
 Alacritty
+Copyright 2020 The Alacritty Project
 Copyright 2016-2025 The Alacritty Project Contributors.
-Licensed under the Apache License, Version 2.0.
-Used through the alacritty_terminal crate for terminal emulation, PTY state,
-and terminal protocol behavior.
-The native local graphics PTY loop adapts Alacritty's event-loop structure
-under the same Apache-2.0 OR MIT terms, with OxideTerm-specific graphics
-protocol interception added before ANSI parsing.
+OxideTerm maintains modified terminal engine and native PTY code, the local
+graphics event loop and compatibility fixtures derived from alacritty_terminal
+0.26.0 by Christian Duerr, Joe Wilm and the Alacritty contributors.
+Source: https://github.com/alacritty/alacritty/tree/94e7c8874e526b1e67b349d9ba30ddf81669119e/alacritty_terminal
+Licensed under the Apache License, Version 2.0. The license text is shipped
+as ALACRITTY-LICENSE-APACHE. See crates/terminal/oxideterm-terminal-engine/UPSTREAM.md
+for the modification history. Engine Core also includes the ANSI interpreter
+and adapted scanning code from alacritty/vte 0.15.0 (Apache-2.0).
+Source: https://github.com/alacritty/vte/tree/3b3da71c34cc1256c7e20981cf03f8eb95e08ffc
+Copyright (c) 2016 Joe Wilm. The adapted terminal attributes and reference
+events also derive from this source. See VTE-LICENSE-APACHE. The alternative
+MIT grant for dual-licensed files is preserved in VTE-LICENSE-MIT.
+
+vt100 screen and ANSI delta encoder
+Copyright (c) 2016 Jesse Luehrs
+Fernomade adapts the screen model and formatting code from vt100 0.16.2,
+not its parser. Licensed under MIT; see VT100-LICENSE-MIT.
+Source: https://github.com/doy/vt100-rust/tree/eb66ffaf7d771c13303ef73b29f6f2a56fdacecf
 
 Lucide
 Copyright (c) 2020, Lucide Contributors.
@@ -48,18 +61,21 @@ Version 5.38.1 SVG assets and file/folder associations are used across native
 file lists. Full license text is in
 licenses/third-party/MATERIAL-ICON-THEME-LICENSE-MIT and is shipped with binaries.
 Source hashes and SVG sizing adjustments are recorded in
-crates/oxideterm-gpui-ui/resources/material-icons/SOURCE.md.
+crates/ui/oxideterm-gpui-ui/resources/material-icons/SOURCE.md.
 
-GPUI / GPUI-pre / GPUI-CE
+GPUI (Zed Industries)
 Copyright 2022-2025 Zed Industries, Inc.
-Additional GPUI-CE contributions are included under the same license.
 Licensed under the Apache License, Version 2.0.
-Based on Longbridge's gpui-pre 0.3.7 packages, built from
-https://github.com/zed-industries/zed at commit
-1a28cff4b409169bac058bca40dfbfeb7621d19b, retaining selected GPUI-CE capabilities
-from https://github.com/gpui-ce/gpui-ce at commit
-9949f8b2d27bb1d6dbc1efe90be039634cf1fb6b. OxideTerm modifications are
-recorded in crates/gpui-pre/gpui/OXIDETERM_PATCHES.md.
+Based on the GPUI 0.3.0 packages published by Zed Industries from
+https://github.com/zed-industries/gpui at commit
+531fd5df2f7fb9c6f8406f885c5254dfa5755ba9. OxideTerm retains modifications
+from its previous Longbridge gpui-pre baseline.
+
+GPUI-CE contributions retained under the same Apache License, Version 2.0:
+https://github.com/gpui-ce/gpui-ce at commit
+9949f8b2d27bb1d6dbc1efe90be039634cf1fb6b.
+See GPUI-LICENSE-APACHE for the license text and
+crates/gpui/gpui/OXIDETERM_PATCHES.md for the modifications.
 
 IBM Plex Sans and Lilex
 The GPUI regression suite includes IBM Plex Sans and Lilex test fonts.
@@ -83,6 +99,12 @@ scans such as ldd, dpkg-shlibdeps, or RPM automatic dependency generation.
 Debian and RPM packages recommend the corresponding system loaders. The
 AppImage does not bundle system GPU loaders or drivers; the host or virtual
 machine must provide a compatible graphics stack.
+
+SuppaFTP
+Copyright (c) 2015 The rust-ftp Developers.
+OxideTerm uses a patched copy of suppaftp 12.0.0 under the MIT license.
+The source and patch record are in crates/vendor/suppaftp. The upstream
+license is shipped as SUPPAFTP-LICENSE-MIT.
 
 Russh
 Copyright 2016 Pierre-Étienne Meunier.

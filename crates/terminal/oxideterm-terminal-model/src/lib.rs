@@ -1,0 +1,537 @@
+// Copyright (C) 2026 AnalyseDeCircuit
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Paint-ready terminal row data shared by runtime and presentation crates.
+//!
+//! This crate deliberately contains no terminal transport or PTY behavior so
+//! Unicode layout and other readers can consume snapshots without importing
+//! the complete terminal runtime dependency graph.
+
+use std::{
+    hash::{BuildHasher, Hash, Hasher},
+    sync::{Arc, LazyLock},
+};
+
+// Adjacent snapshots must agree on a seed; render cache signatures stay process-local.
+static ROW_SIGNATURE_HASHER: LazyLock<foldhash::quality::RandomState> =
+    LazyLock::new(foldhash::quality::RandomState::default);
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct TerminalCell(CellStorage);
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+enum CellStorage {
+    Inline(TerminalPaint),
+    Decorated(Box<(TerminalPaint, Arc<TerminalCellExtra>)>),
+}
+
+// The scalar's invalid values leave room for the enum tag without a tagged
+// pointer. All snapshot consumers see the same paint fields in either case.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct TerminalPaint {
+    pub ch: char,
+    pub fg: TerminalColor,
+    pub bg: TerminalColor,
+    pub style_origin: TerminalStyleOrigin,
+    pub attrs: TerminalAttrs,
+    pub wide: bool,
+}
+
+const _: () = assert!(std::mem::size_of::<TerminalCell>() == 16);
+
+impl std::ops::Deref for TerminalCell {
+    type Target = TerminalPaint;
+
+    fn deref(&self) -> &Self::Target {
+        match &self.0 {
+            CellStorage::Inline(paint) => paint,
+            CellStorage::Decorated(cell) => &cell.0,
+        }
+    }
+}
+
+impl std::ops::DerefMut for TerminalCell {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match &mut self.0 {
+            CellStorage::Inline(paint) => paint,
+            CellStorage::Decorated(cell) => &mut cell.0,
+        }
+    }
+}
+
+/// Heap-backed metadata omitted from the common single-codepoint, non-hyperlink cell.
+#[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
+pub struct TerminalCellExtra {
+    zerowidth: String,
+    hyperlink: Option<String>,
+    underline_color: Option<TerminalColor>,
+}
+
+impl TerminalCell {
+    pub fn new(
+        ch: char,
+        fg: TerminalColor,
+        bg: TerminalColor,
+        attrs: TerminalAttrs,
+        style_origin: TerminalStyleOrigin,
+    ) -> Self {
+        Self(CellStorage::Inline(TerminalPaint {
+            ch,
+            fg,
+            bg,
+            attrs,
+            style_origin,
+            wide: false,
+        }))
+    }
+
+    pub fn extra(&self) -> Option<&Arc<TerminalCellExtra>> {
+        match &self.0 {
+            CellStorage::Inline(_) => None,
+            CellStorage::Decorated(cell) => Some(&cell.1),
+        }
+    }
+
+    pub fn set_shared_extra(&mut self, extra: Arc<TerminalCellExtra>) {
+        self.0 = CellStorage::Decorated(Box::new((**self, extra)));
+    }
+
+    pub fn zerowidth(&self) -> &str {
+        self.extra().map_or("", |extra| extra.zerowidth.as_str())
+    }
+
+    pub fn hyperlink(&self) -> Option<&str> {
+        self.extra().and_then(|extra| extra.hyperlink.as_deref())
+    }
+
+    pub fn underline_color(&self) -> Option<TerminalColor> {
+        self.extra().and_then(|extra| extra.underline_color)
+    }
+
+    pub fn set_extra(&mut self, zerowidth: String, hyperlink: Option<String>) {
+        self.set_extra_with_underline_color(zerowidth, hyperlink, None);
+    }
+
+    pub fn set_extra_with_underline_color(
+        &mut self,
+        zerowidth: String,
+        hyperlink: Option<String>,
+        underline_color: Option<TerminalColor>,
+    ) {
+        if zerowidth.is_empty() && hyperlink.is_none() && underline_color.is_none() {
+            self.0 = CellStorage::Inline(**self);
+        } else {
+            self.set_shared_extra(Arc::new(TerminalCellExtra {
+                zerowidth,
+                hyperlink,
+                underline_color,
+            }));
+        }
+    }
+
+    fn update_extra(&mut self, change: impl FnOnce(&mut TerminalCellExtra)) {
+        match &mut self.0 {
+            CellStorage::Inline(_) => {
+                let mut extra = TerminalCellExtra::default();
+                change(&mut extra);
+                if extra != TerminalCellExtra::default() {
+                    self.set_shared_extra(Arc::new(extra));
+                }
+            }
+            CellStorage::Decorated(cell) => {
+                change(Arc::make_mut(&mut cell.1));
+                if *cell.1 == TerminalCellExtra::default() {
+                    self.0 = CellStorage::Inline(cell.0);
+                }
+            }
+        }
+    }
+
+    pub fn set_zerowidth(&mut self, zerowidth: String) {
+        self.update_extra(|extra| extra.zerowidth = zerowidth);
+    }
+
+    pub fn set_hyperlink(&mut self, hyperlink: Option<String>) {
+        self.update_extra(|extra| extra.hyperlink = hyperlink);
+    }
+
+    pub fn set_underline_color(&mut self, underline_color: Option<TerminalColor>) {
+        self.update_extra(|extra| extra.underline_color = underline_color);
+    }
+}
+
+/// Tracks explicit terminal colors in one byte so every snapshot cell stays compact.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+pub struct TerminalStyleOrigin(u8);
+
+impl TerminalStyleOrigin {
+    const FOREGROUND_EXPLICIT: u8 = 1 << 0;
+    const BACKGROUND_EXPLICIT: u8 = 1 << 1;
+    const FOREGROUND_DEFAULT_BACKGROUND: u8 = 1 << 2;
+    const LEADING_WIDE_SPACER: u8 = 1 << 3;
+
+    pub const fn new(foreground_explicit: bool, background_explicit: bool) -> Self {
+        Self(
+            (if foreground_explicit {
+                Self::FOREGROUND_EXPLICIT
+            } else {
+                0
+            }) | (if background_explicit {
+                Self::BACKGROUND_EXPLICIT
+            } else {
+                0
+            }),
+        )
+    }
+
+    #[inline]
+    pub const fn foreground_explicit(self) -> bool {
+        self.0 & Self::FOREGROUND_EXPLICIT != 0
+    }
+
+    #[inline]
+    pub const fn background_explicit(self) -> bool {
+        self.0 & Self::BACKGROUND_EXPLICIT != 0
+    }
+
+    /// Preserve the default background's identity when reverse video moves it to the foreground.
+    pub const fn with_foreground_default_background(mut self) -> Self {
+        self.0 |= Self::FOREGROUND_DEFAULT_BACKGROUND;
+        self
+    }
+
+    pub const fn foreground_is_default_background(self) -> bool {
+        self.0 & Self::FOREGROUND_DEFAULT_BACKGROUND != 0
+    }
+
+    /// Marks the row-end padding cell inserted before a wrapped wide glyph so
+    /// selection and copy skip layout padding without expanding `TerminalCell`.
+    #[inline]
+    pub const fn with_leading_wide_spacer(mut self) -> Self {
+        self.0 |= Self::LEADING_WIDE_SPACER;
+        self
+    }
+
+    #[inline]
+    pub const fn leading_wide_spacer(self) -> bool {
+        self.0 & Self::LEADING_WIDE_SPACER != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct TerminalColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl TerminalColor {
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+}
+
+/// SGR 4:x underline style packed into the top 3 bits of [`TerminalAttrs`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+pub enum TerminalUnderlineStyle {
+    #[default]
+    None = 0,
+    Single = 1,
+    Double = 2,
+    Curly = 3,
+    Dotted = 4,
+    Dashed = 5,
+}
+
+/// Stores independent terminal text attributes as bits in snapshot hot storage.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+pub struct TerminalAttrs(u8);
+
+impl TerminalAttrs {
+    const BOLD: u8 = 1 << 0;
+    const DIM: u8 = 1 << 1;
+    const ITALIC: u8 = 1 << 2;
+    const STRIKEOUT: u8 = 1 << 3;
+    const INVERSE: u8 = 1 << 4;
+    const UNDERLINE_SHIFT: u8 = 5;
+    const UNDERLINE_MASK: u8 = 0b111 << Self::UNDERLINE_SHIFT;
+
+    pub const fn new(
+        bold: bool,
+        dim: bool,
+        italic: bool,
+        underline: bool,
+        strikeout: bool,
+        inverse: bool,
+    ) -> Self {
+        let style = if underline {
+            TerminalUnderlineStyle::Single
+        } else {
+            TerminalUnderlineStyle::None
+        };
+        Self::with_underline(bold, dim, italic, style, strikeout, inverse)
+    }
+
+    pub const fn with_underline(
+        bold: bool,
+        dim: bool,
+        italic: bool,
+        underline_style: TerminalUnderlineStyle,
+        strikeout: bool,
+        inverse: bool,
+    ) -> Self {
+        Self(
+            (if bold { Self::BOLD } else { 0 })
+                | (if dim { Self::DIM } else { 0 })
+                | (if italic { Self::ITALIC } else { 0 })
+                | (if strikeout { Self::STRIKEOUT } else { 0 })
+                | (if inverse { Self::INVERSE } else { 0 })
+                | ((underline_style as u8) << Self::UNDERLINE_SHIFT),
+        )
+    }
+
+    #[inline]
+    pub const fn with_underline_style(self, underline_style: TerminalUnderlineStyle) -> Self {
+        Self((self.0 & !Self::UNDERLINE_MASK) | ((underline_style as u8) << Self::UNDERLINE_SHIFT))
+    }
+
+    #[inline]
+    pub const fn bold(self) -> bool {
+        self.0 & Self::BOLD != 0
+    }
+
+    #[inline]
+    pub const fn dim(self) -> bool {
+        self.0 & Self::DIM != 0
+    }
+
+    #[inline]
+    pub const fn italic(self) -> bool {
+        self.0 & Self::ITALIC != 0
+    }
+
+    #[inline]
+    pub const fn underline_style(self) -> TerminalUnderlineStyle {
+        match (self.0 & Self::UNDERLINE_MASK) >> Self::UNDERLINE_SHIFT {
+            1 => TerminalUnderlineStyle::Single,
+            2 => TerminalUnderlineStyle::Double,
+            3 => TerminalUnderlineStyle::Curly,
+            4 => TerminalUnderlineStyle::Dotted,
+            5 => TerminalUnderlineStyle::Dashed,
+            _ => TerminalUnderlineStyle::None,
+        }
+    }
+
+    #[inline]
+    pub const fn underline(self) -> bool {
+        !matches!(self.underline_style(), TerminalUnderlineStyle::None)
+    }
+
+    #[inline]
+    pub const fn strikeout(self) -> bool {
+        self.0 & Self::STRIKEOUT != 0
+    }
+
+    #[inline]
+    pub const fn inverse(self) -> bool {
+        self.0 & Self::INVERSE != 0
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TerminalRow {
+    /// Stable presentation identity assigned by the pane. Zero means unassigned.
+    pub line_id: u64,
+    /// Opaque identity of the backing emulator row used for adjacent-snapshot reuse.
+    pub source_id: usize,
+    pub absolute_line: i64,
+    pub cells: Arc<Vec<TerminalCell>>,
+    pub wrapped: bool,
+    pub active_input: bool,
+    pub signature: u64,
+}
+
+impl TerminalRow {
+    /// Count the owned paint storage once per shared row. Hyperlink and combining
+    /// metadata can be shared across rows and are not exclusive to this buffer.
+    pub fn cell_storage_bytes(&self) -> usize {
+        let decorated = self
+            .cells
+            .iter()
+            .filter(|cell| cell.extra().is_some())
+            .count();
+        self.cells.capacity() * std::mem::size_of::<TerminalCell>()
+            + decorated * std::mem::size_of::<(TerminalPaint, Arc<TerminalCellExtra>)>()
+    }
+
+    pub fn text(&self) -> String {
+        let mut text = String::new();
+        for cell in self.cells.iter() {
+            text.push(cell.ch);
+            text.push_str(cell.zerowidth());
+        }
+        text
+    }
+
+    pub fn cells_mut(&mut self) -> &mut Vec<TerminalCell> {
+        // Snapshot rows can share unchanged cell buffers across frames. Writers
+        // use copy-on-write so older snapshots remain stable.
+        Arc::make_mut(&mut self.cells)
+    }
+
+    pub fn refresh_signature(&mut self) {
+        self.signature = self.compute_signature();
+    }
+
+    pub fn compute_signature(&self) -> u64 {
+        let mut hasher = ROW_SIGNATURE_HASHER.build_hasher();
+        self.wrapped.hash(&mut hasher);
+        self.cells.hash(&mut hasher);
+        hasher.finish() ^ u64::from(self.active_input)
+    }
+
+    /// Active-input semantics can change with no change to the cell buffer.
+    pub fn set_active_input(&mut self, active: bool) {
+        if self.active_input != active {
+            self.active_input = active;
+            self.signature ^= 1;
+        }
+    }
+
+    pub fn reuse_cells_from_if_equal(&mut self, previous: &Self) -> bool {
+        let same_line = if self.line_id != 0 && previous.line_id != 0 {
+            self.line_id == previous.line_id
+        } else {
+            self.absolute_line == previous.absolute_line
+        };
+        if self.signature != previous.signature
+            || !same_line
+            || self.wrapped != previous.wrapped
+            || self.active_input != previous.active_input
+            || self.cells.as_ref() != previous.cells.as_ref()
+        {
+            return false;
+        }
+
+        self.cells = previous.cells.clone();
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cell(ch: char) -> TerminalCell {
+        TerminalCell::new(
+            ch,
+            TerminalColor::rgb(0xe6, 0xe8, 0xeb),
+            TerminalColor::rgb(0x0d, 0x0f, 0x12),
+            TerminalAttrs::default(),
+            TerminalStyleOrigin::default(),
+        )
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn terminal_cell_keeps_common_case_compact() {
+        assert_eq!(std::mem::size_of::<TerminalAttrs>(), 1);
+        assert_eq!(std::mem::size_of::<TerminalStyleOrigin>(), 1);
+        assert_eq!(std::mem::size_of::<TerminalCell>(), 16);
+    }
+
+    #[test]
+    fn packed_style_fields_preserve_each_flag() {
+        let alternating = TerminalAttrs::new(true, false, true, false, true, false);
+        let complementary = TerminalAttrs::new(false, true, false, true, false, true);
+        let foreground_origin = TerminalStyleOrigin::new(true, false);
+        let background_origin = TerminalStyleOrigin::new(false, true);
+
+        assert!(alternating.bold());
+        assert!(!alternating.dim());
+        assert!(alternating.italic());
+        assert!(!alternating.underline());
+        assert!(alternating.strikeout());
+        assert!(!alternating.inverse());
+        assert!(!complementary.bold());
+        assert!(complementary.dim());
+        assert!(!complementary.italic());
+        assert!(complementary.underline());
+        assert!(!complementary.strikeout());
+        assert!(complementary.inverse());
+        assert!(foreground_origin.foreground_explicit());
+        assert!(!foreground_origin.background_explicit());
+        assert!(!background_origin.foreground_explicit());
+        assert!(background_origin.background_explicit());
+
+        for style in [
+            TerminalUnderlineStyle::None,
+            TerminalUnderlineStyle::Single,
+            TerminalUnderlineStyle::Double,
+            TerminalUnderlineStyle::Curly,
+            TerminalUnderlineStyle::Dotted,
+            TerminalUnderlineStyle::Dashed,
+        ] {
+            let styled = alternating.with_underline_style(style);
+            assert_eq!(styled.underline_style(), style);
+            assert_eq!(styled.underline(), style != TerminalUnderlineStyle::None);
+            assert!(styled.bold());
+            assert!(!styled.dim());
+            assert!(styled.italic());
+            assert!(styled.strikeout());
+            assert!(!styled.inverse());
+        }
+    }
+
+    #[test]
+    fn terminal_cell_extra_uses_copy_on_write_and_clears_empty_state() {
+        let mut original = test_cell('e');
+        let red = TerminalColor::rgb(0xff, 0x55, 0x55);
+        original.set_extra_with_underline_color(
+            "\u{301}".to_string(),
+            Some("https://example.com".to_string()),
+            Some(red),
+        );
+        let mut changed = original.clone();
+
+        changed.wide = true;
+        changed.ch = 'f';
+        changed.set_zerowidth(String::new());
+        changed.set_hyperlink(None);
+        assert_eq!(changed.underline_color(), Some(red));
+        assert!(changed.extra().is_some());
+
+        changed.set_underline_color(None);
+
+        assert_eq!(original.zerowidth(), "\u{301}");
+        assert_eq!(original.hyperlink(), Some("https://example.com"));
+        assert_eq!(original.underline_color(), Some(red));
+        assert!(changed.extra().is_none());
+        assert_eq!((original.ch, original.wide), ('e', false));
+        assert_eq!((changed.ch, changed.wide), ('f', true));
+    }
+
+    #[test]
+    fn row_signature_tracks_paint_relevant_content() {
+        let mut row = TerminalRow {
+            line_id: 0,
+            source_id: 0,
+            absolute_line: 0,
+            cells: Arc::new(vec![test_cell('a')]),
+            wrapped: false,
+            active_input: false,
+            signature: 0,
+        };
+        row.refresh_signature();
+        let first = row.signature;
+
+        row.cells_mut()[0].ch = 'b';
+        row.refresh_signature();
+
+        assert_ne!(first, row.signature);
+    }
+}

@@ -8,9 +8,9 @@ Before changing a runtime hot path, capture its baseline on the environment that
 
 | Symptom | Starting point | What it measures |
 | --- | --- | --- |
-| Output takes too long to reach the terminal grid | [`terminal_pipeline`](../../crates/oxideterm-terminal/benches/terminal_pipeline.rs), [`history`](../../crates/alacritty-terminal/benches/history.rs), or [process-to-PTY workload](#terminal-benchmark-workloads) | Separate parser/grid time, recording-playback pipeline time, and process-to-PTY throughput. None measures physical display presentation. |
-| Scrolling, selection, or a warmed redraw hitches | [`terminal_render`](../../crates/oxideterm-gpui-terminal/benches/terminal_render.rs), then the affected native renderer | Headless layout and scene work; verify the frame users actually see on the affected platform. |
-| Image bursts or animation retain too much memory | [`graphics_ingress`](../../crates/oxideterm-terminal-graphics/benches/graphics_ingress.rs) and [`image_cache`](../../crates/oxideterm-gpui-terminal/benches/image_cache.rs) | Protocol scanning and host-side cache work. Measure GPU memory and playback power separately. |
+| Output takes too long to reach the terminal grid | [`terminal_pipeline`](../../crates/terminal/oxideterm-terminal/benches/terminal_pipeline.rs), [`history`](../../crates/terminal/oxideterm-terminal-engine/core/benches/history.rs), or [process-to-PTY workload](#terminal-benchmark-workloads) | Separate parser/grid time, recording-playback pipeline time, and process-to-PTY throughput. None measures physical display presentation. |
+| Scrolling, selection, or a warmed redraw hitches | [`terminal_render`](../../crates/terminal/oxideterm-gpui-terminal/benches/terminal_render.rs), then the affected native renderer | Headless layout and scene work; verify the frame users actually see on the affected platform. |
+| Image bursts or animation retain too much memory | [`graphics_ingress`](../../crates/terminal/oxideterm-terminal-graphics/benches/graphics_ingress.rs) and [`image_cache`](../../crates/terminal/oxideterm-gpui-terminal/benches/image_cache.rs) | Protocol scanning and host-side cache work. Measure GPU memory and playback power separately. |
 | SSH output or file operations wait on I/O | [SSH parser stages](ssh-terminal-parsing.md) or the affected [runtime owner](runtime-ownership.md) | Distinguish channel delivery, worker completion, UI application and presentation. For file operations, record the endpoint, file sizes and network conditions. |
 | Editor allocations rise with file size or tab count | [Native editor memory](native-editor-memory.md) | Separate retained text, snapshots, syntax/layout caches and temporary allocations. |
 
@@ -37,14 +37,23 @@ The script prepares fixtures when needed, performs a warm-up plus measured runs,
 
 Use the same fixture size, warm-up count, measured-run count, terminal dimensions, renderer profile, font, theme, scrollback setting, power mode, and machine for a before/after comparison. Record the baseline commit and the measured commit with the result.
 
+### History benchmark and compatibility tests
+
+```sh
+cargo test --locked -p oxideterm-terminal-engine-core --test alacritty_ref
+cargo bench --locked -p oxideterm-terminal-engine-core --features bench --bench history
+```
+
+The reference test replays recordings against independent expected grids without running the benchmark. Commands in the dated reports below use today's target names; the measurements are historical. E19 moved the history driver from optimization level `s` to `3`. The engine itself already used `3`. Compare revisions with the same driver and optimization settings or record a new baseline.
+
 ### Where terminal output work happens
 
-- [VTE](../../crates/vte/src/lib.rs) can dispatch contiguous printable UTF-8 and complete eligible CRLF lines in batches. Control sequences and split UTF-8 still take the parser paths that preserve their semantics.
-- [Terminal grid](../../crates/alacritty-terminal/src/term/mod.rs) batches mixed text and uses equivalent fast width lookups for common characters. Insert mode, combining marks, wrap boundaries, and existing wide cells keep the handling required by their state. When the fast-path constraints allow it, lines that leave the viewport within the same batch can go directly to history through [Grid](../../crates/alacritty-terminal/src/grid/mod.rs).
-- [Packed history](../../crates/alacritty-terminal/src/term/cell/history.rs) stores compact text runs or indexed cells. The text form represents wide spacers separately from style changes so contiguous CJK text need not exhaust the style-run budget. Dense changes and cells with extra data still have their owning fallbacks. There is no cross-line compression tier.
-- The [GPUI terminal view](../../crates/oxideterm-gpui-terminal-view/src/element/paint.rs) shapes and paints visible rows separately from parser and history work. Measure new mixed-script rows separately from warmed rows; cache reuse does not remove the shaping and font fallback cost of new content.
+- [Engine Core’s byte parser](../../crates/terminal/oxideterm-terminal-engine/core/src/parser/backend.rs) can dispatch contiguous printable UTF-8 and complete eligible CRLF lines in batches. Control sequences and split UTF-8 still take the parser paths that preserve their semantics.
+- [Terminal grid](../../crates/terminal/oxideterm-terminal-engine/core/src/screen/handler.rs) batches mixed text and uses equivalent fast width lookups for common characters. Insert mode, combining marks, wrap boundaries, and existing wide cells keep the handling required by their state. When the fast-path constraints allow it, lines that leave the viewport within the same batch can go directly to history through [Grid](../../crates/terminal/oxideterm-terminal-engine/core/src/grid/mod.rs).
+- [Packed history](../../crates/terminal/oxideterm-terminal-engine/core/src/history/mod.rs) stores compact text runs or indexed cells. The text form represents wide spacers separately from style changes so contiguous CJK text need not exhaust the style-run budget. Dense changes and cells with extra data still have their owning fallbacks. There is no cross-line compression tier.
+- The [GPUI terminal view](../../crates/terminal/oxideterm-gpui-terminal-view/src/element/paint.rs) shapes and paints visible rows separately from parser and history work. Measure new mixed-script rows separately from warmed rows; cache reuse does not remove the shaping and font fallback cost of new content.
 
-The [settings default](../../crates/oxideterm-settings/src/model/base.rs) is 10,000 scrollback lines; a fixture with an explicit 1,000-line limit is measuring a different working set.
+The [settings default](../../crates/settings/oxideterm-settings/src/model/base.rs) is 10,000 scrollback lines; a fixture with an explicit 1,000-line limit is measuring a different working set.
 
 ## Dated performance investigations
 
@@ -223,7 +232,7 @@ Validation on the final implementation:
 The native check is opt-in because it needs DirectWrite and installed fonts:
 
 ```sh
-cargo test --locked --release -p gpui-pre --no-default-features --features bench,test-support --test cached_line_paint -- --ignored --test-threads=1
+cargo test --locked --release -p gpui --no-default-features --features bench,test-support --test cached_line_paint -- --ignored --test-threads=1
 ```
 
 Raw comparisons and binaries are under `target/decorated-cache-evaluation/`.
@@ -241,7 +250,7 @@ test module. No production profiling API or architecture-specific implementation
 was added. Run it explicitly:
 
 ```sh
-cargo test --locked --release -p gpui-pre --no-default-features --features bench,test-support --lib scene::benchmarks::prepared_glyph_batch_expansion -- --ignored --nocapture --test-threads=1
+cargo test --locked --release -p gpui --no-default-features --features bench,test-support --lib scene::benchmarks::prepared_glyph_batch_expansion -- --ignored --nocapture --test-threads=1
 ```
 
 Each case uses an existing layer, warmed vector capacity, a translated origin,
@@ -299,7 +308,7 @@ were removed after extraction. Formatting and diff whitespace checks passed.
 ### Native Terminal Drawing On Windows (2026-11-03)
 
 The `terminal_internal_*` cases in
-[`terminal_render.rs`](../../crates/oxideterm-gpui-terminal/benches/terminal_render.rs)
+[`terminal_render.rs`](../../crates/terminal/oxideterm-gpui-terminal/benches/terminal_render.rs)
 measure one terminal's row layout, native text shaping, glyph preparation and
 scene construction. They cover plain output, ANSI styles, mixed CJK/combining/RTL
 text, unchanged text, and identical unchanged text with or without underline and
@@ -777,7 +786,7 @@ Local raw results: `target/memory-evaluation/history-before.csv`, `history-candi
 The rejected direct-palette patch is retained there as `rejected-palette.patch`.
 
 ```sh
-cargo bench -p alacritty_terminal --bench history
+cargo bench -p oxideterm-terminal-engine-core --features bench --bench history
 cargo bench -p oxideterm-gpui-terminal --features bench --bench terminal_render -- \
   'terminal_(tab_switch_frame|playback_output_frame)' \
   --sample-size 10 --warm-up-time 1 --measurement-time 2
@@ -785,7 +794,7 @@ cargo bench -p oxideterm-gpui-terminal --features bench --bench terminal_render 
 
 ### Batched ASCII writes to history (2026-11-27)
 
-`cargo bench -p alacritty_terminal --bench history -- --plain` measures the parser
+`cargo bench -p oxideterm-terminal-engine-core --features bench --bench history -- --plain` measures the parser
 and grid on the plain benchmark text with CRLF line endings. It feeds roughly
 16 MiB in 16 KiB reads into a 120-column, 40-row terminal with default scrollback.
 On the same machine, the median of five runs after one warm-up rose from **320.84
@@ -824,7 +833,7 @@ cargo bench --locked -p oxideterm-terminal --bench terminal_pipeline -- \
 The third-stage baseline is the completed eight-byte implementation, saved before production edits in `target/text-history/baseline-src/` and `phase2.patch`. Both revisions were measured on the same Apple M5, ARM64 macOS 26.6.2, Rust 1.97.0, optimized bench profile, with one warm-up and five measured samples. Values below are medians; MB means 1,000,000 requested heap bytes.
 
 ```sh
-cargo bench --locked -p alacritty_terminal --bench history
+cargo bench --locked -p oxideterm-terminal-engine-core --features bench --bench history
 cargo bench --locked -p oxideterm-terminal --bench history_search
 ```
 
@@ -886,7 +895,7 @@ Validation passed **603 tests**: 149 kernel unit tests, 45 upstream reference re
 
 The second-stage baseline is the completed repeated-tail implementation below, not the original upstream grid. Its source snapshot is retained locally at `target/packed-history/tail-baseline-src/`, with the baseline harness at `target/packed-history/baseline-harness.rs`. The benchmark now includes deterministic pseudorandom full lines, eight foreground colors in 40-column runs, distinct RGB colors at every column, and CJK/ASCII mixed with a combining mark in each four-column group. Each line ends with an SGR reset and CRLF. These inputs differ from the first-stage repeated-digit corpus, so use the paired baseline in this section.
 
-Run `cargo bench --locked -p alacritty_terminal --bench history`. Hardware, toolchain, history limit, screen height, warm-up and five measured samples are unchanged from the first stage. Each sample fills 20,000 history rows, writes another 20,040 lines, reads the retained text, searches the complete buffer for a missing regex, then doubles and restores the width. Search measures the kernel's `RegexSearch` traversal, not the desktop background-search UI.
+Run `cargo bench --locked -p oxideterm-terminal-engine-core --features bench --bench history`. Hardware, toolchain, history limit, screen height, warm-up and five measured samples are unchanged from the first stage. Each sample fills 20,000 history rows, writes another 20,040 lines, reads the retained text, searches the complete buffer for a missing regex, then doubles and restores the width. Search measures the kernel's `RegexSearch` traversal, not the desktop background-search UI.
 
 | Workload | Retained heap before → after (MB) | Steady output before → after (ms) | Search before → after (ms) | Width round trip before → after (ms) |
 | --- | ---: | ---: | ---: | ---: |
@@ -912,7 +921,7 @@ Validation: 147 kernel unit tests, 45 upstream reference recordings, 192 runtime
 The first-stage history benchmark exercised the parser and grid directly, without launching the desktop. Its archived measurements below used the original three-case harness; the command now runs the expanded second-stage workloads:
 
 ```sh
-cargo bench --locked -p alacritty_terminal --bench history
+cargo bench --locked -p oxideterm-terminal-engine-core --features bench --bench history
 ```
 
 Baseline: `f2593f3bd6d950b5a4bd8be88c2932e82a69bd25`, with the same benchmark harness added before changing storage. Environment: Apple M5, ARM64, macOS 26.6.2, Rust 1.97.0, Cargo's optimized bench profile. Each case has 40 screen rows and a 20,000-row history limit. One warm-up precedes five samples. Short lines contain 66 ASCII characters; the full-line case contains 400. Each sample fills the terminal with 20,040 lines, writes another 20,040 lines at the history limit, reads all retained rows, then doubles and restores the column count.

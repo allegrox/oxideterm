@@ -1,0 +1,2 @@
+1 ICON "../icons/icon.ico"
+#include "oxideterm-version.rc"

@@ -12,6 +12,11 @@ fmt:
 run *args:
     cargo run {{ args }}
 
+# Prune unlocked Cargo caches. Preview first with just sweep --dry-run -v.
+[positional-arguments]
+sweep *args:
+    {{ python }} scripts/build/sweep_target.py "$@"
+
 # Generate the aggregated third-party license notices.
 notices:
     {{ python }} scripts/release/generate_third_party_notices.py

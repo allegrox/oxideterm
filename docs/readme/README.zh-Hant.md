@@ -32,10 +32,10 @@ OxideTerm 是一款免費開源的原生 SSH 用戶端，支援 macOS、Windows 
 ## 為什麼選擇 OxideTerm
 
 - **舊工具一鍵遷移。** 支援匯入 `~/.ssh/config`，以及 SecureCRT、Xshell、Termius、MobaXterm、WindTerm、Electerm、FinalShell 和 XTerminal 的工作階段，儲存前可預覽。
+- **全平台，全協定。** macOS、Windows 和 Linux（涵蓋 x64、ARM64、RISC-V 和 LoongArch64），以及 [iOS 和 Android](https://github.com/AnalyseDeCircuit/OxideTerm-mobile)。支援 SSH、SFTP、RDP/VNC/SPICE、Mosh、Eternal Terminal、Docker、序列埠、Telnet 和 BLE，從舊版 OpenSSH 伺服器到後量子金鑰交換和 SM2/SM3/SM4 國密演算法都能連線。
 - **持續維護，不斷更新。**
 - **省記憶體。** 基於 [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)（Zed 編輯器背後的框架）在 GPU 上繪製，無 Electron、無 WebView、無 GC。搭配終端機回捲壓縮，閒置時 macOS 約 81 MB、Windows 約 24 MB。
 - **隨心自訂。** 應用程式與終端機主題分開設定，內建主題編輯器，支援毛玻璃、圖片與影片背景，單一分頁最多 16 個分割窗格。
-- **全平台，全協定。** macOS、Windows 和 Linux，涵蓋 x64、ARM64、RISC-V 和 LoongArch64。支援 SSH、Mosh、Eternal Terminal、SFTP、Docker、序列埠、Telnet、BLE 和 RDP/VNC/SPICE，從舊版 OpenSSH 伺服器到後量子金鑰交換和 SM2/SM3/SM4 國密演算法都能連線。
 - **能離線，AI 可選。** 一個開關（或 `--offline` 參數）關掉更新檢查、線上歷史版本和外掛市集請求，本機和內網連線照常運作，適合隔離網路。AI 預設關閉，不手動開啟就完全不會用到。無論哪種情況，都不需要帳號，也沒有任何遙測。
 - **為程式開發 Agent 而生。** Claude Code 和 Codex 透過 ACP 接入，其他 Agent CLI 一鍵啟動；透過 MCP，Agent 可以讀取已開啟的終端機並連線主機，權限隨時可撤銷。另附 `SKILL.md` 技能和內建遠端 IDE。
 
@@ -85,11 +85,11 @@ OxideTerm 是一款免費開源的原生 SSH 用戶端，支援 macOS、Windows 
 
 ![組合 SSH、本機終端機、筆記和 SFTP 的四窗格工作區](../../docs/screenshots/mixed-workspace.png)
 
-### 工作階段管理員
+### 連線管理器
 
 依群組整理已儲存的連線，也可以從 SSH 設定或其他用戶端匯入。
 
-![依群組顯示示範連線的工作階段管理員](../../docs/screenshots/session-manager.png)
+![連線管理器中的示範主機群組](../../docs/screenshots/session-manager.png)
 
 ### 終端機
 
@@ -148,7 +148,7 @@ OxideTerm 會列出伺服器上正在監聽的連接埠。點一下就能轉發�
 
 ### 工作區
 
-- 工作階段管理器：搜尋、排序、分組、匯入和匯出已儲存的連線，支援巢狀群組、標籤、顏色、圖示和備註
+- 連線管理器：搜尋、排序、分組、匯入和匯出已儲存的連線，支援巢狀群組、標籤、顏色、圖示和備註
 - 從 `~/.ssh/config` 匯入，支援 `Match` 區塊、`ProxyJump` 鏈和 `RemoteCommand`，匯入的主機會隨設定檔保持更新
 - 從 SecureCRT、Xshell、Termius、MobaXterm、WindTerm、Electerm、FinalShell 和 XTerminal（SSH）匯入，儲存前可預覽
 - 分頁範圍：只顯示全部分頁、全域頁面、本機終端機或某一台伺服器，隱藏的工作階段照常執行
@@ -177,7 +177,8 @@ OxideTerm 會列出伺服器上正在監聽的連接埠。點一下就能轉發�
 - 原生 `tmux -CC` 控制模式，支援窗格版面配置和可拖曳的分隔線
 - 同步群組可以把你的輸入同時送到多個終端機；命令傳送器能依節奏、間隔和重複次數傳送文字或十六進位資料
 - 快捷命令支援分組、釘選、文字/選項/保密參數，以及控制在哪些主機上顯示的規則
-- 工作階段日誌支援檔名範本、大小和保留期限以及可選的 ANSI 控制碼；另有 `.cast` 錄製和內建播放器
+- [工作階段日誌](../user-guide/zh-Hans/desktop.md#会话日志)在連線期間自動寫入檔案，支援檔名範本、大小上限和保留期限，可選擇保留 ANSI 控制碼
+- 支援 `.cast` 錄製與內建播放器回放
 - 複製、剪下和貼上可以直接作用於 Vim、Neovim 或 Emacs 中的選取範圍，本機和受支援的 SSH 工作階段都能使用
 - 依連線設定 Backspace 和 Delete 鍵送出的序列以及文字編碼
 
@@ -338,12 +339,16 @@ oxideterm oxide export ./profile.oxide --connection prod --password-stdin
 ### macOS
 
 ```bash
-brew install --cask AnalyseDeCircuit/tap/oxideterm
+brew install --cask oxideterm
 ```
 
 ### Windows
 
 ```powershell
+# Winget
+winget install AnalyseDeCircuit.OxideTerm
+
+# Scoop
 scoop bucket add extras
 scoop install oxideterm
 ```
@@ -357,7 +362,7 @@ scoop install oxideterm
 chmod +x OxideTerm_*_linux_*.AppImage && ./OxideTerm_*_linux_*.AppImage
 
 # Debian / Ubuntu
-sudo dpkg -i OxideTerm_*_linux_*.deb && sudo apt-get install -f
+sudo apt install ./OxideTerm_*_linux_*.deb
 
 # Fedora / RHEL-compatible
 sudo dnf install ./OxideTerm_*_linux_*.rpm
@@ -375,7 +380,7 @@ nix run github:AnalyseDeCircuit/oxideterm
 
 ### 快速入門
 
-1. 開啟 **工作階段管理器** 新增伺服器，或從 `~/.ssh/config` 匯入主機。
+1. 開啟 **連線管理器** 新增伺服器，或從 `~/.ssh/config` 匯入主機。
 2. 連線到伺服器，開啟終端機。
 3. 在同一台伺服器上開啟 SFTP、連接埠轉發或 IDE。
 4. 如需使用 OxideSens，請在 **設定** 中新增 AI 服務供應商。
@@ -413,7 +418,7 @@ cargo run
 ./scripts/build/build-agent.sh
 ```
 
-使用 Nix 時，可以執行 `nix build .#oxideterm`、`nix run .#oxideterm` 或 `nix develop`。CLI 的建置產出位於 `crates/oxideterm-gpui-app/resources/cli-bin/<target-triple>/oxideterm`。
+使用 Nix 時，可以執行 `nix build .#oxideterm`、`nix run .#oxideterm` 或 `nix develop`。CLI 的建置產出位於 `crates/app/oxideterm-gpui-app/resources/cli-bin/<target-triple>/oxideterm`。
 
 ### 整體架構
 
@@ -437,7 +442,7 @@ crates/
 ├── oxideterm-ai/              # OxideSens: providers, MCP, RAG
 ├── oxideterm-cli/             # The oxideterm command
 ├── oxideterm-i18n/            # Locale catalogs for the 11 interface languages
-└── gpui-pre/                   # Patched copy of GPUI
+└── gpui/                      # Patched Zed GPUI and Linux XIM
 ```
 
 延伸閱讀（英文）：[開發指南](../../docs/development/README.md)、[crate 地圖](../../docs/development/crate-map.md)和[架構概覽](../../docs/user-guide/en/architecture.md)。
@@ -474,7 +479,7 @@ OxideTerm 以下列開放原始碼專案為基礎：
 
 - [russh](https://github.com/warp-tech/russh) 和 [aws-lc-rs](https://github.com/aws/aws-lc-rs)：SSH 協定與加密
 - [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)：來自 Zed 編輯器的 GPU 加速介面框架
-- [alacritty_terminal](https://github.com/alacritty/alacritty)：終端機模擬（VT100–VT500）
+- [Alacritty](https://github.com/alacritty/alacritty)：[OxideTerm 終端機引擎](../../crates/terminal/oxideterm-terminal-engine/UPSTREAM.md)的螢幕、原生 PTY 與參考測試源自此專案
 - [portable-pty](https://github.com/wez/wezterm/tree/main/pty)：本機 Shell，在 Windows 上使用 ConPTY
 - [Tokio](https://tokio.rs)：非同步執行環境
 - [Wasmtime](https://wasmtime.dev/)：執行 WASM 外掛
