@@ -4,7 +4,7 @@ use std::rc::Rc;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, Div, Element, ElementId, FontWeight,
     GlobalElementId, InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, Styled,
-    Window, div, point, prelude::*, px, relative, rgb, rgba, svg,
+    Window, div, point, prelude::*, px, rgb, rgba, svg,
 };
 use oxideterm_theme::ThemeTokens;
 
@@ -14,9 +14,11 @@ use crate::motion::{
 };
 
 const ENTER_OFFSET_Y: f32 = 14.0;
-/// Resting top edge as a fraction of the window height (0.85 of the way up
-/// from the bottom).
-const RISING_NOTICE_TOP_RATIO: f32 = 0.15;
+/// Top banner stack rests just below the desktop titlebar instead of scaling
+/// with viewport height.
+const TOP_BANNER_INSET: f32 = 38.0;
+/// Extra width over the old toast pill so top banners read as wide strips.
+const BANNER_WIDTH_BONUS: f32 = 196.0;
 /// Translucent severity tint behind the count pill.
 const BADGE_BACKGROUND_ALPHA: u32 = 0x1a;
 /// Arrival flash duration; the decay shape mirrors the terminal bell's soft
@@ -649,9 +651,11 @@ fn rising_notice(
         .items_center()
         .gap(px(tokens.spacing.two))
         .min_w_0()
-        // Fixed width keeps every notice the same box so the rising column
-        // reads as one stack instead of ragged pills.
-        .w(px(tokens.metrics.ui_toast_width + NOTICE_EXTRA_WIDTH))
+        // Fixed width keeps every notice the same box so the banner column
+        // reads as one stack instead of ragged strips.
+        .w(px(tokens.metrics.ui_toast_width
+            + NOTICE_EXTRA_WIDTH
+            + BANNER_WIDTH_BONUS))
         .overflow_hidden()
         .rounded(px(tokens.radii.md))
         .border_1()
@@ -1028,8 +1032,8 @@ pub fn rising_notice_stack(
         // settled flow-row state.
         .id("rising-notice-flow-stack")
         .absolute()
-        // Rest 0.85 of the way up from the bottom; exits drift to the top edge.
-        .top(relative(RISING_NOTICE_TOP_RATIO))
+        // Top banners rest below the titlebar; exits still drift to the top edge.
+        .top(px(TOP_BANNER_INSET))
         .left_0()
         .right_0()
         .flex()
@@ -1354,11 +1358,11 @@ struct DockRiseState {
     last_seen: Option<std::time::Instant>,
 }
 
-/// Resting row position in window space for a viewport height. The host's
+/// Resting row position in window space for the top banner stack. The host's
 /// exit offset and the dock rise reference must agree on this line, so the
 /// formula lives here once instead of being re-derived per call site.
-pub fn rest_row(window_height: f32) -> f32 {
-    window_height * RISING_NOTICE_TOP_RATIO
+pub fn rest_row(_window_height: f32) -> f32 {
+    TOP_BANNER_INSET
 }
 
 /// Resting row position in window space for the current viewport height.
@@ -1832,8 +1836,8 @@ mod tests {
     #[gpui::test]
     fn dock_recalled_row_descends_from_its_dock_painted_top(cx: &mut gpui::TestAppContext) {
         let motion = RisingNoticeMotion::default();
-        let dock_top = 120.0;
         let resting_top = rest_row(800.0);
+        let dock_top = resting_top - 28.0;
         assert!(dock_top < resting_top);
         let dock = motion.dock_row_geometry(7);
         dock.top.set(dock_top);
