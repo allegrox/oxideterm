@@ -14,9 +14,9 @@ use crate::motion::{
 };
 
 const ENTER_OFFSET_Y: f32 = 14.0;
-/// Resting top edge as a fraction of the window height (0.75 of the way up
+/// Resting top edge as a fraction of the window height (0.85 of the way up
 /// from the bottom).
-const RISING_NOTICE_TOP_RATIO: f32 = 0.25;
+const RISING_NOTICE_TOP_RATIO: f32 = 0.15;
 /// Translucent severity tint behind the count pill.
 const BADGE_BACKGROUND_ALPHA: u32 = 0x1a;
 /// Arrival flash duration; the decay shape mirrors the terminal bell's soft
@@ -1028,7 +1028,7 @@ pub fn rising_notice_stack(
         // settled flow-row state.
         .id("rising-notice-flow-stack")
         .absolute()
-        // Rest 0.75 of the way up from the bottom; exits drift to the top edge.
+        // Rest 0.85 of the way up from the bottom; exits drift to the top edge.
         .top(relative(RISING_NOTICE_TOP_RATIO))
         .left_0()
         .right_0()
