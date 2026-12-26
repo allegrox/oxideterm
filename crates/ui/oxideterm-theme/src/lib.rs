@@ -478,7 +478,7 @@ impl UiMetrics {
             ui_font_hud_padding_x: 20.0,
             ui_font_hud_padding_y: 12.0,
             settings_content_padding: 32.0,
-            settings_content_max_width: 1440.0,
+            settings_content_max_width: 1280.0,
             settings_content_wide_max_width: 1280.0,
             // Wide enough for longer European category names (e.g. German/Italian) without truncation.
             settings_nav_width: 228.0,
@@ -509,9 +509,9 @@ impl UiMetrics {
             settings_background_tab_icon_size: 16.0,
             settings_background_badge_padding_x: 6.0,
             settings_background_badge_padding_y: 2.0,
-            window_vibrancy_tint_alpha: 0.72,
-            panel_vibrancy_alpha: 0.78,
-            sidebar_vibrancy_alpha: 0.64,
+            window_vibrancy_tint_alpha: 0.82,
+            panel_vibrancy_alpha: 0.90,
+            sidebar_vibrancy_alpha: 0.78,
             terminal_vibrancy_alpha: 0.92,
             markdown_body_font_family: "SF Pro Text",
             markdown_code_font_family: "JetBrainsMono NFM",
@@ -659,6 +659,20 @@ impl UiSpacing {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UiShellStyle {
+    #[default]
+    Classic,
+    Modern,
+}
+
+impl UiShellStyle {
+    pub fn is_modern(self) -> bool {
+        self == Self::Modern
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThemeTokens {
@@ -669,6 +683,7 @@ pub struct ThemeTokens {
     pub spacing: UiSpacing,
     pub density: UiDensityProfile,
     pub motion: UiMotion,
+    pub shell_style: UiShellStyle,
 }
 
 impl ThemeTokens {
@@ -711,6 +726,12 @@ impl ThemeTokens {
                 ],
             );
         }
+        let surfaces = [ui.bg, ui.bg_panel, ui.bg_card, ui.bg_elevated];
+        // Keep muted and secondary copy legible on every panel, card, and floating
+        // overlay across all built-in themes without drifting off the palette's hue.
+        ui.text_muted = ensure_minimum_contrast_toward(ui.text_muted, &surfaces, ui.text, 3.2);
+        ui.text_secondary =
+            ensure_minimum_contrast_toward(ui.text_secondary, &surfaces, ui.text, 4.0);
         ui.success = ensure_minimum_contrast(ui.success, ui.bg, 3.0);
         ui.warning = ensure_minimum_contrast(ui.warning, ui.bg, 3.0);
         ui.error = ensure_minimum_contrast(ui.error, ui.bg, 3.0);
@@ -723,9 +744,79 @@ impl ThemeTokens {
             spacing: UiSpacing::tauri_default(),
             density: UiDensityProfile::Comfortable,
             motion: UiMotion::normal(),
+            shell_style: UiShellStyle::Classic,
         };
         tokens.refresh_palette_metrics();
         tokens
+    }
+
+    pub fn is_modern_shell(&self) -> bool {
+        self.shell_style.is_modern()
+    }
+
+    pub fn apply_shell_style(&mut self, style: UiShellStyle) {
+        self.shell_style = style;
+        if style.is_modern() {
+            // Keep the original tab bar height (34px) when unifying the top
+            // titlebar and floating-pill tab bar into one row, and center
+            // macOS traffic lights vertically within it.
+            let unified_height = self.metrics.tabbar_height;
+            self.metrics.titlebar_height = unified_height;
+            self.metrics.traffic_light_y =
+                ((unified_height - self.metrics.traffic_light_diameter) / 2.0).round();
+            // Lift Modern control radii to a crisp 4 / 6 / 8 / 10 ladder unless the
+            // user explicitly selected sharp 0px corners.
+            if self.radii.md > 0.0 {
+                self.radii.xs = self.radii.xs.max(4.0);
+                self.radii.sm = self.radii.sm.max(6.0);
+                self.radii.md = self.radii.md.max(8.0);
+                self.radii.lg = self.radii.lg.max(10.0);
+            }
+            // Carve an unmistakable surface step between the matte outer chrome
+            // (`bg_panel` / `shell_bg`) and the elevated rounded workspace sheet
+            // (`bg` / `bg_card`) across all light and dark palettes.
+            // Note: `mix(target, base, ratio)` blends `ratio` of `target` over `base`.
+            if self.ui.is_light() {
+                self.ui.bg_panel = mix(0x181c24, self.ui.bg_panel, 0.045);
+                if color_relative_luminance(self.ui.bg_sunken)
+                    >= color_relative_luminance(self.ui.bg_panel)
+                {
+                    self.ui.bg_sunken = mix(0x181c24, self.ui.bg_panel, 0.03);
+                }
+            } else {
+                let outer = mix(0x000000, self.ui.bg_sunken, 0.30);
+                let lifted_bg = if self.ui.bg_card != self.ui.bg {
+                    mix(self.ui.bg_card, self.ui.bg, 0.45)
+                } else {
+                    mix(0xffffff, self.ui.bg, 0.04)
+                };
+                self.ui.bg_panel = outer;
+                self.ui.bg = lifted_bg;
+                if color_relative_luminance(self.ui.bg_card) <= color_relative_luminance(self.ui.bg)
+                {
+                    self.ui.bg_card = mix(0xffffff, self.ui.bg, 0.04);
+                }
+                if color_relative_luminance(self.ui.bg_elevated)
+                    <= color_relative_luminance(self.ui.bg_card)
+                {
+                    self.ui.bg_elevated = mix(0xffffff, self.ui.bg_card, 0.04);
+                }
+            }
+            let surfaces = [
+                self.ui.bg,
+                self.ui.bg_panel,
+                self.ui.bg_card,
+                self.ui.bg_elevated,
+            ];
+            self.ui.text_muted =
+                ensure_minimum_contrast_toward(self.ui.text_muted, &surfaces, self.ui.text, 3.2);
+            self.ui.text_secondary = ensure_minimum_contrast_toward(
+                self.ui.text_secondary,
+                &surfaces,
+                self.ui.text,
+                4.0,
+            );
+        }
     }
 
     /// Recompute image-background tint strength after a built-in or custom
@@ -737,9 +828,11 @@ impl ThemeTokens {
         let (window, panel, sidebar) = if background_luminance < 0.18 {
             (0.80, 0.84, 0.72)
         } else if background_luminance < 0.55 {
-            (0.76, 0.81, 0.68)
+            (0.76, 0.82, 0.70)
         } else {
-            (0.72, 0.78, 0.64)
+            // Light surfaces over dark wallpapers turn muddy mid-gray below ~0.75;
+            // keep a milky frosted base and brighter elevated cards by default.
+            (0.82, 0.90, 0.78)
         };
         self.metrics.window_vibrancy_tint_alpha = window;
         self.metrics.panel_vibrancy_alpha = panel;
@@ -890,17 +983,18 @@ pub fn derive_ui_colors_from_terminal(theme: TerminalTheme) -> AppUiColors {
     let is_light = color_relative_luminance(theme.background) >= 0.55;
     let accent = theme.cursor;
     if is_light {
-        // Light backgrounds saturate to white when shifted positively, so step
-        // auxiliary surfaces downward along the neutral ramp instead.
+        // Recess outer chrome (`bg_panel`) below the canvas while lifting cards
+        // and floating popovers toward pure white; pure-white terminals stay
+        // framed by the recessed shell and card shadows.
         AppUiColors {
             bg: theme.background,
-            bg_panel: shift(theme.background, -8),
-            bg_card: shift(theme.background, -3),
+            bg_panel: shift(theme.background, -10),
+            bg_card: shift(theme.background, 8),
             bg_hover: shift(theme.background, -14),
             bg_active: shift(theme.background, -22),
             bg_secondary: shift(theme.background, -6),
-            bg_elevated: shift(theme.background, 6),
-            bg_sunken: shift(theme.background, -12),
+            bg_elevated: shift(theme.background, 12),
+            bg_sunken: shift(theme.background, -14),
             text: theme.foreground,
             text_muted: ensure_minimum_contrast(theme.bright_black, theme.background, 4.5),
             text_secondary: mix(theme.foreground, theme.bright_black, 0.5),
@@ -918,18 +1012,41 @@ pub fn derive_ui_colors_from_terminal(theme: TerminalTheme) -> AppUiColors {
             info: theme.blue,
         }
     } else {
+        // Recess outer shell chrome (`bg_panel`) slightly below the canvas when
+        // headroom exists so custom dark themes share the flagship 4-step depth
+        // ladder (`bg_panel < bg < bg_card < bg_elevated`), falling back to a
+        // gentle upward step only for pitch-black backgrounds.
+        let recessed_panel = shift(theme.background, -6);
+        let bg_panel = if recessed_panel != theme.background {
+            recessed_panel
+        } else {
+            shift(theme.background, 7)
+        };
+        let bg_card = shift(theme.background, 12);
+        let bg_elevated = shift(theme.background, 20);
+        let surfaces = [theme.background, bg_panel, bg_card, bg_elevated];
         AppUiColors {
             bg: theme.background,
-            bg_panel: shift(theme.background, 8),
-            bg_card: shift(theme.background, 13),
-            bg_hover: shift(theme.background, 20),
-            bg_active: shift(theme.background, 28),
+            bg_panel,
+            bg_card,
+            bg_hover: shift(theme.background, 26),
+            bg_active: shift(theme.background, 32),
             bg_secondary: shift(theme.background, 6),
-            bg_elevated: shift(theme.background, 18),
-            bg_sunken: shift(theme.background, -7),
+            bg_elevated,
+            bg_sunken: shift(theme.background, -10),
             text: theme.foreground,
-            text_muted: ensure_minimum_contrast(theme.bright_black, theme.background, 3.2),
-            text_secondary: mix(theme.foreground, theme.bright_black, 0.55),
+            text_muted: ensure_minimum_contrast_toward(
+                theme.bright_black,
+                &surfaces,
+                theme.foreground,
+                3.2,
+            ),
+            text_secondary: ensure_minimum_contrast_toward(
+                mix(theme.foreground, theme.bright_black, 0.55),
+                &surfaces,
+                theme.foreground,
+                4.0,
+            ),
             text_heading: shift(theme.foreground, 10),
             border: mix(theme.background, theme.foreground, 0.14),
             border_strong: mix(accent, theme.foreground, 0.45),
@@ -1020,6 +1137,44 @@ fn ensure_minimum_contrast(color: u32, background: u32, minimum: f32) -> u32 {
     target
 }
 
+fn ensure_minimum_contrast_toward(
+    color: u32,
+    backgrounds: &[u32],
+    preferred_target: u32,
+    minimum: f32,
+) -> u32 {
+    let min_ratio = |candidate: u32| {
+        backgrounds
+            .iter()
+            .map(|background| color_contrast_ratio(candidate, *background))
+            .fold(f32::INFINITY, f32::min)
+    };
+    if min_ratio(color) >= minimum {
+        return color;
+    }
+    // Blend toward the palette's own text color first so muted copy preserves
+    // the theme's hue before falling back to pure black/white.
+    for step in 1..=24 {
+        let adjusted = mix(preferred_target, color, step as f32 / 24.0);
+        if min_ratio(adjusted) >= minimum {
+            return adjusted;
+        }
+    }
+    let fallback = backgrounds
+        .iter()
+        .copied()
+        .next()
+        .map(|bg| highest_contrast_across([bg], [0x000000, 0xffffff]))
+        .unwrap_or(0xffffff);
+    for step in 1..=24 {
+        let adjusted = mix(fallback, preferred_target, step as f32 / 24.0);
+        if min_ratio(adjusted) >= minimum {
+            return adjusted;
+        }
+    }
+    fallback
+}
+
 fn clamp_channel(value: i32) -> u32 {
     value.clamp(0, 255) as u32
 }
@@ -1100,6 +1255,30 @@ mod tests {
                     theme.id
                 );
             }
+            for (label, background) in [
+                ("background", ui.bg),
+                ("panel", ui.bg_panel),
+                ("card", ui.bg_card),
+                ("elevated", ui.bg_elevated),
+            ] {
+                let ratio = color_contrast_ratio(ui.text_muted, background);
+                assert!(
+                    ratio >= 3.2,
+                    "{} muted/{label} contrast {ratio:.2} is below 3.2",
+                    theme.id
+                );
+            }
+            if color_relative_luminance(ui.bg) < 0.55 {
+                let card_luma = color_relative_luminance(ui.bg_card);
+                let elevated_luma = color_relative_luminance(ui.bg_elevated);
+                assert!(
+                    elevated_luma > card_luma + 0.002,
+                    "{} dark elevated surface ({:#08x}, {elevated_luma:.4}) must rise above card ({:#08x}, {card_luma:.4})",
+                    theme.id,
+                    ui.bg_elevated,
+                    ui.bg_card
+                );
+            }
             if [
                 "oxide",
                 "verdigris",
@@ -1132,18 +1311,36 @@ mod tests {
                         theme.id
                     );
                 }
-                for (label, background) in [
-                    ("background", ui.bg),
-                    ("panel", ui.bg_panel),
-                    ("card", ui.bg_card),
-                ] {
-                    let ratio = color_contrast_ratio(ui.text_muted, background);
-                    assert!(
-                        ratio >= 3.0,
-                        "{} muted/{label} contrast {ratio:.2} is below 3.0",
-                        theme.id
-                    );
-                }
+            }
+
+            let mut modern_tokens = ThemeTokens::from_builtin(*theme);
+            let base_light = modern_tokens.ui.is_light();
+            modern_tokens.apply_shell_style(UiShellStyle::Modern);
+            let modern_ui = modern_tokens.ui;
+            let modern_bg_luma = color_relative_luminance(modern_ui.bg);
+            let modern_panel_luma = color_relative_luminance(modern_ui.bg_panel);
+            if base_light {
+                assert!(
+                    modern_panel_luma >= 0.55 && modern_panel_luma < modern_bg_luma,
+                    "{} modern light bg_panel ({:#08x}, {modern_panel_luma:.4}) must stay light and sit below bg ({:#08x}, {modern_bg_luma:.4})",
+                    theme.id,
+                    modern_ui.bg_panel,
+                    modern_ui.bg
+                );
+            } else {
+                let modern_card_luma = color_relative_luminance(modern_ui.bg_card);
+                let modern_elevated_luma = color_relative_luminance(modern_ui.bg_elevated);
+                assert!(
+                    modern_panel_luma < modern_bg_luma
+                        && modern_card_luma < 0.55
+                        && modern_elevated_luma < 0.55,
+                    "{} modern dark surfaces must preserve dark polarity and outer<sheet step (panel={:#08x}, bg={:#08x}, card={:#08x}, elevated={:#08x})",
+                    theme.id,
+                    modern_ui.bg_panel,
+                    modern_ui.bg,
+                    modern_ui.bg_card,
+                    modern_ui.bg_elevated
+                );
             }
         }
     }

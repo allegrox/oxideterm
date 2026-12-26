@@ -89,6 +89,15 @@ impl TerminalPane {
     }
 
     pub(crate) fn handle_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        self.handle_surface_key(event, None, cx)
+    }
+
+    pub(super) fn handle_surface_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: Option<&mut gpui::Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.clear_terminal_hover(cx);
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
@@ -224,7 +233,15 @@ impl TerminalPane {
                 .key_char
                 .as_deref()
                 .is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control));
-        if !self.modem_transfer_active() && (event.prefer_character_input || printable_altgr) {
+        if !self.modem_transfer_active()
+            && (printable_altgr
+                || (event.prefer_character_input
+                    && oxideterm_gpui_terminal_view::input::application_keypad(
+                        &event.keystroke,
+                        self.terminal.lock().mode(),
+                    )
+                    .is_none()))
+        {
             return false;
         }
         if self.handle_terminal_autosuggest_key(&event.keystroke, cx) {
@@ -411,6 +428,71 @@ impl TerminalPane {
             }
         }
 
+        // Only a focused surface can request consent. Unfocused forwarding,
+        // synthetic input and negotiated keyboard protocols retain their own semantics.
+        if !modifiers.control
+            && !modifiers.platform
+            && !mode.intersects(
+                TermMode::KITTY_KEYBOARD_PROTOCOL | TermMode::WIN32_INPUT | TermMode::VT52,
+            )
+            && let Some(number) = key.strip_prefix('f').and_then(|n| n.parse::<u8>().ok())
+            && let Some(window) = window
+            && self.terminal_accepts_input()
+        {
+            let (shift, alt) = (modifiers.shift, modifiers.alt);
+            let definition = self.terminal.lock().function_key(number, shift, alt);
+            if let Some(data) = definition {
+                let [message, cancel, send] = &self.preferences.function_key_prompt;
+                if event.is_held || message.is_empty() {
+                    return true;
+                }
+                // No terminal-supplied control characters may reach the prompt.
+                let detail = zeroize::Zeroizing::new(
+                    data.iter()
+                        .flat_map(|b| std::ascii::escape_default(*b))
+                        .map(char::from)
+                        .collect::<String>(),
+                );
+                let response = window.prompt(
+                    gpui::PromptLevel::Warning,
+                    message,
+                    Some(detail.as_str()),
+                    &[
+                        gpui::PromptButton::cancel(cancel.clone()),
+                        gpui::PromptButton::new(send.clone()),
+                    ],
+                    cx,
+                );
+                let approved = Arc::downgrade(&data);
+                cx.spawn(async move |pane, cx| {
+                    if response.await.ok() != Some(1) {
+                        return;
+                    }
+                    let _ = pane.update(cx, |pane, cx| {
+                        if !pane.terminal_accepts_input() || pane.modem_transfer_active() {
+                            return;
+                        }
+                        let Some(data) = approved.upgrade() else {
+                            return;
+                        };
+                        let len = data.len();
+                        let sent = pane
+                            .terminal
+                            .lock()
+                            .write_function_key(number, shift, alt, data)
+                            .is_ok();
+                        pane.audit_terminal_data_send("decudk", len, sent);
+                        if sent {
+                            pane.last_terminal_input = Instant::now();
+                            pane.reset_cursor_blink(cx);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+                return true;
+            }
+        }
         let key_event_type = if event.is_held {
             KittyKeyEventType::Repeat
         } else {
@@ -475,8 +557,7 @@ impl TerminalPane {
     ) -> bool {
         let key = keystroke.key.as_str();
         let modifiers = keystroke.modifiers;
-        let candidates = self.terminal_autosuggest_candidates();
-        if candidates.is_empty() {
+        if !self.preferences.autosuggest_enabled || self.input_tracker.value.is_empty() {
             self.autosuggest_selected_index = None;
             return false;
         }
@@ -496,6 +577,29 @@ impl TerminalPane {
                     })
                     .flatten()
             });
+        // Resolve custom navigation first. Ordinary typing and an unselected
+        // Enter must never wait for a history scan before reaching the PTY.
+        let navigate = matches!(
+            selection,
+            Some(TerminalShortcut::SuggestNext | TerminalShortcut::SuggestPrevious)
+        );
+        if !navigate
+            && (modifiers.platform
+                || modifiers.control
+                || modifiers.alt
+                || !matches!(key, "escape" | "up" | "down" | "enter" | "delete")
+                || (matches!(key, "enter" | "delete") && self.autosuggest_selected_index.is_none()))
+        {
+            return false;
+        }
+        let candidates = self.terminal_autosuggest_candidates();
+        if candidates.is_empty() {
+            self.autosuggest_selected_index = None;
+            if !navigate && key == "escape" {
+                self.close_suggestion_popup();
+            }
+            return false;
+        }
         match selection {
             Some(TerminalShortcut::SuggestNext) => {
                 self.autosuggest_selected_index = Some(
@@ -515,6 +619,7 @@ impl TerminalPane {
                 return self.handle_terminal_autosuggest_action(key, modifiers, &candidates, cx);
             }
         }
+        self.suggestion_popup = super::SuggestionPopup::Open;
         self.autosuggest_scroll
             .scroll_to_item(self.autosuggest_selected_index.unwrap_or(0));
         cx.notify();
@@ -655,8 +760,19 @@ impl TerminalPane {
             return;
         }
         let mode = self.terminal.lock().mode();
-        let scroll_multiplier = if mouse_mode(mode, event.modifiers.shift) {
+        let report_mouse = mouse_mode(mode, event.modifiers.shift);
+        let alternate = mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
+            && !event.modifiers.shift;
+        // Mouse reporting and alternate scroll forward wheel steps to the
+        // application. Never turn one page into a burst of protocol writes.
+        let scroll_multiplier = if report_mouse {
             1.0
+        } else if matches!(event.delta, gpui::ScrollDelta::Pages(_)) {
+            if alternate {
+                1.0
+            } else {
+                self.snapshot.rows.saturating_sub(1).max(1) as f32
+            }
         } else {
             TERMINAL_SCROLL_MULTIPLIER
         };
@@ -666,13 +782,13 @@ impl TerminalPane {
         self.pending_search_reveal = false;
         self.search_navigation_needs_viewport_anchor = true;
 
-        if mouse_mode(mode, event.modifiers.shift) {
+        if report_mouse {
             self.clear_smooth_scroll_animation();
             let rows = scroll_delta.rows;
             if rows == 0 {
                 return;
             }
-            let point = self.tmux_local_point(self.terminal_point_for_position(event.position));
+            let point = self.report_point(event.position, mode);
             let report_count = rows.unsigned_abs().max(1);
             if let Some(report) = mouse_scroll_report(point, event, mode) {
                 for _ in 0..report_count {
@@ -682,9 +798,7 @@ impl TerminalPane {
             return;
         }
 
-        if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
-            && !event.modifiers.shift
-        {
+        if alternate {
             self.clear_smooth_scroll_animation();
             if scroll_delta.rows == 0 {
                 return;
@@ -784,7 +898,10 @@ impl TerminalPane {
             return false;
         }
 
-        let delta = event.delta.pixel_delta(self.metrics.line_height);
+        let width = self.bounds.map_or(px(0.), |bounds| bounds.size.width);
+        let delta = event
+            .delta
+            .pixel_delta_for_viewport(self.metrics.line_height, gpui::size(width, width));
         let delta_x = f32::from(delta.x);
         let delta_y = f32::from(delta.y);
         let requested_delta = if delta_x.abs() > delta_y.abs() {
@@ -899,6 +1016,41 @@ impl TerminalPane {
 
     fn snapshot_text(&self) -> String {
         snapshot_text_from_rows(&self.snapshot.lines)
+    }
+    /// The longest prompt probes inspect 16 lines or 8001 trailing characters.
+    /// Include a spare row because str::lines omits the final empty line.
+    pub fn with_context_tail<T>(&self, read: impl FnOnce(&str) -> T) -> T {
+        let mut cache = self.context_tail.borrow_mut();
+        if cache.0 != self.snapshot_generation {
+            let lines = &self.snapshot.lines;
+            let mut chars = 0;
+            let mut start = lines.len();
+            for row in lines.iter().rev() {
+                start -= 1;
+                let mut trailing = true;
+                for cell in row.cells.iter().rev() {
+                    for c in std::iter::once(cell.ch)
+                        .chain(cell.zerowidth().chars())
+                        .rev()
+                    {
+                        if trailing && c.is_whitespace() {
+                            continue;
+                        }
+                        trailing = false;
+                        chars += 1;
+                    }
+                }
+                if chars >= 8001 && lines.len() - start >= 17 {
+                    break;
+                }
+                chars += 1;
+            }
+            *cache = (
+                self.snapshot_generation,
+                zeroize::Zeroizing::new(snapshot_text_from_rows(&lines[start..])),
+            );
+        }
+        read(&cache.1)
     }
 
     pub fn visible_text_snapshot(&self) -> String {
@@ -1304,6 +1456,14 @@ impl TerminalPane {
     }
 
     fn extract_selection(&self, selection: TerminalSelection, max_bytes: usize) -> Option<String> {
+        Self::extract_selection_from(&self.terminal.lock(), selection, max_bytes)
+    }
+
+    fn extract_selection_from(
+        terminal: &oxideterm_terminal::TerminalSession,
+        selection: TerminalSelection,
+        max_bytes: usize,
+    ) -> Option<String> {
         let (start, end) = selection.normalized();
         let request = GridTextExtractRequest {
             start_line: start.line,
@@ -1319,7 +1479,7 @@ impl TerminalPane {
             },
             max_bytes: Some(max_bytes),
         };
-        match self.terminal.lock().extract_grid_text(request) {
+        match terminal.extract_grid_text(request) {
             GridTextExtractResult::Extracted(text) => Some(text),
             GridTextExtractResult::TooLarge { .. } => None,
         }
@@ -1350,11 +1510,15 @@ impl TerminalPane {
         let query = if skip_query {
             None
         } else {
-            self.extract_selection(selection, MAX_HIGHLIGHT_PATTERN_LENGTH * 4)
-                .map(Zeroizing::new)
-                .filter(|text| text.chars().count() <= MAX_HIGHLIGHT_PATTERN_LENGTH)
-                .filter(|text| !text.trim().is_empty() && !text.contains(['\n', '\r']))
-                .map(Arc::new)
+            Self::extract_selection_from(
+                &*self.try_render_session()?,
+                selection,
+                MAX_HIGHLIGHT_PATTERN_LENGTH * 4,
+            )
+            .map(Zeroizing::new)
+            .filter(|text| text.chars().count() <= MAX_HIGHLIGHT_PATTERN_LENGTH)
+            .filter(|text| !text.trim().is_empty() && !text.contains(['\n', '\r']))
+            .map(Arc::new)
         };
         // The pane owns this transient text; replacing or disabling it zeroizes the last copy.
         self.selection_highlight_cache = Some(SelectionHighlightCache {
@@ -1369,6 +1533,13 @@ impl TerminalPane {
     }
 
     fn free_type_selected_text_candidate(&self) -> Option<String> {
+        self.free_type_selected_text_for(None)
+    }
+
+    fn free_type_selected_text_for(
+        &self,
+        session: Option<&oxideterm_terminal::TerminalSession>,
+    ) -> Option<String> {
         let selection = self.selection.filter(|selection| !selection.is_empty())?;
         let (start, end) = selection.normalized();
         // Free-type command edits only accept single-line input. Reject multiline
@@ -1387,7 +1558,12 @@ impl TerminalPane {
         let text = if snapshot_request_for_selection(&self.snapshot, selection).is_none() {
             selected_text_for_selection(&self.snapshot, selection)
         } else {
-            self.extract_selection(selection, MAX_FREE_TYPE_SELECTION_BYTES)
+            match session {
+                Some(session) => {
+                    Self::extract_selection_from(session, selection, MAX_FREE_TYPE_SELECTION_BYTES)
+                }
+                None => self.extract_selection(selection, MAX_FREE_TYPE_SELECTION_BYTES),
+            }
         }?;
         free_type_selected_text_can_be_command_input(&text).then_some(text)
     }
@@ -1440,6 +1616,12 @@ impl TerminalPane {
             / self.metrics.cell_width_f32())
         .floor()
         .max(0.0) as usize;
+        let col = col
+            / self
+                .displayed_snapshot()
+                .lines
+                .get(row)
+                .map_or(1, |r| r.hints.column_scale());
         let logical_col = self
             .displayed_snapshot()
             .lines
@@ -1457,6 +1639,34 @@ impl TerminalPane {
                 self.snapshot.cols.saturating_sub(1)
             }),
         }
+    }
+
+    fn report_point(&self, position: gpui::Point<Pixels>, mode: TermMode) -> TerminalPoint {
+        if !mode.contains(TermMode::PIXEL_MOUSE) {
+            return self.tmux_local_point(self.terminal_point_for_position(position));
+        }
+        let local = position - self.content_origin();
+        let cw = self.metrics.cell_width_f32();
+        let ch = self.metrics.line_height_f32();
+        let mut x = f32::from(local.x) - self.terminal_content_padding_x();
+        let mut y =
+            f32::from(local.y) - TERMINAL_CONTENT_PADDING - f32::from(self.smooth_scroll_offset_px);
+        if self.is_tmux_control_mode() {
+            let global = TerminalPoint {
+                col: (x / cw) as usize,
+                row: (y / ch) as usize,
+            };
+            let pane = self.tmux_local_point(global);
+            x -= global.col.saturating_sub(pane.col) as f32 * cw;
+            y -= global.row.saturating_sub(pane.row) as f32 * ch;
+        }
+        oxideterm_gpui_terminal_view::input::pixel_mouse_point(
+            x,
+            y,
+            self.viewport_scale_factor_bits.map_or(1., f32::from_bits),
+            cw * self.snapshot.cols as f32,
+            ch * self.snapshot.rows as f32,
+        )
     }
 
     fn tmux_local_point(&self, point: TerminalPoint) -> TerminalPoint {
@@ -1478,20 +1688,17 @@ impl TerminalPane {
             .get(point.row)
             .and_then(|row| row.cells.get(point.col))?;
 
-        // Pointer hover needs links only for the row under the cursor. Scanning the full
-        // viewport here repeats URL and path detection for every mouse-move event.
-        display_link_ranges_for_rows_with_path_detection(
+        if cell.hyperlink().is_none() && !is_link_interactive_cell(cell) {
+            return None;
+        }
+        self.layout_cache.borrow_mut().link_at(
             self.displayed_snapshot(),
-            point.row..point.row.saturating_add(1),
-            self.settings.detect_file_paths_as_links,
+            point.row,
+            point.col,
+            self.settings
+                .detect_file_paths_as_links
+                .then_some(oxideterm_environment::archive::is_archive_path),
         )
-        .into_iter()
-        .find(|link| {
-            link.row == point.row
-                && point.col >= link.start_col
-                && point.col < link.end_col
-                && (cell.hyperlink().is_some() || is_link_interactive_cell(cell))
-        })
     }
 
     fn show_scrollbar(&mut self, cx: &mut Context<Self>) {
@@ -2152,7 +2359,7 @@ impl TerminalPane {
             if event.button == MouseButton::Left {
                 self.left_mouse_gesture = Some(LeftMouseGesture::Application { modifiers });
             }
-            let point = self.tmux_local_point(self.terminal_point_for_position(event.position));
+            let point = self.report_point(event.position, mode);
             self.last_mouse_report_point = Some(point);
             if let Some(report) = mouse_button_report(point, event.button, modifiers, true, mode) {
                 self.send_protocol_bytes(&report, cx);
@@ -2266,6 +2473,7 @@ impl TerminalPane {
             y: f32::from(event.position.y - bounds.origin.y),
             command_copy: false,
             serial_transfer_menu: false,
+            encoding_menu: false,
             trigger: None,
             link,
             target: self.terminal_point_for_position(event.position),
@@ -2474,7 +2682,7 @@ impl TerminalPane {
             if self.command_gutter_contains(event.position) {
                 return;
             }
-            let point = self.tmux_local_point(self.terminal_point_for_position(event.position));
+            let point = self.report_point(event.position, mode);
             if self.last_mouse_report_point == Some(point) {
                 return;
             }
@@ -2571,9 +2779,9 @@ impl TerminalPane {
         let last_point = self.last_mouse_report_point.take();
         if let Some(modifiers) = modifiers {
             // Outside coordinates are not part of the application's grid.
-            let point = last_point.filter(|_| outside).unwrap_or_else(|| {
-                self.tmux_local_point(self.terminal_point_for_position(event.position))
-            });
+            let point = last_point
+                .filter(|_| outside)
+                .unwrap_or_else(|| self.report_point(event.position, mode));
             if let Some(report) = mouse_button_report(point, event.button, modifiers, false, mode) {
                 self.send_protocol_bytes(&report, cx);
             }
@@ -2862,14 +3070,19 @@ impl TerminalPane {
     ) -> (bool, bool) {
         // Check cheap mode, input, and target-row guards before inspecting any
         // selection text so opening the context menu never extracts scrollback.
-        if !self.settings.free_type_mode || !self.terminal_accepts_input() || !self.has_selection()
-        {
+        if !self.settings.free_type_mode || !self.has_selection() {
             return (false, false);
         }
         let Some(target) = self.physical_terminal_point(menu.target) else {
             return (false, false);
         };
-        let mode = self.terminal.lock().mode();
+        let Some(terminal) = self.try_render_session() else {
+            return (false, false);
+        };
+        if !self.terminal_accepts_input_with_interactive_state(terminal.is_interactive()) {
+            return (false, false);
+        }
+        let mode = terminal.mode();
         if !free_type_mode_allows_command_edit(
             self.settings.free_type_mode,
             mode,
@@ -2881,7 +3094,7 @@ impl TerminalPane {
         if active_input_cursor_move(&self.snapshot, target, Some(&input_state)).is_none() {
             return (false, false);
         }
-        if self.free_type_selected_text_candidate().is_none() {
+        if self.free_type_selected_text_for(Some(&terminal)).is_none() {
             return (false, false);
         }
         let replace_available =
@@ -4113,10 +4326,19 @@ fn cursor_motion_bytes(delta: isize, mode: TermMode) -> Option<Vec<u8>> {
 }
 
 fn snapshot_text_from_rows(rows: &[TerminalRow]) -> String {
-    rows.iter()
-        .map(|row| row.text().trim_end().to_string())
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out = String::new();
+    for (i, row) in rows.iter().enumerate() {
+        if i != 0 {
+            out.push('\n');
+        }
+        let start = out.len();
+        for cell in row.cells.iter() {
+            out.push(cell.ch);
+            out.push_str(cell.zerowidth());
+        }
+        out.truncate(start + out[start..].trim_end().len());
+    }
+    out
 }
 
 fn privilege_prompt_text_from_snapshot(snapshot: &TerminalSnapshot) -> String {
@@ -5753,6 +5975,8 @@ mod tests {
             wrapped: false,
             active_input,
             signature: 0,
+            timestamp_signature: None,
+            hints: Default::default(),
         };
         row.refresh_signature();
         row
@@ -5776,10 +6000,11 @@ mod tests {
             rows: lines.len(),
             cursor_col,
             cursor_row,
+            mouse_cursor: None,
             cursor_shape: TerminalCursorShape::Block,
             display_offset: 0,
             scrollback_lines: 0,
-            lines,
+            lines: lines.into(),
             images: Vec::new(),
         }
     }

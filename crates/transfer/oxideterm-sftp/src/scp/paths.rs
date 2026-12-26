@@ -123,44 +123,34 @@ pub(super) fn local_directory_temporary_path(local_path: &Path) -> Result<PathBu
     Ok(local_path.with_file_name(format!(".{name}.oxideterm-{}.part-dir", Uuid::new_v4())))
 }
 
-pub(super) async fn replace_local_path(source: &Path, destination: &Path) -> Result<(), SftpError> {
-    let source = source.to_path_buf();
-    let destination = destination.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        // The temporary file is a sibling, so the platform helper can replace
-        // an existing destination without exposing a delete-before-rename gap.
-        oxideterm_atomic_file::durable_replace(&source, &destination)
-    })
-    .await
-    .map_err(|error| SftpError::IoError(std::io::Error::other(error.to_string())))?
-    .map_err(SftpError::IoError)
-}
-
+// The receiver flushes and syncs the writable staging handle before ACK.
 pub(super) async fn install_local_download(
     source: &Path,
     destination: &Path,
     disposition: LocalDownloadDisposition,
 ) -> Result<(), SftpError> {
-    match disposition {
-        LocalDownloadDisposition::CreateNew => {
-            let source = source.to_path_buf();
-            let destination = destination.to_path_buf();
-            tokio::task::spawn_blocking(move || {
-                // A hard link provides an atomic create-if-absent operation for the
-                // staged sibling and cannot replace a file that appeared mid-transfer.
-                std::fs::File::open(&source)?.sync_all()?;
+    let source = source.to_path_buf();
+    let destination = destination.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        match disposition {
+            LocalDownloadDisposition::CreateNew => {
+                // Hard linking cannot overwrite a file created during the transfer.
                 std::fs::hard_link(&source, &destination)?;
-                std::fs::remove_file(&source)
-            })
-            .await
-            .map_err(|error| SftpError::IoError(std::io::Error::other(error.to_string())))?
-            .map_err(SftpError::IoError)
+                std::fs::remove_file(&source)?;
+            }
+            LocalDownloadDisposition::ReplaceExisting => {
+                oxideterm_atomic_file::replace_synced(&source, &destination)?;
+            }
+            LocalDownloadDisposition::ResumeVerified => {
+                return Err(SftpError::TransferError(
+                    "SCP downloads do not support restart resume".to_string(),
+                ));
+            }
         }
-        LocalDownloadDisposition::ReplaceExisting => replace_local_path(source, destination).await,
-        LocalDownloadDisposition::ResumeVerified => Err(SftpError::TransferError(
-            "SCP downloads do not support restart resume".to_string(),
-        )),
-    }
+        Ok(())
+    })
+    .await
+    .map_err(|error| SftpError::IoError(std::io::Error::other(error.to_string())))?
 }
 
 pub(super) async fn replace_local_directory(
@@ -198,7 +188,10 @@ pub(super) async fn replace_local_directory(
     Ok(())
 }
 
-pub(super) async fn directory_total_size(path: &Path) -> Result<u64, SftpError> {
+pub(super) async fn directory_total_size(
+    path: &Path,
+    control: Option<std::sync::Arc<crate::SftpTransferControl>>,
+) -> Result<u64, SftpError> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
         fn visit(
@@ -206,6 +199,7 @@ pub(super) async fn directory_total_size(path: &Path) -> Result<u64, SftpError> 
             depth: usize,
             total: &mut u64,
             items: &mut u64,
+            control: Option<&crate::SftpTransferControl>,
         ) -> Result<(), SftpError> {
             if depth > SCP_MAX_DIRECTORY_DEPTH {
                 return Err(SftpError::ProtocolError(
@@ -213,6 +207,14 @@ pub(super) async fn directory_total_size(path: &Path) -> Result<u64, SftpError> 
                 ));
             }
             for entry in std::fs::read_dir(path).map_err(SftpError::IoError)? {
+                if let Some(control) = control {
+                    if control.is_cancelled() {
+                        return Err(SftpError::TransferCancelled);
+                    }
+                    if let Some(reason) = control.interrupt_reason() {
+                        return Err(SftpError::TransferInterrupted(reason));
+                    }
+                }
                 let entry = entry.map_err(SftpError::IoError)?;
                 let metadata =
                     std::fs::symlink_metadata(entry.path()).map_err(SftpError::IoError)?;
@@ -225,7 +227,7 @@ pub(super) async fn directory_total_size(path: &Path) -> Result<u64, SftpError> 
                 *items = items.saturating_add(1);
                 ensure_entry_limit(*items)?;
                 if metadata.is_dir() {
-                    visit(&entry.path(), depth + 1, total, items)?;
+                    visit(&entry.path(), depth + 1, total, items, control)?;
                 } else if metadata.is_file() {
                     *total = total.saturating_add(metadata.len());
                 }
@@ -234,7 +236,7 @@ pub(super) async fn directory_total_size(path: &Path) -> Result<u64, SftpError> 
         }
         let mut total = 0;
         let mut items = 0;
-        visit(&path, 0, &mut total, &mut items)?;
+        visit(&path, 0, &mut total, &mut items, control.as_deref())?;
         Ok(total)
     })
     .await

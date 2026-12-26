@@ -2,6 +2,26 @@
 
 use crate::parser::{ByteParser, EventSink};
 
+/// Distinguish a C1 introducer or ST from the continuation of a split scalar.
+pub fn utf8_tail_pending(bytes: &[u8], pending: u8) -> u8 {
+    let start = bytes.len().saturating_sub(4);
+    let mut left = if start == 0 { pending } else { 0 };
+    for byte in &bytes[start..] {
+        left = match *byte {
+            0x80..=0xbf => left.saturating_sub(1),
+            0xc2..=0xdf => 1,
+            0xe0..=0xef => 2,
+            0xf0..=0xf4 => 3,
+            _ => 0,
+        };
+    }
+    left
+}
+
+pub fn raw_st(bytes: &[u8], pending: u8) -> Option<usize> {
+    memchr::memchr_iter(0x9c, bytes).find(|&i| utf8_tail_pending(&bytes[..i], pending) == 0)
+}
+
 /// Only committed display input reaches this sink. Borrowed spans never
 /// include OSC, APC, DCS, escape parameters or screen-generated replies.
 pub trait TextObserver {
@@ -9,6 +29,14 @@ pub trait TextObserver {
 
     fn text(&mut self, text: &str, ascii: bool);
     fn control(&mut self, byte: u8);
+    /// A committed ASCII record. Observers can reject a complete line
+    /// before materializing its styled fragments.
+    fn styled_line(&mut self, spans: &[(&str, crate::screen::cell::Cell)]) {
+        for (text, _) in spans { self.text(text, true); }
+        self.control(b'\r');
+        self.control(b'\n');
+    }
+
     fn lines(&mut self, text: &str, ends: &[usize], ascii: bool) {
         let mut start = 0;
         for &end in ends {
@@ -46,13 +74,28 @@ pub use base64::engine::general_purpose::STANDARD as BASE64;
 pub struct Verbatim<'a> {
     bytes: &'a [u8],
     osc: bool,
+    pub(crate) ascii: bool,
+    pub(crate) escape: bool,
 }
 
 impl<'a> Verbatim<'a> {
+    /// The transport has verified the entire UTF-8 slice. Only non-private,
+    /// non-trailing CSI introductions are allowed to bypass the ingress scan.
+    pub fn prescanned(text: &'a str, ascii: bool, escape: bool) -> Self {
+        let bytes = text.as_bytes();
+        debug_assert!(!ascii || text.is_ascii());
+        debug_assert!(memchr::memchr_iter(0x1b, bytes).all(|i| escape
+            && bytes.get(i + 1) == Some(&b'[')
+            && bytes.get(i + 2).is_some_and(|b| *b != b'?')));
+        Self { bytes, osc: false, ascii, escape }
+    }
+
     /// The shell owns OSC and incomplete ESC. The caller additionally rejects
     /// graphics and synchronization introducers, including raw C1 DCS.
     pub fn scan(bytes: &'a [u8], mut reserved: impl FnMut(usize) -> bool) -> Option<Self> {
-        for i in memchr::memchr2_iter(0x1b, 0x90, bytes) {
+        let mut escape = false;
+        for i in memchr::memchr3_iter(0x1b, 0x90, 0x9f, bytes) {
+            escape |= bytes[i] == 0x1b;
             if bytes[i] == 0x1b && matches!(bytes.get(i + 1), None | Some(b']')) {
                 return None;
             }
@@ -60,7 +103,7 @@ impl<'a> Verbatim<'a> {
                 return None;
             }
         }
-        Some(Self { bytes, osc: false })
+        Some(Self { bytes, osc: false, ascii: false, escape })
     }
 
     /// Borrow exactly one complete OSC. Embedded ESC and partial terminators
@@ -68,12 +111,14 @@ impl<'a> Verbatim<'a> {
     pub fn scan_osc(bytes: &'a [u8]) -> Option<Self> {
         let body = bytes.strip_prefix(b"\x1b]")?;
         let end = memchr::memchr2(7, 0x1b, body)?;
+        if let Some(i) = raw_st(&body[..end], 0)
+            && std::str::from_utf8(&body[..i]).is_ok() { return None; }
         let len = match body[end] {
             7 => end + 3,
             _ if body.get(end + 1) == Some(&b'\\') => end + 4,
             _ => return None,
         };
-        Some(Self { bytes: &bytes[..len], osc: true })
+        Some(Self { bytes: &bytes[..len], osc: true, ascii: false, escape: true })
     }
 
     pub fn osc_payload(self) -> Option<&'a [u8]> {
@@ -106,6 +151,20 @@ pub(crate) struct Visible<'a> {
 
 impl TextObserver for Visible<'_> {
     fn enabled(&self) -> bool { self.sink.enabled() }
+
+    fn styled_line(&mut self, spans: &[(&str, crate::screen::cell::Cell)]) {
+        match *self.state {
+            Visibility::Text => self.sink.styled_line(spans),
+            Visibility::Csi => {
+                // A C1 introducer can straddle records. Only expose the
+                // printable suffix after its final byte, as on scalar input.
+                for (text, _) in spans { self.text(text, true); }
+                self.control(b'\r');
+                self.control(b'\n');
+            }
+            Visibility::Osc | Visibility::String => (),
+        }
+    }
 
     #[inline]
     fn text(&mut self, mut text: &str, ascii: bool) {

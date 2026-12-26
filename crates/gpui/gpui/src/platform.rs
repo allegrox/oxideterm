@@ -2085,6 +2085,16 @@ pub trait PlatformAtlas {
         anyhow::bail!("dynamic texture updates are not supported by this platform atlas")
     }
 
+    /// Deferred backends can retain immutable bytes instead of copying them.
+    fn update_shared(
+        &self,
+        key: &AtlasKey,
+        bounds: Bounds<DevicePixels>,
+        bytes: &Arc<Vec<u8>>,
+    ) -> Result<()> {
+        self.update(key, bounds, bytes)
+    }
+
     /// Stream uploads may be staged into the command buffer instead of modifying an in-use texture.
     fn update_stream(
         &self,
@@ -2708,11 +2718,37 @@ impl PlatformInputHandler {
     /// returns `false` regardless of the handler's preference, because the next printable key may
     /// complete a binding whose prefix already bypassed the IME.
     pub fn query_prefers_ime_for_printable_keys(&mut self) -> bool {
+        self.prefers_ime(None)
+    }
+
+    /// Like [`Self::query_prefers_ime_for_printable_keys`], but gives a complete
+    /// binding priority over the IME. The platform decides which printable keys
+    /// qualify as shortcut candidates outside composition.
+    pub fn query_prefers_ime_for_keystroke(&mut self, keystroke: &Keystroke) -> bool {
+        self.prefers_ime(Some(keystroke))
+    }
+
+    fn prefers_ime(&mut self, keystroke: Option<&Keystroke>) -> bool {
         self.cx
             .update(|window, cx| {
-                // The next printable key may complete a chord whose prefix bypassed the IME.
-                !window.has_pending_keystrokes()
-                    && self.handler.prefers_ime_for_printable_keys(window, cx)
+                if window.has_pending_keystrokes()
+                    || !self.handler.prefers_ime_for_printable_keys(window, cx)
+                {
+                    return false;
+                }
+                let Some(key) = keystroke else {
+                    return true;
+                };
+                // Focus may have moved before the next paint installed a new handler.
+                // Let normal key dispatch refresh the window once this handler is back.
+                if self.focus_id.is_some_and(|id| !id.is_focused(window)) {
+                    return false;
+                }
+                let (bindings, _) = cx
+                    .keymap
+                    .borrow()
+                    .bindings_for_input(&[key], &window.context_stack());
+                bindings.is_empty()
             })
             .unwrap_or(false)
     }
@@ -3099,6 +3135,11 @@ pub struct WindowOptions {
     /// The platform may ignore requests it cannot satisfy.
     pub window_decorations: Option<WindowDecorations>,
 
+    /// On Linux, interpret explicit bounds as visible content and reserve this
+    /// much space per side if the window gets client-side decorations.
+    #[cfg(target_os = "linux")]
+    pub initial_client_inset: Option<Pixels>,
+
     /// Icon image (X11 only)
     pub icon: Option<Arc<image::RgbaImage>>,
 
@@ -3121,6 +3162,8 @@ pub struct WindowOptions {
 #[allow(missing_docs)]
 pub struct WindowParams {
     pub bounds: Bounds<Pixels>,
+    #[cfg(target_os = "linux")]
+    pub initial_client_inset: Option<(WindowDecorations, Pixels)>,
 
     /// The titlebar configuration of the window
     #[cfg_attr(feature = "wayland", allow(dead_code))]
@@ -3238,6 +3281,8 @@ impl Default for WindowOptions {
             app_id: None,
             window_min_size: None,
             window_decorations: None,
+            #[cfg(target_os = "linux")]
+            initial_client_inset: None,
             tabbing_identifier: None,
             use_display_p3: false,
         }

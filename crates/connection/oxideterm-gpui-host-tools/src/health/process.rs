@@ -2,6 +2,18 @@
 
 use super::*;
 
+// The list cache holds only indices. It must not keep command lines alive
+// after a profiler has retired or a pane has switched connections.
+pub(crate) struct ProcessView {
+    source: std::sync::Weak<Vec<ResourceTopProcess>>,
+    query: String,
+    filter: ProcessFilter,
+    sort: ProcessSort,
+    descending: bool,
+    indices: Arc<Vec<usize>>,
+    signatures: Vec<u64>,
+}
+
 impl HostToolsEntity {
     pub fn render_host_processes_panel(
         &self,
@@ -14,8 +26,7 @@ impl HostToolsEntity {
         selectable_text: &HostToolsText,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let connections = self.monitor_connections();
-        if connections.is_empty() {
+        if !self.has_monitor_connections() {
             return host_tools_center_state(
                 "lucide/wifi-off.svg",
                 tokens.ui.text_muted,
@@ -25,20 +36,24 @@ impl HostToolsEntity {
             );
         }
 
-        let selected_connection_id = self.selected_connection_id_owned();
-        let selected_id = selected_connection_id
-            .as_deref()
-            .unwrap_or(connections[0].connection_id.as_str());
-        let active_connection = connections
-            .iter()
-            .find(|connection| connection.connection_id == selected_id)
-            .unwrap_or(&connections[0]);
-        let current = self.profiler_current(&active_connection.connection_id);
-        let metrics = current.as_ref().and_then(|(metrics, _)| metrics.as_ref());
-        let rows = metrics
-            .map(|metrics| self.visible_host_process_rows(&metrics.top_processes))
-            .unwrap_or_default();
-        self.sync_host_process_list_state(&rows, selected_id);
+        let Some(selected_connection_id) = self.selected_connection_id_owned() else {
+            return div().into_any_element();
+        };
+        let selected_id = selected_connection_id.as_str();
+        let processes = self.process_snapshot(selected_id);
+        let rows = self.visible_host_process_rows(processes.as_ref(), selected_id);
+        let failure = self.profiler_failure(selected_id).map(|failure| {
+            use oxideterm_connection_monitor::ProfilerFailure;
+            match failure {
+                ProfilerFailure::CredentialRequired | ProfilerFailure::LoginAction => {
+                    i18n.t(failure.label_key())
+                }
+                _ => i18n.t("sidebar.host_tools_polling.load_failed").replace(
+                    "{{tool}}",
+                    &i18n.t(ContextSidebarTool::Processes.label_key()),
+                ),
+            }
+        });
 
         div()
             .id("host-processes-panel")
@@ -62,28 +77,27 @@ impl HostToolsEntity {
                     .gap_2()
                     .border_b_1()
                     .border_color(rgba((tokens.ui.border << 8) | MONITOR_BORDER_ALPHA))
-                    .child(self.render_connection_switcher(
-                        &connections,
-                        selected_id,
-                        current.is_some(),
-                        tokens,
-                        mono_font_family.clone(),
-                        selectable_text,
-                        cx,
-                    ))
                     .child(self.render_host_process_search(&search_ime, tokens, i18n, cx))
-                    .child(self.render_host_process_filter_row(
+                    .child(self.render_host_process_filter_row(tokens, i18n, selectable_text, cx))
+                    .child(self.render_host_process_sort_row(rows.len(), tokens, i18n, cx)),
+            )
+            .when_some(
+                failure.as_ref().filter(|_| !rows.is_empty()),
+                |panel, message| {
+                    panel.child(self.render_inline_failure(
                         selected_id,
+                        message.clone(),
                         tokens,
                         i18n,
                         selectable_text,
                         cx,
                     ))
-                    .child(self.render_host_process_sort_row(rows.len(), tokens, i18n, cx)),
+                },
             )
             .child(self.render_host_process_list(
                 rows,
-                current.is_some(),
+                processes,
+                failure,
                 selected_id,
                 renice_ime,
                 sidebar_width,
@@ -98,18 +112,11 @@ impl HostToolsEntity {
 
     fn render_host_process_filter_row(
         &self,
-        selected_id: &str,
         tokens: &ThemeTokens,
         i18n: &I18n,
         selectable_text: &HostToolsText,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let interval_pill = self.render_tool_sampling_interval_pill(
-            ContextSidebarTool::Processes,
-            selected_id,
-            tokens,
-            i18n,
-        );
         div()
             .flex()
             .flex_wrap()
@@ -157,7 +164,6 @@ impl HostToolsEntity {
                         cx,
                     )),
             )
-            .children(interval_pill)
             .into_any_element()
     }
 
@@ -337,19 +343,51 @@ impl HostToolsEntity {
 
     fn visible_host_process_rows(
         &self,
-        processes: &[ResourceTopProcess],
-    ) -> Vec<ResourceTopProcess> {
-        visible_process_rows(
-            processes,
-            &self.ui.host_process_search_query,
-            self.ui.host_process_filter,
-            self.ui.host_process_sort,
-            self.ui.host_process_sort_descending,
-        )
+        processes: Option<&Arc<Vec<ResourceTopProcess>>>,
+        selected_id: &str,
+    ) -> Arc<Vec<usize>> {
+        let Some(processes) = processes else {
+            self.process_view.borrow_mut().take();
+            self.sync_host_process_list_state(&[], selected_id);
+            return Arc::default();
+        };
+        let query = self.ui.host_process_search_query.trim();
+        let filter = self.ui.host_process_filter;
+        let sort = self.ui.host_process_sort;
+        let descending = self.ui.host_process_sort_descending;
+        let mut cache = self.process_view.borrow_mut();
+        let source = Arc::downgrade(processes);
+        if let Some(previous) = cache.as_ref()
+            && previous.source.ptr_eq(&source)
+            && previous.query == query
+            && previous.filter == filter
+            && previous.sort == sort
+            && previous.descending == descending
+        {
+            self.sync_host_process_list_state(&previous.signatures, selected_id);
+            return previous.indices.clone();
+        }
+        let indices = Arc::new(visible_process_indices(
+            processes, query, filter, sort, descending,
+        ));
+        let signatures = indices
+            .iter()
+            .map(|&i| process_row_signature(&processes[i]))
+            .collect::<Vec<_>>();
+        self.sync_host_process_list_state(&signatures, selected_id);
+        *cache = Some(ProcessView {
+            source,
+            query: query.to_owned(),
+            filter,
+            sort,
+            descending,
+            indices: indices.clone(),
+            signatures,
+        });
+        indices
     }
 
-    fn sync_host_process_list_state(&self, rows: &[ResourceTopProcess], selected_id: &str) {
-        let signatures = rows.iter().map(process_row_signature).collect::<Vec<_>>();
+    fn sync_host_process_list_state(&self, signatures: &[u64], selected_id: &str) {
         let identity = format!(
             "host-processes:{selected_id}:{}:{}:{}:{}:{}",
             self.ui.host_process_search_query,
@@ -365,7 +403,7 @@ impl HostToolsEntity {
             &self.ui.host_process_list_state,
             &mut self.ui.host_process_list_cache.borrow_mut(),
             &identity,
-            &signatures,
+            signatures,
             TauriVirtualListSpec::new(px(HOST_PROCESS_LIST_ESTIMATED_ROW_HEIGHT), 8),
         );
     }
@@ -373,8 +411,9 @@ impl HostToolsEntity {
     #[allow(clippy::too_many_arguments)]
     fn render_host_process_list(
         &self,
-        rows: Vec<ResourceTopProcess>,
-        has_metrics: bool,
+        rows: Arc<Vec<usize>>,
+        processes: Option<Arc<Vec<ResourceTopProcess>>>,
+        failure: Option<String>,
         selected_id: &str,
         renice_ime: HostToolsPlainTextImeFrame,
         sidebar_width: f32,
@@ -384,26 +423,35 @@ impl HostToolsEntity {
         selectable_text: &HostToolsText,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if !has_metrics {
-            return host_tools_center_state(
-                "lucide/activity.svg",
-                tokens.ui.text_muted,
-                i18n.t("sidebar.host_processes.sampling"),
-                selectable_text,
-                cx,
-            );
-        }
         if rows.is_empty() {
+            if let Some(message) = failure {
+                return self.render_inventory_failure(
+                    selected_id,
+                    message,
+                    tokens,
+                    i18n,
+                    selectable_text,
+                    cx,
+                );
+            }
+            let key = if processes.is_none() {
+                "sidebar.host_processes.sampling"
+            } else if self.ui.host_process_search_query.trim().is_empty()
+                && self.ui.host_process_filter == ProcessFilter::All
+            {
+                "profiler.panel.no_data"
+            } else {
+                "sidebar.host_processes.empty"
+            };
             return host_tools_center_state(
                 "lucide/list-checks.svg",
                 tokens.ui.text_muted,
-                i18n.t("sidebar.host_processes.empty"),
+                i18n.t(key),
                 selectable_text,
                 cx,
             );
         }
 
-        let rows = Arc::new(rows);
         let selected_id = Arc::new(selected_id.to_string());
         let state = self.ui.host_process_list_state.clone();
         let spec = TauriVirtualListSpec::new(px(HOST_PROCESS_LIST_ESTIMATED_ROW_HEIGHT), 8);
@@ -440,7 +488,7 @@ impl HostToolsEntity {
                             host_tools.update(cx, |host_tools, cx| {
                                 host_tools.render_host_process_row(
                                     selected_id.as_str(),
-                                    rows.get(index).cloned(),
+                                    rows.get(index).and_then(|&i| processes.as_ref()?.get(i)),
                                     separate_user_column,
                                     &renice_ime,
                                     &row_tokens,
@@ -472,7 +520,7 @@ impl HostToolsEntity {
             .gap_2()
             .border_b_1()
             .border_color(rgba((theme.border << 8) | MONITOR_BORDER_ALPHA))
-            .bg(rgb(theme.bg))
+            .bg(oxideterm_gpui_ui::control_soft_fill_color(tokens))
             .text_size(px(tokens.metrics.ui_text_2xs))
             .text_color(rgb(theme.text_muted))
             .child(
@@ -524,7 +572,7 @@ impl HostToolsEntity {
     fn render_host_process_row(
         &self,
         connection_id: &str,
-        process: Option<ResourceTopProcess>,
+        process: Option<&ResourceTopProcess>,
         separate_user_column: bool,
         renice_ime: &HostToolsPlainTextImeFrame,
         tokens: &ThemeTokens,
@@ -550,14 +598,14 @@ impl HostToolsEntity {
             .map(|value| format!("{value:.1}%"))
             .unwrap_or_else(|| "—".to_string());
         let memory = format!("{:.1}%", process.memory_percent);
-        let cpu_color = threshold_color(process.cpu_percent);
-        let memory_color = threshold_color(Some(process.memory_percent));
+        let cpu_color = threshold_color(process.cpu_percent, tokens);
+        let memory_color = threshold_color(Some(process.memory_percent), tokens);
         let inline_actions =
-            self.render_host_process_inline_actions(connection_id, &process, tokens, i18n, cx);
+            self.render_host_process_inline_actions(connection_id, process, tokens, i18n, cx);
         let detail = self.process_is_expanded(&process.pid).then(|| {
             self.render_host_process_detail(
                 connection_id,
-                &process,
+                process,
                 self.render_host_process_renice_input(renice_ime, tokens, i18n, cx),
                 tokens,
                 i18n,
@@ -600,7 +648,7 @@ impl HostToolsEntity {
                             .text_size(px(tokens.metrics.ui_text_xs))
                             .text_color(rgb(theme.text))
                             .font_family(mono_font_family.clone())
-                            .child(host_process_short_name(&process)),
+                            .child(host_process_short_name(process)),
                     )
                     .when(separate_user_column, |main| {
                         main.child(
@@ -711,7 +759,7 @@ impl HostToolsEntity {
             &self.ui.host_process_search_query,
             i18n.t("sidebar.host_processes.search_placeholder"),
             None,
-            px(34.0),
+            px(tokens.metrics.ui_control_height),
             tokens,
             cx,
         )
@@ -1020,7 +1068,7 @@ impl HostToolsEntity {
         let unsupported =
             !self.process_action_supported(connection_id, &process.pid, action.clone());
         let disabled = disabled || unsupported;
-        let icon_color = if danger { MONITOR_RED } else { theme.text };
+        let icon_color = if danger { theme.error } else { theme.text };
         let connection_id = connection_id.to_string();
         let pid = process.pid.clone();
         // Share one zeroizing display value with the listener and confirmation state.
@@ -1035,12 +1083,12 @@ impl HostToolsEntity {
                 disabled,
                 has_background: true,
                 background: Some(if danger {
-                    rgba((MONITOR_RED << 8) | MONITOR_TINT_ALPHA)
+                    rgba((theme.error << 8) | MONITOR_TINT_ALPHA)
                 } else {
                     rgb(theme.bg_hover)
                 }),
                 hover_background: Some(if danger {
-                    rgba((MONITOR_RED << 8) | 0x30)
+                    rgba((theme.error << 8) | 0x30)
                 } else {
                     rgb(theme.bg_panel)
                 }),
@@ -1080,6 +1128,17 @@ impl HostToolsEntity {
         action: ProcessActionKind,
         cx: &mut Context<Self>,
     ) {
+        self.sync_page_transport(cx);
+        if self.selected_connection_id() != Some(&connection_id)
+            || !matches!(
+                self.active_tool(),
+                ContextSidebarTool::Processes | ContextSidebarTool::Ports
+            )
+            || !self.active_tool().monitoring_enabled(&self.monitoring)
+            || self.waiting_for_transport()
+        {
+            return;
+        }
         let notice = self.open_process_action_confirm(
             HostProcessActionRequest {
                 connection_id,
@@ -1259,6 +1318,7 @@ impl HostToolsEntity {
         runtime: HostToolsRuntime,
         cx: &mut Context<Self>,
     ) -> Vec<HostToolsNotice> {
+        self.sync_page_transport(cx);
         let Some(request) = self.host_process_actions.pending_confirm.as_ref() else {
             return Vec::new();
         };
@@ -1288,10 +1348,6 @@ impl HostToolsEntity {
                 Ok(command) => command,
                 Err(_) => return vec![HostToolsNotice::ProcessActionFailed],
             };
-        let mut notices = Vec::new();
-        if command.capability == ProcessCommandCapability::Partial {
-            notices.push(HostToolsNotice::ProcessPartialSupport { os_type });
-        }
         self.host_process_actions.running = Some(request.clone());
         let spawned = self.spawn_process_action(
             command.command,
@@ -1305,7 +1361,7 @@ impl HostToolsEntity {
             return vec![HostToolsNotice::ProcessConnectionMissing];
         }
         cx.notify();
-        notices
+        Vec::new()
     }
 
     pub(crate) fn finish_host_process_action(
@@ -1317,10 +1373,17 @@ impl HostToolsEntity {
             return;
         }
         self.host_process_actions.running = None;
+        let Some(succeeded) = Self::confirmed_action_outcome(
+            delivery.result,
+            HostToolsNotice::ProcessActionFailed,
+            cx,
+        ) else {
+            return;
+        };
         cx.emit(HostToolsEvent::ShowNotice(
             HostToolsNotice::ProcessActionFinished {
                 pid: delivery.request.pid,
-                succeeded: delivery.result.unwrap_or(false),
+                succeeded,
             },
         ));
         // Keep history while sampling the result of the remote action.

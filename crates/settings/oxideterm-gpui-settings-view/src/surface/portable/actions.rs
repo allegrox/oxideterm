@@ -15,7 +15,10 @@ use crate::{
     theme_picker::SettingsThemePickerFrame,
 };
 use gpui::WeakEntity;
-use oxideterm_gpui_ui::{motion::ExitPhase, slider::slider_pointer_percent};
+use oxideterm_gpui_ui::{
+    motion::ExitPhase,
+    slider::{slider_pointer_percent, slider_thumb_width},
+};
 use oxideterm_settings_model::{
     ThemeEditorSection, app_ui_colors_to_colors, editor_terminal_theme, terminal_theme_to_colors,
 };
@@ -71,6 +74,62 @@ pub(super) fn ai_providers_view(
                             s.changed(cx);
                         }
                     }
+                    AiProviderRequest::SaveHeader { index, provider_id } => {
+                        if s.provider_id_at(index) != Some(provider_id.as_str()) {
+                            return;
+                        }
+                        if matches!(
+                            s.fields.active,
+                            Some(
+                                SettingsInput::AiProviderNewHeaderKey(active)
+                                    | SettingsInput::AiProviderNewHeaderValue(active)
+                            ) if active == index
+                        ) {
+                            s.fields.blur();
+                        }
+                        let name = s
+                            .ai_header_key_drafts
+                            .remove(&provider_id)
+                            .unwrap_or_default();
+                        let value = s
+                            .ai_header_value_drafts
+                            .remove(&provider_id)
+                            .unwrap_or_else(|| zeroize::Zeroizing::new(String::new()));
+                        let trimmed = name.trim().to_owned();
+                        if oxideterm_ai::provider_headers::is_valid_provider_header(
+                            &trimmed, &value,
+                        ) && let Some(provider) = s.settings.ai.providers.get_mut(index)
+                            && oxideterm_ai::provider_headers::add_provider_header_name(
+                                provider, &trimmed,
+                            )
+                        {
+                            let list = s.ai_custom_headers.entry(provider_id).or_default();
+                            list.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&trimmed));
+                            list.push((trimmed, value));
+                            s.changed(cx);
+                        }
+                    }
+                    AiProviderRequest::RemoveHeader {
+                        index,
+                        provider_id,
+                        name,
+                    } => {
+                        if s.provider_id_at(index) != Some(provider_id.as_str()) {
+                            return;
+                        }
+                        if let Some(provider) = s.settings.ai.providers.get_mut(index) {
+                            oxideterm_ai::provider_headers::remove_provider_header_name(
+                                provider, &name,
+                            );
+                        }
+                        if let Some(list) = s.ai_custom_headers.get_mut(&provider_id) {
+                            list.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
+                            if list.is_empty() {
+                                s.ai_custom_headers.remove(&provider_id);
+                            }
+                        }
+                        s.changed(cx);
+                    }
                     AiProviderRequest::ClearModelDraft(SettingsInput::AiProviderNewModel(
                         index,
                     )) => {
@@ -97,6 +156,9 @@ pub(super) fn ai_providers_view(
                             s.ai_new_model_drafts.remove(&provider_id);
                             s.ai_api_key_drafts.remove(&provider_id);
                             s.ai_api_keys.remove(&provider_id);
+                            s.ai_header_key_drafts.remove(&provider_id);
+                            s.ai_header_value_drafts.remove(&provider_id);
+                            s.ai_custom_headers.remove(&provider_id);
                             if let Some(index) = s.settings.ai.providers.iter().position(|p| {
                                 oxideterm_ai::provider_view(p)
                                     .is_some_and(|view| view.id == provider_id)
@@ -274,9 +336,7 @@ pub(super) fn window_dispatch(
 impl PageState {
     fn move_slider(&mut self, x: f32, dark: bool, cx: &mut Context<Self>) {
         let Some(slider) = self.slider else { return };
-        let thumb = pages::tokens(&self.settings, dark)
-            .metrics
-            .ui_slider_thumb_size;
+        let thumb = slider_thumb_width(&pages::tokens(&self.settings, dark));
         if slider == SettingsSlider::AppearanceBackgroundOpacity {
             let Some(anchor) = self
                 .anchors
@@ -390,6 +450,7 @@ impl PageState {
                 oxideterm_settings::AppearanceScheme::from_dark(d),
                 dark,
             ),
+            AppearanceAction::UiStyle(style) => self.settings.appearance.ui_style = style,
             AppearanceAction::Corner(style) => self.settings.appearance.corner_style = style,
             AppearanceAction::Icon(variant) => self.settings.appearance.app_icon = variant,
             AppearanceAction::ZenModeKeepTabbar(keep) => {
@@ -604,6 +665,17 @@ impl PageState {
             }
         } else if self.editor.is_some() && key == "escape" {
             self.editor_action(ThemeEditorRequest::Close, cx);
+        } else if self.editor.is_none()
+            && self.focus.is_focused(window)
+            && self.navigation.scroll_key(
+                &event.keystroke,
+                self.search_open,
+                self.list.state(),
+                window,
+            )
+        {
+            window.prevent_default();
+            cx.notify();
         } else {
             return;
         }

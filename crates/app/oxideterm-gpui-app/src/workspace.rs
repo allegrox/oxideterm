@@ -129,7 +129,7 @@ use oxideterm_gpui_platform::{
     window_opacity::{apply_window_opacity, normalized_window_opacity},
 };
 use oxideterm_gpui_shell::{
-    RailSide, RailState, ShellContent, ShellEnvironment, ShellFrameSlots, ShellHost, ShellRequest,
+    RailSide, ShellContent, ShellEnvironment, ShellFrameSlots, ShellHost, ShellRequest,
     WorkspaceRails, WorkspaceShell,
 };
 use oxideterm_gpui_terminal::{
@@ -171,9 +171,8 @@ use oxideterm_session_adapter::{
     terminal_encoding_from_settings as session_terminal_encoding,
 };
 use oxideterm_settings::{
-    AI_SIDEBAR_ABSOLUTE_MAX_WIDTH, AI_SIDEBAR_ABSOLUTE_MIN_WIDTH, BackgroundScope,
-    FrostedGlassMode, GLOBAL_HIGHLIGHT_RULE_SET_ID, HighlightRule, Language, PersistedSettings,
-    SettingsStore, background_images_directory, default_settings_path,
+    BackgroundScope, FrostedGlassMode, GLOBAL_HIGHLIGHT_RULE_SET_ID, HighlightRule, Language,
+    PersistedSettings, SettingsStore, background_images_directory, default_settings_path,
     ensure_bundled_background_image, list_background_images,
 };
 use oxideterm_sftp::{
@@ -419,8 +418,7 @@ pub(crate) struct WorkspaceApp {
         HashMap<TerminalSessionId, oxideterm_terminal_triggers::SavedConnectionRef>,
     terminal_command_sender: Entity<terminal_command_sender::TerminalCommandSenderEntity>,
     sender_views: terminal_command_sender::compact::SenderViews<Self>,
-    local_terminal_histories:
-        HashMap<oxideterm_terminal::LocalShellHistoryFile, SharedTerminalCommandHistory>,
+    local_terminal_histories: oxideterm_gpui_terminal::LocalShellHistories,
     terminal_history_store: TerminalHistoryStore,
     _terminal_history_updates: Task<()>,
     terminal_history_all_connections: bool,
@@ -653,6 +651,15 @@ impl WorkspaceApp {
         options.mermaid_expand_label = self.i18n.t("markdown.mermaid_expand");
         options.mermaid_loading_label = self.i18n.t("markdown.mermaid_loading");
         options.html_details_label = self.i18n.t("markdown.html_details");
+        options.code_copy_label = self.i18n.t("markdown.code_copy");
+        options.code_copied_label = self.i18n.t("markdown.code_copied");
+        options.callout_labels = [
+            self.i18n.t("markdown.callout.note"),
+            self.i18n.t("markdown.callout.tip"),
+            self.i18n.t("markdown.callout.important"),
+            self.i18n.t("markdown.callout.warning"),
+            self.i18n.t("markdown.callout.caution"),
+        ];
         options
     }
 

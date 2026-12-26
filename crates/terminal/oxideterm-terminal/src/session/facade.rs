@@ -27,6 +27,8 @@ pub struct TelnetSessionConfig {
     pub pre_connect_command: Option<String>,
     #[serde(default)]
     pub line_endings: TelnetLineEndings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term_type: Option<String>,
 }
 
 /// One-shot URI credentials consumed by the Telnet worker and never persisted.
@@ -582,10 +584,16 @@ impl TerminalSession {
         self.backend.activity_receiver()
     }
 
+    pub fn has_pending_display_change(&self) -> bool {
+        self.backend.has_pending_display_change()
+    }
     pub fn set_background_output(&self, background: bool) {
         self.backend.set_background_output(background);
     }
 
+    pub fn take_frame_events(&mut self, budget: TerminalDrainBudget) -> (Vec<TerminalEvent>, bool) {
+        self.backend.take_frame_events(budget)
+    }
     pub fn take_events(&mut self) -> Vec<TerminalEvent> {
         self.backend.take_events()
     }
@@ -625,6 +633,27 @@ impl TerminalSession {
         Ok(())
     }
 
+    pub fn queue_device_reply(
+        &mut self,
+        bytes: &[u8],
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<tokio::sync::oneshot::Receiver<bool>> {
+        self.backend.queue_device_reply(bytes, cancel)
+    }
+
+    pub fn write_function_key(
+        &mut self,
+        number: u8,
+        shift: bool,
+        alt: bool,
+        approved: std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>,
+    ) -> Result<()> {
+        self.backend
+            .write_function_key(number, shift, alt, approved)?;
+        self.accepted_input(true);
+        Ok(())
+    }
+
     pub fn write_protocol_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         self.backend.write_protocol_bytes(bytes)?;
         self.accepted_input(!bytes.is_empty());
@@ -661,6 +690,27 @@ impl TerminalSession {
 
     pub fn set_palette(&mut self, palette: TerminalPalette) {
         self.backend.set_palette(palette);
+    }
+
+    pub fn set_graphics_limits(&mut self, limits: crate::GraphicsLimits) {
+        self.backend.set_graphics_limits(limits);
+    }
+
+    pub fn function_key(
+        &self,
+        n: u8,
+        shift: bool,
+        alt: bool,
+    ) -> Option<std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>> {
+        self.backend.function_key(n, shift, alt)
+    }
+
+    pub fn set_legacy_keys(&mut self, keys: oxideterm_terminal_engine::attributes::LegacyKeys) {
+        self.backend.set_legacy_keys(keys);
+    }
+
+    pub fn set_emulation_mode(&mut self, mode: crate::TerminalEmulationMode) {
+        self.backend.set_emulation_mode(mode);
     }
 
     pub fn set_unicode_width_policy(&mut self, policy: crate::UnicodeWidthPolicy) {
@@ -728,6 +778,13 @@ impl TerminalSession {
 
     pub fn set_output_events_enabled(&mut self, enabled: bool) {
         self.backend.set_output_events_enabled(enabled);
+    }
+
+    pub fn set_manual_recording(
+        &mut self,
+        feed: Option<oxideterm_terminal_recording::RecordingFeed>,
+    ) -> Result<()> {
+        self.backend.set_manual_recording(feed)
     }
 
     pub fn set_output_capture(&mut self, capture: crate::OutputCapture) {
@@ -905,6 +962,10 @@ impl TerminalSession {
         self.backend.finish_recording_output()
     }
 
+    pub fn swap_playback_checkpoint(&mut self, cols: usize, rows: usize, restore: bool) {
+        self.backend.swap_playback_checkpoint(cols, rows, restore);
+    }
+
     pub fn reset_recording_playback(&mut self, cols: usize, rows: usize) {
         self.backend.reset_recording_playback(cols, rows);
     }
@@ -991,6 +1052,8 @@ impl TerminalSession {
         Ok(())
     }
 
+    pub fn maintenance_mode(&self) -> TermMode { self.backend.maintenance_mode() }
+
     pub fn mode(&self) -> TermMode {
         self.backend.mode()
     }
@@ -1005,7 +1068,7 @@ impl TerminalSession {
         self.backend.tmux_local_point(col, row)
     }
 
-    pub fn tmux_state(&self) -> Option<crate::TmuxUiState> {
+    pub fn tmux_state(&self) -> Option<std::sync::Arc<crate::TmuxUiState>> {
         self.backend.tmux_state()
     }
 
@@ -1056,6 +1119,10 @@ impl TerminalSession {
     }
 
     /// Queue UI geometry without requiring a synchronous local-history reflow.
+    pub fn request_measured_resize(&mut self,resize:TerminalResize)->Result<()>{
+        self.backend.request_resize(resize)
+    }
+
     pub fn request_resize(
         &mut self,
         cols: usize,
@@ -1176,6 +1243,14 @@ impl TerminalSession {
         self.backend.try_render_snapshot(previous, allow_defer)
     }
 
+    /// On success the caller must install the returned frame: its predecessor's
+    /// row storage may have moved. A deferred capture never consumes the source.
+    pub fn try_replace_render_snapshot(
+        &self, previous: &mut TerminalSnapshot, allow_defer: bool,
+    ) -> Option<(TerminalSnapshot, Option<crate::TerminalSelectionRange>, TermMode)> {
+        self.backend.try_render_from(oxideterm_terminal_emulator::convert::SnapshotSource::Retiring(previous), allow_defer)
+    }
+
     pub fn capture_logical_viewport(
         &self,
         request: crate::LogicalViewportRequest,
@@ -1192,6 +1267,9 @@ impl TerminalSession {
         self.backend
             .snapshot_with_display_offset(display_offset, rows, previous)
     }
+
+    /// Explicit pane close only. Process-wide shutdown must retain the resume slot.
+    pub fn forget_resume(&mut self)->Option<crate::resume::Update>{self.backend.forget_resume()}
 
     pub fn shutdown(&mut self) {
         self.backend_lifetime.cancel();

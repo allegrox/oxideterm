@@ -47,10 +47,10 @@ impl SettingsWorkspaceEntity {
             SettingsSectionId::TerminalAwarenessTriggers => self.terminal_triggers.pane = None,
             _ => {}
         }
-        self.set_active_tab(result.tab, cx);
         if let Some(page) = result.connections_page {
             self.set_connections_page(page, cx);
         }
+        self.set_active_tab(result.tab, cx);
         if let Some(page) = result.terminal_page {
             self.set_terminal_page(page, cx);
         }
@@ -117,7 +117,7 @@ impl SettingsWorkspaceEntity {
     pub fn background_settings_for_controls(
         &self,
         persisted: &PersistedSettings,
-    ) -> PersistedSettings {
+    ) -> BackgroundStyle {
         draft::background_settings_for_controls(
             persisted,
             self.theme_editor(),

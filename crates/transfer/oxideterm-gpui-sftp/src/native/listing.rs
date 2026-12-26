@@ -21,7 +21,9 @@ struct CachedDirectory {
 #[derive(Default)]
 struct DirectoryCache {
     owner: Option<Owner>,
+    owner_changed: bool,
     directories: VecDeque<CachedDirectory>,
+    invalidation: u64,
 }
 
 impl DirectoryCache {
@@ -31,18 +33,18 @@ impl DirectoryCache {
         if !self.owner.as_ref().is_some_and(|old| old.ptr_eq(owner)) {
             self.directories.clear();
             self.owner = Some(owner.clone());
+            self.owner_changed = true;
         }
         self.directories
             .retain(|entry| entry.fetched.elapsed() < TTL);
     }
 
-    fn save(&mut self, listing: &RemoteSftpListing) {
-        self.directories.retain(|d| d.listing.cwd != listing.cwd);
+    fn weight(listing: &RemoteSftpListing) -> Option<usize> {
         if listing.files.len() > MAX_ENTRIES || !listing.cwd.starts_with('/') {
-            return;
+            return None;
         }
         let mut bytes = listing.cwd.len() + std::mem::size_of_val(listing.files.as_slice());
-        for file in &listing.files {
+        for file in listing.files.iter() {
             bytes += file.name.len()
                 + file.path.len()
                 + [
@@ -56,9 +58,10 @@ impl DirectoryCache {
                 .map(String::len)
                 .sum::<usize>();
         }
-        if bytes > MAX_BYTES {
-            return;
-        }
+        (bytes <= MAX_BYTES).then_some(bytes)
+    }
+
+    fn save(&mut self, listing: &RemoteSftpListing, bytes: usize) {
         let mut total = bytes;
         let mut count = listing.files.len();
         self.directories.truncate(MAX_DIRECTORIES - 1);
@@ -87,29 +90,51 @@ pub(crate) struct BrowseSlot {
     active: Option<Arc<()>>,
     cache: Option<Arc<parking_lot::Mutex<DirectoryCache>>>,
     pub(crate) delayed: bool,
-    pub(crate) preview: Option<Vec<SftpFileEntry>>,
+    pub(crate) preview: Option<Arc<Vec<SftpFileEntry>>>,
+    pub(crate) preview_order: crate::file_list::FileOrder,
 }
 
 impl BrowseSlot {
+    pub(crate) fn invalidate_directory(&mut self, path: &str) {
+        if let Some(cache) = &self.cache {
+            let mut cache = cache.lock();
+            cache.directories.retain(|entry| entry.listing.cwd != path);
+            // An older response can still finish navigation but must not refill stale previews.
+            cache.invalidation = cache.invalidation.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn take_owner_change(&self) -> bool {
+        self.cache
+            .as_ref()
+            .is_some_and(|cache| std::mem::take(&mut cache.lock().owner_changed))
+    }
+
     pub(crate) fn begin(&mut self, pane: SftpPane) -> BrowseTicket {
         self.delayed = false;
         self.preview = None;
+        self.preview_order = Default::default();
         let active = self.active.insert(Arc::new(()));
+        let cache = self.cache.get_or_insert_with(Default::default).clone();
+        let invalidation = cache.lock().invalidation;
         BrowseTicket {
+            invalidation,
             pane,
             live: Arc::downgrade(active),
-            cache: self.cache.get_or_insert_with(Default::default).clone(),
+            cache,
         }
     }
 
     pub(crate) fn stop(&mut self) -> bool {
         self.preview = None;
+        self.preview_order = Default::default();
         self.delayed = false;
         self.active.take().is_some()
     }
 }
 
 pub(crate) struct BrowseTicket {
+    invalidation: u64,
     pane: SftpPane,
     live: Weak<()>,
     cache: Arc<parking_lot::Mutex<DirectoryCache>>,
@@ -118,11 +143,18 @@ pub(crate) struct BrowseTicket {
 #[derive(Debug)]
 pub enum BrowseUpdate {
     Delayed,
-    Preview(Vec<SftpFileEntry>),
+    Preview(Arc<Vec<SftpFileEntry>>),
     Finished(Box<SftpWorkerResult>),
 }
 
 impl BrowseTicket {
+    pub(super) fn observe_owner(&self, owner: &Owner) {
+        let mut cache = self.cache.lock();
+        if self.current() {
+            cache.use_owner(owner);
+        }
+    }
+
     pub(super) fn current(&self) -> bool {
         self.live.strong_count() != 0
     }
@@ -180,14 +212,24 @@ impl BrowseTicket {
         path: &str,
         result: &Result<RemoteSftpListing, SftpError>,
     ) {
+        if !self.current() {
+            return;
+        }
+        let weight = result.as_ref().ok().and_then(DirectoryCache::weight);
         let mut cache = self.cache.lock();
         if !self.current() {
+            return;
+        }
+        if cache.invalidation != self.invalidation {
             return;
         }
         cache.use_owner(owner);
         cache.directories.retain(|d| d.listing.cwd != path);
         if let Ok(listing) = result {
-            cache.save(listing);
+            cache.directories.retain(|d| d.listing.cwd != listing.cwd);
+            if let Some(bytes) = weight {
+                cache.save(listing, bytes);
+            }
         }
     }
 }

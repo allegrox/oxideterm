@@ -85,6 +85,7 @@ pub fn prepare_saved_console_launch(
                     line_endings: terminal_telnet_line_endings_from_profile(profile),
                     host: profile.host.clone(),
                     port: profile.port,
+                    term_type: profile.terminal.term_type.clone(),
                 },
                 proxy: profile.upstream_proxy.clone(),
                 terminal: profile.terminal.clone(),
@@ -157,22 +158,22 @@ pub fn prepare_saved_ssh_test(
 }
 
 #[derive(Clone)]
-pub enum SessionManagerDisplayItem {
+pub enum SessionManagerDisplayItem<'a> {
     Tunnel(TunnelDisplayItem),
-    Plugin(oxideterm_connections::PluginConnectionProfile),
+    Plugin(&'a oxideterm_connections::PluginConnectionProfile),
     Connection(ConnectionInfo),
     SshConfig(SessionManagerSshConfigDisplayItem),
-    Discovery(oxideterm_discovery::CatalogEntry),
-    Serial(SerialProfile),
-    Container(oxideterm_connections::ContainerProfile),
-    Ble(BleProfile),
-    LocalTerminal(LocalTerminalProfile),
-    Telnet(TelnetProfile),
-    Ftp(oxideterm_connections::FtpProfile),
-    Mosh(MoshProfile),
-    Et(SavedEtProfile),
-    StandaloneSftp(oxideterm_connections::StandaloneSftpProfile),
-    RemoteDesktop(RemoteDesktopProfile),
+    Discovery(std::sync::Arc<oxideterm_discovery::CatalogEntry>),
+    Serial(&'a SerialProfile),
+    Container(&'a oxideterm_connections::ContainerProfile),
+    Ble(&'a BleProfile),
+    LocalTerminal(&'a LocalTerminalProfile),
+    Telnet(&'a TelnetProfile),
+    Ftp(&'a oxideterm_connections::FtpProfile),
+    Mosh(&'a MoshProfile),
+    Et(&'a SavedEtProfile),
+    StandaloneSftp(&'a oxideterm_connections::StandaloneSftpProfile),
+    RemoteDesktop(&'a RemoteDesktopProfile),
 }
 
 pub fn saved_catalog_profile_form(
@@ -250,11 +251,11 @@ pub fn duplicate_catalog_connection_form(
 pub(super) type CatalogPinyin = HashMap<Vec<String>, PinyinSearchIndex>;
 
 impl super::SessionManagerState {
-    pub fn display_catalog(
+    pub fn display_catalog<'a>(
         &self,
-        store: &ConnectionStore,
+        store: &'a ConnectionStore,
         tunnels: Vec<PersistedForward>,
-    ) -> Vec<SessionManagerDisplayItem> {
+    ) -> Vec<SessionManagerDisplayItem<'a>> {
         let items = saved_session_manager_items(store, tunnels)
             .into_iter()
             .chain(
@@ -293,7 +294,14 @@ impl super::SessionManagerState {
             }
         }
         *previous = current;
-        sort_session_manager_items(&mut visible, self.sort_field, self.sort_direction);
+        super::catalog::sort_session_manager_items_with_order(
+            &mut visible,
+            self.sort_field,
+            self.sort_direction,
+            self.fallback_sort_field,
+            self.fallback_sort_direction,
+            &self.manual_order,
+        );
         visible
     }
 }
@@ -302,7 +310,7 @@ impl super::SessionManagerState {
 pub struct TunnelDisplayItem {
     pub forward: oxideterm_forwarding::PersistedForward,
     pub profile: oxideterm_forwarding::SshTunnelProfile,
-    pub host: Option<ConnectionInfo>,
+    pub host: Option<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -327,7 +335,7 @@ impl From<&SshConfigHost> for SessionManagerSshConfigDisplayItem {
     }
 }
 
-impl SessionManagerDisplayItem {
+impl SessionManagerDisplayItem<'_> {
     pub fn id(&self) -> &str {
         match self {
             Self::Tunnel(item) => &item.forward.id,
@@ -517,7 +525,7 @@ impl SessionManagerDisplayItem {
 
     pub fn host(&self) -> &str {
         match self {
-            Self::Tunnel(item) => item.host.as_ref().map_or("", |host| host.host.as_str()),
+            Self::Tunnel(item) => item.host.as_ref().map_or("", |host| host.0.as_str()),
             Self::Plugin(profile) => &profile.plugin_id,
             Self::Connection(connection) => &connection.host,
             Self::SshConfig(host) => host.hostname.as_deref().unwrap_or(&host.alias),
@@ -561,7 +569,7 @@ impl SessionManagerDisplayItem {
 
     pub fn username(&self) -> &str {
         match self {
-            Self::Tunnel(item) => item.host.as_ref().map_or("", |host| host.username.as_str()),
+            Self::Tunnel(item) => item.host.as_ref().map_or("", |host| host.1.as_str()),
             Self::Plugin(_) => "",
             Self::Connection(connection) => &connection.username,
             Self::SshConfig(host) => host.user.as_deref().unwrap_or_default(),
@@ -942,104 +950,111 @@ impl SessionManagerDisplayItem {
 pub fn saved_session_manager_items(
     store: &ConnectionStore,
     tunnels: Vec<PersistedForward>,
-) -> Vec<SessionManagerDisplayItem> {
-    let tunnel_hosts = store.connection_infos();
-    store
-        .connection_infos()
-        .into_iter()
-        .map(SessionManagerDisplayItem::Connection)
-        .chain(tunnels.into_iter().filter_map(|forward| {
-            let profile = forward.tunnel.clone()?;
-            let host = tunnel_hosts
-                .iter()
-                .find(|host| Some(host.id.as_str()) == forward.owner_connection_id.as_deref());
-            Some(SessionManagerDisplayItem::Tunnel(TunnelDisplayItem {
+) -> Vec<SessionManagerDisplayItem<'_>> {
+    let connections = store.connection_infos();
+    let mut tunnel_items = Vec::new();
+    if !tunnels.is_empty() {
+        let mut hosts = HashMap::with_capacity(connections.len());
+        for host in &connections {
+            hosts.entry(host.id.as_str()).or_insert(host);
+        }
+        for forward in tunnels {
+            let Some(profile) = forward.tunnel.clone() else {
+                continue;
+            };
+            let host = forward
+                .owner_connection_id
+                .as_deref()
+                .and_then(|id| hosts.get(id))
+                .map(|host| (host.host.clone(), host.username.clone()));
+            tunnel_items.push(SessionManagerDisplayItem::Tunnel(TunnelDisplayItem {
                 forward,
                 profile,
-                host: host.cloned(),
-            }))
-        }))
+                host,
+            }));
+        }
+    }
+    connections
+        .into_iter()
+        .map(SessionManagerDisplayItem::Connection)
+        .chain(tunnel_items)
+        .chain(saved_profiles(store))
+        .collect()
+}
+
+pub(super) fn saved_profiles(
+    store: &ConnectionStore,
+) -> impl Iterator<Item = SessionManagerDisplayItem<'_>> {
+    std::iter::empty()
         .chain(
             store
                 .plugin_profiles()
                 .iter()
-                .cloned()
                 .map(SessionManagerDisplayItem::Plugin),
         )
         .chain(
             store
                 .serial_profiles()
                 .iter()
-                .cloned()
                 .map(SessionManagerDisplayItem::Serial),
         )
         .chain(
             store
                 .container_profiles()
                 .iter()
-                .cloned()
                 .map(SessionManagerDisplayItem::Container),
         )
         .chain(
             store
                 .ble_profiles()
                 .iter()
-                .cloned()
                 .map(SessionManagerDisplayItem::Ble),
         )
         .chain(
             store
                 .local_terminal_profiles()
                 .iter()
-                .cloned()
                 .map(SessionManagerDisplayItem::LocalTerminal),
         )
         .chain(
             store
                 .telnet_profiles()
                 .iter()
-                .cloned()
                 .map(SessionManagerDisplayItem::Telnet),
         )
         .chain(
             store
                 .ftp_profiles()
                 .iter()
-                .cloned()
                 .map(SessionManagerDisplayItem::Ftp),
         )
         .chain(
             store
                 .mosh_profiles()
                 .iter()
-                .cloned()
                 .map(SessionManagerDisplayItem::Mosh),
         )
         .chain(
             store
                 .et_profiles()
                 .iter()
-                .cloned()
                 .map(SessionManagerDisplayItem::Et),
         )
         .chain(
             store
                 .standalone_sftp_profiles()
                 .iter()
-                .cloned()
                 .map(SessionManagerDisplayItem::StandaloneSftp),
         )
         .chain(
             store
                 .remote_desktop_profiles()
                 .iter()
-                .cloned()
                 .map(SessionManagerDisplayItem::RemoteDesktop),
         )
-        .collect()
 }
 
-impl CatalogEntry for SessionManagerDisplayItem {
+impl CatalogEntry for SessionManagerDisplayItem<'_> {
     fn group_paths(&self) -> &[Vec<oxideterm_discovery::DiscoveryGroupSegment>] {
         match self {
             Self::Discovery(entry) => &entry.group_paths,
@@ -1076,8 +1091,10 @@ impl CatalogEntry for SessionManagerDisplayItem {
     fn auth_sort_key(&self) -> String {
         self.auth_sort_key()
     }
-    fn subtitle(&self) -> String {
-        self.subtitle()
+    fn hash_details(&self, hasher: &mut std::collections::hash_map::DefaultHasher) {
+        use std::hash::Hash;
+        self.subtitle().hash(hasher);
+        self.last_used().hash(hasher);
     }
     fn icon_color(&self) -> Option<&str> {
         self.icon_color()
@@ -1094,7 +1111,7 @@ impl CatalogEntry for SessionManagerDisplayItem {
     }
 }
 
-impl From<SessionManagerDisplayItem> for CatalogRow {
+impl From<SessionManagerDisplayItem<'_>> for CatalogRow {
     fn from(item: SessionManagerDisplayItem) -> Self {
         Self::from_native(item, &CatalogPinyin::new())
     }

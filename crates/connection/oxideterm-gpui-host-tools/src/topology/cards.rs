@@ -23,8 +23,8 @@ use oxideterm_topology::{
 
 use super::wires::{canvas_view_status_color, forward_wire_color};
 use crate::{
-    HostToolsText, HostToolsTextRole, MONITOR_AMBER, MONITOR_BLUE, MONITOR_EMERALD_DARK,
-    MONITOR_RED, TopologyTransform, helpers::host_tools_scoped_tooltip_icon_button,
+    HostToolsText, HostToolsTextRole, TopologyTransform,
+    helpers::host_tools_scoped_tooltip_icon_button,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -84,8 +84,8 @@ pub struct CanvasActions {
     pub on_open_forwards: Rc<dyn Fn(NodeId, &mut Window, &mut App)>,
     pub on_open_ide: Rc<dyn Fn(NodeId, &mut Window, &mut App)>,
     pub on_focus_non_ssh_node: Rc<dyn Fn(String, &mut Window, &mut App)>,
-    pub on_open_node_menu: Rc<dyn Fn(CanvasHostNode, &MouseDownEvent, &mut Window, &mut App)>,
-    pub on_toggle_forward: Rc<dyn Fn(CanvasHostNode, CanvasForwardRule, &mut Window, &mut App)>,
+    pub on_open_node_menu: Rc<dyn Fn(&str, &MouseDownEvent, &mut Window, &mut App)>,
+    pub on_toggle_forward: Rc<dyn Fn(NodeId, String, String, bool, &mut Window, &mut App)>,
 }
 
 fn scaled_px(value: f32, k: f32) -> f32 {
@@ -112,6 +112,7 @@ fn card_shell_surface(
     radius: f32,
 ) -> Div {
     let theme = tokens.ui;
+    let modern = tokens.is_modern_shell();
     let is_light = is_light_bg(theme.bg);
     let bg_alpha = if has_background {
         0xeb
@@ -124,6 +125,8 @@ fn card_shell_surface(
         rgba((theme.accent << 8) | 0xe8)
     } else if hovered {
         rgba((theme.accent << 8) | 0x88)
+    } else if modern {
+        oxideterm_gpui_ui::modern_popover_border_color(tokens)
     } else {
         rgba((theme.border << 8) | if is_light { 0xc0 } else { 0xa0 })
     };
@@ -135,6 +138,8 @@ fn card_shell_surface(
             spread_radius: px(1.0),
             inset: false,
         }]
+    } else if modern {
+        oxideterm_gpui_ui::modern_pill_shadow(tokens)
     } else {
         theme_card_shadow(tokens)
     };
@@ -144,6 +149,7 @@ fn card_shell_surface(
         .border_1()
         .border_color(border_color)
         .rounded(px(radius))
+        .when(modern, |card| card.clip_rounded())
         .shadow(shadow)
         .when(dimmed, |card| card.opacity(0.36))
 }
@@ -380,7 +386,7 @@ pub fn render_local_hub_card(
                             labels.pool_label.clone(),
                             pool_value,
                             if telemetry.active_connections > 0 {
-                                MONITOR_EMERALD_DARK
+                                theme.success
                             } else {
                                 theme.text_heading
                             },
@@ -510,7 +516,7 @@ pub fn render_host_matrix_card(
     let h = host.height * k;
     let radius = (tokens.radii.lg * k).max(6.0);
     let mono_family: SharedString = mono_font.to_owned().into();
-    let status_color = canvas_view_status_color(host.view_status);
+    let status_color = canvas_view_status_color(host.view_status, &theme);
     let conn_id = host.connection_id.clone();
 
     let on_begin_drag = actions.on_begin_node_drag.clone();
@@ -542,11 +548,10 @@ pub fn render_host_matrix_card(
         })
         .on_mouse_down(MouseButton::Right, {
             let conn_id = conn_id.clone();
-            let host_clone = host.clone();
             let on_open_node_menu = actions.on_open_node_menu.clone();
             move |event, window, cx| {
                 on_select(conn_id.clone(), cx);
-                on_open_node_menu(host_clone.clone(), event, window, cx);
+                on_open_node_menu(&conn_id, event, window, cx);
                 cx.stop_propagation();
             }
         })
@@ -596,7 +601,7 @@ pub fn render_host_matrix_card(
             icon_size,
             btn_size,
             rgb(if connected {
-                MONITOR_EMERALD_DARK
+                theme.success
             } else {
                 theme.text_muted
             }),
@@ -622,7 +627,7 @@ pub fn render_host_matrix_card(
                 icon_size,
                 btn_size,
                 rgb(if connected {
-                    0xeab308
+                    theme.warning
                 } else {
                     theme.text_muted
                 }),
@@ -648,7 +653,7 @@ pub fn render_host_matrix_card(
                 LucideIcon::ArrowLeftRight.path(),
                 icon_size,
                 btn_size,
-                rgb(MONITOR_BLUE),
+                rgb(theme.info),
                 false,
                 labels.tip_open_forwards.clone(),
                 gpui::ElementId::from((gpui::ElementId::from("canvas-fwd"), conn_id.clone())),
@@ -717,10 +722,10 @@ pub fn render_host_matrix_card(
         gpui::ElementId::from((gpui::ElementId::from("canvas-menu"), conn_id.clone())),
         true,
         {
-            let host_clone = host.clone();
+            let conn_id = conn_id.clone();
             let on_open_node_menu = actions.on_open_node_menu.clone();
             move |event, window, cx| {
-                on_open_node_menu(host_clone.clone(), event, window, cx);
+                on_open_node_menu(&conn_id, event, window, cx);
                 cx.stop_propagation();
             }
         },
@@ -906,14 +911,14 @@ pub fn render_host_matrix_card(
                 consumer_chips = consumer_chips.child(consumer_chip(
                     LucideIcon::Terminal.path(),
                     host.consumers.terminals,
-                    MONITOR_EMERALD_DARK,
+                    theme.success,
                 ));
             }
             if host.consumers.sftp > 0 {
                 consumer_chips = consumer_chips.child(consumer_chip(
                     LucideIcon::FolderOpen.path(),
                     host.consumers.sftp,
-                    0xeab308,
+                    theme.warning,
                 ));
             }
             if host.ide_count > 0 {
@@ -1104,8 +1109,8 @@ fn render_forward_row(
         CanvasForwardState::Active => (&labels.fwd_active, accent),
         CanvasForwardState::Starting => (&labels.fwd_starting, accent),
         CanvasForwardState::Stopped => (&labels.fwd_stopped, theme.text_muted),
-        CanvasForwardState::Error => (&labels.fwd_error, MONITOR_RED),
-        CanvasForwardState::Suspended => (&labels.fwd_suspended, MONITOR_AMBER),
+        CanvasForwardState::Error => (&labels.fwd_error, theme.error),
+        CanvasForwardState::Suspended => (&labels.fwd_suspended, theme.warning),
     };
 
     let traffic = format!(
@@ -1121,20 +1126,25 @@ fn render_forward_row(
     let (toggle_icon, toggle_color, toggle_tip) = if live {
         (
             LucideIcon::Square.path(),
-            rgb(MONITOR_RED),
+            rgb(theme.error),
             labels.tip_stop_forward.clone(),
         )
     } else {
         (
             LucideIcon::Play.path(),
-            rgb(MONITOR_EMERALD_DARK),
+            rgb(theme.success),
             labels.tip_start_forward.clone(),
         )
     };
 
     let toggle_disabled = !live && !can_start_forward;
-    let host_clone = host.clone();
-    let fwd_clone = fwd.clone();
+    let node_id = host
+        .node_id
+        .clone()
+        .or_else(|| (!fwd.session_id.is_empty()).then(|| fwd.session_id.clone()))
+        .map(NodeId::new);
+    let connection_id = host.connection_id.clone();
+    let toggle_id = fwd.id.clone();
     let toggle_btn = host_tools_scoped_tooltip_icon_button(
         tokens,
         toggle_icon,
@@ -1148,8 +1158,15 @@ fn render_forward_row(
         gpui::ElementId::from((gpui::ElementId::from("canvas-fwd-toggle"), fwd.id.clone())),
         true,
         move |_event, window, cx| {
-            if !toggle_disabled {
-                on_toggle_fwd(host_clone.clone(), fwd_clone.clone(), window, cx);
+            if !toggle_disabled && let Some(node) = &node_id {
+                on_toggle_fwd(
+                    node.clone(),
+                    connection_id.clone(),
+                    toggle_id.clone(),
+                    live,
+                    window,
+                    cx,
+                );
             }
             cx.stop_propagation();
         },

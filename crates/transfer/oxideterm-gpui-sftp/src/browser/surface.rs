@@ -74,6 +74,22 @@ impl SftpBrowserView {
         let close_node_id = node_id.clone();
 
         let mut root = div()
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if !this.sidebar_list_focus.is_focused(window) {
+                    return;
+                }
+                let Some(key) = ScrollKey::from_keystroke(&event.keystroke) else {
+                    return;
+                };
+                this.sftp_view().update(cx, |state, cx| {
+                    let tree = state.tree_mode(this.tree_enabled);
+                    if state.navigate_files(SftpPane::Remote, key, tree) {
+                        cx.notify();
+                    }
+                });
+                window.prevent_default();
+                cx.stop_propagation();
+            }))
             .flex_1()
             .min_h(px(0.0))
             .w_full()
@@ -87,7 +103,11 @@ impl SftpBrowserView {
                     .gap_1()
                     .p_2()
                     .border_b_1()
-                    .border_color(rgb(theme.border))
+                    .border_color(if self.tokens.is_modern_shell() {
+                        oxideterm_gpui_ui::hairline_divider_color(&self.tokens, false)
+                    } else {
+                        rgb(theme.border)
+                    })
                     .child(
                         div()
                             .flex()
@@ -615,27 +635,46 @@ impl SftpBrowserView {
             SftpTransferDirection::Download
         };
 
-        div()
+        let modern = self.tokens.is_modern_shell();
+        let pane_radius = if modern {
+            self.tokens.radii.lg.max(10.0)
+        } else {
+            self.tokens.radii.sm
+        };
+        let pane_border = if drag_over {
+            drag_border
+        } else if active {
+            if modern {
+                rgba((theme.border_strong << 8) | if theme.is_light() { 0xb8 } else { 0x99 })
+            } else {
+                rgba((theme.accent << 8) | SFTP_ACTIVE_BORDER_ALPHA)
+            }
+        } else if modern {
+            oxideterm_gpui_ui::control_border_color(&self.tokens)
+        } else {
+            oxideterm_gpui_ui::chrome_seam_color(&self.tokens, has_background)
+        };
+        let pane_box = div()
             .flex_1()
             .min_w(px(0.0))
             .h_full()
             .flex()
             .flex_col()
+            .rounded(px(pane_radius))
+            .overflow_hidden()
+            .when(modern, |el| el.clip_rounded())
             .border_1()
-            .border_color(if drag_over {
-                drag_border
-            } else if active {
-                rgba((theme.accent << 8) | SFTP_ACTIVE_BORDER_ALPHA)
-            } else {
-                sftp_border(theme.border, has_background)
-            })
+            .border_color(pane_border)
             .bg(if drag_over {
                 drag_bg
             } else if has_background {
                 rgba(0x00000000)
+            } else if modern && theme.is_light() {
+                rgb(theme.bg_card)
             } else {
                 rgb(theme.bg)
-            })
+            });
+        pane_box
             .drag_over::<gpui::ExternalPaths>(move |style, _paths, _window, _cx| {
                 style.bg(drag_bg).border_color(drag_border)
             })
@@ -665,6 +704,7 @@ impl SftpBrowserView {
                 window,
                 cx,
             ))
+            .child(self.render_sftp_filter(pane, &filter, focused_input, has_background, cx))
             .child(self.render_sftp_column_header(
                 pane,
                 sort_field,
@@ -672,7 +712,6 @@ impl SftpBrowserView {
                 has_background,
                 cx,
             ))
-            .child(self.render_sftp_filter(pane, &filter, focused_input, has_background, cx))
             .when_some(elevation.as_ref(), |pane_el, info| {
                 pane_el.child(self.render_sftp_elevation_banner(
                     pane,
@@ -809,6 +848,8 @@ impl SftpBrowserView {
             .child(
                 div()
                     .min_w(px(SFTP_PANE_HEADER_TITLE_MIN_WIDTH))
+                    .max_w(px(140.0))
+                    .truncate()
                     .text_size(px(ui.text_xs))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(theme.text_muted))
@@ -1220,7 +1261,8 @@ impl SftpBrowserView {
                 let icon = match (field, direction) {
                     (SftpSortField::Name, SftpSortDirection::Asc) => LucideIcon::ArrowUpAZ,
                     (SftpSortField::Name, SftpSortDirection::Desc) => LucideIcon::ArrowDownAZ,
-                    _ => LucideIcon::ArrowUpDown,
+                    (_, SftpSortDirection::Asc) => LucideIcon::ArrowUp,
+                    (_, SftpSortDirection::Desc) => LucideIcon::ArrowDown,
                 };
                 header.child(render_lucide_icon(
                     icon,
@@ -1297,7 +1339,7 @@ impl SftpBrowserView {
                             MouseButton::Left,
                             cx.listener(move |this, _event, _window, cx| {
                                 this.sftp_view().update(cx, |sftp, cx| {
-                                    sftp.input_value_mut(input).clear();
+                                    sftp.clear_pane_filter(pane);
                                     cx.notify();
                                 });
                                 cx.stop_propagation();

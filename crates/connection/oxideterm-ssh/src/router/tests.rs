@@ -162,23 +162,50 @@ mod tests {
 
     #[test]
     fn single_channel_nodes_reject_unmanaged_shared_consumers() {
+        use oxideterm_connections::{ConnectionSshTools, SshChannelStrategy};
+
         let registry = SshConnectionRegistry::default();
         let router = NodeRouter::new(registry);
         let node_id = NodeId::new("single-channel");
+        let preferences = ConnectionSshTools {
+            drill_down: false,
+            ..Default::default()
+        };
         router.upsert_node(
             node_id.clone(),
             SshConfig {
-                ssh_channel_strategy:
-                    oxideterm_connections::SshChannelStrategy::DedicatedPerConsumer,
+                ssh_channel_strategy: SshChannelStrategy::DedicatedPerConsumer,
+                ssh_tools: preferences,
                 ..SshConfig::default()
             },
         );
 
+        assert_eq!(
+            router.available_node_ssh_tools(&node_id),
+            Some(ConnectionSshTools {
+                sftp: true,
+                ide: false,
+                port_forwarding: false,
+                drill_down: false,
+                host_tools: false,
+            })
+        );
+        assert!(
+            router
+                .runtime_store()
+                .host_tool_settings(&node_id)
+                .is_none()
+        );
         let error = router
             .acquire_connection(&node_id, ConnectionConsumer::Sftp("unmanaged".to_string()))
             .unwrap_err();
 
         assert!(matches!(error, RouteError::CapabilityUnavailable(_)));
+
+        let mut config = router.node_runtime_snapshot(&node_id).unwrap().config;
+        config.ssh_channel_strategy = SshChannelStrategy::Multiplexed;
+        router.upsert_node(node_id.clone(), config);
+        assert_eq!(router.available_node_ssh_tools(&node_id), Some(preferences));
     }
 
     #[test]
@@ -817,12 +844,39 @@ mod tests {
         let registry = SshConnectionRegistry::default();
         let router = NodeRouter::new(registry.clone());
         let node = NodeId::new("node-a");
-        let config = SshConfig::password("host", 22, "me", "pw");
+        use oxideterm_settings::{HostToolChange, HostToolId};
+        let mut config = SshConfig::password("host", 22, "me", "pw");
+        config.host_tool_preferences.0 = Some("saved-id".into());
+        config
+            .host_tool_preferences
+            .1
+            .set(HostToolId::Gpu, HostToolChange::Enabled(Some(false)))
+            .unwrap();
         router.upsert_node(node.clone(), config.clone());
         let handle = registry.acquire(config, ConnectionConsumer::NodeRouter("node-a".into()));
         router
             .bind_connection(&node, handle.connection_id().to_string())
             .unwrap();
+        let store = router.runtime_store();
+        let change = HostToolChange::Enabled(Some(false));
+        assert!(
+            !store
+                .update_temporary_host_tool(&node, handle.connection_id(), HostToolId::Logs, change)
+                .unwrap()
+        );
+        assert!(store.sync_host_tool_profile(&node, None));
+        assert!(!store.host_tool_settings(&node).unwrap().gpu_enabled);
+        assert!(
+            !store
+                .update_temporary_host_tool(&node, "stale", HostToolId::Logs, change)
+                .unwrap()
+        );
+        assert!(
+            store
+                .update_temporary_host_tool(&node, handle.connection_id(), HostToolId::Logs, change)
+                .unwrap()
+        );
+        assert!(!store.host_tool_settings(&node).unwrap().logs_enabled);
         router
             .bind_terminal_endpoint(
                 &node,
@@ -842,6 +896,10 @@ mod tests {
         router
             .disconnect_node_runtime(&node, "explicit disconnect")
             .unwrap();
+        assert_eq!(
+            store.host_tool_preferences(&node),
+            Some((None, Default::default()))
+        );
         let snapshot = router.runtime_store().snapshot(&node).unwrap();
 
         assert_eq!(snapshot.state.readiness, NodeReadiness::Disconnected);

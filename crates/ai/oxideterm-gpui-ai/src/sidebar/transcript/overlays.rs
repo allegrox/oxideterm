@@ -82,14 +82,17 @@ impl AiAssistantSidebarView {
         let loading = page.loading();
         let failed = page.failed;
         let has_more = page.has_more;
-        let count = self
-            .state
-            .read(cx)
-            .conversation_state()
-            .conversations
+        let conversations = &self.state.read(cx).conversation_state().conversations;
+        let mut order: Vec<_> = conversations
             .iter()
-            .filter(|item| item.archived == show_archived)
-            .count();
+            .enumerate()
+            .filter_map(|(i, c)| (c.archived == show_archived).then_some(i))
+            .collect();
+        order.sort_unstable_by(|&i, &j| {
+            let (a, b) = (&conversations[i], &conversations[j]);
+            (b.updated_at_ms, &b.id).cmp(&(a.updated_at_ms, &a.id))
+        });
+        let count = order.len();
         let dropdown_height = (count as f32 * AI_CONVERSATION_ROW_HEIGHT
             + 36.0
             + if loading || failed || has_more {
@@ -101,43 +104,18 @@ impl AiAssistantSidebarView {
             AI_CONVERSATION_EMPTY_HEIGHT + 36.0,
             AI_CONVERSATION_MAX_HEIGHT,
         );
-        let scroll_handle = self.selectable_text_scroll_handle("ai-conversation-dropdown-scroll");
+        let scroll_handle = self.conversation_scroll.0.borrow().base_handle.clone();
         let mut list = div()
             .id("ai-conversation-dropdown-scroll")
             .w_full()
             .flex()
             .flex_col()
             .h_full()
-            .overflow_y_scroll()
-            .track_scroll(&scroll_handle)
+            .min_h_0()
             // Conversation dropdown mirrors a browser popover list: wheel input
             // stays with the overlay and cannot scroll the message/sidebar body.
             .on_scroll(|_, _, cx| cx.stop_propagation());
 
-        let mut conversation_rows = {
-            let ai = self.state.read(cx);
-            let state = ai.conversation_state();
-            state
-                .conversations
-                .iter()
-                .filter(|conversation| conversation.archived == show_archived)
-                .map(|conversation| AiConversationListRow {
-                    archived: conversation.archived,
-                    id: Arc::from(conversation.id.as_str()),
-                    title: conversation.title.clone(),
-                    cli_origin: conversation.origin == "cli",
-                    turn_count: conversation.turn_count,
-                    updated_at_ms: conversation.updated_at_ms,
-                    active: state.active_conversation_id.as_deref()
-                        == Some(conversation.id.as_str()),
-                })
-                .collect::<Vec<_>>()
-        };
-        conversation_rows.sort_by(|a, b| {
-            b.updated_at_ms
-                .cmp(&a.updated_at_ms)
-                .then_with(|| b.id.cmp(&a.id))
-        });
         list = list.child(
             div()
                 .flex_none()
@@ -178,7 +156,7 @@ impl AiAssistantSidebarView {
                         ),
                 ),
         );
-        if conversation_rows.is_empty() && !loading && !failed {
+        if order.is_empty() && !loading && !failed {
             list = list.child(
                 div()
                     .p(px(16.0))
@@ -199,14 +177,43 @@ impl AiAssistantSidebarView {
                     )),
             );
         } else {
-            let conversation_count = conversation_rows.len();
-            for (index, conversation) in conversation_rows.into_iter().enumerate() {
-                list = list.child(self.render_ai_conversation_item(
-                    conversation,
-                    index + 1 == conversation_count && !loading && !failed && !has_more,
-                    cx,
-                ));
-            }
+            let owner = cx.entity();
+            list = list.child(
+                oxideterm_gpui_ui::virtual_list::tauri_virtual_uniform_list(
+                    "ai-conversation-rows",
+                    count,
+                    self.conversation_scroll.clone(),
+                    TauriVirtualListSpec::new(px(AI_CONVERSATION_ROW_HEIGHT), 2),
+                    move |range, _, app| {
+                        owner.update(app, |view, cx| {
+                            range
+                                .filter_map(|i| {
+                                    let state = view.state.read(cx).conversation_state();
+                                    let c = state.conversations.get(*order.get(i)?)?;
+                                    let row = AiConversationListRow {
+                                        archived: c.archived,
+                                        id: Arc::from(c.id.as_str()),
+                                        title: c.title.clone(),
+                                        cli_origin: c.origin == "cli",
+                                        turn_count: c.turn_count,
+                                        updated_at_ms: c.updated_at_ms,
+                                        active: state.active_conversation_id.as_ref()
+                                            == Some(&c.id),
+                                    };
+                                    Some(view.render_ai_conversation_item(
+                                        row,
+                                        i + 1 == count && !loading && !failed && !has_more,
+                                        cx,
+                                    ))
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    },
+                )
+                .flex_1()
+                .min_h_0()
+                .w_full(),
+            );
         }
         if loading || failed || has_more {
             list = list.child(
@@ -244,7 +251,9 @@ impl AiAssistantSidebarView {
             .rounded(px(self.tokens.radii.md))
             .border_1()
             .border_color(rgb(self.tokens.ui.border))
-            .shadow_lg()
+            .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(
+                &self.tokens,
+            ))
             // Keep rounded clipping on a shell separate from the inner scroll
             // owner; setting overflow-hidden on the scroll owner disables it.
             .overflow_hidden()
@@ -501,7 +510,7 @@ impl AiAssistantSidebarView {
                     )
                     .child(
                         div()
-                            .text_size(px(9.0))
+                            .text_size(px(self.tokens.metrics.ui_text_2xs))
                             .text_color(rgba((self.tokens.ui.text_muted << 8) | 0x66))
                             .child(meta),
                     ),
@@ -623,7 +632,9 @@ impl AiAssistantSidebarView {
             .rounded(px(self.tokens.radii.md))
             .border_1()
             .border_color(rgb(self.tokens.ui.border))
-            .shadow_lg()
+            .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(
+                &self.tokens,
+            ))
             .child(self.render_ai_chat_menu_item(
                 LucideIcon::Archive,
                 self.i18n.t("ai.chat.archived_conversations"),
@@ -733,7 +744,9 @@ impl AiAssistantSidebarView {
             .rounded(px(self.tokens.radii.lg))
             .border_1()
             .border_color(rgb(self.tokens.ui.border))
-            .shadow_lg()
+            .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(
+                &self.tokens,
+            ))
             // Safety mode dropdown follows the same menu wheel boundary as
             // Tauri DropdownMenuContent.
             .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -906,7 +919,7 @@ impl AiAssistantSidebarView {
                     )
                     .child(
                         div()
-                            .text_size(px(10.0))
+                            .text_size(px(self.tokens.metrics.ui_text_2xs))
                             .line_height(px(15.0))
                             .text_color(rgb(self.tokens.ui.text_muted))
                             .child(self.render_display_text_with_role(
@@ -1061,7 +1074,7 @@ impl AiAssistantSidebarView {
                     .child(
                         div()
                             .mb(px(6.0))
-                            .text_size(px(10.0))
+                            .text_size(px(self.tokens.metrics.ui_text_2xs))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(self.tokens.ui.text_muted))
                             .child(self.render_display_text_with_role(
@@ -1101,7 +1114,7 @@ impl AiAssistantSidebarView {
                     .child(
                         div()
                             .mb(px(6.0))
-                            .text_size(px(10.0))
+                            .text_size(px(self.tokens.metrics.ui_text_2xs))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(self.tokens.ui.text_muted))
                             .child(self.render_display_text_with_role(
@@ -1153,7 +1166,7 @@ impl AiAssistantSidebarView {
                             .child(
                                 div()
                                     .mb(px(6.0))
-                                    .text_size(px(10.0))
+                                    .text_size(px(self.tokens.metrics.ui_text_2xs))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(self.tokens.ui.text_muted))
                                     .child(self.render_display_text_with_role(
@@ -1265,7 +1278,7 @@ impl AiAssistantSidebarView {
                                     div()
                                         .id("ai-context-popover-jump-summary")
                                         .flex_none()
-                                        .text_size(px(10.0))
+                                        .text_size(px(self.tokens.metrics.ui_text_2xs))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(rgb(self.tokens.ui.accent))
                                         .cursor_pointer()
@@ -1618,7 +1631,9 @@ impl AiAssistantSidebarView {
             .rounded(px(self.tokens.radii.lg))
             .border_1()
             .border_color(rgb(self.tokens.ui.border))
-            .shadow_lg()
+            .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(
+                &self.tokens,
+            ))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .py(px(self.tokens.spacing.one))
             .child(
@@ -1689,7 +1704,7 @@ impl AiAssistantSidebarView {
                     .px(px(self.tokens.spacing.three))
                     .pt(px(self.tokens.spacing.two))
                     .pb(px(self.tokens.spacing.one))
-                    .text_size(px(9.0))
+                    .text_size(px(self.tokens.metrics.ui_text_2xs))
                     .text_color(rgb(self.tokens.ui.text_muted))
                     .child(self.i18n.t("ai.reasoning.custom_model_hint")),
             )

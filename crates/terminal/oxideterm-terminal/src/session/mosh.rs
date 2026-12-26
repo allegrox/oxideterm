@@ -3,13 +3,13 @@
 
 use std::fmt;
 
-use oxideterm_terminal_engine::{
-    screen::cell::{Cell as AlacrittyCell, Flags},
-    attributes::Color,
-};
 use fernomade_predict::{
     PredictionAction, PredictionContext, PredictionDisplay, PredictionOverlay,
-    PredictionReconciliation,
+};
+use oxideterm_terminal_engine::{
+    grid::Row as PreviewRow,
+    index::Column as PreviewColumn,
+    screen::cell::{Cell as AlacrittyCell, Flags},
 };
 
 const MOSH_COMMAND_CHANNEL_CAPACITY: usize = 256;
@@ -28,6 +28,7 @@ pub struct MoshTerminalSession {
     resize: TerminalResize,
     lifecycle: TerminalLifecycle,
     command_tx: tokio::sync::mpsc::Sender<MoshTerminalCommand>,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     startup_cancellation: Option<oxideterm_mosh::MoshSessionCancellation>,
     connection_status: MoshConnectionStatus,
     engine: TerminalEngine,
@@ -35,18 +36,25 @@ pub struct MoshTerminalSession {
     palette: TerminalPalette,
     output_queue: VecDeque<crate::backpressure::ByteBoundedItem<MoshTerminalWorkerEvent>>,
     output_processor: Option<TerminalOutputProcessor>,
+    manual: crate::output::ManualCapture,
     output_capture: crate::OutputCapture,
     trigger_stream: Option<oxideterm_terminal_triggers::TerminalTriggerStream>,
     shell_integration: TerminalShellIntegration,
     predictor: PredictionOverlay,
+    preview: Option<MoshPreview>,
     next_prediction_id: u64,
     prediction_started_at: Instant,
 }
 
 enum MoshTerminalCommand {
-    Data { prediction_id: u64, bytes: Vec<u8> },
-    Resize { columns: u16, rows: u16 },
-    Close,
+    Data {
+        prediction_id: u64,
+        bytes: zeroize::Zeroizing<Vec<u8>>,
+    },
+    Resize {
+        columns: u16,
+        rows: u16,
+    },
 }
 
 impl fmt::Debug for MoshTerminalCommand {
@@ -65,7 +73,6 @@ impl fmt::Debug for MoshTerminalCommand {
                 .field("columns", columns)
                 .field("rows", rows)
                 .finish(),
-            Self::Close => formatter.write_str("Close"),
         }
     }
 }
@@ -74,7 +81,7 @@ impl fmt::Debug for MoshTerminalCommand {
 enum MoshTerminalWorkerEvent {
     Connected,
     ConnectionState(MoshConnectionStatus),
-    Output(Vec<u8>),
+    Output(zeroize::Zeroizing<Vec<u8>>),
     RemoteResize { columns: u16, rows: u16 },
     RoundTripEstimate(u16),
     PredictionAcknowledged(u64),
@@ -104,6 +111,7 @@ impl MoshTerminalSession {
             crate::backpressure::TRANSPORT_OUTPUT_BACKLOG_BYTES,
             listener.activity_sender(),
         );
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let (command_tx, command_rx) = tokio::sync::mpsc::channel(MOSH_COMMAND_CHANNEL_CAPACITY);
         let term = Arc::new(FairMutex::new(Term::new(
             interactive_terminal_config(scrollback_lines),
@@ -142,6 +150,7 @@ impl MoshTerminalSession {
             config.bootstrap_context,
             resize,
             command_rx,
+            shutdown_rx,
             worker_tx,
         ));
 
@@ -159,6 +168,7 @@ impl MoshTerminalSession {
             resize,
             lifecycle: TerminalLifecycle::Running,
             command_tx,
+            shutdown_tx: Some(shutdown_tx),
             startup_cancellation,
             connection_status: MoshConnectionStatus::Connecting,
             engine: TerminalEngine::new(graphics_options),
@@ -166,10 +176,12 @@ impl MoshTerminalSession {
             palette: TerminalPalette::default(),
             output_queue: VecDeque::new(),
             output_processor: None,
+            manual: Default::default(),
             output_capture: crate::OutputCapture::default(),
             trigger_stream: None,
             shell_integration: TerminalShellIntegration::default(),
             predictor: PredictionOverlay::new(prediction_display, false),
+            preview: None,
             next_prediction_id: 0,
             prediction_started_at: Instant::now(),
         }
@@ -342,6 +354,7 @@ impl MoshTerminalSession {
                         &mut self.pending_events,
                         format!("\r\nMosh connection failed: {error}\r\n").as_bytes(),
                         crate::OutputCapture::default(),
+                        &Default::default(),
                     );
                     self.pending_events.push(TerminalEvent::ChildExited(None));
                     report.mark_changed();
@@ -381,6 +394,7 @@ impl MoshTerminalSession {
         if columns < 2 || rows < 2 {
             return;
         }
+        self.manual.resize(columns.into(), rows.into());
         self.resize.cols = usize::from(columns);
         self.resize.rows = usize::from(rows);
         self.term.lock().resize(TerminalSize {
@@ -405,6 +419,7 @@ impl MoshTerminalSession {
             self.advance_display(Input::Flush);
         }
         self.engine.end_stream();
+        self.term.lock().finish_peer();
     }
 
     fn advance_display(&mut self, input: Input<'_>) {
@@ -417,6 +432,7 @@ impl MoshTerminalSession {
             line_endings: None,
             prompts: None,
             recording: self.recording_sink.as_ref(),
+            manual: &self.manual,
             capture: self.output_capture,
         }
         .dispatch(
@@ -439,45 +455,24 @@ impl MoshTerminalSession {
         u64::try_from(self.prediction_started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn prediction_context(&self) -> PredictionContext {
-        let term = self.term.lock();
-        let cursor = &term.grid().cursor;
-        let row = u16::try_from(cursor.point.line.0.max(0)).unwrap_or(u16::MAX);
-        let column = u16::try_from(cursor.point.column.0).unwrap_or(u16::MAX);
-        let columns = u16::try_from(self.resize.cols).unwrap_or(u16::MAX);
-        let attributes = prediction_attributes(&cursor.template);
-        let mut cursor_state = format!(
-            "\u{1b}[{};{}H",
-            row.saturating_add(1),
-            column.saturating_add(1)
-        )
-        .into_bytes();
-        cursor_state.extend_from_slice(&attributes);
-        PredictionContext {
-            row,
-            column,
-            columns,
-            attributes,
-            cursor_state,
-        }
-    }
-
-    fn feed_prediction_overlay(&mut self, bytes: &[u8]) {
-        TerminalEngine::apply_local_ansi(&mut *self.term.lock(), bytes);
-        self.pending_events.push(TerminalEvent::Wakeup);
+    // Only a display snapshot may see speculative input. Searches, recording,
+    // protocol replies and subsequent edits always read the authoritative grid.
+    fn capture_preview(
+        &self,
+        capture: impl FnOnce(&mut Term<LocalEventListener>) -> TerminalSnapshot,
+    ) -> TerminalSnapshot {
+        let mut term = self.term.lock();
+        let Some(preview) = &self.preview else {
+            return capture(&mut term);
+        };
+        preview.capture(&mut term, capture)
     }
 
     fn reconcile_prediction(&mut self) {
-        match self.predictor.take_reconciliation() {
-            PredictionReconciliation::None => {}
-            PredictionReconciliation::Local(bytes) => self.feed_prediction_overlay(&bytes),
-            PredictionReconciliation::Redraw => {
-                // Every displayed OxideTerm prediction is anchored with a cursor context.
-                debug_assert!(
-                    false,
-                    "contextual Mosh prediction unexpectedly required redraw"
-                );
-            }
+        let _ = self.predictor.reconcile();
+        if let Some(preview) = self.preview.take() {
+            self.term.lock().damage_preview_row(preview.line);
+            self.pending_events.push(TerminalEvent::Wakeup);
         }
     }
 
@@ -488,17 +483,59 @@ impl MoshTerminalSession {
         let prediction_id = self.next_prediction_id;
         self.send_command(MoshTerminalCommand::Data {
             prediction_id,
-            bytes: bytes.to_vec(),
+            bytes: zeroize::Zeroizing::new(bytes.to_vec()),
         })?;
         self.next_prediction_id = self.next_prediction_id.saturating_add(1);
-        let context = self.prediction_context();
-        if let Some(overlay) = self.predictor.offer_for_frame_with_context_at(
-            prediction_id,
-            action,
-            Some(&context),
-            self.prediction_elapsed_milliseconds(),
-        ) {
-            self.feed_prediction_overlay(&overlay);
+        let now = self.prediction_elapsed_milliseconds();
+        if action == PredictionAction::Barrier || !self.predictor.display_enabled() {
+            let _ = self
+                .predictor
+                .offer_edit(prediction_id, action, None, Some(now));
+            return Ok(());
+        }
+        let mut term = self.term.lock();
+        let grid = term.grid();
+        let point = grid.cursor.point;
+        let context = PredictionContext {
+            row: point.line.0 as u16,
+            column: point.column.0 as u16,
+            columns: grid.columns().min(usize::from(u16::MAX)) as u16,
+            attributes: Vec::new(),
+            cursor_state: Vec::new(),
+        };
+        if grid.cursor.input_needs_wrap
+            || grid.cursor.template.flags.contains(Flags::HIDDEN)
+            || term
+                .mode()
+                .intersects(TermMode::LR_MARGIN | TermMode::ORIGIN)
+            || grid[point.line].rendition() != 0
+            || grid.cell(point).flags.contains(Flags::WIDE_CHAR_SPACER)
+            || self.preview.is_none()
+                && grid[point.line]
+                    .iter()
+                    .skip(point.column.0)
+                    .any(|cell| cell.sized().is_some())
+        {
+            let _ = self.predictor.offer_edit(
+                prediction_id,
+                PredictionAction::Barrier,
+                None,
+                Some(now),
+            );
+            return Ok(());
+        }
+        if let Some(width) =
+            self.predictor
+                .offer_edit(prediction_id, action, Some(&context), Some(now))
+        {
+            let preview = self.preview.get_or_insert_with(|| MoshPreview {
+                line: point.line,
+                column: point.column,
+                row: std::cell::RefCell::new(grid[point.line].clone()),
+            });
+            preview.apply(action, width, grid);
+            term.damage_preview_row(point.line);
+            self.pending_events.push(TerminalEvent::Wakeup);
         }
         Ok(())
     }
@@ -513,6 +550,19 @@ impl MoshTerminalSession {
             AlacEvent::ResetTitle => {
                 self.pending_events
                     .push(TerminalEvent::TitleChanged(self.title.clone()));
+                false
+            }
+            AlacEvent::MimeClipboard(request) => {
+                self.pending_events.push(TerminalEvent::MimeClipboard(request));
+                false
+            }
+            AlacEvent::ProgramResume(_) => false,
+            AlacEvent::Activity(signals) => {
+                self.pending_events.push(TerminalEvent::Activity(signals));
+                false
+            }
+            AlacEvent::Notification(when) => {
+                self.pending_events.push(TerminalEvent::Notification(when));
                 false
             }
             AlacEvent::Bell => {
@@ -533,6 +583,10 @@ impl MoshTerminalSession {
                 self.pending_events
                     .push(TerminalEvent::BlinkChanged(blinking));
                 true
+            }
+            AlacEvent::PtyWriteC1(bytes) => {
+                let _ = self.write_protocol_bytes(&bytes);
+                false
             }
             AlacEvent::PtyWrite(text) => {
                 let _ = self.write_protocol_bytes(text.as_bytes());
@@ -593,7 +647,10 @@ impl TerminalSessionBackend for MoshTerminalSession {
     fn refresh_process_info(&mut self) {}
 
     fn pending_output_flush_delay(&self) -> Option<Duration> {
-        self.engine.sync_delay()
+        let expiry = self.predictor.expiry_milliseconds().map(|at| {
+            Duration::from_millis(at.saturating_sub(self.prediction_elapsed_milliseconds()))
+        });
+        self.engine.sync_delay().into_iter().chain(expiry).min()
     }
 
     fn read_pending(&mut self) -> bool {
@@ -605,6 +662,7 @@ impl TerminalSessionBackend for MoshTerminalSession {
         let started = Instant::now();
         let mut report = self.drain_worker_events_with_budget(budget);
         if self.engine.sync_due(false) {
+            self.reconcile_prediction();
             self.advance_display(Input::Flush);
             report.mark_changed();
         }
@@ -658,6 +716,10 @@ impl TerminalSessionBackend for MoshTerminalSession {
         self.queue_user_input(&bytes, PredictionAction::Barrier)
     }
 
+    fn set_graphics_limits(&mut self, limits: crate::GraphicsLimits) {
+        self.engine.set_graphics_limits(limits, GraphicsTarget::Direct(&mut self.graphics));
+    }
+
     fn set_palette(&mut self, palette: TerminalPalette) {
         if self.palette == palette {
             return;
@@ -668,7 +730,16 @@ impl TerminalSessionBackend for MoshTerminalSession {
         self.term.lock().notify_palette_changed();
     }
 
+    fn function_key(&self,n:u8,shift:bool,alt:bool)->Option<std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>> {
+        self.term.lock().function_key(n,shift,alt)
+    }
+
+    fn set_legacy_keys(&mut self,keys:oxideterm_terminal_engine::attributes::LegacyKeys) {
+        self.term.lock().set_legacy_keys(keys);
+    }
+
     fn set_unicode_width_policy(&mut self, policy: crate::UnicodeWidthPolicy) {
+        self.reconcile_prediction();
         self.term.lock().set_unicode_width_policy(policy);
     }
 
@@ -678,6 +749,14 @@ impl TerminalSessionBackend for MoshTerminalSession {
 
     fn set_output_processor(&mut self, processor: Option<TerminalOutputProcessor>) {
         self.output_processor = processor;
+    }
+
+    fn set_manual_recording(
+        &mut self,
+        feed: Option<oxideterm_terminal_recording::RecordingFeed>,
+    ) -> Result<()> {
+        self.manual.set(feed, self.resize.cols, self.resize.rows);
+        Ok(())
     }
 
     fn set_output_capture(&mut self, capture: crate::OutputCapture) {
@@ -714,15 +793,16 @@ impl TerminalSessionBackend for MoshTerminalSession {
     fn resize_with_cell_size(&mut self, resize: TerminalResize) -> Result<()> {
         self.reconcile_prediction();
         let grid_changed = self.resize.cols != resize.cols || self.resize.rows != resize.rows;
+        self.manual.resize(resize.cols, resize.rows);
         self.resize = resize;
         let replies = {
             let mut term = self.term.lock();
-            term.resize(TerminalSize {
+            term.resize_with_area(TerminalSize {
                 cols: resize.cols,
                 rows: resize.rows,
                 cell_width: resize.cell_width,
                 cell_height: resize.cell_height,
-            });
+            },resize.area());
             self.shell_integration
                 .reflow_command_marks(&term, |event| self.pending_events.push(event));
             self.engine.sync_graphics(&mut self.graphics)
@@ -753,20 +833,21 @@ impl TerminalSessionBackend for MoshTerminalSession {
         delta: i32,
         previous: &TerminalSnapshot,
     ) -> TerminalSnapshot {
-        let mut term = self.term.lock();
-        scroll_snapshot_from_term(
-            &mut term,
-            TerminalSize {
-                cols: self.resize.cols,
-                rows: self.resize.rows,
-                cell_width: self.resize.cell_width,
-                cell_height: self.resize.cell_height,
-            },
-            &self.graphics,
-            &self.palette,
-            delta,
-            previous,
-        )
+        self.capture_preview(|term| {
+            scroll_snapshot_from_term(
+                term,
+                TerminalSize {
+                    cols: self.resize.cols,
+                    rows: self.resize.rows,
+                    cell_width: self.resize.cell_width,
+                    cell_height: self.resize.cell_height,
+                },
+                &self.graphics,
+                &self.palette,
+                delta,
+                previous,
+            )
+        })
     }
 
     fn page_up(&mut self) {
@@ -820,6 +901,7 @@ impl TerminalSessionBackend for MoshTerminalSession {
     }
 
     fn clear_buffer(&mut self) {
+        self.reconcile_prediction();
         clear_terminal_buffer(&mut self.term.lock());
         self.graphics.clear();
     }
@@ -846,47 +928,52 @@ impl TerminalSessionBackend for MoshTerminalSession {
     }
 
     fn snapshot(&self) -> TerminalSnapshot {
-        snapshot_from_term(
-            &self.term.lock(),
-            TerminalSize {
-                cols: self.resize.cols,
-                rows: self.resize.rows,
-                cell_width: self.resize.cell_width,
-                cell_height: self.resize.cell_height,
-            },
-            &self.graphics,
-            &self.palette,
-        )
+        self.capture_preview(|term| {
+            snapshot_from_term(
+                term,
+                TerminalSize {
+                    cols: self.resize.cols,
+                    rows: self.resize.rows,
+                    cell_width: self.resize.cell_width,
+                    cell_height: self.resize.cell_height,
+                },
+                &self.graphics,
+                &self.palette,
+            )
+        })
     }
 
     fn snapshot_consuming_damage(&self) -> TerminalSnapshot {
-        let mut term = self.term.lock();
-        oxideterm_terminal_emulator::convert::snapshot_consuming_damage(
-            &mut term,
-            TerminalSize {
-                cols: self.resize.cols,
-                rows: self.resize.rows,
-                cell_width: self.resize.cell_width,
-                cell_height: self.resize.cell_height,
-            },
-            &self.graphics,
-            &self.palette,
-        )
+        self.capture_preview(|term| {
+            oxideterm_terminal_emulator::convert::snapshot_consuming_damage(
+                term,
+                TerminalSize {
+                    cols: self.resize.cols,
+                    rows: self.resize.rows,
+                    cell_width: self.resize.cell_width,
+                    cell_height: self.resize.cell_height,
+                },
+                &self.graphics,
+                &self.palette,
+            )
+        })
     }
 
     fn snapshot_incremental(&self, previous: &TerminalSnapshot) -> TerminalSnapshot {
-        incremental_snapshot_from_term(
-            &mut self.term.lock(),
-            TerminalSize {
-                cols: self.resize.cols,
-                rows: self.resize.rows,
-                cell_width: self.resize.cell_width,
-                cell_height: self.resize.cell_height,
-            },
-            &self.graphics,
-            &self.palette,
-            previous,
-        )
+        self.capture_preview(|term| {
+            incremental_snapshot_from_term(
+                term,
+                TerminalSize {
+                    cols: self.resize.cols,
+                    rows: self.resize.rows,
+                    cell_width: self.resize.cell_width,
+                    cell_height: self.resize.cell_height,
+                },
+                &self.graphics,
+                &self.palette,
+                previous,
+            )
+        })
     }
 
     fn capture_logical_viewport(
@@ -906,20 +993,22 @@ impl TerminalSessionBackend for MoshTerminalSession {
         rows: usize,
         previous: Option<&TerminalSnapshot>,
     ) -> TerminalSnapshot {
-        snapshot_from_term_with_display_offset(
-            &self.term.lock(),
-            TerminalSize {
-                cols: self.resize.cols,
-                rows: self.resize.rows,
-                cell_width: self.resize.cell_width,
-                cell_height: self.resize.cell_height,
-            },
-            &self.graphics,
-            &self.palette,
-            display_offset,
-            rows,
-            previous,
-        )
+        self.capture_preview(|term| {
+            snapshot_from_term_with_display_offset(
+                term,
+                TerminalSize {
+                    cols: self.resize.cols,
+                    rows: self.resize.rows,
+                    cell_width: self.resize.cell_width,
+                    cell_height: self.resize.cell_height,
+                },
+                &self.graphics,
+                &self.palette,
+                display_offset,
+                rows,
+                previous,
+            )
+        })
     }
 
     fn terminate_active_task(&mut self) -> Result<()> {
@@ -933,6 +1022,7 @@ impl TerminalSessionBackend for MoshTerminalSession {
         if matches!(self.lifecycle, TerminalLifecycle::Closed) {
             return;
         }
+        self.reconcile_prediction();
         if let Some(cancellation) = self.startup_cancellation.take() {
             cancellation.cancel();
         }
@@ -960,7 +1050,9 @@ impl TerminalSessionBackend for MoshTerminalSession {
             }
             self.connected = false;
         }
-        let _ = self.send_command(MoshTerminalCommand::Close);
+        if let Some(shutdown) = self.shutdown_tx.take() {
+            let _ = shutdown.send(());
+        }
         self.lifecycle = TerminalLifecycle::Closed;
     }
 }
@@ -972,6 +1064,7 @@ async fn run_mosh_terminal_worker(
     bootstrap_context: oxideterm_mosh::MoshBootstrapContext,
     initial_resize: TerminalResize,
     mut command_rx: tokio::sync::mpsc::Receiver<MoshTerminalCommand>,
+    shutdown_rx: tokio::sync::oneshot::Receiver<()>,
     worker_tx: crate::backpressure::ByteBoundedSender<MoshTerminalWorkerEvent>,
 ) {
     bootstrap.terminal_columns = u16::try_from(initial_resize.cols).unwrap_or(u16::MAX);
@@ -1016,94 +1109,94 @@ async fn run_mosh_terminal_worker(
         }
     };
     let _ = worker_tx.send_control(MoshTerminalWorkerEvent::Connected);
-    let mut owner = Some(owner);
-    let mut pending_output: Option<std::pin::Pin<Box<_>>> = None;
+    // Shutdown must also interrupt an in-flight write to a full plugin mailbox.
+    let forward = async {
+        let mut accepting_commands = true;
+        let mut pending_output: Option<std::pin::Pin<Box<_>>> = None;
 
-    loop {
-        tokio::select! {
-            biased;
-            command = command_rx.recv() => {
-                match command {
-                    Some(MoshTerminalCommand::Data { prediction_id, bytes }) => {
-                        if client.send_input_for_prediction(prediction_id, bytes).await.is_err() {
-                            let _ = worker_tx.send_control(MoshTerminalWorkerEvent::Failed(
-                                "Mosh input transport failed".to_string()));
-                            return;
-                        }
+        loop {
+            tokio::select! {
+                command = command_rx.recv(), if accepting_commands => {
+                    let result = match command {
+                        Some(MoshTerminalCommand::Data { prediction_id, mut bytes }) =>
+                            client.send_input_for_prediction(prediction_id, std::mem::take(&mut *bytes)).await,
+                        Some(MoshTerminalCommand::Resize { columns, rows }) =>
+                            client.resize(columns, rows).await,
+                        None => return,
+                    };
+                    if result.is_err() {
+                        // The supervisor still owns the ordered output tail and failure reason.
+                        accepting_commands = false;
+                        command_rx.close();
                     }
-                    Some(MoshTerminalCommand::Resize { columns, rows }) => {
-                        let _ = client.resize(columns, rows).await;
+                }
+                sent = async {
+                    match &mut pending_output {
+                        Some(send) => send.await,
+                        None => std::future::pending::<std::result::Result<(), MoshTerminalWorkerEvent>>().await,
                     }
-                    Some(MoshTerminalCommand::Close) => {
-                        if let Some(owner) = owner.take() {
-                            // Explicit cancellation abandons the display tail, but
-                            // keeps consuming protocol events until shutdown completes.
-                            let shutdown = owner.shutdown();
-                            tokio::pin!(shutdown);
-                            loop {
-                                tokio::select! {
-                                    () = &mut shutdown => break,
-                                    event = client.next_event() => if event.is_none() { break; },
-                                }
-                            }
-                        }
+                } => {
+                    pending_output = None;
+                    if sent.is_err() { return; }
+                }
+                event = client.next_event(), if pending_output.is_none() => {
+                    let Some(event) = event else {
                         let _ = worker_tx.send_control(MoshTerminalWorkerEvent::Closed(false));
                         return;
+                    };
+                    match event {
+                        oxideterm_mosh::MoshSessionEvent::Output(bytes) => {
+                            let byte_len = bytes.len();
+                            pending_output = Some(Box::pin(worker_tx.send_async(MoshTerminalWorkerEvent::Output(zeroize::Zeroizing::new(bytes)), byte_len)));
+                        }
+                        oxideterm_mosh::MoshSessionEvent::RemoteResize { columns, rows } => {
+                            let _ = worker_tx.send_control(MoshTerminalWorkerEvent::RemoteResize { columns, rows });
+                        }
+                        oxideterm_mosh::MoshSessionEvent::ConnectionStateChanged(state) => {
+                            let status = match state {
+                                oxideterm_mosh::MoshConnectionState::Connecting => MoshConnectionStatus::Connecting,
+                                oxideterm_mosh::MoshConnectionState::Connected => MoshConnectionStatus::Connected,
+                                oxideterm_mosh::MoshConnectionState::Interrupted => MoshConnectionStatus::Interrupted,
+                            };
+                            let _ = worker_tx.send_control(MoshTerminalWorkerEvent::ConnectionState(status));
+                        }
+                        oxideterm_mosh::MoshSessionEvent::Closed(outcome) => {
+                            let confirmed = !matches!(outcome, oxideterm_mosh::ShutdownOutcome::TimedOut);
+                            let _ = worker_tx.send_control(MoshTerminalWorkerEvent::Closed(confirmed));
+                            return;
+                        }
+                        oxideterm_mosh::MoshSessionEvent::Failed(error) => {
+                            let _ = worker_tx.send_control(MoshTerminalWorkerEvent::Failed(error));
+                            return;
+                        }
+                        oxideterm_mosh::MoshSessionEvent::RoundTripEstimate(milliseconds) => {
+                            let _ = worker_tx.send_control(MoshTerminalWorkerEvent::RoundTripEstimate(milliseconds));
+                        }
+                        oxideterm_mosh::MoshSessionEvent::PredictionAcknowledged(frame_id) => {
+                            let _ = worker_tx.send_control(MoshTerminalWorkerEvent::PredictionAcknowledged(frame_id));
+                        }
+                        oxideterm_mosh::MoshSessionEvent::RemoteStateAdvanced(_) => {}
                     }
-                    None => return,
-                }
-            }
-            sent = async {
-                match &mut pending_output {
-                    Some(send) => send.await,
-                    None => std::future::pending::<std::result::Result<(), MoshTerminalWorkerEvent>>().await,
-                }
-            } => {
-                pending_output = None;
-                if sent.is_err() { return; }
-            }
-            event = client.next_event(), if pending_output.is_none() => {
-                let Some(event) = event else {
-                    let _ = worker_tx.send_control(MoshTerminalWorkerEvent::Closed(false));
-                    return;
-                };
-                match event {
-                    oxideterm_mosh::MoshSessionEvent::Output(bytes) => {
-                        let byte_len = bytes.len();
-                        pending_output = Some(Box::pin(worker_tx.send_async(MoshTerminalWorkerEvent::Output(bytes), byte_len)));
-                    }
-                    oxideterm_mosh::MoshSessionEvent::RemoteResize { columns, rows } => {
-                        let _ = worker_tx.send_control(MoshTerminalWorkerEvent::RemoteResize { columns, rows });
-                    }
-                    oxideterm_mosh::MoshSessionEvent::ConnectionStateChanged(state) => {
-                        let status = match state {
-                            oxideterm_mosh::MoshConnectionState::Connecting => MoshConnectionStatus::Connecting,
-                            oxideterm_mosh::MoshConnectionState::Connected => MoshConnectionStatus::Connected,
-                            oxideterm_mosh::MoshConnectionState::Interrupted => MoshConnectionStatus::Interrupted,
-                        };
-                        let _ = worker_tx.send_control(MoshTerminalWorkerEvent::ConnectionState(status));
-                    }
-                    oxideterm_mosh::MoshSessionEvent::Closed(outcome) => {
-                        owner.take();
-                        let confirmed = !matches!(outcome, oxideterm_mosh::ShutdownOutcome::TimedOut);
-                        let _ = worker_tx.send_control(MoshTerminalWorkerEvent::Closed(confirmed));
-                        return;
-                    }
-                    oxideterm_mosh::MoshSessionEvent::Failed(error) => {
-                        let _ = worker_tx.send_control(MoshTerminalWorkerEvent::Failed(error));
-                        return;
-                    }
-                    oxideterm_mosh::MoshSessionEvent::RoundTripEstimate(milliseconds) => {
-                        let _ = worker_tx.send_control(MoshTerminalWorkerEvent::RoundTripEstimate(milliseconds));
-                    }
-                    oxideterm_mosh::MoshSessionEvent::PredictionAcknowledged(frame_id) => {
-                        let _ = worker_tx.send_control(MoshTerminalWorkerEvent::PredictionAcknowledged(frame_id));
-                    }
-                    oxideterm_mosh::MoshSessionEvent::RemoteStateAdvanced(_) => {}
                 }
             }
         }
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown_rx => {},
+        () = forward => return,
     }
+    drop(command_rx);
+    // Drain while the owner drives its bounded graceful shutdown.
+    let drain = async {
+        while let Some(event) = client.next_event().await {
+            if let oxideterm_mosh::MoshSessionEvent::Output(mut bytes) = event {
+                zeroize::Zeroize::zeroize(&mut bytes);
+            }
+        }
+    };
+    tokio::join!(owner.shutdown(), drain);
+    let _ = worker_tx.send_control(MoshTerminalWorkerEvent::Closed(false));
 }
 
 fn prediction_action_from_input(bytes: &[u8]) -> PredictionAction {
@@ -1130,56 +1223,151 @@ fn prediction_action_from_input(bytes: &[u8]) -> PredictionAction {
     }
 }
 
-fn prediction_attributes(cell: &AlacrittyCell) -> Vec<u8> {
-    let mut codes = vec!["0".to_string()];
-    if cell.flags.contains(Flags::BOLD) {
-        codes.push("1".to_string());
-    }
-    if cell.flags.contains(Flags::DIM) {
-        codes.push("2".to_string());
-    }
-    if cell.flags.contains(Flags::ITALIC) {
-        codes.push("3".to_string());
-    }
-    if cell.flags.contains(Flags::UNDERCURL) {
-        codes.push("4:3".to_string());
-    } else if cell.flags.contains(Flags::DOUBLE_UNDERLINE) {
-        codes.push("4:2".to_string());
-    } else if cell.flags.contains(Flags::DOTTED_UNDERLINE) {
-        codes.push("4:4".to_string());
-    } else if cell.flags.contains(Flags::DASHED_UNDERLINE) {
-        codes.push("4:5".to_string());
-    } else if cell.flags.contains(Flags::UNDERLINE) {
-        codes.push("4".to_string());
-    }
-    if cell.flags.contains(Flags::INVERSE) {
-        codes.push("7".to_string());
-    }
-    if cell.flags.contains(Flags::HIDDEN) {
-        codes.push("8".to_string());
-    }
-    if cell.flags.contains(Flags::STRIKEOUT) {
-        codes.push("9".to_string());
-    }
-    // Replaying the source color kind keeps predicted text themed like confirmed output.
-    codes.push(sgr_color_code(cell.fg, false));
-    codes.push(sgr_color_code(cell.bg, true));
-    format!("\u{1b}[{}m", codes.join(";")).into_bytes()
+// At most one line is copied per prediction span. The peer keeps ownership
+// of the original row, including any cells shifted past the right margin.
+struct MoshPreview {
+    line: Line,
+    column: PreviewColumn,
+    row: std::cell::RefCell<PreviewRow<AlacrittyCell>>,
 }
 
-fn sgr_color_code(color: Color, background: bool) -> String {
-    let (base, bright_base, default_code) = if background {
-        (40, 100, 49)
-    } else {
-        (30, 90, 39)
-    };
-    match color {
-        Color::Named(named) if (named as usize) < 8 => (base + named as usize).to_string(),
-        Color::Named(named) if (named as usize) < 16 => {
-            (bright_base + named as usize - 8).to_string()
+impl MoshPreview {
+    fn apply(
+        &mut self,
+        action: PredictionAction,
+        width: usize,
+        grid: &oxideterm_terminal_engine::grid::Grid<AlacrittyCell>,
+    ) {
+        match action {
+            PredictionAction::Left => self.column.0 -= width,
+            PredictionAction::Right => self.column.0 += width,
+            PredictionAction::Backspace => {
+                self.column.0 -= width;
+                let cells = &mut self.row.get_mut().as_mut_slice()[self.column.0..];
+                cells.rotate_left(width);
+                // Also restore the leading half if the prior insert cut a wide pair.
+                let start = (cells.len() - width).saturating_sub(1);
+                for (index, slot) in cells.iter_mut().enumerate().skip(start) {
+                    let original =
+                        grid[self.line].cell(PreviewColumn(grid.cursor.point.column.0 + index));
+                    *slot = AlacrittyCell {
+                        c: original.c,
+                        fg: original.fg,
+                        bg: original.bg,
+                        flags: original.flags,
+                        extra: original.extra.cloned(),
+                    };
+                }
+                if let Some(last) = cells
+                    .last_mut()
+                    .filter(|cell| cell.flags.contains(Flags::WIDE_CHAR))
+                {
+                    *last = AlacrittyCell::default();
+                }
+            }
+            PredictionAction::Barrier => {}
+            PredictionAction::PrintableAscii(_) | PredictionAction::PrintableUtf8(_) => {
+                let c = match action {
+                    PredictionAction::PrintableAscii(byte) => char::from(byte),
+                    PredictionAction::PrintableUtf8(c) => c,
+                    _ => unreachable!(),
+                };
+                let cells = &mut self.row.get_mut().as_mut_slice()[self.column.0..];
+                cells.rotate_right(width);
+                let mut cell = grid.cursor.template.clone();
+                cell.c = c;
+                cell.flags.remove(Flags::ALL_UNDERLINES);
+                cell.flags.insert(Flags::UNDERLINE);
+                if width == 2 {
+                    let mut spacer = cell.clone();
+                    spacer.c = ' ';
+                    spacer.flags.insert(Flags::WIDE_CHAR_SPACER);
+                    cells[1] = spacer;
+                    cell.flags.insert(Flags::WIDE_CHAR);
+                }
+                cells[0] = cell;
+                if let Some(last) = cells
+                    .last_mut()
+                    .filter(|cell| cell.flags.contains(Flags::WIDE_CHAR))
+                {
+                    *last = AlacrittyCell::default();
+                }
+                self.column.0 += width;
+            }
         }
-        Color::Named(_) => default_code.to_string(),
-        Color::Indexed(index) => format!("{};5;{index}", base + 8),
-        Color::Spec(rgb) => format!("{};2;{};{};{}", base + 8, rgb.r, rgb.g, rgb.b),
+    }
+
+    fn capture<R>(
+        &self,
+        term: &mut Term<LocalEventListener>,
+        capture: impl FnOnce(&mut Term<LocalEventListener>) -> R,
+    ) -> R {
+        // Restore even if a snapshot consumer unwinds with the mutex held.
+        struct Restore<'a> {
+            term: &'a mut Term<LocalEventListener>,
+            line: Line,
+            column: PreviewColumn,
+            row: &'a mut PreviewRow<AlacrittyCell>,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.term.swap_preview_row(self.line, self.row);
+                self.term.grid_mut().cursor.point.column = self.column;
+            }
+        }
+
+        let mut row = self.row.borrow_mut();
+        term.swap_preview_row(self.line, &mut row);
+        let column = std::mem::replace(&mut term.grid_mut().cursor.point.column, self.column);
+        let restore = Restore {
+            term,
+            line: self.line,
+            column,
+            row: &mut row,
+        };
+        capture(restore.term)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mosh_prediction_keeps_the_authoritative_cursor_and_right_edge() {
+    let size = TerminalSize {
+        cols: 8,
+        rows: 2,
+        cell_width: 8,
+        cell_height: 16,
+    };
+    let (listener, _events) = local_event_channel();
+    let mut term = Term::new(Config::default(), &size, listener);
+    TerminalEngine::apply_local_ansi(&mut term, b">1234567\r\x1b[C");
+    let mut overlay = PredictionOverlay::new(PredictionDisplay::Always, false);
+    let mut preview = MoshPreview {
+        line: Line(0),
+        column: PreviewColumn(1),
+        row: std::cell::RefCell::new(term.grid()[Line(0)].clone()),
+    };
+    for (frame, action, expected_col, last) in [
+        (0, PredictionAction::PrintableAscii(b'a'), 2, '6'),
+        (1, PredictionAction::PrintableUtf8('界'), 4, '4'),
+        (2, PredictionAction::Backspace, 2, '6'),
+    ] {
+        let anchor = PredictionContext {
+            row: 0,
+            column: term.grid().cursor.point.column.0 as u16,
+            columns: 8,
+            attributes: Vec::new(),
+            cursor_state: Vec::new(),
+        };
+        let width = overlay
+            .offer_edit(frame, action, Some(&anchor), Some(0))
+            .unwrap();
+        preview.apply(action, width, term.grid());
+        preview.capture(&mut term, |visible| {
+            assert_eq!(visible.grid().cursor.point.column.0, expected_col);
+            assert_eq!(visible.grid()[Line(0)].cell(PreviewColumn(7)).c, last);
+        });
+        assert_eq!(term.grid().cursor.point.column.0, 1);
+        assert_eq!(term.grid()[Line(0)].cell(PreviewColumn(7)).c, '7');
     }
 }

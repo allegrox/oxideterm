@@ -4,8 +4,7 @@
 #[cfg(test)]
 use crate::{FileInfo as RemoteFileInfo, FileType as RemoteFileType};
 use crate::{
-    ListFilter as RemoteListFilter, PreviewContent, RemoteSftpListing, SftpError,
-    SftpPreviewSaveResult, SftpSession, SortOrder as RemoteSortOrder,
+    PreviewContent, RemoteSftpListing, SftpError, SftpPreviewSaveResult, SftpSession,
     remote_listing_from_file_infos,
 };
 use oxideterm_audit::{AuditCategory, AuditContext, AuditOperation};
@@ -78,10 +77,9 @@ async fn read_preview(
     path: &str,
     offset: Option<u64>,
 ) -> Result<PreviewContent, SftpError> {
-    match offset {
-        Some(offset) => session.preview_with_offset(path, offset).await,
-        None => session.preview(path).await,
-    }
+    session
+        .browser_preview(path, offset.unwrap_or_default())
+        .await
 }
 
 pub async fn write_sftp_preview(
@@ -114,17 +112,7 @@ pub async fn list_remote_sftp_once(
     // Tauri's node_sftp_list_dir performs one SFTP path resolution inside
     // list_dir. Native used to canonicalize here and then list_dir canonicalized
     // again, adding a visible RTT on every folder change.
-    let (cwd, entries) = sftp
-        .list_dir_while(
-            path,
-            Some(RemoteListFilter {
-                show_hidden: true,
-                pattern: None,
-                sort: RemoteSortOrder::Name,
-            }),
-            current,
-        )
-        .await?;
+    let (cwd, entries) = sftp.list_dir_while(path, None, current).await?;
     Ok(remote_listing_from_file_infos(cwd, entries))
 }
 

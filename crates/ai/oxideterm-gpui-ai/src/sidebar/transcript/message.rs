@@ -9,10 +9,16 @@ const AI_USER_MESSAGE_ESTIMATED_COLUMNS_PER_LINE: usize = 42;
 fn ai_user_message_needs_collapse(content: &str) -> bool {
     let mut visual_lines = 0usize;
     for line in content.split('\n') {
-        let columns = line
-            .chars()
-            .map(|ch| if ch.is_ascii() { 1 } else { 2 })
-            .sum::<usize>();
+        let mut columns = 0usize;
+        for c in line.chars() {
+            columns += if c.is_ascii() { 1 } else { 2 };
+            if columns
+                > (AI_USER_MESSAGE_COLLAPSED_MAX_LINES - visual_lines)
+                    * AI_USER_MESSAGE_ESTIMATED_COLUMNS_PER_LINE
+            {
+                return true;
+            }
+        }
         visual_lines += columns
             .max(1)
             .div_ceil(AI_USER_MESSAGE_ESTIMATED_COLUMNS_PER_LINE);
@@ -21,6 +27,13 @@ fn ai_user_message_needs_collapse(content: &str) -> bool {
         }
     }
     false
+}
+
+#[derive(Default)]
+struct ToolDetails {
+    args: Option<serde_json::Value>,
+    formatted: std::cell::OnceCell<(Option<Arc<zeroize::Zeroizing<String>>>, SharedString)>,
+    output: std::cell::OnceCell<SharedString>,
 }
 
 impl AiAssistantSidebarView {
@@ -65,7 +78,7 @@ impl AiAssistantSidebarView {
         message: &AiChatMessage,
         last_assistant: bool,
         viewport: Option<AiMessageViewport>,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> AnyElement {
         self.render_ai_history_message(message, last_assistant, viewport, false, cx)
     }
@@ -74,7 +87,7 @@ impl AiAssistantSidebarView {
         &self,
         conversation: &str,
         message: &str,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let view = self
             .state
@@ -214,7 +227,7 @@ impl AiAssistantSidebarView {
         last_assistant: bool,
         viewport: Option<AiMessageViewport>,
         read_only: bool,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> AnyElement {
         if message
             .metadata
@@ -334,7 +347,7 @@ impl AiAssistantSidebarView {
                                             .font_family(SharedString::from(
                                                 self.tokens.metrics.font_family,
                                             ))
-                                            .text_size(px(10.0))
+                                            .text_size(px(self.tokens.metrics.ui_text_2xs))
                                             .text_color(rgb(self.tokens.ui.success))
                                             .child(delta),
                                     )
@@ -425,7 +438,7 @@ impl AiAssistantSidebarView {
                         .border_1()
                         .border_color(rgba((self.tokens.ui.accent << 8) | 0x33))
                         .bg(rgba((self.tokens.ui.accent << 8) | 0x12))
-                        .text_size(px(10.0))
+                        .text_size(px(self.tokens.metrics.ui_text_2xs))
                         .text_color(rgb(self.tokens.ui.accent))
                         .child(Self::render_lucide_icon(
                             LucideIcon::MessageSquare,
@@ -601,7 +614,12 @@ impl AiAssistantSidebarView {
                 body = body.child(self.render_ai_message_content(message, viewport, cx));
             }
             if !message.tool_calls.is_empty() {
-                body = body.child(self.render_ai_tool_calls(message, cx));
+                body = body.child(self.render_ai_tool_calls(
+                    message,
+                    &message.id,
+                    &message.tool_calls,
+                    cx,
+                ));
             }
         }
         if ai_message_is_awaiting_tool_summary(message) {
@@ -642,7 +660,7 @@ impl AiAssistantSidebarView {
                         .border_1()
                         .border_color(rgba((self.tokens.ui.accent << 8) | 0x33))
                         .bg(rgba((self.tokens.ui.accent << 8) | 0x12))
-                        .text_size(px(10.0))
+                        .text_size(px(self.tokens.metrics.ui_text_2xs))
                         .text_color(rgb(self.tokens.ui.accent))
                         .child(Self::render_lucide_icon(
                             LucideIcon::Archive,
@@ -668,7 +686,7 @@ impl AiAssistantSidebarView {
                         .border_1()
                         .border_color(rgba((self.tokens.ui.border << 8) | 0x4d))
                         .bg(rgb(self.tokens.ui.bg_sunken))
-                        .text_size(px(10.0))
+                        .text_size(px(self.tokens.metrics.ui_text_2xs))
                         .text_color(rgb(self.tokens.ui.text_muted))
                         .child(Self::render_lucide_icon(
                             LucideIcon::Scissors,
@@ -735,7 +753,7 @@ impl AiAssistantSidebarView {
                         div()
                             .min_w(px(28.0))
                             .text_align(gpui::TextAlign::Center)
-                            .text_size(px(10.0))
+                            .text_size(px(self.tokens.metrics.ui_text_2xs))
                             .text_color(rgba((self.tokens.ui.text_muted << 8) | 0x80))
                             .child(self.render_display_text_with_role_and_alpha(
                                 SelectableTextRole::PlainDocument,
@@ -839,7 +857,7 @@ impl AiAssistantSidebarView {
                             Self::render_lucide_icon(
                                 LucideIcon::Trash2,
                                 12.0,
-                                rgba((self.tokens.ui.text_muted << 8) | 0x66),
+                                rgba((self.tokens.ui.error << 8) | 0xb3),
                             ),
                             true,
                         )
@@ -904,7 +922,7 @@ impl AiAssistantSidebarView {
                                 Self::render_lucide_icon(
                                     LucideIcon::Trash2,
                                     12.0,
-                                    rgba((self.tokens.ui.text_muted << 8) | 0x66),
+                                    rgba((self.tokens.ui.error << 8) | 0xb3),
                                 ),
                                 true,
                             )
@@ -976,67 +994,114 @@ impl AiAssistantSidebarView {
         &self,
         message: &AiChatMessage,
         viewport: Option<AiMessageViewport>,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> AnyElement {
         if message.role == AiChatRole::User {
-            let group_id = selectable_text_id("ai-user-message", &message.id);
-            let collapsed = ai_user_message_needs_collapse(&message.content)
-                && !self
-                    .state
-                    .read(cx)
-                    .chat_ui()
-                    .user_message_expansion_state
-                    .contains(&message.id);
-            return div()
-                .w_full()
-                .min_w_0()
-                .when(collapsed, |block| {
-                    block
-                        .max_h(px(AI_USER_MESSAGE_COLLAPSED_MAX_HEIGHT))
-                        .overflow_hidden()
-                })
-                .text_size(px(13.0))
-                .line_height(px(AI_USER_MESSAGE_LINE_HEIGHT))
-                .text_color(rgb(self.tokens.ui.text))
-                .children(
-                    message
-                        .content
-                        .split('\n')
-                        .enumerate()
-                        .map(|(line_index, line)| {
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .child(self.render_selectable_text_in_group(
-                                    group_id,
-                                    selectable_text_id(
-                                        "ai-user-message-fragment",
-                                        (group_id, line_index),
-                                    ),
-                                    line_index,
-                                    line.to_string(),
-                                    self.tokens.ui.text,
-                                    cx,
-                                ))
-                                .into_any_element()
-                        }),
-                )
-                .into_any_element();
+            return self.render_ai_user_content(&message.id, &message.content, cx);
         }
+        self.render_ai_markdown_content(
+            &message.id,
+            &message.id,
+            &message.content,
+            message.is_streaming,
+            viewport,
+            cx,
+        )
+    }
 
+    fn render_ai_user_content(
+        &self,
+        message_id: &str,
+        content: &str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let group_id = selectable_text_id("ai-user-message", message_id);
+        let collapsed = ai_user_message_needs_collapse(content)
+            && !self
+                .state
+                .read(cx)
+                .chat_ui()
+                .user_message_expansion_state
+                .contains(message_id);
+        div()
+            .w_full()
+            .min_w_0()
+            .when(collapsed, |block| {
+                block
+                    .max_h(px(AI_USER_MESSAGE_COLLAPSED_MAX_HEIGHT))
+                    .overflow_hidden()
+            })
+            .text_size(px((self.tokens.metrics.ui_text_sm - 1.0).max(11.0)))
+            .line_height(px(AI_USER_MESSAGE_LINE_HEIGHT))
+            .text_color(rgb(self.tokens.ui.text))
+            .children(
+                content
+                    .split('\n')
+                    .take(if collapsed {
+                        AI_USER_MESSAGE_COLLAPSED_MAX_LINES
+                    } else {
+                        usize::MAX
+                    })
+                    .enumerate()
+                    .map(|(line_index, line)| {
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .child(self.render_selectable_text_in_group(
+                                group_id,
+                                selectable_text_id(
+                                    "ai-user-message-fragment",
+                                    (group_id, line_index),
+                                ),
+                                line_index,
+                                if collapsed {
+                                    line.chars()
+                                        .take(AI_USER_MESSAGE_COLLAPSED_MAX_LINES * 256)
+                                        .collect::<String>()
+                                } else {
+                                    line.to_owned()
+                                },
+                                self.tokens.ui.text,
+                                cx,
+                            ))
+                            .into_any_element()
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_ai_markdown_content(
+        &self,
+        message_id: &str,
+        owner: &str,
+        content: &str,
+        streaming: bool,
+        viewport: Option<AiMessageViewport>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let mut options = self.localized_markdown_options();
         options.code_action_label = self.i18n.t("terminal.ai.insert");
-        options.base_font_size = 13.0;
+        options.base_font_size = (self.tokens.metrics.ui_text_sm - 1.0).max(11.0);
         options.block_gap = 10.0;
         // Compact heading scale keeps headings proportional inside the narrow chat sidebar.
         options.heading_font_scales = [1.45, 1.25, 1.12, 1.0, 0.92, 0.88];
         // AI markdown lives directly above the window image in the companion
         // sidebar, so its code surfaces must use the same translucent contract.
         options.background_surface_active = self.frame().window_background;
-        let content = ai_visible_suggestion_content(&message.content);
-        let cached =
-            self.cached_ai_markdown_document(&content, &options, !message.is_streaming, cx);
-        let group_id = selectable_text_id("ai-markdown-message", &message.id);
+        let (document, measurements, top) = self.cached_ai_markdown_document(
+            message_id,
+            owner,
+            content,
+            streaming,
+            viewport.is_some(),
+            &mut options,
+            cx,
+        );
+        let group_id = selectable_text_id("ai-markdown-message", message_id);
+        if let Some(code) = options.code_windows.as_mut() {
+            code.owner = group_id;
+            code.viewport = viewport.map(|v| (v.origin, v.height));
+        }
         let workspace = cx.entity();
         let mut code_actions = self.markdown_mermaid_actions(cx);
         // Child output cannot infer authority over the currently selected terminal.
@@ -1081,14 +1146,13 @@ impl AiAssistantSidebarView {
             )
         };
         let rendered = viewport
-            .filter(|_| !message.is_streaming)
             .map(|viewport| {
                 markdown_render::render_document_windowed_selectable_with_code_actions(
-                    &cached.projection.document,
-                    &cached.layout,
+                    &document,
+                    &measurements.prepare(&document, viewport.width, &options),
                     &self.tokens,
                     &options,
-                    viewport.top,
+                    top.get().unwrap_or(viewport.top),
                     viewport.height,
                     AI_MARKDOWN_WINDOW_OVERDRAW_PX,
                     Some(&code_actions),
@@ -1097,7 +1161,7 @@ impl AiAssistantSidebarView {
             })
             .unwrap_or_else(|| {
                 markdown_render::render_document_selectable_with_code_actions(
-                    &cached.projection.document,
+                    &document,
                     &self.tokens,
                     &options,
                     Some(&code_actions),
@@ -1108,14 +1172,33 @@ impl AiAssistantSidebarView {
             .w_full()
             .min_w_0()
             .text_color(rgb(self.tokens.ui.text))
+            .relative()
             .child(rendered)
+            .when_some(viewport, |block, viewport| {
+                // A turn may have several independent Markdown windows separated by
+                // variable-height activity cards. Measure each segment in screen space.
+                block.child(
+                    gpui::canvas(
+                        move |bounds, window, _| {
+                            let local = (viewport.origin - f32::from(bounds.origin.y)).max(0.);
+                            let prior = top.replace(Some(local)).unwrap_or(viewport.top);
+                            if (prior - local).abs() > AI_MARKDOWN_WINDOW_OVERDRAW_PX * 0.25 {
+                                window.refresh();
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
             .into_any_element()
     }
 
     pub fn render_ai_follow_up_suggestions(
         &self,
         message: &AiChatMessage,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> AnyElement {
         div()
             .mt(px(self.tokens.spacing.two))
@@ -1165,11 +1248,12 @@ impl AiAssistantSidebarView {
         mut body: Div,
         message: &AiChatMessage,
         viewport: Option<AiMessageViewport>,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> Div {
         let Some(parts) = ai_turn_parts(message) else {
             return body;
         };
+        let index = ai_tool_index(message);
         for range in ai_activity_ranges(parts) {
             let segment_index = range.start;
             let segment_parts = &parts[range.clone()];
@@ -1181,6 +1265,7 @@ impl AiAssistantSidebarView {
             if ai_part_is_activity(part) {
                 body = body.child(self.render_ai_activity_segment(
                     message,
+                    &index,
                     segment_index,
                     segment_parts,
                     message.is_streaming && range.end == parts.len(),
@@ -1191,15 +1276,22 @@ impl AiAssistantSidebarView {
             match part_type {
                 "text" => {
                     if let Some(text) = part.get("text").and_then(serde_json::Value::as_str) {
-                        let text = ai_visible_suggestion_content(text);
                         if text.trim().is_empty() {
                             continue;
                         }
-                        let mut segment = message.clone();
-                        segment.id = format!("{}-text-{segment_index}", message.id);
-                        segment.content = text;
-                        segment.tool_calls.clear();
-                        body = body.child(self.render_ai_message_content(&segment, viewport, cx));
+                        let key = format!("{}-text-{segment_index}", message.id);
+                        body = body.child(if message.role == AiChatRole::User {
+                            self.render_ai_user_content(&key, text, cx)
+                        } else {
+                            self.render_ai_markdown_content(
+                                &key,
+                                &message.id,
+                                text,
+                                message.is_streaming && range.end == parts.len(),
+                                viewport,
+                                cx,
+                            )
+                        });
                     }
                 }
                 "warning" | "error" => {
@@ -1253,12 +1345,13 @@ impl AiAssistantSidebarView {
     fn render_ai_activity_segment(
         &self,
         message: &AiChatMessage,
+        index: &HashMap<&str, &serde_json::Value>,
         start: usize,
         parts: &[serde_json::Value],
         active: bool,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> AnyElement {
-        let calls = ai_activity_tool_calls(message, parts);
+        let calls = ai_activity_tool_calls(index, parts);
         if calls.len() <= 1 {
             return self
                 .render_ai_activity_steps(message, start, parts, &calls, cx)
@@ -1269,7 +1362,7 @@ impl AiAssistantSidebarView {
             status,
             AiToolStatus::PendingApproval | AiToolStatus::PendingSelection
         );
-        let needs_attention = calls.iter().any(|call| {
+        let needs_attention = calls.iter().any(|(_, call)| {
             matches!(
                 ai_tool_status_from_value(call.get("status")),
                 AiToolStatus::PendingApproval
@@ -1384,11 +1477,11 @@ impl AiAssistantSidebarView {
         message: &AiChatMessage,
         start: usize,
         parts: &[serde_json::Value],
-        calls: &[serde_json::Value],
-        cx: &mut Context<Self>,
+        calls: &[ActivityCall<'_>],
+        cx: &Context<Self>,
     ) -> Div {
         let mut steps = div().flex().flex_col().w_full().min_w_0();
-        let mut shown = std::collections::HashSet::new();
+        let mut calls = calls.iter().peekable();
         for (offset, part) in parts.iter().enumerate() {
             match part.get("type").and_then(serde_json::Value::as_str) {
                 Some("thinking") if self.state.read(cx).agents.detail.is_none() => {
@@ -1411,21 +1504,14 @@ impl AiAssistantSidebarView {
                     }
                 }
                 Some("tool_call" | "tool_result") => {
-                    let Some(id) = ai_tool_part_id(part) else {
-                        continue;
-                    };
-                    if !shown.insert(id) {
-                        continue;
-                    }
-                    if let Some(call) = calls
-                        .iter()
-                        .find(|call| call.get("id").and_then(serde_json::Value::as_str) == Some(id))
-                    {
-                        let mut segment = message.clone();
-                        segment.id = format!("{}-tools-{}", message.id, start + offset);
-                        segment.content.clear();
-                        segment.tool_calls = vec![call.clone()];
-                        steps = steps.child(self.render_ai_tool_calls(&segment, cx));
+                    if let Some((_, call)) = calls.next_if(|(index, _)| *index == offset) {
+                        let key = format!("{}-tools-{}", message.id, start + offset);
+                        steps = steps.child(self.render_ai_tool_calls(
+                            message,
+                            &key,
+                            std::slice::from_ref(call.as_ref()),
+                            cx,
+                        ));
                     }
                 }
                 _ => {}
@@ -1440,7 +1526,7 @@ impl AiAssistantSidebarView {
         segment_index: usize,
         part: &serde_json::Value,
         text: &str,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> Div {
         let code = part
             .get("code")
@@ -1527,7 +1613,7 @@ impl AiAssistantSidebarView {
         segment_index: usize,
         text: &str,
         streaming: bool,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> AnyElement {
         let thinking_key = format!("{}-thinking-{segment_index}", message.id);
         let thinking_expanded = self
@@ -1616,13 +1702,15 @@ impl AiAssistantSidebarView {
             .into_any_element()
     }
 
-    pub fn render_ai_tool_calls(
+    fn render_ai_tool_calls(
         &self,
         message: &AiChatMessage,
-        cx: &mut Context<Self>,
+        segment_id: &str,
+        calls: &[serde_json::Value],
+        cx: &Context<Self>,
     ) -> AnyElement {
         let mut block = ai_tool_block(&self.tokens);
-        for call in &message.tool_calls {
+        for call in calls {
             let approval_generation = call
                 .get("approvalGeneration")
                 .and_then(serde_json::Value::as_u64)
@@ -1642,29 +1730,82 @@ impl AiAssistantSidebarView {
                 })
                 .unwrap_or("tool")
                 .to_string();
-            let arguments = call
-                .get("arguments")
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| {
-                    call.get("function")
-                        .and_then(|function| function.get("arguments"))
-                        .and_then(serde_json::Value::as_str)
-                })
-                .unwrap_or_default()
-                .to_string();
+            let expansion_key = format!("{segment_id}:{id}");
+            let expanded = self
+                .state
+                .read(cx)
+                .chat_ui()
+                .tool_call_expansion_state
+                .contains(&expansion_key);
+            let motion_key = format!("ai:{expansion_key}:tool");
+            let show_details = self.disclosure_motions.retained(&motion_key, expanded);
             let status = ai_tool_status_from_value(call.get("status"));
-            let arguments = if status == AiToolStatus::PendingApproval {
-                self.state
-                    .read(cx)
-                    .tool_approval_previews
-                    .get(&(approval_generation, id.clone()))
-                    .map(|preview| preview.to_string())
-                    .unwrap_or(arguments)
-            } else {
-                arguments
-            };
             let risk = ai_tool_risk_from_value(call.get("risk"), &name);
-            let arguments_value = serde_json::from_str::<serde_json::Value>(&arguments).ok();
+            let approving = status == AiToolStatus::PendingApproval;
+            let preview = approving
+                .then(|| {
+                    self.state
+                        .read(cx)
+                        .tool_approval_previews
+                        .get(&(approval_generation, id.clone()))
+                        .cloned()
+                })
+                .flatten();
+            let arguments = preview
+                .as_ref()
+                .map(|text| text.as_str())
+                .or_else(|| {
+                    call.get("arguments")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| {
+                            call.pointer("/function/arguments")
+                                .and_then(serde_json::Value::as_str)
+                        })
+                })
+                .unwrap_or_default();
+            let uncached;
+            let cached;
+            let details_data = {
+                let parse = || ToolDetails {
+                    args: (show_details || approving || name == "ask_user")
+                        .then(|| serde_json::from_str(arguments).ok())
+                        .flatten(),
+                    ..Default::default()
+                };
+                let ai = self.state.read(cx);
+                if show_details
+                    && !approving
+                    && preview.is_none()
+                    && risk != AiToolRisk::CredentialSensitive
+                    && ai.agents.detail.is_none()
+                    && self
+                        .rows
+                        .as_ref()
+                        .is_some_and(|r| r.positions.contains_key(&message.id))
+                {
+                    let revision = ai
+                        .chat_ui()
+                        .message_signature_cache
+                        .borrow()
+                        .version(&message.id, false);
+                    let mut cache = self.markdown.borrow_mut();
+                    let frame = cache.frame;
+                    let slot = cache
+                        .cards
+                        .entry(expansion_key.clone())
+                        .or_insert_with(|| (frame, revision, Rc::new(parse())));
+                    if slot.1 != revision {
+                        *slot = (frame, revision, Rc::new(parse()));
+                    }
+                    slot.0 = frame;
+                    cached = slot.2.clone();
+                    cached.as_ref()
+                } else {
+                    uncached = parse();
+                    &uncached
+                }
+            };
+            let arguments_value = &details_data.args;
             let result = call.get("result").filter(|value| !value.is_null());
             if name == "ask_user"
                 && let Some(card) = self.render_ask_user_question_card(
@@ -1751,20 +1892,7 @@ impl AiAssistantSidebarView {
                 bypass_label: self.i18n.t("ai.tool_use.bypass_badge"),
             };
             let tool_mono_font = self.frame().mono_font.clone();
-            let expansion_key = format!("{}:{id}", message.id);
-            let expanded = self
-                .state
-                .read(cx)
-                .chat_ui()
-                .tool_call_expansion_state
-                .contains(&expansion_key);
             let header_key = expansion_key.clone();
-            let args_scroll =
-                self.selectable_text_scroll_handle(format!("ai-tool-args:{expansion_key}"));
-            let policy_scroll =
-                self.selectable_text_scroll_handle(format!("ai-tool-policy:{expansion_key}"));
-            let output_scroll =
-                self.selectable_text_scroll_handle(format!("ai-tool-output:{expansion_key}"));
             let mut item = ai_tool_item(&self.tokens, &view).child(
                 ai_tool_item_header(
                     &self.tokens,
@@ -1829,30 +1957,29 @@ impl AiAssistantSidebarView {
                     })
                 })
                 .flatten();
-            let command_preview = (risk != AiToolRisk::CredentialSensitive)
-                .then(|| arguments_value.as_ref().and_then(ai_tool_command_preview))
-                .flatten();
-            let argument_text = command_preview
-                .as_ref()
-                .map(|(_, parameters)| parameters.clone())
-                .unwrap_or_else(|| pretty_tool_json_or_raw(&arguments));
+            let command = (risk != AiToolRisk::CredentialSensitive)
+                .then(|| arguments_value.as_ref()?.get("command")?.as_str())
+                .flatten()
+                .filter(|text| !text.is_empty());
             // Keep the operation visible next to its decision, even with parameters collapsed.
-            let collapsed_command = command_preview
-                .as_ref()
-                .filter(|_| status == AiToolStatus::PendingApproval && !expanded)
-                .map(|(text, _)| (text, None));
+            let collapsed_command = command
+                .filter(|_| approving && !expanded)
+                .map(|text| (text, None));
             if let Some((text, enter)) = terminal_input
                 .as_ref()
-                .map(|(text, enter)| (text, *enter))
+                .map(|(text, enter)| (text.as_str(), *enter))
                 .or(collapsed_command)
             {
                 item = item.child(
                     ai_tool_args_pre(
                         &self.tokens,
                         ("ai-pending-input", ai_message_element_seed(&id)),
-                        div().child(text.as_str().to_owned()),
+                        div().child(text.to_owned()),
                         tool_mono_font.clone(),
-                        &args_scroll,
+                        &self.tool_scroll_handle(
+                            &message.id,
+                            format!("ai-tool-args:{expansion_key}"),
+                        ),
                     )
                     .text_size(px(self.tokens.metrics.ui_text_sm))
                     .text_color(rgb(self.tokens.ui.text)),
@@ -1866,236 +1993,281 @@ impl AiAssistantSidebarView {
                     );
                 }
             }
-            let mut details = ai_tool_details(&self.tokens);
-            details = details.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(self.tokens.spacing.one))
-                    .text_size(px(11.0))
-                    .text_color(rgb(self.tokens.ui.text_muted))
-                    .child(view.summary.clone())
-                    .child(view.risk_label.clone())
-                    .children(
-                        view.capability
-                            .clone()
-                            .filter(|capability| capability != &view.risk_label),
-                    ),
-            );
-            if let Some((command, _)) = command_preview {
-                let command = Arc::new(command);
-                let label = self.i18n.t("terminal.command_bar.command");
-                let content = self.render_selectable_styled_text_in_group(
-                    selectable_document_group_id(),
-                    selectable_text_id("ai-tool-command", &expansion_key),
-                    0,
-                    command.as_str().to_owned().into(),
-                    vec![gpui::TextRun {
-                        len: command.len(),
-                        font: gpui::font(tool_mono_font.clone()),
-                        color: rgb(self.tokens.ui.text).into(),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                        letter_spacing: None,
-                    }],
-                    cx,
-                );
-                let tokens = self.tokens;
-                let font = tool_mono_font.clone();
+            if show_details {
+                let (command, argument_text) = details_data
+                    .formatted
+                    .get_or_init(|| {
+                        match command.and_then(|_| {
+                            arguments_value.as_ref().and_then(ai_tool_command_preview)
+                        }) {
+                            Some((command, params)) => (Some(Arc::new(command)), params.into()),
+                            None => (
+                                None,
+                                arguments_value
+                                    .as_ref()
+                                    .and_then(|value| serde_json::to_string_pretty(value).ok())
+                                    .unwrap_or_else(|| arguments.to_owned())
+                                    .into(),
+                            ),
+                        }
+                    })
+                    .clone();
+                let mut details = ai_tool_details(&self.tokens);
                 details = details.child(
                     div()
-                        .child(ai_tool_section_label(&self.tokens, label.clone(), None))
-                        .child(
-                            ai_tool_args_pre(
-                                &self.tokens,
-                                ("ai-tool-command", ai_message_element_seed(&id)),
-                                content,
-                                tool_mono_font.clone(),
-                                &args_scroll,
-                            )
-                            .text_size(px(self.tokens.metrics.ui_text_sm))
-                            .text_color(rgb(self.tokens.ui.text))
-                            .hoverable_tooltip(move |_, cx| {
-                                cx.new(|_| AiCommandPreview {
-                                    tokens,
-                                    label: label.clone(),
-                                    command: command.clone(),
-                                    font: font.clone(),
-                                    scroll: gpui::ScrollHandle::new(),
-                                })
-                                .into()
-                            }),
+                        .flex()
+                        .flex_col()
+                        .gap(px(self.tokens.spacing.one))
+                        .text_size(px(11.0))
+                        .text_color(rgb(self.tokens.ui.text_muted))
+                        .child(view.summary.clone())
+                        .child(view.risk_label.clone())
+                        .children(
+                            view.capability
+                                .clone()
+                                .filter(|capability| capability != &view.risk_label),
                         ),
                 );
-            }
-            if !argument_text.is_empty() {
-                let argument_content = if status == AiToolStatus::PendingApproval {
-                    self.render_selectable_text(
-                        selectable_text_id("ai-tool-approval", &expansion_key),
-                        argument_text,
-                        self.tokens.ui.text_muted,
+                if let Some(command) = command {
+                    let label = self.i18n.t("terminal.command_bar.command");
+                    let content = self.render_selectable_styled_text_in_group(
+                        selectable_document_group_id(),
+                        selectable_text_id("ai-tool-command", &expansion_key),
+                        0,
+                        command.as_str().to_owned().into(),
+                        vec![gpui::TextRun {
+                            len: command.len(),
+                            font: gpui::font(tool_mono_font.clone()),
+                            color: rgb(self.tokens.ui.text).into(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                            letter_spacing: None,
+                        }],
                         cx,
-                    )
-                    .into_any_element()
-                } else {
-                    div().child(argument_text).into_any_element()
-                };
-                let parameters_scroll = self
-                    .selectable_text_scroll_handle(format!("ai-tool-parameters:{expansion_key}"));
-                details = details.child(
-                    div()
-                        .child(ai_tool_section_label(
-                            &self.tokens,
-                            self.i18n.t("ai.tool_use.arguments"),
-                            None,
-                        ))
-                        .child(ai_tool_args_pre(
-                            &self.tokens,
-                            ("ai-tool-args", ai_message_element_seed(&id)),
-                            argument_content,
-                            tool_mono_font.clone(),
-                            &parameters_scroll,
-                        )),
-                );
-            }
-            if let Some(result) = result {
-                if let Some(sources) = result
-                    .get("sources")
-                    .and_then(serde_json::Value::as_array)
-                    .filter(|sources| !sources.is_empty())
-                {
-                    details = details.child(ai_tool_section_label(
-                        &self.tokens,
-                        self.i18n.t("ai.web.sources"),
-                        None,
-                    ));
-                    for source in sources {
-                        let Some(url) = source
-                            .get("url")
-                            .and_then(serde_json::Value::as_str)
-                            .filter(|url| oxideterm_ai::web::public_web_url(url))
-                        else {
-                            continue;
-                        };
-                        let title = source
-                            .get("title")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or(url);
-                        let url = url.to_owned();
-                        let target = url.clone();
-                        details = details.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    self.workspace_toolbar_action_button(
-                                        String::new(),
-                                        Some(Self::render_lucide_icon(
-                                            LucideIcon::ExternalLink,
-                                            14.0,
-                                            rgb(self.tokens.ui.accent),
-                                        )),
-                                        ToolbarButtonOptions {
-                                            button: ButtonOptions {
-                                                variant: ButtonVariant::Ghost,
-                                                size: ButtonSize::Sm,
-                                                ..Default::default()
-                                            },
-                                            show_label: false,
-                                            text_color: Some(rgb(self.tokens.ui.accent)),
-                                            ..Default::default()
-                                        },
-                                        cx.listener(move |_this, _event, _window, cx| {
-                                            cx.open_url(&target);
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .w_full()
-                                    .min_w_0()
-                                    .justify_start()
-                                    .child(
-                                        div().min_w_0().flex_1().truncate().child(title.to_owned()),
+                    );
+                    let tokens = self.tokens;
+                    let font = tool_mono_font.clone();
+                    details = details.child(
+                        div()
+                            .child(ai_tool_section_label(&self.tokens, label.clone(), None))
+                            .child(
+                                ai_tool_args_pre(
+                                    &self.tokens,
+                                    ("ai-tool-command", ai_message_element_seed(&id)),
+                                    content,
+                                    tool_mono_font.clone(),
+                                    &self.tool_scroll_handle(
+                                        &message.id,
+                                        format!("ai-tool-args:{expansion_key}"),
                                     ),
                                 )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(self.tokens.metrics.ui_text_xs))
-                                        .text_color(rgb(self.tokens.ui.text_muted))
-                                        .child(url),
-                                ),
-                        );
-                    }
+                                .text_size(px(self.tokens.metrics.ui_text_sm))
+                                .text_color(rgb(self.tokens.ui.text))
+                                .hoverable_tooltip(move |_, cx| {
+                                    cx.new(|_| AiCommandPreview {
+                                        tokens,
+                                        label: label.clone(),
+                                        command: command.clone(),
+                                        font: font.clone(),
+                                        scroll: gpui::ScrollHandle::new(),
+                                    })
+                                    .into()
+                                }),
+                            ),
+                    );
                 }
-                if let Some(ids) = result.get("imageIds").and_then(serde_json::Value::as_array) {
-                    let images = oxideterm_ai::message_images(message)
-                        .iter()
-                        .filter(|image| ids.iter().any(|id| id.as_str() == Some(image.id.as_str())))
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    if !images.is_empty() {
-                        details = details.child(self.render_ai_images(&images, false, cx));
-                    }
-                }
-                if let Some(policy_decision) = result.pointer("/meta/policyDecision") {
+                if !argument_text.is_empty() {
+                    let argument_content = if status == AiToolStatus::PendingApproval {
+                        self.render_selectable_text(
+                            selectable_text_id("ai-tool-approval", &expansion_key),
+                            argument_text,
+                            self.tokens.ui.text_muted,
+                            cx,
+                        )
+                        .into_any_element()
+                    } else {
+                        div().child(argument_text).into_any_element()
+                    };
+                    let parameters_scroll = self.tool_scroll_handle(
+                        &message.id,
+                        format!("ai-tool-parameters:{expansion_key}"),
+                    );
                     details = details.child(
                         div()
                             .child(ai_tool_section_label(
                                 &self.tokens,
-                                self.i18n.t("ai.tool_use.policy"),
+                                self.i18n.t("ai.tool_use.arguments"),
                                 None,
                             ))
-                            .child(ai_tool_output_pre(
+                            .child(ai_tool_args_pre(
                                 &self.tokens,
-                                ("ai-tool-policy", ai_message_element_seed(&id)),
-                                self.ai_tool_policy_decision_summary(
-                                    policy_decision,
-                                    &arguments_value,
-                                ),
+                                ("ai-tool-args", ai_message_element_seed(&id)),
+                                argument_content,
                                 tool_mono_font.clone(),
-                                &policy_scroll,
+                                &parameters_scroll,
                             )),
                     );
                 }
-                let file_write_preview = result
-                    .get("acpFileWriteReview")
-                    .and_then(serde_json::Value::as_bool)
-                    .filter(|enabled| *enabled)
-                    .and_then(|_| (self.bindings.file_preview)(&id, cx));
-                let output = file_write_preview.unwrap_or_else(|| {
-                    result
-                        .get("output")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| serde_json::to_string_pretty(result).unwrap_or_default())
-                });
-                details = details.child(
-                    div()
-                        .child(ai_tool_section_label(
+                if let Some(result) = result {
+                    if let Some(sources) = result
+                        .get("sources")
+                        .and_then(serde_json::Value::as_array)
+                        .filter(|sources| !sources.is_empty())
+                    {
+                        details = details.child(ai_tool_section_label(
                             &self.tokens,
-                            self.i18n.t("ai.tool_use.output"),
-                            if status == AiToolStatus::Error {
-                                Some(AiTone::Red)
-                            } else {
-                                None
-                            },
-                        ))
-                        .child(ai_tool_output_pre(
-                            &self.tokens,
-                            ("ai-tool-output", ai_message_element_seed(&id)),
-                            output,
-                            tool_mono_font.clone(),
-                            &output_scroll,
-                        )),
-                );
-            }
-            let motion_key = format!("ai:{expansion_key}:tool");
-            if self.disclosure_motions.retained(&motion_key, expanded) {
+                            self.i18n.t("ai.web.sources"),
+                            None,
+                        ));
+                        for source in sources {
+                            let Some(url) = source
+                                .get("url")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|url| oxideterm_ai::web::public_web_url(url))
+                            else {
+                                continue;
+                            };
+                            let title = source
+                                .get("title")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or(url);
+                            let url = url.to_owned();
+                            let target = url.clone();
+                            details = details.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        self.workspace_toolbar_action_button(
+                                            String::new(),
+                                            Some(Self::render_lucide_icon(
+                                                LucideIcon::ExternalLink,
+                                                14.0,
+                                                rgb(self.tokens.ui.accent),
+                                            )),
+                                            ToolbarButtonOptions {
+                                                button: ButtonOptions {
+                                                    variant: ButtonVariant::Ghost,
+                                                    size: ButtonSize::Sm,
+                                                    ..Default::default()
+                                                },
+                                                show_label: false,
+                                                text_color: Some(rgb(self.tokens.ui.accent)),
+                                                ..Default::default()
+                                            },
+                                            cx.listener(move |_this, _event, _window, cx| {
+                                                cx.open_url(&target);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .w_full()
+                                        .min_w_0()
+                                        .justify_start()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .truncate()
+                                                .child(title.to_owned()),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(self.tokens.metrics.ui_text_xs))
+                                            .text_color(rgb(self.tokens.ui.text_muted))
+                                            .child(url),
+                                    ),
+                            );
+                        }
+                    }
+                    if let Some(ids) = result.get("imageIds").and_then(serde_json::Value::as_array)
+                    {
+                        let ids: HashSet<_> =
+                            ids.iter().filter_map(serde_json::Value::as_str).collect();
+                        let images = oxideterm_ai::message_images(message)
+                            .iter()
+                            .filter(|image| ids.contains(image.id.as_str()))
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        if !images.is_empty() {
+                            details = details.child(self.render_ai_images(&images, false, cx));
+                        }
+                    }
+                    if let Some(policy_decision) = result.pointer("/meta/policyDecision") {
+                        details = details.child(
+                            div()
+                                .child(ai_tool_section_label(
+                                    &self.tokens,
+                                    self.i18n.t("ai.tool_use.policy"),
+                                    None,
+                                ))
+                                .child(ai_tool_output_pre(
+                                    &self.tokens,
+                                    ("ai-tool-policy", ai_message_element_seed(&id)),
+                                    self.ai_tool_policy_decision_summary(
+                                        policy_decision,
+                                        arguments_value,
+                                    ),
+                                    tool_mono_font.clone(),
+                                    &self.tool_scroll_handle(
+                                        &message.id,
+                                        format!("ai-tool-policy:{expansion_key}"),
+                                    ),
+                                )),
+                        );
+                    }
+                    let file_write_preview = result
+                        .get("acpFileWriteReview")
+                        .and_then(serde_json::Value::as_bool)
+                        .filter(|enabled| *enabled)
+                        .and_then(|_| (self.bindings.file_preview)(&id, cx));
+                    let output = file_write_preview
+                        .map(SharedString::from)
+                        .unwrap_or_else(|| {
+                            details_data
+                                .output
+                                .get_or_init(|| {
+                                    result
+                                        .get("output")
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(str::to_owned)
+                                        .unwrap_or_else(|| {
+                                            serde_json::to_string_pretty(result).unwrap_or_default()
+                                        })
+                                        .into()
+                                })
+                                .clone()
+                        });
+                    details = details.child(
+                        div()
+                            .child(ai_tool_section_label(
+                                &self.tokens,
+                                self.i18n.t("ai.tool_use.output"),
+                                if status == AiToolStatus::Error {
+                                    Some(AiTone::Red)
+                                } else {
+                                    None
+                                },
+                            ))
+                            .child(ai_tool_output_pre(
+                                &self.tokens,
+                                ("ai-tool-output", ai_message_element_seed(&id)),
+                                output,
+                                tool_mono_font.clone(),
+                                &self.tool_scroll_handle(
+                                    &message.id,
+                                    format!("ai-tool-output:{expansion_key}"),
+                                ),
+                            )),
+                    );
+                }
+
                 item = item.child(self.disclosure_motions.render(
                     &motion_key,
                     &self.tokens,
@@ -2104,17 +2276,17 @@ impl AiAssistantSidebarView {
                 ));
             }
 
-            if status == AiToolStatus::Error
+            if matches!(status, AiToolStatus::Error | AiToolStatus::Rejected)
                 && let Some((action_label_key, action_prompt)) =
                     recovery_code.and_then(ai_runtime_recovery_action)
             {
-                let prompt = action_prompt.to_string();
+                let prompt = self.i18n.t(action_prompt);
                 item = item.child(ai_tool_approval_bar(
                     &self.tokens,
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(10.0))
+                        .text_size(px(self.tokens.metrics.ui_text_2xs))
                         .text_color(rgba((self.tokens.ui.text_muted << 8) | 0xcc))
                         .child(self.i18n.t("ai.tool_use.recoverable_error")),
                     ai_tool_approval_button(
@@ -2160,7 +2332,7 @@ impl AiAssistantSidebarView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(10.0))
+                            .text_size(px(self.tokens.metrics.ui_text_2xs))
                             .text_color(rgba((self.tokens.ui.text_muted << 8) | 0xcc))
                             .child(self.i18n.t(if wait_expired {
                                 "settings_view.ai.wait_expired"
@@ -2275,7 +2447,7 @@ impl AiAssistantSidebarView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(10.0))
+                            .text_size(px(self.tokens.metrics.ui_text_2xs))
                             .text_color(rgba((self.tokens.ui.text_muted << 8) | 0xcc))
                             .child(self.i18n.t("ai.tool_use.approval_required")),
                         option_buttons,
@@ -2311,7 +2483,7 @@ impl AiAssistantSidebarView {
                         .py(px(self.tokens.spacing.two))
                         .child(
                             div()
-                                .text_size(px(10.0))
+                                .text_size(px(self.tokens.metrics.ui_text_2xs))
                                 .text_color(rgba((self.tokens.ui.text_muted << 8) | 0xcc))
                                 .child(self.i18n.t("ai.tool_use.choose_target")),
                         )
@@ -2375,7 +2547,7 @@ impl AiAssistantSidebarView {
                                     .when(!kind.is_empty(), |row| {
                                         row.child(
                                             div()
-                                                .text_size(px(9.0))
+                                                .text_size(px(self.tokens.metrics.ui_text_2xs))
                                                 .text_color(rgba(
                                                     (self.tokens.ui.text_muted << 8) | 0x99,
                                                 ))
@@ -2432,7 +2604,7 @@ impl AiAssistantSidebarView {
     pub fn render_ai_tool_summary_indicator(
         &self,
         message: &AiChatMessage,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> AnyElement {
         div()
             .flex()
@@ -2466,7 +2638,7 @@ impl AiAssistantSidebarView {
             .into_any_element()
     }
 
-    pub fn render_ai_message_edit_body(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_ai_message_edit_body(&self, cx: &Context<Self>) -> AnyElement {
         let save_disabled = self
             .state
             .read(cx)
@@ -2569,7 +2741,7 @@ impl AiAssistantSidebarView {
         status: AiToolStatus,
         arguments_value: Option<&serde_json::Value>,
         result: Option<&serde_json::Value>,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let question = result
             .and_then(|value| value.get("question"))
@@ -2698,12 +2870,7 @@ impl AiAssistantSidebarView {
             );
 
         if active && !options.is_empty() {
-            let mut list = div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(6.0));
+            let mut list = div().w_full().min_w_0().flex().flex_col().gap(px(6.0));
             for (index, option) in options.into_iter().enumerate() {
                 let answer_value = option.to_owned();
                 let call_id = id.to_owned();
@@ -2736,7 +2903,7 @@ impl AiAssistantSidebarView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(10.0))
+                            .text_size(px(self.tokens.metrics.ui_text_2xs))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(ui.accent))
                             .child((index + 1).to_string()),
@@ -2819,7 +2986,7 @@ impl AiAssistantSidebarView {
         &self,
         generation: u64,
         id: &str,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let (request, selections) = {
             let ai = self.state.read(cx);
@@ -2874,21 +3041,9 @@ impl AiAssistantSidebarView {
                     for (option_index, option) in question.options.iter().enumerate() {
                         let selected = selections[question_index].contains(&option.id);
                         let call_id = id.to_owned();
-                        body = body.child(self.agent_control(
-                            format!(
-                                "cursor-choice-{generation}-{id}-{question_index}-{option_index}"
-                            ),
-                            option.label.clone(),
-                            checkbox(
-                                &self.tokens,
-                                format!(
-                                    "cursor-choice-{generation}-{id}-{question_index}-{}",
-                                    option.id
-                                ),
-                                option.label.clone(),
-                                selected,
-                            ),
-                            move |this, _, cx| {
+                        let toggle_view = cx.entity().clone();
+                        let toggle_action = std::rc::Rc::new(
+                            move |this: &mut AiAssistantSidebarView, cx: &mut Context<AiAssistantSidebarView>| {
                                 this.state.update(cx, |ai, _| {
                                     ai.select_cursor_option(
                                         generation,
@@ -2899,8 +3054,44 @@ impl AiAssistantSidebarView {
                                 });
                                 cx.notify();
                             },
-                            cx,
-                        ));
+                        );
+                        let on_click = toggle_action.clone();
+                        let on_key = toggle_action.clone();
+                        let focus_ring = oxideterm_gpui_ui::tauri_focus_visible_ring(&self.tokens);
+                        body = body.child(
+                            checkbox(
+                                &self.tokens,
+                                format!(
+                                    "cursor-choice-{generation}-{id}-{question_index}-{}",
+                                    option.id
+                                ),
+                                option.label.clone(),
+                                selected,
+                            )
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(move |style| style.shadow(focus_ring))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                on_click(this, cx);
+                                cx.stop_propagation();
+                            }))
+                            .on_key_down(cx.listener(
+                                move |this, event: &gpui::KeyDownEvent, _window, cx| {
+                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                        on_key(this, cx);
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
+                            .on_a11y_action(
+                                gpui::AccessibleAction::Click,
+                                move |_, _, cx| {
+                                    toggle_view.update(cx, |this, cx| {
+                                        toggle_action(this, cx);
+                                    });
+                                },
+                            ),
+                        );
                     }
                 }
             }
@@ -3088,39 +3279,74 @@ fn ai_tool_part_id(part: &serde_json::Value) -> Option<&str> {
     ) {
         return None;
     }
-    part.get("id")
-        .or_else(|| part.get("toolCallId"))
-        .and_then(serde_json::Value::as_str)
-        .filter(|id| !id.is_empty())
+    part.get(if part["type"] == "tool_result" {
+        "toolCallId"
+    } else {
+        "id"
+    })
+    .and_then(serde_json::Value::as_str)
+    .filter(|id| !id.is_empty())
 }
 
-fn ai_activity_tool_calls(
-    message: &AiChatMessage,
+type ActivityCall<'a> = (usize, std::borrow::Cow<'a, serde_json::Value>);
+
+fn ai_tool_index(message: &AiChatMessage) -> HashMap<&str, &serde_json::Value> {
+    let mut index = HashMap::with_capacity(message.tool_calls.len());
+    for call in &message.tool_calls {
+        if let Some(id) = call.get("id").and_then(serde_json::Value::as_str) {
+            index.entry(id).or_insert(call);
+        }
+    }
+    index
+}
+
+fn ai_activity_tool_calls<'a>(
+    live: &HashMap<&str, &'a serde_json::Value>,
     parts: &[serde_json::Value],
-) -> Vec<serde_json::Value> {
-    let mut calls = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for part in parts {
+) -> Vec<ActivityCall<'a>> {
+    use std::borrow::Cow;
+    // Replay entries can be result-first. Resolve within this segment only;
+    // text and warning boundaries must not join unrelated calls.
+    let mut replay = HashMap::new();
+    let mut order = Vec::new();
+    let mut seen = HashSet::new();
+    for (offset, part) in parts.iter().enumerate() {
         let Some(id) = ai_tool_part_id(part) else {
             continue;
         };
-        if !seen.insert(id) {
-            continue;
+        if seen.insert(id) {
+            order.push((offset, id));
         }
-        if let Some(call) = message
-            .tool_calls
-            .iter()
-            .find(|call| call.get("id").and_then(serde_json::Value::as_str) == Some(id))
-        {
-            calls.push(call.clone());
-        } else if let Some(call) = ai_tool_call_value_from_turn_parts(id, parts) {
-            calls.push(call);
+        // Results may also have a distinct event ID; only toolCallId pairs them.
+        let pair_id = if part["type"] == "tool_result" {
+            part.get("toolCallId").and_then(serde_json::Value::as_str)
+        } else {
+            part.get("id").and_then(serde_json::Value::as_str)
+        };
+        if let Some(pair_id) = pair_id.filter(|id| !live.contains_key(id)) {
+            let fields = replay.entry(pair_id).or_insert((None, None));
+            match part["type"].as_str() {
+                Some("tool_call") if fields.0.is_none() => fields.0 = Some(part),
+                Some("tool_result") if fields.1.is_none() => fields.1 = Some(part),
+                _ => {}
+            }
         }
     }
-    calls
+    order
+        .into_iter()
+        .filter_map(|(offset, id)| {
+            let value = if let Some(&call) = live.get(id) {
+                Cow::Borrowed(call)
+            } else {
+                let (call, result) = replay.remove(id)?;
+                Cow::Owned(ai_tool_call_value_from_turn_parts(id, call?, result))
+            };
+            Some((offset, value))
+        })
+        .collect()
 }
 
-fn ai_tool_group_status(calls: &[serde_json::Value]) -> AiToolStatus {
+fn ai_tool_group_status(calls: &[ActivityCall<'_>]) -> AiToolStatus {
     [
         AiToolStatus::PendingApproval,
         AiToolStatus::PendingSelection,
@@ -3135,14 +3361,14 @@ fn ai_tool_group_status(calls: &[serde_json::Value]) -> AiToolStatus {
     .find(|status| {
         calls
             .iter()
-            .any(|call| ai_tool_status_from_value(call.get("status")) == *status)
+            .any(|(_, call)| ai_tool_status_from_value(call.get("status")) == *status)
     })
     .unwrap_or(AiToolStatus::Pending)
 }
 
-fn ai_tool_group_duration(calls: &[serde_json::Value]) -> Option<u64> {
+fn ai_tool_group_duration(calls: &[ActivityCall<'_>]) -> Option<u64> {
     // Tool durations can overlap; this is cumulative tool time, not wall-clock latency.
-    calls.iter().try_fold(0u64, |total, call| {
+    calls.iter().try_fold(0u64, |total, (_, call)| {
         total.checked_add(call.pointer("/result/meta/durationMs")?.as_u64()?)
     })
 }
@@ -3162,12 +3388,22 @@ fn ai_runtime_recovery_message_key(code: &str) -> Option<&'static str> {
         "agent_direction_changed" => Some("settings_view.ai.replanning"),
         "dependency_failed" => Some("settings_view.ai.dependency_failed"),
         "agent_wait_paused" => Some("settings_view.ai.stop_waiting"),
-        "command_outcome_unknown" => Some("settings_view.ai.resource_unknown"),
-        "runtime_handle_missing"
-        | "runtime_handle_expired"
-        | "runtime_owner_closed"
-        | "runtime_owner_replaced"
-        | "runtime_capability_unavailable" => Some("ai.tool_use.recovery.stale_target"),
+        "command_outcome_unknown" | "terminal_command_not_found" => {
+            Some("ai.tool_use.recovery.unknown")
+        }
+        "terminal_command_pending" => Some("ai.tool_use.recovery.pending"),
+        "terminal_wait_timeout" | "terminal_command_wait_timeout" => {
+            Some("ai.tool_use.recovery.timeout")
+        }
+        "terminal_taken_over" => Some("ai.tool_use.recovery.taken_over"),
+        "terminal_not_ready" => Some("ai.tool_use.recovery.not_ready"),
+        "agent_no_progress" => Some("ai.tool_use.recovery.stalled"),
+        "tool_budget_limit" => Some("settings_view.ai.tool_round_limit"),
+        "runtime_handle_missing" | "runtime_handle_expired" => Some("ai.tool_use.recovery.handle"),
+        "runtime_capability_unavailable" => Some("ai.tool_use.recovery.capability"),
+        "runtime_owner_closed" | "runtime_owner_replaced" => {
+            Some("ai.tool_use.recovery.stale_target")
+        }
         "runtime_state_changed_after_approval" => {
             Some("ai.tool_use.recovery.state_changed_after_approval")
         }
@@ -3183,6 +3419,14 @@ fn ai_runtime_recovery_message_key(code: &str) -> Option<&'static str> {
 
 fn ai_runtime_recovery_action(code: &str) -> Option<(&'static str, &'static str)> {
     match code {
+        "terminal_command_pending"
+        | "terminal_wait_timeout"
+        | "terminal_command_wait_timeout"
+        | "command_outcome_unknown"
+        | "terminal_command_not_found" => Some((
+            "ai.tool_use.recovery.check",
+            "ai.tool_use.recovery.check_prompt",
+        )),
         "runtime_handle_missing"
         | "runtime_handle_expired"
         | "runtime_owner_closed"
@@ -3191,11 +3435,11 @@ fn ai_runtime_recovery_action(code: &str) -> Option<(&'static str, &'static str)
         | "runtime_state_changed_after_approval"
         | "resource_removed" => Some((
             "ai.tool_use.recovery.rediscover",
-            "Rediscover the current target and retry the requested operation.",
+            "ai.tool_use.recovery.rediscover_prompt",
         )),
         "resource_disconnected" | "credential_interaction_required" => Some((
             "ai.tool_use.recovery.connect",
-            "Use the normal saved-connection flow, then retry the requested operation.",
+            "ai.tool_use.recovery.connect_prompt",
         )),
         _ => None,
     }
@@ -3228,24 +3472,11 @@ pub fn ai_turn_parts(message: &AiChatMessage) -> Option<&Vec<serde_json::Value>>
         .and_then(serde_json::Value::as_array)
 }
 
-pub fn ai_tool_call_value_from_turn_parts(
+fn ai_tool_call_value_from_turn_parts(
     id: &str,
-    parts: &[serde_json::Value],
-) -> Option<serde_json::Value> {
-    let call = parts.iter().find(|part| {
-        part.get("type").and_then(serde_json::Value::as_str) == Some("tool_call")
-            && part
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|existing| existing == id)
-    })?;
-    let result = parts.iter().find(|part| {
-        part.get("type").and_then(serde_json::Value::as_str) == Some("tool_result")
-            && part
-                .get("toolCallId")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|existing| existing == id)
-    });
+    call: &serde_json::Value,
+    result: Option<&serde_json::Value>,
+) -> serde_json::Value {
     let name = call
         .get("name")
         .and_then(serde_json::Value::as_str)
@@ -3288,7 +3519,7 @@ pub fn ai_tool_call_value_from_turn_parts(
             }),
         );
     }
-    Some(value)
+    value
 }
 
 pub fn ai_tool_risk_from_value(value: Option<&serde_json::Value>, tool_name: &str) -> AiToolRisk {
@@ -3331,13 +3562,6 @@ pub fn ai_tool_status_color(tokens: &oxideterm_theme::ThemeTokens, status: AiToo
         AiToolStatus::Running | AiToolStatus::Approved => tokens.ui.accent,
         AiToolStatus::Pending => tokens.ui.warning,
     }
-}
-
-pub fn pretty_tool_json_or_raw(value: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(value)
-        .ok()
-        .and_then(|parsed| serde_json::to_string_pretty(&parsed).ok())
-        .unwrap_or_else(|| value.to_string())
 }
 
 // Decode only the JSON string boundary. Shell escapes inside the command are executable text.
@@ -3419,7 +3643,7 @@ mod command_preview_tests {
         let parts = serde_json::json!([
             {"type":"thinking", "id":"reasoning", "text":"inspect"},
             {"type":"tool_call", "id":"a", "name":"list_targets", "argumentsText":"{}"},
-            {"type":"tool_result", "toolCallId":"a", "success":true, "output":"targets"},
+            {"type":"tool_result","id":"result-a", "toolCallId":"a", "success":true, "output":"targets"},
             {"type":"thinking", "text":"execute"},
             {"type":"tool_call", "id":"b", "name":"run_command", "argumentsText":"{\"command\":\"pwd\"}"},
             {"type":"tool_result", "toolCallId":"b", "success":false, "output":"failed"},
@@ -3441,7 +3665,10 @@ mod command_preview_tests {
             "tool_calls":[{"id":"b", "name":"run_command", "status":"pending_approval", "approvalGeneration":7}]
         })).unwrap();
         assert_eq!(
-            ai_activity_tool_calls(&message, &parts[..7]),
+            ai_activity_tool_calls(&ai_tool_index(&message), &parts[..7])
+                .into_iter()
+                .map(|(_, value)| value.into_owned())
+                .collect::<Vec<_>>(),
             vec![
                 serde_json::json!({"id":"a", "name":"list_targets", "arguments":"{}", "status":"completed", "result":{"ok":true,"output":"targets"}}),
                 serde_json::json!({"id":"b", "name":"run_command", "status":"pending_approval", "approvalGeneration":7})
@@ -3451,9 +3678,15 @@ mod command_preview_tests {
             "id":"history", "role":"assistant", "content":"", "timestamp_ms":0
         }))
         .unwrap();
-        let calls = ai_activity_tool_calls(&replay, &parts[..7]);
+        let mut history = parts[..7].to_vec();
+        history[5]["id"] = serde_json::json!("event-b");
+        let calls = ai_activity_tool_calls(&ai_tool_index(&replay), &history);
         assert_eq!(
-            calls[1],
+            calls.iter().map(|(offset, _)| *offset).collect::<Vec<_>>(),
+            [1, 4]
+        );
+        assert_eq!(
+            *calls[1].1,
             serde_json::json!({"id":"b", "name":"run_command", "arguments":"{\"command\":\"pwd\"}", "status":"error", "result":{"ok":false,"output":"failed"}})
         );
     }

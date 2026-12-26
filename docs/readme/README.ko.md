@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="../../docs/media/readme-header/ko.png" alt="OxideTerm — 원격 서버 작업을 위한 무료 네이티브 SSH 클라이언트." width="920">
+<img src="../../docs/media/readme-header/en.png" alt="OxideTerm — 원격 서버 작업을 위한 무료 네이티브 SSH 클라이언트." width="920">
 
 ---
 
@@ -15,6 +15,7 @@
 [**다운로드**](https://github.com/AnalyseDeCircuit/oxideterm/releases/latest) ·
 [**문서**](https://oxideterm.app) ·
 [**변경 이력**](../../.github/release-notes/stable-changelog.md) ·
+[**FAQ**](#faq) ·
 [**문제 보고**](https://github.com/AnalyseDeCircuit/oxideterm/issues)
 
 [English](../../README.md) | [简体中文](README.zh-Hans.md) | [繁體中文](README.zh-Hant.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Français](README.fr.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Italiano](README.it.md) | [Português](README.pt-BR.md) | [Tiếng Việt](README.vi.md)
@@ -34,7 +35,7 @@ OxideTerm은 macOS, Windows, Linux를 지원하는 무료 오픈 소스 네이�
 - **호스트를 그대로 옮겨 오세요.** `~/.ssh/config`는 물론 SecureCRT, Xshell, Termius, MobaXterm, WindTerm, Electerm, FinalShell, XTerminal에서 가져올 수 있으며, 저장 전에 미리 볼 수 있습니다.
 - **어디서나 실행, 무엇이든 연결.** macOS, Windows, Linux(x64, ARM64, RISC-V, LoongArch64) 및 [iOS·Android](https://github.com/AnalyseDeCircuit/OxideTerm-mobile). SSH, SFTP, RDP/VNC/SPICE, Mosh, Eternal Terminal, Docker, 시리얼, Telnet, BLE를 지원하며, 오래된 OpenSSH 서버부터 양자 내성 KEX와 SM2/SM3/SM4(GMSSL)까지 연결합니다.
 - **꾸준한 유지보수와 정기적인 업데이트.**
-- **가벼운 메모리.** Zed의 기반인 [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)로 GPU에서 그립니다. Electron, WebView, GC가 없습니다. 스크롤백 압축과 함께 유휴 상태에서 macOS 약 81 MB, Windows 약 24 MB.
+- **가벼운 메모리.** Zed의 기반인 [GPUI](https://gpui.rs/)로 GPU에서 그립니다. Electron, WebView, GC가 없습니다. 스크롤백 압축과 함께 유휴 상태에서 macOS 약 81 MB, Windows 약 24 MB.
 - **취향대로.** 앱과 터미널 테마를 따로 설정하고, 내장 테마 편집기, 반투명 유리 효과, 이미지·동영상 배경, 탭당 최대 16개 분할 창을 지원합니다.
 - **오프라인 지원, AI는 선택.** 스위치 하나 또는 `--offline` 플래그로 업데이트 확인, 버전 기록, 플러그인 마켓플레이스 요청을 끕니다. 로컬 및 인트라넷 연결은 그대로 동작하므로 폐쇄망에도 적합합니다. AI는 직접 켜기 전까지 꺼져 있습니다. 어느 경우든 계정이 필요 없고 텔레메트리도 없습니다.
 - **코딩 에이전트를 위해.** Claude Code와 Codex는 ACP로 연결되고, 다른 에이전트 CLI는 클릭 한 번으로 실행됩니다. MCP를 통해 에이전트가 열린 터미널을 읽고 호스트에 연결할 수 있으며, 권한은 언제든 철회할 수 있습니다. `SKILL.md` 스킬과 내장 원격 IDE도 제공합니다.
@@ -401,6 +402,23 @@ nix run github:AnalyseDeCircuit/oxideterm
 
 ---
 
+<a id="faq"></a>
+
+## 자주 묻는 질문(FAQ)
+
+- **계정, 텔레메트리, AI 기능이 필수인가요?**
+  아니요. 계정 시스템과 텔레메트리가 없으며 OxideSens AI는 기본적으로 꺼져 있습니다. 망 분리 환경에서는 `--offline` 옵션(또는 설정의 오프라인 모드)으로 업데이트 확인, 릴리스 이력, 플러그인 마켓 요청을 차단한 채 로컬 및 사내 연결을 그대로 사용할 수 있습니다.
+- **비밀번호와 개인 키는 어디에 저장되나요?**
+  자격 증명은 시스템 키체인(macOS 키체인, Windows 자격 증명 관리자, Linux libsecret)에 저장되며 메모리 내 민감 데이터는 해제 시 제로화됩니다. 일반 설정 파일에는 민감하지 않은 메타데이터와 안전한 참조만 저장합니다.
+- **기존 SSH 클라이언트의 호스트 설정을 가져올 수 있나요?**
+  예. `~/.ssh/config`는 물론 SecureCRT, Xshell, Termius, MobaXterm, WindTerm, Electerm, FinalShell, XTerminal, PuTTY, `.oxide` 번들을 저장 전 미리보기로 확인하며 가져올 수 있습니다.
+- **창이 정상적으로 그려지지 않거나 빈 화면이 나오면 어떻게 하나요?**
+  환경 변수 `OXIDETERM_RENDER_PROFILE=compatibility`를 설정해 다시 실행하고, GPU·Wayland/X11·IME 관련 상세 해결법은 [문제 해결 가이드](../user-guide/en/troubleshooting.md)를 참고하세요.
+- **CLI, 플러그인 API, MCP 문서는 어디에 있나요?**
+  [CLI 레퍼런스](../user-guide/en/cli.md), [플러그인 개발 및 API 가이드](../user-guide/en/plugin-development.md), [AI 및 MCP 가이드](../user-guide/en/ai-and-mcp.md), 그리고 전체 [사용자 가이드](../user-guide/en/README.md)를 확인하세요.
+
+---
+
 <a id="build-from-source"></a>
 
 ## 소스에서 빌드
@@ -478,7 +496,7 @@ OxideTerm을 더 나은 앱으로 만드는 데 함께해 주시는 모든 분�
 OxideTerm은 다음 오픈 소스 프로젝트를 기반으로 합니다:
 
 - [russh](https://github.com/warp-tech/russh)와 [aws-lc-rs](https://github.com/aws/aws-lc-rs): SSH 및 암호화
-- [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui): Zed의 GPU UI 프레임워크
+- [GPUI](https://gpui.rs/): Zed의 GPU UI 프레임워크
 - [Alacritty](https://github.com/alacritty/alacritty): [OxideTerm 터미널 엔진](../../crates/terminal/oxideterm-terminal-engine/UPSTREAM.md)의 화면 관리, 네이티브 PTY 및 참조 테스트의 기반
 - [portable-pty](https://github.com/wez/wezterm/tree/main/pty): 로컬 셸, Windows에서는 ConPTY
 - [Tokio](https://tokio.rs): 비동기 런타임

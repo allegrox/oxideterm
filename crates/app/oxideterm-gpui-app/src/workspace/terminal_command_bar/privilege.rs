@@ -3,11 +3,13 @@
 
 use super::*;
 
+enum PrivilegeOwner {
+    Local,
+    Ssh(NodeId, Option<String>),
+}
+
 impl WorkspaceApp {
-    pub(super) fn active_privilege_scope_credentials(
-        &self,
-        cx: &App,
-    ) -> Option<PrivilegeCredentialScope> {
+    fn active_privilege_owner(&self, cx: &App) -> Option<PrivilegeOwner> {
         let pane = self.active_pane(cx)?;
         if self
             .plugin_entity
@@ -17,26 +19,7 @@ impl WorkspaceApp {
             return None;
         }
         match self.active_terminal_kind(cx)? {
-            oxideterm_terminal::TerminalSessionKind::LocalPty => {
-                // Local shell sudo/su prompts have no SavedConnection owner. Use a
-                // dedicated store scope so secrets are never confused with SSH
-                // connection credentials.
-                let connection_id = LOCAL_SHELL_PRIVILEGE_CONNECTION_ID.to_string();
-                let credentials = self
-                    .connection_store
-                    .list_privilege_credentials(&connection_id)
-                    .unwrap_or_default();
-                log_privilege_prompt_helper(format_args!(
-                    "scope resolved: scope=local credentials_count={}",
-                    credentials.len()
-                ));
-                Some(PrivilegeCredentialScope {
-                    connection_id: Some(connection_id),
-                    host: String::new(),
-                    exact: credentials,
-                    common: Vec::new(),
-                })
-            }
+            oxideterm_terminal::TerminalSessionKind::LocalPty => Some(PrivilegeOwner::Local),
             oxideterm_terminal::TerminalSessionKind::SshPty => {
                 let Some(session_id) = self.active_terminal_session_id(cx) else {
                     log_privilege_prompt_helper(format_args!(
@@ -66,6 +49,59 @@ impl WorkspaceApp {
                 let connection_id = self
                     .ssh_privilege_scope_id_for_node(&node_id)
                     .filter(|id| self.connection_store.get(id).is_some());
+                Some(PrivilegeOwner::Ssh(node_id, connection_id))
+            }
+            _ => None,
+        }
+    }
+
+    fn has_active_privilege_credentials(&self, cx: &App) -> bool {
+        let has = |id: &str| {
+            self.connection_store
+                .privilege_credential_count(id)
+                .is_ok_and(|n| n != 0)
+        };
+        match self.active_privilege_owner(cx) {
+            Some(PrivilegeOwner::Local) => has(LOCAL_SHELL_PRIVILEGE_CONNECTION_ID),
+            Some(PrivilegeOwner::Ssh(node, id)) => {
+                // A shared credential for some other host must not arm a timer.
+                id.as_deref().is_some_and(has)
+                    || (has(SSH_COMMON_PRIVILEGE_SCOPE_ID)
+                        && !self
+                            .privilege_credentials_for_owner(PrivilegeOwner::Ssh(node, id))
+                            .is_empty())
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn active_privilege_scope_credentials(
+        &self,
+        cx: &App,
+    ) -> Option<PrivilegeCredentialScope> {
+        Some(self.privilege_credentials_for_owner(self.active_privilege_owner(cx)?))
+    }
+
+    fn privilege_credentials_for_owner(&self, owner: PrivilegeOwner) -> PrivilegeCredentialScope {
+        match owner {
+            PrivilegeOwner::Local => {
+                let connection_id = LOCAL_SHELL_PRIVILEGE_CONNECTION_ID.to_string();
+                let credentials = self
+                    .connection_store
+                    .list_privilege_credentials(&connection_id)
+                    .unwrap_or_default();
+                log_privilege_prompt_helper(format_args!(
+                    "scope resolved: scope=local credentials_count={}",
+                    credentials.len()
+                ));
+                PrivilegeCredentialScope {
+                    connection_id: Some(connection_id),
+                    host: String::new(),
+                    exact: credentials,
+                    common: Vec::new(),
+                }
+            }
+            PrivilegeOwner::Ssh(node_id, connection_id) => {
                 let exact = connection_id
                     .as_ref()
                     .and_then(|id| self.connection_store.list_privilege_credentials(id).ok())
@@ -85,14 +121,13 @@ impl WorkspaceApp {
                     exact.len() + common.len(),
                     !host.is_empty()
                 ));
-                Some(PrivilegeCredentialScope {
+                PrivilegeCredentialScope {
                     connection_id,
                     host,
                     exact,
                     common,
-                })
+                }
             }
-            _ => None,
         }
     }
 
@@ -152,8 +187,6 @@ impl WorkspaceApp {
             log_privilege_prompt_helper(format_args!("state unavailable: alternate screen active"));
             return None;
         }
-        let visible_text = pane.privilege_prompt_text_snapshot();
-        let visible_shape = privilege_prompt_text_shape(&visible_text);
         let tracked_prompt = pane
             .privilege_prompt_snapshot()
             .map(|snapshot| snapshot.prompt);
@@ -162,10 +195,7 @@ impl WorkspaceApp {
             .map(privilege_prompt_kind_name)
             .unwrap_or("none");
         if tracked_prompt.is_none() && pane.privilege_prompt_fallback_suppressed() {
-            log_privilege_prompt_helper(format_args!(
-                "state unavailable: fallback suppressed visible_chars={}",
-                visible_shape.chars
-            ));
+            log_privilege_prompt_helper(format_args!("state unavailable: fallback suppressed"));
             return None;
         }
         // Tauri keeps the prompt state alive even when credential metadata
@@ -173,27 +203,33 @@ impl WorkspaceApp {
         // keychain/config error suppress the detected sudo/su prompt.
         let Some(scope) = self.active_privilege_scope_credentials(cx) else {
             log_privilege_prompt_helper(format_args!(
-                "state unavailable: no credential scope tracked_prompt={} visible_chars={}",
-                tracked_prompt_kind, visible_shape.chars
+                "state unavailable: no credential scope tracked_prompt={}",
+                tracked_prompt_kind
             ));
             return None;
         };
+        let visible_text = pane.privilege_prompt_text_snapshot();
         let credentials_count = scope.exact.len() + scope.common.len();
         let state = build_privilege_prompt_helper_state_with_tracked_prompt(
             scope,
             &visible_text,
             tracked_prompt,
         );
-        match &state {
-            Some(state) => log_privilege_prompt_helper(format_args!(
+        if !privilege_prompt_debug_enabled() {
+            return state;
+        }
+        if let Some(state) = &state {
+            log_privilege_prompt_helper(format_args!(
                 "state ready: prompt_kind={} matches_count={} credentials_count={} tracked_prompt={} visible_chars={}",
                 privilege_prompt_kind_name(&state.prompt),
                 state.matches.len(),
                 credentials_count,
                 tracked_prompt_kind,
-                visible_shape.chars
-            )),
-            None => log_privilege_prompt_helper(format_args!(
+                visible_text.chars().count()
+            ));
+        } else {
+            let visible_shape = privilege_prompt_text_shape(&visible_text);
+            log_privilege_prompt_helper(format_args!(
                 "state unavailable: no prompt match credentials_count={} tracked_prompt={} visible_chars={} visible_lines={} has_ascii_colon={} has_fullwidth_colon={} ends_colon={} contains_sudo_marker={} starts_sudo_marker={} contains_password_word={} contains_cjk_password={} contains_escape={}",
                 credentials_count,
                 tracked_prompt_kind,
@@ -207,7 +243,7 @@ impl WorkspaceApp {
                 visible_shape.contains_password_word,
                 visible_shape.contains_cjk_password,
                 visible_shape.contains_escape
-            )),
+            ));
         }
         state
     }
@@ -218,13 +254,20 @@ impl WorkspaceApp {
     }
 
     pub(in crate::workspace) fn schedule_privilege_prompt_sync(&mut self, cx: &mut Context<Self>) {
-        if self.privilege_prompt_sync_task.is_some() {
+        if self.privilege_prompt_sync_task.is_some()
+            || self.app_lock.locked
+            || !self.window_registry.is_main_window_visible()
+        {
             return;
         }
-        let has_candidates = self.pending_privilege_totp.is_some()
-            || self
-                .active_privilege_scope_credentials(cx)
-                .is_some_and(|scope| !scope.is_empty());
+        let Some(target) = self
+            .active_pane_id(cx)
+            .zip(self.active_terminal_session_id(cx))
+        else {
+            return;
+        };
+        let has_candidates =
+            self.pending_privilege_totp.is_some() || self.has_active_privilege_credentials(cx);
         if !has_candidates {
             return;
         }
@@ -235,7 +278,16 @@ impl WorkspaceApp {
             gpui::Timer::after(std::time::Duration::from_millis(150)).await;
             let _ = workspace.update(cx, |workspace, cx| {
                 workspace.privilege_prompt_sync_task = None;
-                if workspace.sync_active_privilege_prompt_inline_hint(cx) {
+                if !workspace.app_lock.locked
+                    && workspace
+                        .active_pane_id(cx)
+                        .zip(workspace.active_terminal_session_id(cx))
+                        == Some(target)
+                    && workspace
+                        .active_pane(cx)
+                        .is_some_and(|pane| pane.read(cx).is_presented())
+                    && workspace.sync_active_privilege_prompt_inline_hint(cx)
+                {
                     cx.notify();
                 }
             });
@@ -589,7 +641,7 @@ impl WorkspaceApp {
                     .terminal_owned(),
             )
             .absolute()
-            .bottom(px(TERMINAL_COMMAND_TOOLBAR_HEIGHT))
+            .bottom(px(TERMINAL_COMMAND_BAR_POPOVER_BOTTOM))
             .left(px(12.0))
             .occlude(),
         )

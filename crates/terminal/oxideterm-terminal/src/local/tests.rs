@@ -550,6 +550,17 @@ wait"#;
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(saw_ready);
+        let manual = oxideterm_terminal_recording::TerminalRecorder::try_live(
+            80,
+            24,
+            oxideterm_terminal_recording::TerminalRecordingOptions {
+                capture_input: false,
+                title: None,
+                theme: None,
+            },
+        )
+        .unwrap();
+        session.set_manual_recording(Some(manual.feed())).unwrap();
         session.resize(40, 12).unwrap();
         session.write_text("private-input\r").unwrap();
 
@@ -596,6 +607,19 @@ wait"#;
                 .windows(b"private-input".len())
                 .any(|window| window == b"private-input")
         );
+        session.set_manual_recording(None).unwrap();
+        let manual =
+            oxideterm_terminal_recording::AsciicastRecording::parse("manual", &manual.stop())
+                .unwrap();
+        assert_eq!((manual.width, manual.height), (80, 24));
+        assert_eq!(manual.events[0].data, "40x12");
+        let text: String = manual
+            .events
+            .iter()
+            .skip(1)
+            .map(|e| e.data.as_str())
+            .collect();
+        assert!(text.contains("done") && !text.contains("private-input"));
         assert!(sizes.contains(&(80, 24)));
         assert!(sizes.contains(&(40, 12)));
     }
@@ -673,14 +697,17 @@ wait"#;
             waiting
                 .recv_timeout(Duration::from_secs(30))
                 .expect("recording did not reach file I/O");
-            loop {
-                let report = session
-                    .stats_rx
-                    .recv_timeout(Duration::from_secs(30))
-                    .expect("PTY did not report recording pressure");
-                if report.recording_backpressured {
-                    break;
-                }
+            let pressure_deadline = Instant::now() + Duration::from_secs(30);
+            while !session
+                .stats_rx
+                .take()
+                .is_some_and(|r| r.recording_backpressured)
+            {
+                assert!(
+                    Instant::now() < pressure_deadline,
+                    "PTY did not report recording pressure"
+                );
+                std::thread::yield_now();
             }
             assert!(
                 !finished.exists(),

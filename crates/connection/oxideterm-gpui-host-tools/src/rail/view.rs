@@ -1,9 +1,6 @@
 //! Both hosts reserve space for the assistant and the same overflow menu.
 //! Native window controls and tool activation remain with the host.
-use super::{
-    ContextSidebarTool, MONITORING_TOOL_COUNT, TOOLS, separator_height, tool_stack_height,
-    visible_tool_count,
-};
+use super::{ContextSidebarTool, TOOLS, ToolOrder, separator_height};
 use gpui::{prelude::*, *};
 use oxideterm_gpui_ui::{
     modal::popover_backdrop,
@@ -17,6 +14,7 @@ use oxideterm_i18n::I18n;
 use oxideterm_theme::ThemeTokens;
 
 pub struct ToolRail<'a> {
+    pub order: ToolOrder,
     pub tokens: &'a ThemeTokens,
     pub header_height: f32,
     pub inset: f32,
@@ -32,11 +30,15 @@ impl ToolRail<'_> {
         } else {
             0.0
         };
-        visible_tool_count(
+        self.order.visible_tool_count(
             f32::from(window.viewport_size().height) - self.header_height - self.inset - lock,
             row,
             separator_height(m),
         )
+    }
+
+    pub fn overflow(&self, window: &Window) -> &[ContextSidebarTool] {
+        self.order.overflow_tools(self.visible_count(window))
     }
 
     pub fn column(
@@ -55,7 +57,7 @@ impl ToolRail<'_> {
             .flex_col()
             .items_center()
             .pt(px(self.inset))
-            .child(assistant);
+            .when(self.order.assistant, |col| col.child(assistant));
         if available {
             let slot = |button: AnyElement| {
                 div()
@@ -63,11 +65,22 @@ impl ToolRail<'_> {
                     .mb(px(self.tokens.metrics.activity_icon_gap))
                     .child(button)
             };
+            let modern = self.tokens.is_modern_shell();
+            let group_sep = || {
+                let sep = separator();
+                if modern {
+                    div().py(px(3.0)).child(sep).into_any_element()
+                } else {
+                    sep.into_any_element()
+                }
+            };
             let count = self.visible_count(window);
-            column = column.child(separator());
-            for (index, tool) in TOOLS.iter().take(count).enumerate() {
-                if index == MONITORING_TOOL_COUNT {
-                    column = column.child(separator());
+            if self.order.assistant {
+                column = column.child(group_sep());
+            }
+            for (index, tool) in self.order.tools.iter().take(count).enumerate() {
+                if index > 0 && index == self.order.monitoring {
+                    column = column.child(group_sep());
                 }
                 column = column.child(slot(button(Some(*tool))));
             }
@@ -94,7 +107,7 @@ impl ToolRail<'_> {
         cx: &Context<H>,
     ) -> Option<AnyElement> {
         let count = self.visible_count(window);
-        let overflow = &TOOLS[count..];
+        let overflow = self.order.overflow_tools(count);
         let highlighted = if overflow.contains(&highlighted) {
             highlighted
         } else {
@@ -122,16 +135,19 @@ impl ToolRail<'_> {
             );
             popup = popup.child(
                 div()
-                    .when(index > 0 && count + index == MONITORING_TOOL_COUNT, |row| {
-                        row.child(select_separator(self.tokens))
-                    })
+                    .when(
+                        index > 0
+                            && (count + index == self.order.monitoring
+                                || count + index == self.order.pinned),
+                        |row| row.child(select_separator(self.tokens)),
+                    )
                     .child(option),
             );
         }
         let metrics = self.tokens.metrics;
         let top = self.header_height
             + self.inset
-            + tool_stack_height(
+            + self.order.tool_stack_height(
                 count,
                 metrics.activity_icon_size + metrics.activity_icon_gap,
                 separator_height(metrics),

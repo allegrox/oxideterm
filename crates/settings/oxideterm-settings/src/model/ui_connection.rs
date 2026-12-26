@@ -79,6 +79,14 @@ pub enum CornerStyle {
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UiStyle {
+    #[default]
+    Classic,
+    Modern,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub enum GpuBackendPreference {
     #[default]
     #[serde(rename = "auto")]
@@ -153,6 +161,8 @@ pub struct AppearanceSettings {
     #[serde(default)]
     pub app_icon: AppIconVariant,
     pub sidebar_collapsed_default: bool,
+    #[serde(default)]
+    pub ui_style: UiStyle,
     pub ui_density: UiDensity,
     pub border_radius: i64,
     #[serde(default)]
@@ -194,6 +204,7 @@ impl Default for AppearanceSettings {
             system_themes: SystemThemeSettings::default(),
             app_icon: AppIconVariant::default(),
             sidebar_collapsed_default: false,
+            ui_style: UiStyle::default(),
             ui_density: UiDensity::Comfortable,
             border_radius: 6,
             corner_style: CornerStyle::default(),
@@ -322,6 +333,28 @@ pub enum SessionSortOrder {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub enum CatalogSortField {
+    Custom,
+    Name,
+    Host,
+    Port,
+    Username,
+    AuthType,
+    Group,
+    #[default]
+    LastUsed,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogSortDirection {
+    Asc,
+    #[default]
+    Desc,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PluginMarketplaceSort {
     #[default]
     Name,
@@ -329,9 +362,20 @@ pub enum PluginMarketplaceSort {
     NewestListings,
 }
 
+/// Only user-hidden entries are stored, so new tools appear by default.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct HiddenToolbarItems {
+    pub navigation: std::collections::BTreeSet<String>,
+    pub tools: std::collections::BTreeSet<String>,
+    pub terminal: std::collections::BTreeSet<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SidebarUiState {
+    #[serde(default)]
+    pub hidden_toolbar_items: HiddenToolbarItems,
     #[serde(default)]
     pub swap_sidebars: bool,
     #[serde(default)]
@@ -341,7 +385,27 @@ pub struct SidebarUiState {
     #[serde(default)]
     pub session_manual_order: Vec<String>,
     #[serde(default)]
+    pub catalog_sort_field: CatalogSortField,
+    #[serde(default)]
+    pub catalog_sort_direction: CatalogSortDirection,
+    #[serde(default)]
+    pub catalog_manual_order: Vec<String>,
+    #[serde(default)]
+    pub catalog_group_manual_order: Vec<String>,
+    #[serde(default)]
     pub hidden_local_terminal_profile_ids: Vec<String>,
+    #[serde(default)]
+    pub navigation_hidden: bool,
+    #[serde(default)]
+    pub tools_hidden: bool,
+    #[serde(default)]
+    pub navigation_floating: bool,
+    #[serde(default)]
+    pub tools_floating: bool,
+    #[serde(default)]
+    pub context_panel: String,
+    #[serde(default)]
+    pub host_tool: String,
     pub collapsed: bool,
     pub active_section: String,
     pub width: i64,
@@ -363,12 +427,23 @@ pub struct SidebarUiState {
 impl Default for SidebarUiState {
     fn default() -> Self {
         Self {
+            hidden_toolbar_items: Default::default(),
             swap_sidebars: false,
+            navigation_hidden: Default::default(),
+            tools_hidden: Default::default(),
+            navigation_floating: Default::default(),
+            tools_floating: Default::default(),
+            context_panel: Default::default(),
+            host_tool: Default::default(),
             collapsed: false,
             active_section: "sessions".to_string(),
             session_sort_order: SessionSortOrder::Default,
             closed_session_retention_secs: NO_TIMEOUT_SECS,
             session_manual_order: Vec::new(),
+            catalog_sort_field: CatalogSortField::LastUsed,
+            catalog_sort_direction: CatalogSortDirection::Desc,
+            catalog_manual_order: Vec::new(),
+            catalog_group_manual_order: Vec::new(),
             hidden_local_terminal_profile_ids: Vec::new(),
             width: 300,
             ai_sidebar_collapsed: true,

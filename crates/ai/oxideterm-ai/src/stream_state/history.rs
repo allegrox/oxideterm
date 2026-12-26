@@ -200,14 +200,13 @@ fn ai_provider_parts_estimated_tokens(
         .map(|serialized| ai_estimated_tokens(&serialized))
 }
 
-pub fn ai_summary_eligible_tokens(messages: &[&AiChatMessage]) -> usize {
-    if messages.len() < 4 {
-        return 0;
-    }
-    messages
+pub fn ai_summary_eligible_tokens(history: &[AiChatMessage]) -> usize {
+    history
         .iter()
-        .take(messages.len().saturating_sub(3))
-        .map(|message| ai_message_estimated_tokens(message))
+        .rev()
+        .filter(|message| message.role != AiChatRole::System)
+        .skip(3)
+        .map(ai_message_estimated_tokens)
         .sum()
 }
 
@@ -325,6 +324,7 @@ pub fn finalize_streaming_ai_messages_on_cancel(
         if message.role != AiChatRole::Assistant || !message.is_streaming {
             continue;
         }
+        super::materialize_plain_turn(message);
         let pending_calls = message
             .tool_calls
             .iter()
@@ -426,21 +426,28 @@ pub fn cancel_rejected_tool_call(call: &serde_json::Value) -> Option<(String, St
     Some((id.to_string(), name.to_string(), arguments.to_string()))
 }
 
-pub fn ai_estimated_tokens(text: &str) -> usize {
-    if text.is_empty() {
-        return 0;
+#[derive(Default)]
+pub struct TextTokenEstimate(usize);
+impl TextTokenEstimate {
+    pub fn push(&mut self, text: &str) {
+        for ch in text.chars() {
+            self.0 += if matches!(ch as u32,0x4e00..=0x9fff|0x3040..=0x309f|0x30a0..=0x30ff|0xac00..=0xd7af)
+            {
+                6
+            } else {
+                ch.len_utf16()
+            };
+        }
     }
-    let cjk_count = text
-        .chars()
-        .filter(|ch| {
-            matches!(
-                *ch as u32,
-                0x4e00..=0x9fff | 0x3040..=0x309f | 0x30a0..=0x30ff | 0xac00..=0xd7af
-            )
-        })
-        .count();
-    let non_cjk_count = text.encode_utf16().count().saturating_sub(cjk_count);
-    ((cjk_count as f64 * 1.5 + non_cjk_count as f64 * 0.25) * 1.15).ceil() as usize
+    pub fn tokens(&self) -> usize {
+        (self.0 as f64 * 0.25 * 1.15).ceil() as usize
+    }
+}
+
+pub fn ai_estimated_tokens(text: &str) -> usize {
+    let mut estimate = TextTokenEstimate::default();
+    estimate.push(text);
+    estimate.tokens()
 }
 
 pub fn ai_response_reserve(context_window: usize) -> usize {
@@ -655,72 +662,53 @@ fn trim_ai_stream_history_with_estimator(
     if history.is_empty() {
         return 0;
     }
-    let system_tokens = history
-        .iter()
-        .filter(|message| {
-            message.role == AiChatRole::System
-                && !crate::runtime_context::is_user_context_system_message(message)
-        })
-        .map(&estimate_message)
-        .sum::<usize>();
-    let regular_indices = history
-        .iter()
-        .enumerate()
-        .filter_map(|(index, message)| {
-            (matches!(
-                message.role,
-                AiChatRole::User | AiChatRole::Assistant | AiChatRole::Tool
-            ) || crate::runtime_context::is_user_context_system_message(message))
-            .then_some(index)
-        })
-        .collect::<Vec<_>>();
-    let total_regular = regular_indices.len();
-    if total_regular <= 1 {
-        return 0;
-    }
-    let budget = ((context_window as f32) * AI_HISTORY_BUDGET_RATIO).floor() as usize;
-    let budget = budget
+    let pinned = |message: &AiChatMessage| {
+        message.role == AiChatRole::System
+            && !crate::runtime_context::is_user_context_system_message(message)
+    };
+    let mut remaining = history.len();
+    let mut budget = ((context_window as f32) * AI_HISTORY_BUDGET_RATIO).floor() as usize;
+    budget = budget
         .saturating_sub(response_reserve)
-        .saturating_sub(system_tokens)
         .saturating_sub(fixed_prompt_overhead);
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-    for index in regular_indices {
-        let attach_to_previous = history[index].role == AiChatRole::Tool
-            || crate::runtime_context::is_user_context_system_message(&history[index]);
-        if attach_to_previous && !groups.is_empty() {
-            groups.last_mut().unwrap().push(index);
-        } else {
-            groups.push(vec![index]);
-        }
+    for message in history.iter().filter(|message| pinned(message)) {
+        budget = budget.saturating_sub(estimate_message(message));
+        remaining -= 1;
     }
-    let mut kept_indices = std::collections::HashSet::<usize>::new();
-    let mut used = 0usize;
-    for group in groups.iter().rev() {
-        let tokens = group
-            .iter()
-            .map(|index| estimate_message(&history[*index]))
-            .sum::<usize>();
-        if used.saturating_add(tokens) > budget && !kept_indices.is_empty() {
-            break;
-        }
-        // Keep the latest request/complete tool round even if it alone exceeds the budget.
-        used = used.saturating_add(tokens);
-        kept_indices.extend(group.iter().copied());
-    }
-    let kept_regular = kept_indices.len();
-    if kept_regular >= total_regular {
+    if remaining <= 1 {
         return 0;
     }
-    *history = history
-        .drain(..)
-        .enumerate()
-        .filter_map(|(index, message)| {
-            let is_pinned_system = message.role == AiChatRole::System
-                && !crate::runtime_context::is_user_context_system_message(&message);
-            (is_pinned_system || kept_indices.contains(&index)).then_some(message)
-        })
-        .collect();
-    total_regular.saturating_sub(kept_regular)
+
+    // Tool results and user-scoped context belong to the preceding non-pinned
+    // message. Moving backwards lets us keep a suffix of whole groups.
+    let mut keep_from = history.len();
+    let mut group_tokens = 0usize;
+    let mut used = 0usize;
+    for (index, message) in history.iter().enumerate().rev() {
+        if pinned(message) {
+            continue;
+        }
+        remaining -= 1;
+        group_tokens = group_tokens.saturating_add(estimate_message(message));
+        if remaining > 0 && matches!(message.role, AiChatRole::Tool | AiChatRole::System) {
+            continue;
+        }
+        used = used.saturating_add(group_tokens);
+        // Keep the latest complete group even if it alone exceeds the budget.
+        if used > budget && keep_from != history.len() {
+            let original = history.len();
+            let mut index = 0;
+            history.retain(|message| {
+                let keep = index >= keep_from || pinned(message);
+                index += 1;
+                keep
+            });
+            return original - history.len();
+        }
+        keep_from = index;
+        group_tokens = 0;
+    }
+    0
 }
 
 pub fn ai_user_memory_prompt(content: &str, enabled: bool) -> Option<String> {
@@ -867,11 +855,28 @@ pub fn expand_ai_live_turn_replays(
     history: &mut Vec<AiChatMessage>,
     replays: &std::collections::HashMap<String, AiLiveTurnReplay>,
 ) {
-    if replays.is_empty() {
-        return;
-    }
+    expand_replays(history, |id| replays.get(id), replays.values())
+}
+
+pub fn expand_scoped_turn_replays(
+    history: &mut Vec<AiChatMessage>,
+    replays: &std::collections::HashMap<String, (u64, AiLiveTurnReplay)>,
+    scope: u64,
+) {
+    expand_replays(
+        history,
+        |id| replays.get(id).filter(|(s, _)| *s == scope).map(|(_, r)| r),
+        replays
+            .values()
+            .filter_map(|(s, r)| (*s == scope).then_some(r)),
+    )
+}
+fn expand_replays<'a>(
+    history: &mut Vec<AiChatMessage>,
+    lookup: impl Fn(&str) -> Option<&'a AiLiveTurnReplay>,
+    replays: impl Iterator<Item = &'a AiLiveTurnReplay>,
+) {
     let user_overrides: std::collections::HashMap<&str, &str> = replays
-        .values()
         .filter_map(|replay| replay.user_override.as_ref())
         .map(|(id, content)| (id.as_str(), content.as_str()))
         .collect();
@@ -885,7 +890,7 @@ pub fn expand_ai_live_turn_replays(
         }
         if message.role == AiChatRole::Assistant
             && !message.is_streaming
-            && let Some(replay) = replays.get(&message.id)
+            && let Some(replay) = lookup(&message.id)
             && !replay.messages.is_empty()
         {
             expanded_ids.insert(message.id);
@@ -898,7 +903,7 @@ pub fn expand_ai_live_turn_replays(
                 // already contains the original tool messages for that turn.
                 continue;
             }
-            if let Some(replay) = replays.get(assistant_id)
+            if let Some(replay) = lookup(assistant_id)
                 && !replay.messages.is_empty()
             {
                 expanded_ids.insert(assistant_id.to_owned());
@@ -948,24 +953,21 @@ pub fn compose_ai_provider_history(
     history
 }
 
-pub fn ai_send_budget_decision(
+pub fn ai_send_budget(
     conversation: &AiConversation,
     config: &AiChatStreamConfig,
     history: &[AiChatMessage],
     context_window: usize,
-) -> AiPromptBudgetDecision {
-    let response_reserve = ai_chat_response_reserve(config, context_window);
-    let breakdown = super::ai_request_token_breakdown(history, config, response_reserve);
+    breakdown: &AiPromptTokenBreakdown,
+) -> (AiPromptBudgetDecision, Option<String>) {
+    let response_reserve = breakdown.reserved_output;
+    let reference = ai_find_prompt_transcript_lookup_reference(&conversation.messages);
     let system = breakdown
         .system_instructions
         .saturating_add(breakdown.tool_definitions)
         .min(breakdown.prompt_tokens());
-    let regular_messages = history
-        .iter()
-        .filter(|message| message.role != AiChatRole::System)
-        .collect::<Vec<_>>();
-    let summary_eligible_tokens = ai_summary_eligible_tokens(&regular_messages);
-    determine_ai_compression_level(AiPromptBudgetInput {
+    let summary_eligible_tokens = ai_summary_eligible_tokens(history);
+    let decision = determine_ai_compression_level(AiPromptBudgetInput {
         context_window,
         response_reserve,
         system_budget: system,
@@ -973,8 +975,7 @@ pub fn ai_send_budget_decision(
         trimmable_history_tokens: Some(breakdown.history_tokens()),
         summary_eligible_tokens: Some(summary_eligible_tokens),
         can_summarize: config.compaction.auto_compact && summary_eligible_tokens > 0,
-        can_lookup_transcript: ai_find_prompt_transcript_lookup_reference(&conversation.messages)
-            .is_some(),
+        can_lookup_transcript: reference.is_some(),
         in_tool_loop: false,
         auto_compact_threshold: Some(crate::ai_to_usable_budget_threshold(
             config.compaction.threshold_ratio(),
@@ -985,29 +986,26 @@ pub fn ai_send_budget_decision(
         transcript_lookup_threshold: None,
         tool_loop_stop_threshold: None,
         safety_margin: None,
-    })
+    });
+    let lookup = reference
+        .filter(|_| decision.level >= 3)
+        .map(ai_build_transcript_lookup_prompt_reference);
+    (decision, lookup)
 }
 
 pub fn ai_budget_diagnostic_payload(
     conversation: &AiConversation,
-    config: &AiChatStreamConfig,
-    history: &[AiChatMessage],
+    breakdown: &AiPromptTokenBreakdown,
     context_window: usize,
-    decision: Option<AiPromptBudgetDecision>,
+    decision: AiPromptBudgetDecision,
+    transcript_lookup_tokens: usize,
     trimmed_count: usize,
 ) -> serde_json::Value {
-    let response_reserve = ai_chat_response_reserve(config, context_window);
-    let breakdown = super::ai_request_token_breakdown(history, config, response_reserve);
+    let response_reserve = breakdown.reserved_output;
     let system = breakdown
         .system_instructions
         .saturating_add(breakdown.tool_definitions)
         .min(breakdown.prompt_tokens());
-    let transcript_lookup_tokens = decision
-        .filter(|decision| decision.level >= 3)
-        .and_then(|_| ai_find_prompt_transcript_lookup_reference(&conversation.messages))
-        .map(ai_build_transcript_lookup_prompt_reference)
-        .map(|prompt| ai_estimated_tokens(&prompt))
-        .unwrap_or(0);
     let previous_level = conversation
         .session_metadata
         .as_ref()
@@ -1015,9 +1013,9 @@ pub fn ai_budget_diagnostic_payload(
         .and_then(serde_json::Value::as_i64);
     serde_json::json!({
         "requestKind": "chat",
-        "budgetLevel": decision.map(|decision| decision.level).unwrap_or(0),
+        "budgetLevel": decision.level,
         "previousLevel": previous_level,
-        "nextLevel": decision.map(|decision| decision.level).unwrap_or(0),
+        "nextLevel": decision.level,
         "contextWindow": context_window,
         "responseReserve": response_reserve,
         "systemBudget": system.saturating_add(transcript_lookup_tokens),
@@ -1026,7 +1024,10 @@ pub fn ai_budget_diagnostic_payload(
     })
 }
 
-fn ai_chat_response_reserve(config: &crate::AiChatStreamConfig, context_window: usize) -> usize {
+pub fn ai_chat_response_reserve(
+    config: &crate::AiChatStreamConfig,
+    context_window: usize,
+) -> usize {
     config
         .max_response_tokens
         .and_then(|tokens| usize::try_from(tokens).ok())

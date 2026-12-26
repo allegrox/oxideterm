@@ -49,18 +49,18 @@ impl HostToolsEntity {
                     tokens,
                     icon,
                     icon_size,
-                    rgb(if danger { MONITOR_RED } else { theme.text }),
+                    rgb(if danger { theme.error } else { theme.text }),
                     oxideterm_gpui_ui::button::IconButtonOptions {
                         size: 22.0,
                         disabled,
                         has_background: true,
                         background: Some(if danger {
-                            rgba((MONITOR_RED << 8) | MONITOR_TINT_ALPHA)
+                            rgba((theme.error << 8) | MONITOR_TINT_ALPHA)
                         } else {
                             rgb(theme.bg_hover)
                         }),
                         hover_background: Some(if danger {
-                            rgba((MONITOR_RED << 8) | 0x30)
+                            rgba((theme.error << 8) | 0x30)
                         } else {
                             rgb(theme.bg_panel)
                         }),
@@ -342,7 +342,7 @@ impl HostToolsEntity {
         // The workspace still opens the terminal through its one-shot window intent.
         let title = mux_row_title(provider, &name);
         let opened = i18n.t("sidebar.multiplexer.toast.attach_opened");
-        let missing = i18n.t("sidebar.multiplexer.toast.connection_missing");
+        let missing = i18n.t("sidebar.host_tools_polling.terminal_failed");
         self.dismiss_mux_input_dialog(cx);
         self.dispatch_mux_terminal(&host, command, title, opened, missing, window, cx);
         true
@@ -364,12 +364,12 @@ impl HostToolsEntity {
                 .child(i18n.t("sidebar.multiplexer.read.loading"))
                 .into_any_element()
         } else if dialog.failed {
-            // A failed capture is answered with the localized fallback only.
-            div()
-                .p_4()
-                .text_color(rgb(MONITOR_RED))
-                .child(i18n.t("sidebar.multiplexer.toast.read_failed"))
-                .into_any_element()
+            self.render_dialog_failure(
+                i18n.t("sidebar.multiplexer.toast.read_failed"),
+                tokens,
+                i18n,
+                cx,
+            )
         } else {
             let output = dialog.output.as_deref();
             let mut lines = div()

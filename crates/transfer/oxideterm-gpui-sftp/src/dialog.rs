@@ -47,11 +47,6 @@ mod shell;
 const SFTP_ICON_SM: f32 = 12.0; // Tauri h-3 w-3
 const SFTP_ICON_MD: f32 = 14.0; // Tauri h-3.5 w-3.5
 const SFTP_PANEL_80_ALPHA: u32 = 0xcc; // Tauri bg-theme-bg-panel/80
-const SFTP_GREEN: u32 = 0x22c55e; // Tauri text-green-500
-const SFTP_YELLOW: u32 = 0xeab308; // Tauri text-yellow-500
-const SFTP_ORANGE: u32 = 0xfb923c; // Tauri text-orange-400
-const SFTP_RED: u32 = 0xf87171; // Tauri text-red-400
-const SFTP_DIALOG_SHADOW_ALPHA: u32 = 0x40; // Tauri shadow-lg-ish overlay shadow
 const SFTP_DIALOG_BORDER_SUBTLE_ALPHA: u32 = 0x99; // Tauri border-theme-border/60
 const SFTP_DIALOG_BORDER_HALF_ALPHA: u32 = 0x80; // Tauri border-theme-border/50
 const SFTP_DIALOG_DIVIDER_ALPHA: u32 = 0x66; // Tauri border-theme-border/40
@@ -164,7 +159,7 @@ pub struct SftpPreviewEditorPreferences {
     pub background_active: bool,
 }
 
-type Selectable = Rc<dyn Fn(u64, String, u32) -> AnyElement>;
+type Selectable = Rc<dyn Fn(u64, usize, String, u32) -> AnyElement>;
 type Dispatch = Rc<dyn Fn(SftpDialogRequest, &mut Window, &mut App)>;
 
 pub struct SftpDialogFrame {
@@ -275,7 +270,7 @@ impl SftpDialogView {
         _cx: &mut App,
     ) -> AnyElement {
         let text: String = text.into().to_string();
-        (self.selectable)(selectable_id(scope, (key, &text)), text, color)
+        (self.selectable)(selectable_id(scope, (key, &text)), 0, text, color)
     }
 
     fn render_selectable_display_text(
@@ -286,11 +281,7 @@ impl SftpDialogView {
         color: u32,
         _cx: &mut App,
     ) -> AnyElement {
-        (self.selectable)(
-            selectable_id(scope, ((key, text.as_str()), &text)),
-            text,
-            color,
-        )
+        (self.selectable)(selectable_id(scope, (key, &text)), 0, text, color)
     }
 
     fn render_sftp_diff_body(
@@ -310,7 +301,7 @@ impl SftpDialogView {
                             Some(path) => selectable_id(scope, (path, text.as_str())),
                             None => selectable_id(scope, ((), text.as_str())),
                         };
-                        selectable(id, text, color)
+                        selectable(id, 0, text, color)
                     }),
                 },
                 cx,

@@ -15,7 +15,7 @@ impl WorkspaceApp {
         {
             return Vec::new();
         }
-        oxideterm_terminal_tools::completion::spec_suggestions(
+        oxideterm_terminal_tools::completion::cached_spec_suggestions(
             self.settings_store.path(),
             input,
             cursor,
@@ -41,12 +41,7 @@ impl WorkspaceApp {
             return Vec::new();
         }
         let context = self.terminal_command_context(cx);
-        let suggestions = self.terminal_command_history_suggestions(input, false, &context, cx);
-        if suggestions.is_empty() {
-            self.terminal_command_history_suggestions(input, true, &context, cx)
-        } else {
-            suggestions
-        }
+        self.terminal_command_history_suggestions(input, &context, cx)
     }
 
     pub(in crate::workspace) fn terminal_command_active_target_label(
@@ -160,8 +155,10 @@ impl WorkspaceApp {
         if let Some(identity) = self
             .active_pane_id(cx)
             .and_then(|pane_id| self.tab_host.read(cx).panes().get(&pane_id))
-            .map(|pane| pane.read(cx).visible_text_snapshot())
-            .and_then(|text| infer_terminal_ssh_identity_from_buffer(&text))
+            .and_then(|pane| {
+                pane.read(cx)
+                    .with_context_tail(infer_terminal_ssh_identity_from_buffer)
+            })
         {
             return identity;
         }

@@ -104,6 +104,7 @@
     "copy": "Copiar",
     "cut": "Cortar",
     "paste": "Pegar",
+    "destinationInsideSource": "Elige un destino fuera de la carpeta de origen y de sus subcarpetas.",
     "compress": "Comprimir a ZIP",
     "archiveInvalid": "El ZIP no es válido o contiene entradas no compatibles.",
     "archiveLimit": "Los archivos ZIP de la demo admiten hasta 10.000 entradas y 64 MiB.",
@@ -168,6 +169,8 @@
     "officeDownloadToView": "Descargue {{filename}} para ver",
     "officeLoadingDocument": "Cargando documento...",
     "officeFailedLoadDocument": "Error al cargar el documento",
-    "officeUnsupportedType": "Tipo de documento Office no compatible"
+    "officeUnsupportedType": "Tipo de documento Office no compatible",
+    "videoInitializing": "Inicializando la reproducción de vídeo nativa.",
+    "fontPreviewSample": "El veloz murciélago hindú comía feliz cardillo y kiwi."
   }
 }

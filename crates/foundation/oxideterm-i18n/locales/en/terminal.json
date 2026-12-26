@@ -1,5 +1,17 @@
 {
   "terminal": {
+    "toolbar_customize": {
+      "restore_defaults": "Restore defaults",
+      "sender_toggle": "Command bar toggle",
+      "sender_expand": "Command sender panel",
+      "directory": "Working directory",
+      "git": "Git status",
+      "project": "Project tasks",
+      "latency": "SSH latency",
+      "search": "Search"
+    },
+    "function_key_confirm": "Send the program’s definition for this function key? It may run commands immediately.",
+    "function_key_send": "Send once",
     "demo_shell_welcome": "Browser demo shell. Type help to list commands.",
     "ssh_latency": {
       "measured": "SSH round-trip time: {{millis}} ms, including network and server response. Updated {{seconds}} s ago.",
@@ -237,7 +249,8 @@
       "clear_screen": "Clear screen",
       "copy_edit_submenu": "Copy & edit",
       "commands_submenu": "Command blocks",
-      "session_view_submenu": "Session & view"
+      "session_view_submenu": "Session & view",
+      "encoding_submenu": "Encoding"
     },
     "modem": {
       "timeout": "The peer did not respond in time. Start its transfer program, then retry.",
@@ -288,6 +301,11 @@
       "line_ending_none": "Raw"
     },
     "recording": {
+      "interrupted": "Recording interrupted or unavailable",
+      "pending": "Recording kept until you quit. Save it from the recording menu.",
+      "retry_save": "Save pending recording",
+      "discard_pending": "Discard pending recording",
+      "read_failed": "Could not read recording",
       "started": "Terminal recording started",
       "discarded": "Terminal recording discarded",
       "saved": "Terminal recording saved",
@@ -326,7 +344,10 @@
       "stop": "Stop Session Log",
       "open_file": "Open Current Log",
       "open_directory": "Open Log Folder",
-      "open_failed": "Could not open the session log"
+      "open_failed": "Could not open the session log",
+      "save_output_to_file": "Save output to file...",
+      "output_saved": "Terminal output saved",
+      "output_save_failed": "Failed to save terminal output"
     },
     "highlight_override": {
       "title": "Highlighting",
@@ -598,6 +619,8 @@
       "group_staged": "Staged",
       "group_modified": "Changes",
       "group_untracked": "Untracked",
+      "loading_status": "Checking Git status…",
+      "status_failed": "Could not read the full Git status.",
       "clean_title": "Working tree clean",
       "clean_description": "No local changes in this repository.",
       "path_action_stage": "Stage",
@@ -668,7 +691,9 @@
       "ssh": "SSH",
       "agent_choice_hint": "Pure Shell installs no agent. Using an agent installs or reuses ~/.oxideterm/oxideterm-agent in the selected environment.",
       "sftp_unavailable": "SFTP is unavailable. Choose SSH.",
-      "ssh_unavailable": "SSH file access failed. Check the environment; if interactive login is required, complete it in a terminal, then right-click that terminal and choose Convert to IDE.",
+      "ssh_unavailable": "SSH file access failed",
+      "ssh_probe_failed": "SSH command channel unavailable. Reconnect to the server.",
+      "ssh_login_hint": "If interactive login is required, sign in using a terminal, then right-click that terminal and choose Convert to IDE.",
       "ssh_shell": "SSH (shell channel)",
       "agent_installing": "Installing agent: {{percent}}% ({{transferred}} / {{total}} KiB)",
       "agent_starting": "Starting agent…"
@@ -745,7 +770,14 @@
       "section_rules": "Rules",
       "timestamps": "Line timestamps",
       "long_line": "Long-line view",
-      "back": "Back"
+      "back": "Back",
+      "emulation_submenu": "Terminal mode",
+      "emulation_live_section": "Local emulation (live)",
+      "term_reconnect_section": "TERM (next reconnect)",
+      "term_reconnect_apply": "Reconnect to apply TERM"
+    },
+    "encoding_hint": {
+      "detected": "Non-UTF-8 output detected"
     }
   },
   "search": {

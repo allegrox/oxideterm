@@ -6,8 +6,9 @@ use oxideterm_settings::{
     AiThinkingStyle, AnimationSpeed, BackgroundFit, ConflictAction,
     CursorStyle as SettingsCursorStyle, DiagnosticsLogLevel, FontFamily, IdeAgentMode, Language,
     PersistedSettings, TerminalBackspaceSequence, TerminalDeleteSequence, TerminalEncoding,
-    TerminalRightClickAction, TerminalSessionLogFileMode, TerminalUnicodeWidthMode, UiDensity,
-    UpdateChannel, UpdateProxyMode, UpdateProxyProtocol, UpdateSource,
+    TerminalRightClickAction, TerminalSessionLogFileMode, TerminalSessionLogSizeLimitPolicy,
+    TerminalUnicodeWidthMode, UiDensity, UpdateChannel, UpdateProxyMode, UpdateProxyProtocol,
+    UpdateSource,
 };
 pub use oxideterm_settings_model::{background_tab_options, theme_display_name};
 use oxideterm_theme::BUILT_IN_THEMES;
@@ -56,6 +57,22 @@ pub fn set_copy_on_select(settings: &mut PersistedSettings, value: bool) {
 
 pub fn set_osc52_clipboard(settings: &mut PersistedSettings, value: bool) {
     settings.terminal.osc52_clipboard = value;
+}
+
+pub fn set_osc_png_read(settings: &mut PersistedSettings, value: bool) {
+    settings.terminal.osc_png_read = value;
+}
+
+pub fn set_osc_png_write(settings: &mut PersistedSettings, value: bool) {
+    settings.terminal.osc_png_write = value;
+}
+
+pub fn set_local_resume(settings: &mut PersistedSettings, value: bool) {
+    settings.terminal.local_resume = value;
+}
+
+pub fn set_osc_notifications(settings: &mut PersistedSettings, value: bool) {
+    settings.terminal.osc_notifications = value;
 }
 
 pub fn set_osc52_clipboard_read(settings: &mut PersistedSettings, value: bool) {
@@ -181,6 +198,29 @@ pub fn terminal_session_log_file_mode_label(
         TerminalSessionLogFileMode::Append => "settings_view.terminal.session_log_file_mode_append",
         TerminalSessionLogFileMode::Overwrite => {
             "settings_view.terminal.session_log_file_mode_overwrite"
+        }
+    };
+    i18n.t(key)
+}
+
+pub fn terminal_session_log_size_limit_policy_options()
+-> &'static [TerminalSessionLogSizeLimitPolicy] {
+    &[
+        TerminalSessionLogSizeLimitPolicy::Stop,
+        TerminalSessionLogSizeLimitPolicy::Rotate,
+    ]
+}
+
+pub fn terminal_session_log_size_limit_policy_label(
+    policy: TerminalSessionLogSizeLimitPolicy,
+    i18n: &I18n,
+) -> String {
+    let key = match policy {
+        TerminalSessionLogSizeLimitPolicy::Stop => {
+            "settings_view.terminal.session_log_size_limit_policy_stop"
+        }
+        TerminalSessionLogSizeLimitPolicy::Rotate => {
+            "settings_view.terminal.session_log_size_limit_policy_rotate"
         }
     };
     i18n.t(key)
@@ -328,6 +368,31 @@ pub fn is_oxide_theme(id: &str) -> bool {
 pub fn built_in_theme_exists(id: &str) -> bool {
     BUILT_IN_THEMES.iter().any(|theme| theme.id == id)
 }
+
+pub(crate) struct BuiltInThemeOrder {
+    pub by_name: Vec<&'static str>,
+    pub oxide: Vec<&'static str>,
+    pub classic: Vec<&'static str>,
+}
+
+pub(crate) static BUILT_IN_THEME_ORDER: std::sync::LazyLock<BuiltInThemeOrder> =
+    std::sync::LazyLock::new(|| {
+        let mut by_name: Vec<_> = BUILT_IN_THEMES.iter().map(|theme| theme.id).collect();
+        by_name.sort_unstable();
+        BuiltInThemeOrder {
+            oxide: OXIDE_THEME_IDS
+                .iter()
+                .copied()
+                .filter(|id| built_in_theme_exists(id))
+                .collect(),
+            classic: by_name
+                .iter()
+                .copied()
+                .filter(|id| !is_oxide_theme(id))
+                .collect(),
+            by_name,
+        }
+    });
 
 pub fn set_terminal_scrollback(settings: &mut PersistedSettings, value: i64) {
     settings.terminal.scrollback = value;

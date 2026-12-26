@@ -299,6 +299,9 @@ struct PageState {
     ai_api_keys: HashMap<String, zeroize::Zeroizing<String>>,
     ai_api_key_drafts: HashMap<String, zeroize::Zeroizing<String>>,
     ai_new_model_drafts: HashMap<String, String>,
+    ai_custom_headers: HashMap<String, Vec<(String, zeroize::Zeroizing<String>)>>,
+    ai_header_key_drafts: HashMap<String, String>,
+    ai_header_value_drafts: HashMap<String, zeroize::Zeroizing<String>>,
     ai_tool_policy_expanded: bool,
     ai_context_windows: crate::ai::context_windows::AiContextWindowState,
     ai_editor: Option<Entity<crate::ai::text_editor::AiTextEditor>>,
@@ -422,6 +425,9 @@ impl PortableSettingsSurface {
             ai_api_keys: Default::default(),
             ai_api_key_drafts: Default::default(),
             ai_new_model_drafts: Default::default(),
+            ai_custom_headers: Default::default(),
+            ai_header_key_drafts: Default::default(),
+            ai_header_value_drafts: Default::default(),
             ai_tool_policy_expanded: false,
             ai_context_windows: Default::default(),
             ai_editor: None,
@@ -515,6 +521,16 @@ impl PortableSettingsSurface {
             s.gallery_error = error;
             cx.notify();
         });
+    }
+
+    /// The host persists layout independently of page settings and terminal preferences.
+    pub fn update_sidebar_layout(
+        &self,
+        cx: &mut App,
+        edit: impl FnOnce(&mut oxideterm_settings::SidebarUiState),
+    ) {
+        self.state
+            .update(cx, |state, _| edit(&mut state.settings.sidebar_ui));
     }
 
     pub fn edit_preferences(&self, cx: &mut App, edit: impl FnOnce(&mut PersistedSettings)) {
@@ -791,18 +807,11 @@ impl PageState {
         let layout = SettingsNavigationLayout::from_persisted_groups(
             &self.settings.settings_navigation.groups,
         );
-        let groups = layout
-            .groups()
-            .iter()
-            .filter_map(|group| {
-                let tabs: Vec<_> = group
-                    .iter()
-                    .copied()
-                    .filter(|&tab| !self.sections_for(tab, counts).is_empty())
-                    .collect();
-                (!tabs.is_empty()).then_some(tabs)
-            })
-            .collect();
+        let mut groups = layout.into_groups();
+        for group in &mut groups {
+            group.retain(|&tab| !self.sections_for(tab, counts).is_empty());
+        }
+        groups.retain(|group| !group.is_empty());
         let sections = self.sections_for(route.active_tab, counts);
         let signatures = std::iter::once(None)
             .chain(sections.iter().copied().map(Some))
@@ -812,6 +821,7 @@ impl PageState {
                 self.i18n.locale().hash(&mut h);
                 self.settings.appearance.ui_font_size.hash(&mut h);
                 self.settings.appearance.ui_font_family.hash(&mut h);
+                (self.settings.appearance.ui_style as u8).hash(&mut h);
                 (self.settings.appearance.ui_density as u8).hash(&mut h);
                 match section {
                     Some(
@@ -1125,7 +1135,7 @@ impl Render for PortableSettingsSurface {
         );
         let owner = self.state.clone();
         let picker = self.picker.clone();
-        let root = settings_layout(&tokens, has_background, nav, content)
+        let root = settings_layout(&tokens, has_background, &state.navigation, nav, content)
             .id("portable-settings")
             .min_h_0()
             .font_family(ui_font)

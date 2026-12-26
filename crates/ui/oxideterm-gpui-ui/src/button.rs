@@ -4,7 +4,7 @@ use gpui::{
 };
 use oxideterm_theme::ThemeTokens;
 
-use crate::surface::{color_for_background, color_with_alpha};
+use crate::surface::{color_for_background, color_for_background_or_alpha, color_with_alpha};
 
 const BUTTON_FOCUS_RING_ALPHA: u32 = 0xb3; // Tauri focus-visible:ring-theme-accent/70
 const BUTTON_FOCUS_RING_WIDTH: f32 = 2.0; // Tauri focus-visible:ring-2
@@ -38,6 +38,7 @@ pub fn icon_button_with_tooltip(
 ) -> AnyElement {
     let actionable = !(options.disabled || options.loading);
     let tooltip_label = tooltip.clone();
+    let aria_label = tooltip.clone();
     let tooltip_tokens = *tokens;
 
     icon_button(
@@ -50,6 +51,8 @@ pub fn icon_button_with_tooltip(
         options,
     )
     .id((gpui::ElementId::from(element_id_prefix), tooltip))
+    .role(gpui::Role::Button)
+    .aria_label(aria_label)
     .tooltip(move |_window, cx| {
         crate::tooltip::tooltip_view(tooltip_tokens, tooltip_label.clone(), None, cx)
     })
@@ -533,22 +536,45 @@ pub fn action_chip(
     icon: Option<AnyElement>,
     options: ActionChipOptions,
 ) -> Div {
+    let modern = tokens.is_modern_shell();
     let foreground = action_chip_foreground(tokens, options);
     let border = if options.active {
-        rgba((tokens.ui.accent << 8) | 0x88)
+        rgba((tokens.ui.accent << 8) | if modern { 0x70 } else { 0x88 })
+    } else if modern {
+        crate::surface::control_border_color(tokens)
     } else {
         rgba((tokens.ui.border << 8) | 0x66)
     };
     let background = if options.active {
-        rgba((tokens.ui.accent << 8) | 0x20)
+        let active_alpha = if modern {
+            if tokens.ui.is_light() { 0x16 } else { 0x24 }
+        } else {
+            0x20
+        };
+        rgba((tokens.ui.accent << 8) | active_alpha)
+    } else if modern {
+        crate::surface::control_soft_fill_color(tokens)
     } else {
         rgba(0x00000000)
     };
-    let hover_background = rgb(tokens.ui.bg_hover);
+    let hover_background = if modern {
+        crate::surface::control_soft_hover_color(tokens)
+    } else {
+        rgb(tokens.ui.bg_hover)
+    };
     let hover_border = rgba((tokens.ui.accent << 8) | 0x66);
     let hover_text_color = options
         .hover_text_tone
         .map(|tone| action_chip_text_tone_color(tokens, tone));
+    let radius = if modern {
+        match options.radius {
+            ButtonRadius::None => 0.0,
+            ButtonRadius::Sm => tokens.radii.sm.max(6.0),
+            ButtonRadius::Md => tokens.radii.md.max(7.0),
+        }
+    } else {
+        button_radius_px(tokens, options.radius)
+    };
 
     // Action chips are compact command-popover controls. They centralize the
     // pill shape without owning business actions or text measurement.
@@ -562,7 +588,7 @@ pub fn action_chip(
             chip.max_w(px(max_width))
         })
         .px(px(options.padding_x))
-        .rounded(px(button_radius_px(tokens, options.radius)))
+        .rounded(px(radius))
         .border_1()
         .border_color(border)
         .bg(background)
@@ -794,6 +820,7 @@ fn toolbar_hover_background(
             mix_toward(tokens.ui.error, tokens.ui.bg_panel, BUTTON_FILLED_HOVER_MIX),
             BUTTON_DESTRUCTIVE_FILL_ALPHA,
         ),
+        ButtonVariant::Secondary => crate::surface::control_soft_hover_color(tokens),
         _ => color_for_background(
             tokens.ui.bg_hover,
             has_background,
@@ -939,6 +966,7 @@ pub fn split_footer_button(
 fn button_base(tokens: &ThemeTokens, options: ButtonOptions, has_background: bool) -> Div {
     let theme = tokens.ui;
     let metrics = tokens.metrics;
+    let modern = tokens.is_modern_shell();
     let (height, padding_x, width) = match options.size {
         ButtonSize::Default => (
             metrics.ui_button_default_height,
@@ -961,38 +989,78 @@ fn button_base(tokens: &ThemeTokens, options: ButtonOptions, has_background: boo
             Some(metrics.ui_button_icon_size),
         ),
     };
-    let radius = button_radius_px(tokens, options.radius);
+    let radius = if modern {
+        match options.radius {
+            ButtonRadius::None => 0.0,
+            ButtonRadius::Sm => tokens.radii.sm.max(6.0),
+            ButtonRadius::Md => tokens.radii.md.max(8.0),
+        }
+    } else {
+        button_radius_px(tokens, options.radius)
+    };
     let (bg, border, text) = match options.variant {
         ButtonVariant::Default => (rgb(theme.text), rgba(0x00000000), rgb(theme.bg)),
+        ButtonVariant::Secondary if modern => {
+            if theme.is_light() {
+                (
+                    rgb(theme.bg_card),
+                    color_with_alpha(theme.border_strong, 0x5c),
+                    rgb(theme.text_heading),
+                )
+            } else {
+                (rgba(0xffffff0f), rgba(0xffffff1c), rgb(theme.text_heading))
+            }
+        }
         ButtonVariant::Secondary => (
-            color_for_background(
-                theme.bg_panel,
-                has_background,
-                BUTTON_ACTIVE_BACKGROUND_ALPHA,
-            ),
-            color_for_background(theme.border, has_background, BUTTON_ACTIVE_BORDER_ALPHA),
+            crate::surface::control_soft_fill_color(tokens),
+            crate::surface::control_border_color(tokens),
+            rgb(theme.text),
+        ),
+        ButtonVariant::Outline if modern => (
+            rgba(0x00000000),
+            if theme.is_light() {
+                color_with_alpha(theme.border_strong, 0x66)
+            } else {
+                rgba(0xffffff1c)
+            },
             rgb(theme.text),
         ),
         ButtonVariant::Outline => (
             rgba(0x00000000),
-            color_for_background(theme.border, has_background, BUTTON_ACTIVE_BORDER_ALPHA),
+            color_for_background_or_alpha(
+                theme.border,
+                has_background,
+                BUTTON_ACTIVE_BORDER_ALPHA,
+                crate::surface::CONTROL_HOVER_BORDER_ALPHA,
+            ),
             rgb(theme.text),
         ),
         ButtonVariant::Ghost | ButtonVariant::Link => {
             (rgba(0x00000000), rgba(0x00000000), rgb(theme.text))
         }
-        ButtonVariant::Destructive => (
-            color_with_alpha(theme.error, BUTTON_DESTRUCTIVE_FILL_ALPHA),
-            rgba((theme.error << 8) | 0xcc),
-            rgb(0xffffff),
-        ),
+        ButtonVariant::Destructive => {
+            let r = ((theme.error >> 16) & 0xff) as f32 / 255.0;
+            let g = ((theme.error >> 8) & 0xff) as f32 / 255.0;
+            let b = (theme.error & 0xff) as f32 / 255.0;
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let fg = if luma >= 0.62 {
+                rgb(0x111111)
+            } else {
+                rgb(0xffffff)
+            };
+            (
+                color_with_alpha(theme.error, BUTTON_DESTRUCTIVE_FILL_ALPHA),
+                rgba((theme.error << 8) | 0xcc),
+                fg,
+            )
+        }
     };
     let font_size = if options.size == ButtonSize::Sm {
         metrics.ui_text_xs
     } else {
         metrics.ui_text_sm
     };
-    div()
+    let mut button = div()
         .h(px(height))
         .when_some(width, |this, width| this.w(px(width)))
         .px(px(padding_x))
@@ -1014,7 +1082,22 @@ fn button_base(tokens: &ThemeTokens, options: ButtonOptions, has_background: boo
             CursorStyle::OperationNotAllowed
         } else {
             CursorStyle::PointingHand
-        })
+        });
+    if modern && !options.disabled {
+        button = match options.variant {
+            ButtonVariant::Default | ButtonVariant::Destructive => {
+                button.shadow(crate::surface::modern_primary_button_shadow(tokens))
+            }
+            ButtonVariant::Secondary => {
+                button.shadow(crate::surface::modern_control_shadow(tokens))
+            }
+            ButtonVariant::Outline if !has_background => {
+                button.shadow(crate::surface::modern_control_shadow(tokens))
+            }
+            _ => button,
+        };
+    }
+    button
 }
 
 fn button_radius_px(tokens: &ThemeTokens, radius: ButtonRadius) -> f32 {
@@ -1025,7 +1108,7 @@ fn button_radius_px(tokens: &ThemeTokens, radius: ButtonRadius) -> f32 {
     }
 }
 
-pub fn button_focus_visible(tokens: &ThemeTokens, button: Div, focused: bool) -> Div {
+pub fn button_focus_visible<E: Styled>(tokens: &ThemeTokens, button: E, focused: bool) -> E {
     if !focused {
         return button;
     }

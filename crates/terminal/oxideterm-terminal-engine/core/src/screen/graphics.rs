@@ -20,6 +20,7 @@ pub const SIXEL_MAX_DIMENSION: u32 = 1_000_000;
 
 #[derive(Clone, Debug)]
 pub enum GraphicsGridChange {
+    ScrollRect { alternate: bool, top: i32, bottom: i32, left: usize, right: usize, delta: i32 },
     Erase { alternate: bool, top: i32, bottom: i32, left: usize, right: usize },
     ShiftColumns { alternate: bool, line: i32, start: usize, end: usize, delta: i32 },
     SixelPaletteReset,
@@ -33,6 +34,7 @@ pub enum GraphicsGridChange {
     },
     Screen {
         alternate: bool,
+        clear_alternate: bool,
     },
     Clear {
         alternate: bool,
@@ -76,6 +78,7 @@ struct State {
 #[derive(Default)]
 struct Events {
     state: Mutex<State>,
+    queued: AtomicBool,
     placeholders: AtomicBool,
     visible_mask: AtomicU64,
     anchored: AtomicBool,
@@ -270,7 +273,9 @@ impl GraphicsGridEvents {
             .unwrap_or(Color::Named(NamedColor::Background))
     }
     pub fn drain(&self) -> Vec<GraphicsGridChange> {
+        if !self.0.queued.load(Ordering::Acquire) { return Vec::new(); }
         let mut state = self.0.state.lock();
+        self.0.queued.store(false, Ordering::Release);
         state.queued_bytes = 0;
         std::mem::take(&mut state.changes)
     }
@@ -295,7 +300,7 @@ impl GraphicsGridEvents {
     }
 
     pub(super) fn record(&self, change: GraphicsGridChange) {
-        if matches!(change, GraphicsGridChange::Scroll { .. })
+        if matches!(change, GraphicsGridChange::Scroll { .. } | GraphicsGridChange::ScrollRect { .. })
             && !self.has_placeholders()
             && !self.0.anchored.load(Ordering::Relaxed)
         {
@@ -401,9 +406,21 @@ impl GraphicsGridEvents {
                     return;
                 }
             }
-            GraphicsGridChange::Screen { alternate } => {
+            GraphicsGridChange::ScrollRect { alternate, top, bottom, left, right, delta } => {
+                // New destinations need a decode even if they did not contain placeholders before.
+                if self.has_placeholders() {
+                    state.dirty_rows.extend((*top..*bottom).map(|line| (*alternate, line)));
+                }
+                state.anchors.retain(|(screen, _), point| {
+                    if screen != alternate || !(*top..*bottom).contains(&point.line.0)
+                        || !(*left..*right).contains(&point.column.0) { return true; }
+                    point.line.0 = point.line.0.saturating_add(*delta);
+                    (*top..*bottom).contains(&point.line.0)
+                });
+            }
+            GraphicsGridChange::Screen { alternate, clear_alternate } => {
                 state.alternate = *alternate;
-                if *alternate {
+                if *clear_alternate {
                     state.anchors.retain(|(screen, _), _| !screen);
                     state.placeholder_rows[1].clear();
                     state.dirty_rows.retain(|(screen, _)| !screen);
@@ -464,6 +481,7 @@ impl GraphicsGridEvents {
             state.queued_bytes += extra;
             state.changes.push(change);
         }
+        self.0.queued.store(true, Ordering::Release);
     }
 
     pub(super) fn anchors(&self, alternate: bool) -> Vec<(u64, Point)> {

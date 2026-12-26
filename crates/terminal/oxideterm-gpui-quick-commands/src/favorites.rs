@@ -62,6 +62,8 @@ pub struct Favorites<'a> {
     pub i18n: &'a I18n,
     pub commands: &'a TerminalQuickCommandsState,
     pub category: Option<&'a str>,
+    pub background: Rgba,
+    pub border: Rgba,
 }
 impl Favorites<'_> {
     pub fn render<H: 'static>(
@@ -71,7 +73,8 @@ impl Favorites<'_> {
         run: fn(&mut H, &QuickCommand, &mut Window, &mut Context<H>),
         cx: &Context<H>,
     ) -> AnyElement {
-        let (categories, commands) = self.commands.quick_bar_snapshot(target, self.category);
+        let (categories, commands, groups) =
+            self.commands.quick_bar_snapshot(target, self.category);
         let selected = self
             .category
             .and_then(|id| categories.iter().find(|category| category.id == id));
@@ -85,11 +88,13 @@ impl Favorites<'_> {
             260.0,
             [label.as_str()],
         );
+        let modern = self.tokens.is_modern_shell();
         let selector =
             oxideterm_gpui_ui::select::select_trigger(&self.tokens, label.clone(), false, false)
                 .id("quick-bar-category")
                 .w(px(selector_width))
                 .h(px(28.0))
+                .when(modern, |trigger| trigger.rounded(px(8.0)))
                 .flex_none()
                 .role(gpui::Role::Button)
                 .aria_label(label)
@@ -120,43 +125,50 @@ impl Favorites<'_> {
                 )
             });
         for category in categories {
+            if selected.is_some_and(|c| c.id != category.id) {
+                continue;
+            }
+            let Some(category_commands) = groups.get(&category.id) else {
+                continue;
+            };
             let category_icon = terminal_quick_bar_icon(category.icon);
             let icon_color = category
                 .icon_color
                 .as_deref()
                 .and_then(oxideterm_quick_commands::parse_icon_color)
                 .unwrap_or(self.tokens.ui.text_muted);
-            let category_commands = commands
-                .iter()
-                .filter(|command| command.category == category.id)
-                .cloned()
-                .collect::<Vec<_>>();
-            if category_commands.is_empty() {
-                continue;
-            }
             content_row = content_row.when(!filtered, |row| {
                 row.child(
                     div()
                         .flex_none()
                         .flex()
                         .items_center()
-                        .gap(px(3.0))
+                        .gap(px(4.0))
+                        .when(modern, |tag| {
+                            tag.px(px(6.0))
+                                .h(px(22.0))
+                                .rounded(px(6.0))
+                                .bg(oxideterm_gpui_ui::control_soft_fill_color(&self.tokens))
+                        })
                         .text_size(px(10.0))
+                        .font_weight(if modern {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
                         .text_color(rgb(self.tokens.ui.text_muted))
                         .child(icon(category_icon, 11.0, rgb(icon_color)))
-                        .child(category.name),
+                        .child(category.name.clone()),
                 )
             });
-            for command in category_commands {
+            for command in category_commands.iter() {
                 let command_for_run = command.clone();
-                let tooltip_name = command.name.clone();
-                // The render callback owns this preview source only while the chip exists.
-                let tooltip_command = Zeroizing::new(command.command);
+                let tooltip = command.clone();
                 let tokens = self.tokens;
                 content_row = content_row.child(
                     action_chip(
                         &self.tokens,
-                        command.name,
+                        command.name.clone(),
                         Some(icon(category_icon, 11.0, rgb(icon_color))),
                         ActionChipOptions::new()
                             .idle_text_tone(ActionChipTextTone::Muted)
@@ -166,7 +178,7 @@ impl Favorites<'_> {
                     .tooltip(move |_, cx| {
                         cx.new(|_| QuickCommandPreview {
                             tokens,
-                            text: quick_command_preview(&tooltip_name, &tooltip_command),
+                            text: quick_command_preview(&tooltip.name, &tooltip.command),
                         })
                         .into()
                     })
@@ -184,14 +196,22 @@ impl Favorites<'_> {
         // content row must remain a child to preserve horizontal flex layout.
         div()
             .flex_none()
-            .h(px(34.0))
+            .h(px(if modern { 38.0 } else { 34.0 }))
             .min_w_0()
             .flex()
             .items_center()
             .pl(px(self.tokens.spacing.two))
+            .when_some(
+                oxideterm_gpui_ui::in_app_frosted_glass_blur(14.0),
+                |bar, radius| bar.backdrop_blur(radius),
+            )
             .border_t_1()
-            .border_color(rgb(self.tokens.ui.border))
-            .bg(rgb(self.tokens.ui.bg))
+            .border_color(if modern {
+                oxideterm_gpui_ui::hairline_divider_color(&self.tokens, false)
+            } else {
+                self.border
+            })
+            .bg(self.background)
             .child(selector)
             .child(
                 div()

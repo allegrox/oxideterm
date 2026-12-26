@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::{
-    collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, RwLock},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    sync::{Arc, Mutex, OnceLock, RwLock},
     time::Instant,
 };
 
@@ -65,8 +65,8 @@ pub struct TmuxWindowInfo {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TmuxUiState {
     pub ready: bool,
-    pub sessions: Vec<TmuxSessionInfo>,
-    pub windows: Vec<TmuxWindowInfo>,
+    pub sessions: Arc<[TmuxSessionInfo]>,
+    pub windows: Arc<[TmuxWindowInfo]>,
     pub active_pane: Option<u64>,
     pub pane_count: usize,
     pub pane_in_mode: bool,
@@ -129,10 +129,11 @@ struct TmuxDisplayState {
     ready: bool,
     pane: Option<PaneId>,
     term: Option<SharedTmuxTerm>,
-    layout: Option<Layout>,
+    layout: Option<Arc<Layout>>,
     panes: HashMap<PaneId, SharedTmuxPane>,
-    sessions: Vec<TmuxSessionInfo>,
-    windows: Vec<TmuxWindowInfo>,
+    ui: OnceLock<Arc<TmuxUiState>>,
+    sessions: Arc<[TmuxSessionInfo]>,
+    windows: Arc<[TmuxWindowInfo]>,
     pane_modes: HashMap<PaneId, bool>,
     error: Option<String>,
     message: Option<String>,
@@ -140,6 +141,94 @@ struct TmuxDisplayState {
     route_keys_through_client: bool,
     // tmux 3.5+ answers pane color queries from colors the client reported earlier.
     report_client_colors: bool,
+}
+
+#[derive(Default)]
+struct SnapshotCache {
+    panes: HashMap<PaneId, TerminalSnapshot>,
+    viewport: Option<ComposedViewport>,
+}
+
+impl SnapshotCache {
+    fn clear(&mut self) {
+        self.panes.clear();
+        self.viewport = None;
+    }
+}
+
+struct ComposedViewport {
+    layout: Arc<Layout>,
+    background: Vec<crate::TerminalRow>,
+    rows: oxideterm_terminal_emulator::SnapshotRows,
+    dirty: Vec<bool>,
+}
+
+impl ComposedViewport {
+    fn new(layout: &Arc<Layout>, size: TerminalSize, palette: &TerminalPalette) -> Self {
+        let blank = blank_snapshot_row(
+            size,
+            0,
+            0,
+            default_terminal_cell(palette, &Default::default()),
+        );
+        let mut background = vec![blank; size.rows];
+        for (index, row) in background.iter_mut().enumerate() {
+            row.absolute_line = index as i64;
+        }
+        draw_layout_borders(layout, &mut background, size);
+        Self {
+            layout: layout.clone(),
+            rows: background.clone().into(),
+            background,
+            dirty: vec![true; size.rows],
+        }
+    }
+
+    fn compose(&mut self, panes: &HashMap<PaneId, TerminalSnapshot>, size: TerminalSize) {
+        if !self.dirty.contains(&true) {
+            return;
+        }
+        // Unchanged rows keep their cell allocation. A changed row must include
+        // its unaffected neighbours as well as the pane which damaged it.
+        for (index, &dirty) in self.dirty.iter().enumerate() {
+            if dirty {
+                self.rows[index] = self.background[index].clone();
+            }
+        }
+        for (pane, cell) in self.layout.panes() {
+            let Some(snapshot) = panes.get(&pane) else {
+                continue;
+            };
+            let x = usize::from(cell.x);
+            let y = usize::from(cell.y);
+            if x >= size.cols || y >= size.rows {
+                continue;
+            }
+            for (offset, source) in snapshot
+                .lines
+                .iter()
+                .take((size.rows - y).min(cell.height.into()))
+                .enumerate()
+            {
+                let index = y + offset;
+                if !self.dirty[index] {
+                    continue;
+                }
+                let row = &mut self.rows[index];
+                let count = source.cells.len().min(size.cols - x).min(cell.width.into());
+                if x == 0 && count == size.cols && source.cells.len() == count {
+                    row.cells = source.cells.clone();
+                } else {
+                    row.cells_mut()[x..x + count].clone_from_slice(&source.cells[..count]);
+                }
+            }
+        }
+        for (row, dirty) in self.rows.iter_mut().zip(&mut self.dirty) {
+            if std::mem::take(dirty) {
+                row.refresh_signature();
+            }
+        }
+    }
 }
 
 /// Shares only the currently displayed emulator with the pane owner.
@@ -152,7 +241,8 @@ pub(crate) struct TmuxDisplay {
     // Pane emulators resolve colors from the owning session's palette for rendering and replies.
     palette: RwLock<TerminalPalette>,
     unicode_width_policy: RwLock<oxideterm_terminal_engine::screen::UnicodeWidthPolicy>,
-    snapshot_cache: Mutex<HashMap<PaneId, TerminalSnapshot>>,
+    legacy_keys: RwLock<oxideterm_terminal_engine::attributes::LegacyKeys>,
+    snapshot_cache: Mutex<SnapshotCache>,
     external_replies: Mutex<VecDeque<ExternalReply>>,
     written_replies: Mutex<VecDeque<ReplyTag>>,
 }
@@ -164,6 +254,16 @@ pub(crate) enum ReplyTag {
 }
 
 impl TmuxDisplay {
+    pub(crate) fn set_legacy_keys(&self, keys: oxideterm_terminal_engine::attributes::LegacyKeys) {
+        *self.legacy_keys.write().unwrap_or_else(|p| p.into_inner()) = keys;
+        let state = self.state.read().unwrap_or_else(|p| p.into_inner());
+        for pane in state.panes.values() {
+            pane.term.lock().set_legacy_keys(keys);
+        }
+        if let Some(term) = &state.term {
+            term.lock().set_legacy_keys(keys);
+        }
+    }
     pub(crate) fn palette(&self) -> TerminalPalette {
         *self
             .palette
@@ -250,15 +350,24 @@ impl TmuxDisplay {
         }
         let cache = self.snapshot_cache.try_lock().ok()?;
         let mut seen_rows = std::collections::HashSet::new();
-        for snapshot in cache.values() {
+        let mut account = |row: &crate::TerminalRow| {
+            if seen_rows.insert(Arc::as_ptr(&row.cells) as usize) {
+                row.cell_storage_bytes()
+            } else {
+                0
+            }
+        };
+        if let Some(viewport) = &cache.viewport {
+            for row in viewport.rows.iter().chain(&viewport.background) {
+                total = total.saturating_add(account(row));
+            }
+        }
+        for snapshot in cache.panes.values() {
             total = total.saturating_add(
                 snapshot.lines.capacity() * std::mem::size_of::<crate::TerminalRow>(),
             );
             for row in &snapshot.lines {
-                let ptr = Arc::as_ptr(&row.cells) as usize;
-                if seen_rows.insert(ptr) {
-                    total = total.saturating_add(row.cell_storage_bytes());
-                }
+                total = total.saturating_add(account(row));
             }
         }
         Some(total)
@@ -271,24 +380,31 @@ impl TmuxDisplay {
             .ready
     }
 
-    pub(crate) fn ui_state(&self) -> Option<TmuxUiState> {
+    pub(crate) fn ui_state(&self) -> Option<Arc<TmuxUiState>> {
         let state = self
             .state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.active.then(|| TmuxUiState {
-            ready: state.ready,
-            sessions: state.sessions.clone(),
-            windows: state.windows.clone(),
-            active_pane: state.pane.map(|pane| pane.0),
-            pane_count: state.panes.len(),
-            pane_in_mode: state
-                .pane
-                .and_then(|pane| state.pane_modes.get(&pane).copied())
-                .unwrap_or(false),
-            error: state.error.clone(),
-            message: state.message.clone(),
-            message_generation: state.message_generation,
+        state.active.then(|| {
+            state
+                .ui
+                .get_or_init(|| {
+                    Arc::new(TmuxUiState {
+                        ready: state.ready,
+                        sessions: state.sessions.clone(),
+                        windows: state.windows.clone(),
+                        active_pane: state.pane.map(|pane| pane.0),
+                        pane_count: state.panes.len(),
+                        pane_in_mode: state
+                            .pane
+                            .and_then(|pane| state.pane_modes.get(&pane).copied())
+                            .unwrap_or(false),
+                        error: state.error.clone(),
+                        message: state.message.clone(),
+                        message_generation: state.message_generation,
+                    })
+                })
+                .clone()
         })
     }
 
@@ -472,6 +588,7 @@ impl TmuxDisplay {
         if state.pane == Some(pane) {
             return None;
         }
+        state.ui.take();
         state.pane = Some(pane);
         state.term = state.panes.get(&pane).map(|pane| pane.term.clone());
         self.expect_ignored_replies(1);
@@ -551,7 +668,7 @@ impl TmuxDisplay {
     pub(crate) fn snapshot(
         &self,
         size: TerminalSize,
-        previous: Option<&TerminalSnapshot>,
+        _previous: Option<&TerminalSnapshot>,
     ) -> Option<TerminalSnapshot> {
         let state = self
             .state
@@ -565,14 +682,23 @@ impl TmuxDisplay {
             .snapshot_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        snapshot_cache.retain(|pane, _| state.panes.contains_key(pane));
         let palette = self.palette();
-        let blank = default_terminal_cell(&palette, &Default::default());
-        let mut lines = (0..size.rows)
-            .map(|row| blank_snapshot_row(size, 0, row, blank.clone()))
-            .collect::<Vec<_>>();
+        let SnapshotCache { panes, viewport } = &mut *snapshot_cache;
+        if viewport.as_ref().is_some_and(|cached| {
+            !Arc::ptr_eq(&cached.layout, layout)
+                || cached.rows.len() != size.rows
+                || cached
+                    .rows
+                    .first()
+                    .is_some_and(|row| row.cells.len() != size.cols)
+        }) {
+            *viewport = None;
+        }
+        let viewport =
+            viewport.get_or_insert_with(|| ComposedViewport::new(layout, size, &palette));
         let mut cursor_col = 0;
         let mut cursor_row = 0;
+        let mut mouse_cursor = None;
         let mut cursor_shape = crate::TerminalCursorShape::Hidden;
         let mut display_offset = 0;
         let mut scrollback_lines = 0;
@@ -594,7 +720,7 @@ impl TmuxDisplay {
                     .graphics
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let snapshot = if let Some(previous) = snapshot_cache.get(&pane) {
+                if let Some(previous) = panes.get(&pane) {
                     incremental_snapshot_from_term(
                         &mut term, pane_size, &graphics, &palette, previous,
                     )
@@ -602,35 +728,34 @@ impl TmuxDisplay {
                     oxideterm_terminal_emulator::convert::snapshot_consuming_damage(
                         &mut term, pane_size, &graphics, &palette,
                     )
-                };
-                snapshot_cache.insert(pane, snapshot.clone());
-                snapshot
+                }
             };
             let active = state.pane == Some(pane);
-            for (pane_row, source) in pane_snapshot.lines.iter().enumerate() {
-                let target_row = usize::from(cell.y).saturating_add(pane_row);
-                let Some(target) = lines.get_mut(target_row) else {
-                    continue;
-                };
-                let target_col = usize::from(cell.x);
-                let available = size.cols.saturating_sub(target_col);
-                let copy_len = source.cells.len().min(available);
-                let target_cells = target.cells_mut();
-                for (target, source) in target_cells[target_col..target_col + copy_len]
-                    .iter_mut()
-                    .zip(source.cells.iter())
+            let previous = panes.get(&pane);
+            let y = usize::from(cell.y);
+            for (offset, row) in pane_snapshot
+                .lines
+                .iter()
+                .take(size.rows.saturating_sub(y))
+                .enumerate()
+            {
+                if !viewport.dirty[y + offset]
+                    && previous
+                        .and_then(|p| p.lines.get(offset))
+                        .is_none_or(|old| !Arc::ptr_eq(&old.cells, &row.cells))
                 {
-                    *target = source.clone();
+                    viewport.dirty[y + offset] = true;
                 }
             }
             if active {
                 cursor_col = usize::from(cell.x).saturating_add(pane_snapshot.cursor_col);
                 cursor_row = usize::from(cell.y).saturating_add(pane_snapshot.cursor_row);
+                mouse_cursor = pane_snapshot.mouse_cursor;
                 cursor_shape = pane_snapshot.cursor_shape;
                 display_offset = pane_snapshot.display_offset;
                 scrollback_lines = pane_snapshot.scrollback_lines;
             }
-            for mut image in pane_snapshot.images {
+            for mut image in pane_snapshot.images.iter().cloned() {
                 if let Some(sixel) = &mut image.sixel {
                     let left = image.col as i64 + sixel.column_offset;
                     let top = image.row as i64 - image.clipped_rows as i64;
@@ -676,13 +801,10 @@ impl TmuxDisplay {
                 image.col = usize::from(cell.x).saturating_add(image.col);
                 images.push(image);
             }
+            panes.insert(pane, pane_snapshot);
         }
-        draw_layout_borders(layout, &mut lines, size);
-        for line in &mut lines {
-            line.source_id = 0;
-            line.refresh_signature();
-        }
-        let mut snapshot = TerminalSnapshot {
+        viewport.compose(panes, size);
+        Some(TerminalSnapshot {
             row_reuse: None,
             logical_context: Vec::new(),
             generation: 0,
@@ -690,16 +812,13 @@ impl TmuxDisplay {
             rows: size.rows,
             cursor_col,
             cursor_row,
+            mouse_cursor,
             cursor_shape,
             display_offset,
             scrollback_lines,
-            lines,
+            lines: viewport.rows.clone(),
             images,
-        };
-        if let Some(previous) = previous {
-            snapshot.reuse_unchanged_rows_from(previous);
-        }
-        Some(snapshot)
+        })
     }
 
     fn enter(&self) {
@@ -707,18 +826,40 @@ impl TmuxDisplay {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        self.reset_display();
+    }
+
+    fn switch_session(&self) {
+        // Replies already on the wire still occupy their FIFO positions. Do not
+        // let old pane queries consume the new session's bootstrap tags.
+        for reply in self
+            .written_replies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter_mut()
+        {
+            if !matches!(reply, ReplyTag::External(ExternalReply::Action(_))) {
+                *reply = ReplyTag::Query(BootstrapQuery::Ignore);
+            }
+        }
+        self.reset_display();
+    }
+
+    fn reset_display(&self) {
         {
             let mut state = self
                 .state
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.ui.take();
+            state.sessions = Arc::default();
             state.active = true;
             state.ready = false;
             state.pane = None;
             state.term = None;
             state.layout = None;
             state.panes.clear();
-            state.windows.clear();
+            state.windows = Arc::default();
             state.pane_modes.clear();
             state.error = None;
             state.message = None;
@@ -733,46 +874,60 @@ impl TmuxDisplay {
             .clear();
     }
 
-    fn show(&self, pane: PaneId, term: SharedTmuxTerm) {
-        let mut state = self
-            .state
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.active = true;
-        state.ready = true;
-        state.pane = Some(pane);
-        state.term = Some(term);
-    }
-
-    fn publish_layout(&self, layout: Option<Layout>, panes: HashMap<PaneId, SharedTmuxPane>) {
-        let mut state = self
-            .state
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.layout = layout;
-        state.panes = panes;
-    }
-
-    fn publish_metadata(
+    fn update_pane(
         &self,
-        sessions: Vec<TmuxSessionInfo>,
-        windows: Vec<TmuxWindowInfo>,
-        pane_modes: HashMap<PaneId, bool>,
+        pane: PaneId,
+        term: SharedTmuxTerm,
+        graphics: Arc<Mutex<TerminalGraphicsState>>,
     ) {
-        let mut state = self
-            .state
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.sessions = sessions;
-        state.windows = windows;
-        state.pane_modes = pane_modes;
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        if state.pane == Some(pane) {
+            state.term = Some(term.clone());
+        }
+        if state
+            .panes
+            .insert(pane, SharedTmuxPane { term, graphics })
+            .is_none()
+        {
+            state.ui.take();
+        } else {
+            self.snapshot_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .panes
+                .remove(&pane);
+        }
+    }
+
+    fn remove_panes(&self, removed: &HashSet<PaneId>) {
+        if removed.is_empty() {
+            return;
+        }
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        let mut cache = self
+            .snapshot_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        state.ui.take();
+        cache.viewport = None;
+        for id in removed {
+            state.pane_modes.remove(id);
+            state.panes.remove(id);
+            cache.panes.remove(id);
+        }
+        if state.pane.is_some_and(|p| removed.contains(&p)) {
+            state.term = None;
+            state.pane = None;
+            state.ready = false;
+        }
     }
 
     fn set_error(&self, error: Option<String>) {
-        self.state
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .error = error;
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        if state.error != error {
+            state.ui.take();
+            state.error = error;
+        }
     }
 
     fn set_message(&self, message: String) {
@@ -780,6 +935,7 @@ impl TmuxDisplay {
             .state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.ui.take();
         state.message_generation = state.message_generation.wrapping_add(1).max(1);
         state.message = Some(message);
     }
@@ -841,7 +997,7 @@ impl TmuxDisplay {
             .extend((0..count).map(|_| ExternalReply::Ignore));
     }
 
-    fn take_external_reply(&self) -> Option<ExternalReply> {
+    pub(crate) fn take_external_reply(&self) -> Option<ExternalReply> {
         self.external_replies
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -912,6 +1068,45 @@ impl TmuxAdvance {
             changed: false,
         }
     }
+
+    fn push(&mut self, query: BootstrapQuery, command: Vec<u8>) {
+        self.commands.push(command);
+        self.replies.push(ReplyTag::Query(query));
+    }
+
+    fn discard_commands(&mut self) {
+        self.commands.clear();
+        self.replies.clear();
+    }
+
+    fn sessions(&mut self) {
+        self.push(
+            BootstrapQuery::Sessions,
+            b"list-sessions -F '#{session_id} #{session_name}'\n".to_vec(),
+        );
+    }
+
+    fn windows(&mut self) {
+        self.push(BootstrapQuery::Windows, b"list-windows -F '#{window_id} #{window_index} #{window_active} #{window_flags} #{window_name}'\n".to_vec());
+    }
+
+    fn list_panes(&mut self) {
+        self.push(BootstrapQuery::Panes, b"list-panes -s -F '#{pane_id} #{window_id} #{pane_active} #{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{window_layout}'\n".to_vec());
+    }
+
+    fn capture(&mut self, pane: PaneId) {
+        self.push(
+            BootstrapQuery::Capture(pane),
+            format!("capture-pane -p -e -t {pane}\n").into_bytes(),
+        );
+    }
+
+    fn cursors(&mut self) {
+        self.push(
+            BootstrapQuery::Cursors,
+            b"list-panes -s -F '#{pane_id} #{cursor_x} #{cursor_y}'\n".to_vec(),
+        );
+    }
 }
 
 struct TmuxPane {
@@ -944,6 +1139,48 @@ struct BootstrapReply {
     query: ReplyTag,
     number: u64,
     lines: Vec<Vec<u8>>,
+    bytes: usize,
+    overflow: bool,
+    // The final guard decides whether a response was an error.
+    diagnostic: zeroize::Zeroizing<Vec<u8>>,
+    seen: bool,
+}
+
+impl BootstrapReply {
+    fn push(&mut self, line: &[u8]) {
+        const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
+        const MAX_REPLY_LINES: usize = 65536;
+        const PREVIEW_BYTES: usize = 256 * 4;
+        if self.overflow {
+            return;
+        }
+        if self.diagnostic.len() < PREVIEW_BYTES {
+            if self.seen {
+                self.diagnostic.push(b'\n');
+            }
+            let count = line.len().min(PREVIEW_BYTES - self.diagnostic.len());
+            self.diagnostic.extend_from_slice(&line[..count]);
+        }
+        self.seen = true;
+        match &self.query {
+            ReplyTag::Query(BootstrapQuery::Ignore | BootstrapQuery::Configure)
+            | ReplyTag::External(ExternalReply::Ignore | ExternalReply::Action(_))
+            | ReplyTag::PendingExternal => return,
+            ReplyTag::Query(
+                BootstrapQuery::Version
+                | BootstrapQuery::PaneMode(_)
+                | BootstrapQuery::ActiveTarget,
+            ) if !self.lines.is_empty() => return,
+            _ => {}
+        }
+        self.bytes = self.bytes.saturating_add(line.len());
+        if self.lines.len() >= MAX_REPLY_LINES || self.bytes > MAX_REPLY_BYTES {
+            self.overflow = true;
+            self.lines.clear();
+            return;
+        }
+        self.lines.push(line.to_vec());
+    }
 }
 
 pub(crate) struct TmuxController {
@@ -955,21 +1192,27 @@ pub(crate) struct TmuxController {
     active_window: Option<WindowId>,
     active_pane: Option<PaneId>,
     window_active_panes: HashMap<WindowId, PaneId>,
-    window_layouts: HashMap<WindowId, Layout>,
+    window_layouts: HashMap<WindowId, Arc<Layout>>,
+    deadlines: BTreeSet<(Instant, PaneId)>,
+    sessions_dirty: bool,
+    windows_dirty: bool,
     sessions: HashMap<SessionId, String>,
     windows: HashMap<WindowId, TmuxWindowInfo>,
-    pane_modes: HashMap<PaneId, bool>,
     route_keys_through_client: bool,
     report_client_colors: bool,
-    pending_queries: VecDeque<BootstrapQuery>,
     active_reply: Option<BootstrapReply>,
     size: TerminalSize,
+    measured: Option<crate::TerminalResize>,
     encoding: TerminalEncoding,
     scrollback_lines: usize,
     graphics_options: GraphicsOptions,
 }
 
 impl TmuxController {
+    pub(crate) fn at_terminal_boundary(&self) -> bool {
+        self.stream.at_terminal_boundary()
+    }
+
     pub(crate) fn active_display_term(&self) -> Option<SharedTmuxTerm> {
         self.display.term()
     }
@@ -987,9 +1230,6 @@ impl TmuxController {
         self.display.register_written_reply(reply);
     }
 
-    pub(crate) fn register_external_write(&self) {
-        self.display.register_external_write();
-    }
     pub(crate) fn new(
         display: Arc<TmuxDisplay>,
         listener: LocalEventListener,
@@ -1010,23 +1250,38 @@ impl TmuxController {
             window_layouts: HashMap::new(),
             sessions: HashMap::new(),
             windows: HashMap::new(),
-            pane_modes: HashMap::new(),
+            deadlines: BTreeSet::new(),
+            sessions_dirty: false,
+            windows_dirty: false,
             route_keys_through_client: false,
             report_client_colors: false,
-            pending_queries: VecDeque::new(),
             active_reply: None,
             size,
+            measured: None,
             encoding,
             scrollback_lines,
             graphics_options,
         }
     }
 
+    pub(crate) fn finish_terminal(&mut self, emit: impl FnMut(&[u8])) -> bool {
+        self.stream.finish_terminal(emit)
+    }
+
     pub(crate) fn sync_deadline(&self) -> Option<Instant> {
-        self.panes
-            .values()
-            .filter_map(|pane| pane.engine.sync_deadline())
-            .min()
+        self.deadlines.first().map(|&(at, _)| at)
+    }
+
+    fn update_deadline(&mut self, pane: PaneId, before: Option<Instant>, after: Option<Instant>) {
+        if before == after {
+            return;
+        }
+        if let Some(at) = before {
+            self.deadlines.remove(&(at, pane));
+        }
+        if let Some(at) = after {
+            self.deadlines.insert((at, pane));
+        }
     }
 
     pub(crate) fn flush_synchronized(
@@ -1037,16 +1292,18 @@ impl TmuxController {
     ) -> TmuxAdvance {
         let record_output = record_output.into();
         let mut outcome = TmuxAdvance::new();
+        let now = Instant::now();
         let due: Vec<_> = self
-            .panes
+            .deadlines
             .iter()
-            .filter_map(|(&id, pane)| pane.engine.sync_due(eof).then_some(id))
+            .take_while(|(at, _)| eof || *at <= now)
+            .map(|&(_, id)| id)
             .collect();
         for pane in due {
             self.feed_pane(pane, Input::Flush, record_output, &mut emit, &mut outcome);
             outcome.changed = true;
         }
-        self.with_replies(outcome)
+        outcome
     }
 
     pub(crate) fn advance(
@@ -1069,23 +1326,38 @@ impl TmuxController {
             _ => {}
         });
         self.stream = stream;
-        result.map(|()| self.with_replies(outcome))
+        if let Err(error) = result {
+            if self.stream.recovering() {
+                self.leave(&mut outcome);
+                // Suppress input while the transport requests a detach.
+                self.display.enter();
+                return Err(error);
+            }
+            // The same read already contained the exit. Never send a detach
+            // newline to the shell that resumed after the rejected record.
+            tracing::warn!(%error, "tmux control stream ended after a rejected record");
+        }
+        self.publish_metadata();
+        Ok(outcome)
     }
 
-    fn with_replies(&mut self, mut outcome: TmuxAdvance) -> TmuxAdvance {
-        debug_assert_eq!(self.pending_queries.len(), outcome.commands.len());
-        outcome.replies = outcome
-            .commands
-            .iter()
-            .map(|_| {
-                ReplyTag::Query(
-                    self.pending_queries
-                        .pop_front()
-                        .expect("each tmux command has one reply tag"),
-                )
-            })
-            .collect();
-        outcome
+    pub(crate) fn set_graphics_limits(&mut self, limits: crate::GraphicsLimits) -> bool {
+        self.graphics_options.set_limits(limits);
+        let mut changed = false;
+        for pane in self.panes.values_mut() {
+            let mut graphics = pane.graphics.lock().unwrap_or_else(|p| p.into_inner());
+            changed |= pane
+                .engine
+                .set_graphics_limits(limits, GraphicsTarget::Direct(&mut graphics));
+        }
+        if changed {
+            self.display
+                .snapshot_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+        }
+        changed
     }
 
     pub(crate) fn set_encoding(&mut self, encoding: TerminalEncoding) {
@@ -1099,8 +1371,29 @@ impl TmuxController {
         }
     }
 
-    pub(crate) fn resize(&mut self, size: TerminalSize) {
+    pub(crate) fn resize(
+        &mut self,
+        size: TerminalSize,
+        measured: Option<crate::TerminalResize>,
+    ) -> TmuxAdvance {
         self.size = size;
+        self.measured = measured;
+        let mut outcome = TmuxAdvance::new();
+        // A DPI change need not produce a tmux layout notification. Reply to
+        // each pane's own PTY, never through the currently focused pane.
+        let panes: Vec<_> = self.panes.keys().copied().collect();
+        for id in panes {
+            if let Some(pane) = self.panes.get(&id) {
+                let mut term = pane.term.lock();
+                let (cols, rows) = (term.columns(), term.screen_lines());
+                term.resize_with_area(
+                    TerminalSize { cols, rows, ..size },
+                    measured.and_then(|r| r.area_for(cols, rows)),
+                );
+            }
+            self.drain_pane_events(id, self.active_pane == Some(id), &mut outcome);
+        }
+        outcome
     }
 
     fn enter(&mut self, outcome: &mut TmuxAdvance) {
@@ -1112,42 +1405,34 @@ impl TmuxController {
         self.window_layouts.clear();
         self.sessions.clear();
         self.windows.clear();
-        self.pane_modes.clear();
+        self.deadlines.clear();
+        self.sessions_dirty = true;
+        self.windows_dirty = true;
         self.route_keys_through_client = false;
         self.report_client_colors = false;
         self.display.set_client_color_reporting(false);
         self.display.enter();
-        self.pending_queries.clear();
+        outcome.discard_commands();
         self.active_reply = None;
-        self.pending_queries.push_back(BootstrapQuery::Configure);
-        self.pending_queries.push_back(BootstrapQuery::Version);
-        self.pending_queries.push_back(BootstrapQuery::Sessions);
-        self.pending_queries.push_back(BootstrapQuery::Windows);
-        self.pending_queries.push_back(BootstrapQuery::Panes);
-        outcome.commands.push(
+        outcome.push(
+            BootstrapQuery::Configure,
             format!("refresh-client -C {},{}\n", self.size.cols, self.size.rows).into_bytes(),
         );
-        outcome
-            .commands
-            .push(b"display-message -p '#{version}'\n".to_vec());
-        outcome
-            .commands
-            .push(b"list-sessions -F '#{session_id} #{session_name}'\n".to_vec());
-        outcome.commands.push(
-            b"list-windows -F '#{window_id} #{window_index} #{window_active} #{window_flags} #{window_name}'\n"
-                .to_vec(),
+        outcome.push(
+            BootstrapQuery::Version,
+            b"display-message -p '#{version}'\n".to_vec(),
         );
-        outcome.commands.push(
-            b"list-panes -s -F '#{pane_id} #{window_id} #{pane_active} #{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{window_layout}'\n"
-                .to_vec(),
-        );
+        outcome.sessions();
+        outcome.windows();
+        outcome.list_panes();
         outcome.entered = true;
         outcome.changed = true;
     }
 
     fn leave(&mut self, outcome: &mut TmuxAdvance) {
         self.display.leave();
-        self.pending_queries.clear();
+        outcome.discard_commands();
+        outcome.entered = false;
         self.active_reply = None;
         self.panes.clear();
         self.active_session = None;
@@ -1157,7 +1442,7 @@ impl TmuxController {
         self.window_layouts.clear();
         self.sessions.clear();
         self.windows.clear();
-        self.pane_modes.clear();
+        self.deadlines.clear();
         self.route_keys_through_client = false;
         self.report_client_colors = false;
         self.display.set_client_color_reporting(false);
@@ -1176,7 +1461,7 @@ impl TmuxController {
             ControlEvent::Begin(guard) => self.begin_reply(guard),
             ControlEvent::CommandOutput(line) => {
                 if let Some(reply) = self.active_reply.as_mut() {
-                    reply.lines.push(line.to_vec());
+                    reply.push(line);
                 }
             }
             ControlEvent::End(guard) => self.finish_reply(guard, true, outcome),
@@ -1202,6 +1487,10 @@ impl TmuxController {
                 query,
                 number: guard.number,
                 lines: Vec::new(),
+                bytes: 0,
+                overflow: false,
+                diagnostic: Default::default(),
+                seen: false,
             });
         }
     }
@@ -1214,17 +1503,17 @@ impl TmuxController {
             self.active_reply = Some(reply);
             return;
         }
-        if !succeeded {
-            let message = reply
-                .lines
-                .iter()
-                .map(|line| String::from_utf8_lossy(line))
-                .collect::<Vec<_>>()
-                .join("\n")
-                .chars()
-                .take(256)
-                .collect();
-            self.display.set_error(Some(message));
+        let succeeded = succeeded && !reply.overflow;
+        if reply.overflow {
+            self.display
+                .set_error(Some(std::io::ErrorKind::FileTooLarge.to_string()));
+        } else if !succeeded {
+            self.display.set_error(Some(
+                String::from_utf8_lossy(&reply.diagnostic)
+                    .chars()
+                    .take(256)
+                    .collect(),
+            ));
         }
 
         let query = match reply.query {
@@ -1264,20 +1553,20 @@ impl TmuxController {
             BootstrapQuery::Sessions => {
                 if succeeded {
                     self.sessions.clear();
+                    self.sessions_dirty = true;
                     for line in &reply.lines {
                         self.apply_session_record(line);
                     }
                 }
-                self.publish_metadata();
             }
             BootstrapQuery::Windows => {
                 if succeeded {
                     self.windows.clear();
+                    self.windows_dirty = true;
                     for line in &reply.lines {
                         self.apply_window_record(line);
                     }
                 }
-                self.publish_metadata();
             }
             BootstrapQuery::Panes => {
                 if succeeded {
@@ -1285,27 +1574,18 @@ impl TmuxController {
                         self.apply_pane_record(line);
                     }
                 }
-                let panes = self.panes.keys().copied().collect::<Vec<_>>();
-                for pane in panes {
-                    self.pending_queries
-                        .push_back(BootstrapQuery::Capture(pane));
-                    outcome
-                        .commands
-                        .push(format!("capture-pane -p -e -t {pane}\n").into_bytes());
+                for &pane in self.panes.keys() {
+                    outcome.capture(pane);
                 }
-                self.pending_queries.push_back(BootstrapQuery::Cursors);
-                outcome
-                    .commands
-                    .push(b"list-panes -s -F '#{pane_id} #{cursor_x} #{cursor_y}'\n".to_vec());
-                self.pending_queries.push_back(BootstrapQuery::ActiveTarget);
-                outcome
-                    .commands
-                    .push(b"display-message -p '#{session_id} #{window_id} #{pane_id}'\n".to_vec());
+                outcome.cursors();
+                outcome.push(
+                    BootstrapQuery::ActiveTarget,
+                    b"display-message -p '#{session_id} #{window_id} #{pane_id}'\n".to_vec(),
+                );
             }
             BootstrapQuery::Capture(pane) => {
                 if succeeded {
                     self.apply_capture(pane, &reply.lines);
-                    self.refresh_display();
                 }
             }
             BootstrapQuery::Cursors => {
@@ -1316,15 +1596,18 @@ impl TmuxController {
                 }
             }
             BootstrapQuery::PaneMode(pane) => {
-                if succeeded {
+                if succeeded && self.panes.contains_key(&pane) {
                     let in_mode = reply.lines.first().is_some_and(|line| line == b"1");
-                    self.pane_modes.insert(pane, in_mode);
-                    self.publish_metadata();
-                    self.pending_queries
-                        .push_back(BootstrapQuery::Capture(pane));
-                    outcome
-                        .commands
-                        .push(format!("capture-pane -p -e -t {pane}\n").into_bytes());
+                    let mut state = self
+                        .display
+                        .state
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if state.pane_modes.insert(pane, in_mode) != Some(in_mode) {
+                        state.ui.take();
+                    }
+                    drop(state);
+                    outcome.capture(pane);
                 }
             }
             BootstrapQuery::ActiveTarget => {
@@ -1335,14 +1618,16 @@ impl TmuxController {
                     self.active_pane = self.panes.keys().copied().min_by_key(|pane| pane.0);
                 }
                 self.refresh_display();
-                self.display.set_error(None);
+                if succeeded {
+                    self.display.set_error(None);
+                }
                 // Pause mode is enabled only after bootstrap so its command
                 // response cannot be mistaken for one of the startup queries.
-                outcome.commands.push(
+                outcome.push(
+                    BootstrapQuery::Ignore,
                     format!("refresh-client -f pause-after={CONTROL_PAUSE_AFTER_SECONDS}\n")
                         .into_bytes(),
                 );
-                self.pending_queries.push_back(BootstrapQuery::Ignore);
             }
         }
         outcome.changed = true;
@@ -1368,26 +1653,17 @@ impl TmuxController {
                 outcome.changed = true;
             }
             Notification::Pause(pane) => {
-                self.pending_queries
-                    .push_back(BootstrapQuery::Capture(pane));
-                self.pending_queries.push_back(BootstrapQuery::Ignore);
-                self.pending_queries.push_back(BootstrapQuery::Cursors);
-                // tmux discards output while a pane is paused. Capture its
-                // current grid before continuing so no visible state is lost.
-                outcome
-                    .commands
-                    .push(format!("capture-pane -p -e -t {pane}\n").into_bytes());
-                outcome
-                    .commands
-                    .push(format!("refresh-client -A {pane}:continue\n").into_bytes());
-                outcome
-                    .commands
-                    .push(b"list-panes -s -F '#{pane_id} #{cursor_x} #{cursor_y}'\n".to_vec());
+                // Capture before resuming: tmux drops the paused pane's output.
+                outcome.capture(pane);
+                outcome.push(
+                    BootstrapQuery::Ignore,
+                    format!("refresh-client -A {pane}:continue\n").into_bytes(),
+                );
+                outcome.cursors();
             }
             Notification::PaneModeChanged(pane) => {
-                self.pending_queries
-                    .push_back(BootstrapQuery::PaneMode(pane));
-                outcome.commands.push(
+                outcome.push(
+                    BootstrapQuery::PaneMode(pane),
                     format!("display-message -p -t {pane} '#{{pane_in_mode}}'\n").into_bytes(),
                 );
             }
@@ -1397,32 +1673,57 @@ impl TmuxController {
                 visible_layout,
                 flags,
             } => {
-                let selected_layout = visible_layout
-                    .filter(|layout| !layout.is_empty())
-                    .unwrap_or(layout);
-                if let Ok(layout) = Layout::parse(selected_layout) {
-                    let pane_ids = layout.panes().map(|(pane, _)| pane).collect::<Vec<_>>();
-                    self.panes.retain(|pane, state| {
-                        state.window != Some(window) || pane_ids.contains(pane)
-                    });
-                    for (pane, cell) in layout.panes() {
-                        self.ensure_pane(pane, cell.width as usize, cell.height as usize)
+                // Zoom hides panes but never retires their emulators or history.
+                if let Ok(full) = Layout::parse(layout) {
+                    let visible = visible_layout
+                        .filter(|&bytes| bytes != layout)
+                        .and_then(|bytes| Layout::parse(bytes).ok());
+                    let preferred = self.window_active_panes.get(&window).copied();
+                    let mut first = None;
+                    let mut found = false;
+                    let mut members = HashMap::new();
+                    for (id, cell) in full.panes() {
+                        if visible.is_none() {
+                            first.get_or_insert(id);
+                            found |= Some(id) == preferred;
+                        }
+                        members.insert(id, cell);
+                    }
+                    let shown = if let Some(visible) = visible {
+                        for (id, cell) in visible.panes() {
+                            if let Some(geometry) = members.get_mut(&id) {
+                                *geometry = cell;
+                                first.get_or_insert(id);
+                                found |= Some(id) == preferred;
+                            }
+                        }
+                        visible
+                    } else {
+                        full
+                    };
+                    self.retire_panes(window, |id| !members.contains_key(id));
+                    for (id, cell) in members {
+                        self.ensure_pane(id, cell.width.into(), cell.height.into())
                             .window = Some(window);
                     }
-                    self.window_layouts.insert(window, layout);
+                    if !found && let Some(id) = first {
+                        self.window_active_panes.insert(window, id);
+                    }
+                    self.window_layouts.insert(window, Arc::new(shown));
                 }
                 let current_window = flags.is_some_and(|flags| flags.contains(&b'*'))
                     || self.active_window == Some(window);
                 if let Some(window_state) = self.windows.get_mut(&window)
                     && let Some(flags) = flags
+                    && window_state.flags.as_bytes() != flags
                 {
                     window_state.flags = String::from_utf8_lossy(flags).into_owned();
+                    self.windows_dirty = true;
                 }
                 if current_window {
+                    self.windows_dirty |= self.active_window != Some(window);
                     self.active_window = Some(window);
-                    if let Some(pane) = self.window_active_panes.get(&window).copied() {
-                        self.active_pane = Some(pane);
-                    }
+                    self.active_pane = self.window_active_panes.get(&window).copied();
                     self.refresh_display();
                 }
                 outcome.changed = true;
@@ -1437,6 +1738,8 @@ impl TmuxController {
             }
             Notification::SessionWindowChanged { session, window } => {
                 if self.active_session.is_none() || self.active_session == Some(session) {
+                    self.sessions_dirty |= self.active_session != Some(session);
+                    self.windows_dirty |= self.active_window != Some(window);
                     self.active_session = Some(session);
                     self.active_window = Some(window);
                     self.active_pane = self.window_active_panes.get(&window).copied();
@@ -1446,55 +1749,51 @@ impl TmuxController {
             }
             Notification::SessionChanged { session, name } => {
                 let session_changed = self.active_session != Some(session);
+                self.sessions_dirty = true;
                 self.active_session = Some(session);
                 self.sessions
                     .insert(session, String::from_utf8_lossy(name).into_owned());
                 if session_changed && self.display.is_ready() {
                     self.begin_session_sync(outcome);
-                } else {
-                    self.publish_metadata();
                 }
+                outcome.changed = true;
             }
             Notification::SessionRenamed { session, name } => {
+                self.sessions_dirty = true;
                 self.sessions
                     .insert(session, String::from_utf8_lossy(name).into_owned());
-                self.publish_metadata();
                 outcome.changed = true;
             }
             Notification::SessionsChanged => {
-                self.pending_queries.push_back(BootstrapQuery::Sessions);
-                outcome
-                    .commands
-                    .push(b"list-sessions -F '#{session_id} #{session_name}'\n".to_vec());
+                outcome.sessions();
             }
             Notification::WindowAdded(window) => {
-                self.windows.entry(window).or_insert(TmuxWindowInfo {
-                    id: window.0,
-                    index: window.0,
-                    name: window.to_string(),
-                    active: false,
-                    flags: String::new(),
-                });
-                self.pending_queries.push_back(BootstrapQuery::Windows);
-                outcome.commands.push(
-                    b"list-windows -F '#{window_id} #{window_index} #{window_active} #{window_flags} #{window_name}'\n"
-                        .to_vec(),
-                );
-                self.publish_metadata();
+                self.windows_dirty = true;
+                self.windows
+                    .entry(window)
+                    .or_insert_with(|| TmuxWindowInfo {
+                        id: window.0,
+                        index: window.0,
+                        name: window.to_string(),
+                        active: false,
+                        flags: String::new(),
+                    });
+                outcome.windows();
                 outcome.changed = true;
             }
             Notification::WindowRenamed { window, name } => {
                 if let Some(window) = self.windows.get_mut(&window) {
+                    self.windows_dirty = true;
                     window.name = String::from_utf8_lossy(name).into_owned();
                 }
-                self.publish_metadata();
                 outcome.changed = true;
             }
             Notification::WindowClosed(window) => {
                 self.window_active_panes.remove(&window);
                 self.window_layouts.remove(&window);
                 self.windows.remove(&window);
-                self.panes.retain(|_, pane| pane.window != Some(window));
+                self.windows_dirty = true;
+                self.retire_panes(window, |_| true);
                 if self.active_window == Some(window) {
                     self.active_window = None;
                     self.active_pane = None;
@@ -1531,30 +1830,25 @@ impl TmuxController {
         let record_output = record_output.into();
         let active = self.display.pane() == Some(pane);
         let configured_size = self.size;
-        let graphics_commands = {
+        let (graphics_commands, before, after) = {
             let pane_state = self.ensure_pane_preserving_layout(pane);
-            let pane_size = {
-                let term = pane_state.term.lock();
-                TerminalSize {
-                    cols: term.columns(),
-                    rows: term.screen_lines(),
-                    cell_width: configured_size.cell_width,
-                    cell_height: configured_size.cell_height,
-                }
+            let before = pane_state.engine.sync_deadline();
+            let term = pane_state.term.lock();
+            let pane_size = TerminalSize {
+                cols: term.columns(),
+                rows: term.screen_lines(),
+                ..configured_size
             };
-            let mut term = pane_state.term.lock();
-            let mut graphics = pane_state
-                .graphics
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut initial = Some(term);
+            let mut updates = Vec::new();
             let decoder = &mut pane_state.decoder;
             let shell_integration = &mut pane_state.shell_integration;
             let mut graphics_commands = Vec::new();
-            pane_state.engine.dispatch(
-                &mut term,
+            let _guard = pane_state.engine.dispatch_locked(
+                || initial.take().unwrap_or_else(|| pane_state.term.lock()),
                 pane_size,
                 input,
-                GraphicsTarget::Direct(&mut graphics),
+                GraphicsTarget::Deferred(&mut updates),
                 |segment| match segment {
                     Dispatch::Text {
                         parser,
@@ -1578,6 +1872,7 @@ impl TmuxController {
                                 }
                             }),
                         );
+                        decoder.recycle(decoded);
                         if !recordable.is_empty() {
                             emit(TerminalEvent::Output(recordable));
                         }
@@ -1602,11 +1897,21 @@ impl TmuxController {
                     }
                 },
             );
-            graphics_commands
+            if !updates.is_empty() {
+                pane_state
+                    .graphics
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .handle_event(oxideterm_terminal_graphics::TerminalGraphicsEvent::Batch(
+                        updates,
+                    ));
+            }
+            (graphics_commands, before, pane_state.engine.sync_deadline())
         };
-        self.pending_queries
-            .extend((0..graphics_commands.len()).map(|_| BootstrapQuery::Ignore));
-        outcome.commands.extend(graphics_commands);
+        self.update_deadline(pane, before, after);
+        for command in graphics_commands {
+            outcome.push(BootstrapQuery::Ignore, command);
+        }
         self.drain_pane_events(pane, active, outcome);
     }
 
@@ -1618,6 +1923,9 @@ impl TmuxController {
         let mut pane_inputs = Vec::new();
         while let Ok(event) = pane_state.events.try_recv() {
             match event {
+                AlacEvent::PtyWriteC1(bytes) => {
+                    pane_inputs.extend(pane_reply_commands(pane, &bytes))
+                }
                 AlacEvent::PtyWrite(text) => {
                     pane_inputs.extend(pane_reply_commands(pane, text.as_bytes()));
                 }
@@ -1656,6 +1964,20 @@ impl TmuxController {
                         formatter(crate::window_size(size)).as_bytes(),
                     ));
                 }
+                AlacEvent::MimeClipboard(request) => {
+                    // A clipboard response must never follow focus into another pane.
+                    let kind =
+                        if matches!(&request.action, crate::mime_clipboard::Action::Read { .. }) {
+                            "read"
+                        } else {
+                            "write"
+                        };
+                    pane_inputs.extend(pane_reply_commands(
+                        pane,
+                        crate::mime_clipboard::packet(kind, &request.id, "EPERM").as_bytes(),
+                    ));
+                }
+                AlacEvent::ProgramResume(_) => {}
                 AlacEvent::ClipboardLoad(_, formatter) if !active => {
                     // Background panes must not read the user's clipboard.
                     pane_inputs.extend(pane_reply_commands(pane, formatter("").as_bytes()));
@@ -1669,8 +1991,7 @@ impl TmuxController {
         for command in pane_inputs {
             // Every control command has a response guard, including send-keys.
             // Track it so a device reply cannot shift a pending query response.
-            self.pending_queries.push_back(BootstrapQuery::Ignore);
-            outcome.commands.push(command);
+            outcome.push(BootstrapQuery::Ignore, command);
         }
     }
 
@@ -1681,96 +2002,116 @@ impl TmuxController {
         self.window_active_panes.clear();
         self.window_layouts.clear();
         self.windows.clear();
-        self.pane_modes.clear();
-        self.pending_queries.clear();
+        self.deadlines.clear();
+        self.sessions_dirty = true;
+        self.windows_dirty = true;
+        outcome.discard_commands();
         self.active_reply = None;
-        self.display.enter();
+        self.display.switch_session();
         self.display.set_key_routing(self.route_keys_through_client);
-        self.pending_queries.push_back(BootstrapQuery::Sessions);
-        self.pending_queries.push_back(BootstrapQuery::Windows);
-        self.pending_queries.push_back(BootstrapQuery::Panes);
-        outcome
-            .commands
-            .push(b"list-sessions -F '#{session_id} #{session_name}'\n".to_vec());
-        outcome.commands.push(
-            b"list-windows -F '#{window_id} #{window_index} #{window_active} #{window_flags} #{window_name}'\n"
-                .to_vec(),
-        );
-        outcome.commands.push(
-            b"list-panes -s -F '#{pane_id} #{window_id} #{pane_active} #{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{window_layout}'\n"
-                .to_vec(),
-        );
+        outcome.sessions();
+        outcome.windows();
+        outcome.list_panes();
         outcome.changed = true;
     }
 
-    fn ensure_pane(&mut self, pane: PaneId, cols: usize, rows: usize) -> &mut TmuxPane {
-        let encoding = self.encoding;
-        let scrollback_lines = self.scrollback_lines;
-        let unicode_width_policy = self.display.unicode_width_policy();
-        let cell_width = self.size.cell_width;
-        let cell_height = self.size.cell_height;
-        let graphics_options = self.graphics_options.clone();
-        let pane_state = self.panes.entry(pane).or_insert_with(|| {
-            let (pane_listener, pane_events) = crate::local_event_channel();
-            let size = TerminalSize {
-                cols: cols.max(2),
-                rows: rows.max(2),
-                cell_width,
-                cell_height,
-            };
-            let mut config = interactive_terminal_config(scrollback_lines);
-            config.unicode_width_policy = unicode_width_policy;
-            TmuxPane {
-                term: Arc::new(FairMutex::new(Term::new(
-                    config,
-                    &size,
-                    pane_listener.clone(),
-                ))),
-                listener: pane_listener,
-                events: pane_events,
-                decoder: TerminalOutputDecoder::new(encoding),
-                window: None,
-                cursor: (0, 0),
-                shell_integration: TerminalShellIntegration::default(),
-                engine: TerminalEngine::new(graphics_options),
-                graphics: Arc::new(Mutex::new(crate::desktop_graphics_state())),
+    fn retire_panes(&mut self, window: WindowId, retire: impl Fn(&PaneId) -> bool) {
+        let mut removed = HashSet::new();
+        self.panes.retain(|id, pane| {
+            if pane.window == Some(window) && retire(id) {
+                removed.insert(*id);
+                if let Some(at) = pane.engine.sync_deadline() {
+                    self.deadlines.remove(&(at, *id));
+                }
+                false
+            } else {
+                true
             }
         });
-        let size = TerminalSize {
-            cols: cols.max(2),
-            rows: rows.max(2),
-            cell_width,
-            cell_height,
-        };
-        let mut term = pane_state.term.lock();
-        if term.columns() != size.cols || term.screen_lines() != size.rows {
-            term.resize(size);
+        if self
+            .window_active_panes
+            .get(&window)
+            .is_some_and(|id| removed.contains(id))
+        {
+            self.window_active_panes.remove(&window);
         }
-        // Layout-only changes never initiate a wire request. Apply all changes
-        // under one placement lock so the snapshot sees a single pane update.
-        if let Some(changes) = pane_state.engine.grid_changes() {
-            pane_state
-                .graphics
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .handle_event(changes);
+        if self.active_pane.is_some_and(|id| removed.contains(&id)) {
+            self.active_pane = None;
         }
-        drop(term);
-        pane_state
+        self.display.remove_panes(&removed);
+    }
+
+    fn ensure_pane(&mut self, pane: PaneId, cols: usize, rows: usize) -> &mut TmuxPane {
+        self.pane_with_size(pane, Some((cols, rows)))
     }
 
     fn ensure_pane_preserving_layout(&mut self, pane: PaneId) -> &mut TmuxPane {
-        // Layout notifications are authoritative for existing pane emulators. Only an
-        // output notification for an unknown pane may fall back to the client dimensions.
-        let (cols, rows) = self
-            .panes
-            .get(&pane)
-            .map(|pane_state| {
-                let term = pane_state.term.lock();
-                (term.columns(), term.screen_lines())
-            })
-            .unwrap_or((self.size.cols, self.size.rows));
-        self.ensure_pane(pane, cols, rows)
+        self.pane_with_size(pane, None)
+    }
+
+    fn pane_with_size(&mut self, pane: PaneId, requested: Option<(usize, usize)>) -> &mut TmuxPane {
+        use std::collections::hash_map::Entry;
+        let slot = match self.panes.entry(pane) {
+            Entry::Occupied(entry) => {
+                let state = entry.into_mut();
+                if let Some((cols, rows)) = requested {
+                    let size = TerminalSize {
+                        cols: cols.max(2),
+                        rows: rows.max(2),
+                        ..self.size
+                    };
+                    let mut term = state.term.lock();
+                    term.resize_with_area(
+                        size,
+                        self.measured.and_then(|r| r.area_for(size.cols, size.rows)),
+                    );
+                    if let Some(changes) = state.engine.grid_changes() {
+                        state
+                            .graphics
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .handle_event(changes);
+                    }
+                }
+                return state;
+            }
+            Entry::Vacant(slot) => slot,
+        };
+        let (cols, rows) = requested.unwrap_or((self.size.cols, self.size.rows));
+        let size = TerminalSize {
+            cols: cols.max(2),
+            rows: rows.max(2),
+            ..self.size
+        };
+        let (listener, events) = crate::local_event_channel();
+        let mut config = interactive_terminal_config(self.scrollback_lines);
+        config.unicode_width_policy = self.display.unicode_width_policy();
+        let mut term = Term::new(config, &size, listener.clone());
+        term.set_legacy_keys(
+            *self
+                .display
+                .legacy_keys
+                .read()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        term.resize_with_area(
+            size,
+            self.measured.and_then(|r| r.area_for(size.cols, size.rows)),
+        );
+        let state = TmuxPane {
+            term: Arc::new(FairMutex::new(term)),
+            listener,
+            events,
+            decoder: TerminalOutputDecoder::new(self.encoding),
+            window: None,
+            cursor: (0, 0),
+            shell_integration: TerminalShellIntegration::default(),
+            engine: TerminalEngine::new(self.graphics_options.clone()),
+            graphics: Arc::new(Mutex::new(crate::desktop_graphics_state())),
+        };
+        self.display
+            .update_pane(pane, state.term.clone(), state.graphics.clone());
+        slot.insert(state)
     }
 
     fn apply_pane_record(&mut self, line: &[u8]) {
@@ -1806,7 +2147,7 @@ impl TmuxController {
         if !self.window_layouts.contains_key(&window)
             && let Ok(layout) = Layout::parse(layout)
         {
-            self.window_layouts.insert(window, layout);
+            self.window_layouts.insert(window, Arc::new(layout));
         }
         if active != 0 {
             self.window_active_panes.insert(window, pane);
@@ -1859,12 +2200,13 @@ impl TmuxController {
         if fields.next().is_some() {
             return;
         }
+        self.sessions_dirty |= self.active_session != Some(session);
+        self.windows_dirty |= self.active_window != Some(window);
         self.active_session = Some(session);
         self.active_window = Some(window);
         self.active_pane = Some(pane);
         self.window_active_panes.insert(window, pane);
         self.ensure_pane_preserving_layout(pane).window = Some(window);
-        self.publish_metadata();
     }
 
     fn apply_cursor_record(&mut self, line: &[u8]) {
@@ -1923,6 +2265,7 @@ impl TmuxController {
             // Preserve the pane's negotiated Mode 2027 state across `capture-pane` rebuilds.
             TerminalEngine::apply_local_ansi(&mut *term, b"\x1b[?2027h");
         }
+        let before = pane_state.engine.sync_deadline();
         pane_state.engine.replace_capture(&mut term, lines);
         let cursor = format!(
             "\x1b[{};{}H",
@@ -1930,66 +2273,77 @@ impl TmuxController {
             pane_state.cursor.0.saturating_add(1)
         );
         TerminalEngine::apply_local_ansi(&mut *term, cursor.as_bytes());
+        drop(term);
+        self.display
+            .update_pane(pane, pane_state.term.clone(), pane_state.graphics.clone());
+        let after = pane_state.engine.sync_deadline();
+        self.update_deadline(pane, before, after);
     }
 
-    fn refresh_display(&self) {
+    fn refresh_display(&mut self) {
         let layout = self
             .active_window
             .and_then(|window| self.window_layouts.get(&window))
             .cloned();
-        let panes = self
-            .panes
-            .iter()
-            .map(|(pane, state)| {
-                (
-                    *pane,
-                    SharedTmuxPane {
-                        term: state.term.clone(),
-                        graphics: state.graphics.clone(),
-                    },
-                )
-            })
-            .collect();
-        self.display.publish_layout(layout, panes);
-        self.publish_metadata();
-        self.show_active_term();
-    }
-
-    fn publish_metadata(&self) {
-        let mut sessions = self
-            .sessions
-            .iter()
-            .map(|(id, name)| TmuxSessionInfo {
-                id: id.0,
-                name: name.clone(),
-                active: self.active_session == Some(*id),
-            })
-            .collect::<Vec<_>>();
-        sessions.sort_by_key(|session| session.id);
-        let mut windows = self.windows.values().cloned().collect::<Vec<_>>();
-        for window in &mut windows {
-            window.active = self
-                .active_window
-                .is_some_and(|active| active.0 == window.id);
-        }
-        windows.sort_by_key(|window| window.index);
-        self.display
-            .publish_metadata(sessions, windows, self.pane_modes.clone());
-    }
-
-    fn show_active_term(&self) {
-        let selected = self.display.pane().filter(|pane| {
+        let pane = self.active_pane.filter(|id| {
             self.panes
-                .get(pane)
-                .is_some_and(|state| state.window == self.active_window)
+                .get(id)
+                .is_some_and(|p| p.window == self.active_window)
         });
-        let Some(pane) = selected.or(self.active_pane) else {
+        let mut state = self
+            .display
+            .state
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        state.layout = layout;
+        state.active = true;
+        if state.pane != pane || state.ready != pane.is_some() {
+            state.ui.take();
+        }
+        state.pane = pane;
+        state.term = pane.and_then(|id| state.panes.get(&id).map(|p| p.term.clone()));
+        state.ready = state.term.is_some();
+    }
+
+    fn publish_metadata(&mut self) {
+        if !self.sessions_dirty && !self.windows_dirty {
             return;
-        };
-        let Some(term) = self.panes.get(&pane).map(|pane| pane.term.clone()) else {
-            return;
-        };
-        self.display.show(pane, term);
+        }
+        let sessions = std::mem::take(&mut self.sessions_dirty).then(|| {
+            let mut rows = self
+                .sessions
+                .iter()
+                .map(|(id, name)| TmuxSessionInfo {
+                    id: id.0,
+                    name: name.clone(),
+                    active: self.active_session == Some(*id),
+                })
+                .collect::<Vec<_>>();
+            rows.sort_unstable_by_key(|s| s.id);
+            Arc::from(rows)
+        });
+        let windows = std::mem::take(&mut self.windows_dirty).then(|| {
+            let mut rows = self.windows.values().cloned().collect::<Vec<_>>();
+            for window in &mut rows {
+                window.active = self
+                    .active_window
+                    .is_some_and(|active| active.0 == window.id);
+            }
+            rows.sort_unstable_by_key(|w| w.index);
+            Arc::from(rows)
+        });
+        let mut state = self
+            .display
+            .state
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        state.ui.take();
+        if let Some(rows) = sessions {
+            state.sessions = rows;
+        }
+        if let Some(rows) = windows {
+            state.windows = rows;
+        }
     }
 }
 
@@ -2439,6 +2793,13 @@ mod tests {
             .unwrap();
 
         let snapshot = display.snapshot(size, None).expect("composed tmux layout");
+        {
+            let cache = display.snapshot_cache.lock().unwrap();
+            assert!(Arc::ptr_eq(
+                &snapshot.lines[0].cells,
+                &cache.panes[&PaneId(1)].lines[0].cells
+            ));
+        }
         let text = snapshot
             .lines
             .iter()
@@ -2457,6 +2818,141 @@ mod tests {
             .unwrap();
         assert!(!display.is_active());
         assert!(ordinary.ends_with(b"shell"));
+
+        let immediate = controller
+            .advance(
+                b"\x1bP1000p%begin 1 9 0\n%end 1 9 0\n%sessions-changed\n%exit\n\x1b\\prompt",
+                |bytes| ordinary.extend_from_slice(bytes),
+                false,
+                |_| {},
+            )
+            .unwrap();
+        assert!(immediate.exited && !immediate.entered);
+        assert!(immediate.commands.is_empty() && immediate.replies.is_empty());
+        assert!(ordinary.ends_with(b"shellprompt"));
+    }
+
+    #[test]
+    fn tmux_zoom_keeps_hidden_output_and_routes_input_to_the_confirmed_pane() {
+        let (listener, _) = crate::local_event_channel();
+        let display = Arc::new(TmuxDisplay::default());
+        let size = TerminalSize {
+            cols: 9,
+            rows: 3,
+            cell_width: 0,
+            cell_height: 0,
+        };
+        let mut controller = TmuxController::new(
+            display.clone(),
+            listener,
+            size,
+            TerminalEncoding::Utf8,
+            100,
+            GraphicsOptions::default(),
+        );
+        let full = "9x3,0,0{4x3,0,0,1,4x3,5,0,2}";
+        let normal = format!("%layout-change @1 {full} {full} *\n");
+        let mut send = |bytes: &[u8]| controller.advance(bytes, |_| {}, false, |_| {}).unwrap();
+        send(b"\x1bP1000p%begin 0 0 0\n%end 0 0 0\n");
+        send(normal.as_bytes());
+        send(b"%output %1 A\n%output %2 B\n%window-pane-changed @1 %2\n");
+        assert_eq!(
+            display.input_commands(b"x").unwrap(),
+            [b"send-keys -H -t %2 78\n".to_vec()]
+        );
+        let ui = display.ui_state().unwrap();
+        let first = display.snapshot(size, None).unwrap();
+        assert_eq!(first.lines[0].text(), "A   │B   ");
+        send(b"%output %2 C\n");
+        let updated = display.snapshot(size, Some(&first)).unwrap();
+        assert_eq!(updated.lines[0].text(), "A   │BC  ");
+        assert_eq!(first.lines[0].text(), "A   │B   ");
+        assert!(Arc::ptr_eq(&first.lines[2].cells, &updated.lines[2].cells));
+        assert!(Arc::ptr_eq(&ui, &display.ui_state().unwrap()));
+        let narrow = display
+            .snapshot(TerminalSize { cols: 3, ..size }, None)
+            .unwrap();
+        assert_eq!(narrow.lines[0].text(), "A  ");
+
+        send(format!("%layout-change @1 {full} 9x3,0,0,1 *Z\n").as_bytes());
+        assert_eq!(display.ui_state().unwrap().pane_count, 2);
+        send(b"%output %2 D\n");
+        send(normal.as_bytes());
+        let restored = display.snapshot(size, None).unwrap();
+        assert_eq!(restored.lines[0].text(), "A   │BCD ");
+        send(b"%window-pane-changed @1 %2\n");
+        display.register_written_reply(ReplyTag::Query(BootstrapQuery::PaneMode(PaneId(2))));
+        send(b"%begin 1 2 1\n1\n%end 1 2 1\n");
+        assert!(display.ui_state().unwrap().pane_in_mode);
+        send(b"%layout-change @1 9x3,0,0,1 9x3,0,0,1 *\n");
+        assert_eq!(display.ui_state().unwrap().active_pane, Some(1));
+        assert!(
+            !display
+                .state
+                .read()
+                .unwrap()
+                .pane_modes
+                .contains_key(&PaneId(2))
+        );
+        send(b"%window-close @1\n");
+        assert_eq!(display.ui_state().unwrap().active_pane, None);
+        assert!(display.term().is_none());
+    }
+
+    #[test]
+    fn tmux_replies_bound_ignored_output_and_keep_the_error_prefix() {
+        let (listener, _) = crate::local_event_channel();
+        let display = Arc::new(TmuxDisplay::default());
+        let size = TerminalSize {
+            cols: 80,
+            rows: 24,
+            cell_width: 0,
+            cell_height: 0,
+        };
+        let mut controller = TmuxController::new(
+            display.clone(),
+            listener,
+            size,
+            TerminalEncoding::Utf8,
+            100,
+            GraphicsOptions::default(),
+        );
+        controller
+            .advance(
+                b"\x1bP1000p%begin 0 0 0\n%end 0 0 0\n%begin 1 1 1\n",
+                |_| {},
+                false,
+                |_| {},
+            )
+            .unwrap();
+        let text = format!("first\n{}\n", "界".repeat(4096));
+        controller
+            .advance(text.as_bytes(), |_| {}, false, |_| {})
+            .unwrap();
+        let reply = controller.active_reply.as_ref().unwrap();
+        assert!(reply.lines.is_empty());
+        assert!(reply.diagnostic.len() <= 1024);
+        controller
+            .advance(b"%error 1 1 1\n", |_| {}, false, |_| {})
+            .unwrap();
+        assert_eq!(
+            display.ui_state().unwrap().error,
+            Some(format!("first\n{}", "界".repeat(250)))
+        );
+        display.register_written_reply(ReplyTag::Query(BootstrapQuery::Sessions));
+        controller
+            .advance(b"%begin 1 2 1\n$1 partial\n", |_| {}, false, |_| {})
+            .unwrap();
+        let excess = vec![b'\n'; 65536];
+        controller.advance(&excess, |_| {}, false, |_| {}).unwrap();
+        controller
+            .advance(b"%end 1 2 1\n", |_| {}, false, |_| {})
+            .unwrap();
+        assert_eq!(
+            display.ui_state().unwrap().error,
+            Some(std::io::ErrorKind::FileTooLarge.to_string())
+        );
+        assert!(!controller.sessions.contains_key(&SessionId(1)));
     }
 
     #[test]
@@ -2564,7 +3060,6 @@ mod tests {
                 |_| {},
             )
             .unwrap();
-        controller.pending_queries.clear();
         display.written_replies.lock().unwrap().clear();
         // Refusing encoded input must leave the next pane's capture associated with its owner.
         {

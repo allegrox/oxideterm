@@ -17,6 +17,7 @@ struct ConnectionFormModalSnapshot {
     remote_desktop_profile_id: Option<String>,
     mosh_profile_id: Option<String>,
     et_edit_mode: bool,
+    ftp_login_prompt: bool,
     et_jumphost_enabled: bool,
     et_options_customized: bool,
     standalone_sftp_profile_id: Option<String>,
@@ -64,11 +65,14 @@ struct ConnectionFormModalSnapshot {
     x11_enabled: bool,
     single_channel_mode: bool,
     dedicated_new_terminal_connection: bool,
+    remote_env_detection: bool,
     ssh_tools: crate::form_model::ConnectionSshTools,
     open_sftp_on_connect: bool,
     appearance_customized: bool,
     ssh_algorithms_custom_count: usize,
     terminal_customized: bool,
+    login_actions_enabled: bool,
+    login_actions_step_count: usize,
     // True when the selected BLE service offers both notify and write, i.e. it
     // can back a read/write terminal channel.
     ble_can_open: bool,
@@ -99,6 +103,7 @@ impl ConnectionFormModalSnapshot {
             remote_desktop_profile_id: form.remote_desktop_profile_id.clone(),
             mosh_profile_id: form.mosh_profile_id.clone(),
             et_edit_mode: form.et_profile_id.is_some(),
+            ftp_login_prompt: form.ftp_login_prompt,
             et_jumphost_enabled: form.et_jumphost_enabled,
             et_options_customized: form.et_port != crate::form_model::ET_DEFAULT_PORT_TEXT
                 || form.et_server_executable != crate::form_model::ET_DEFAULT_SERVER_EXECUTABLE
@@ -162,6 +167,12 @@ impl ConnectionFormModalSnapshot {
             x11_enabled: form.x11_forwarding.enabled,
             single_channel_mode: form.ssh_channel_strategy.requires_dedicated_consumers(),
             dedicated_new_terminal_connection: form.dedicated_new_terminal_connection,
+            remote_env_detection: form.remote_env_detection,
+            #[cfg(not(target_family = "wasm"))]
+            ssh_tools: form
+                .ssh_tools
+                .for_channel_strategy(form.ssh_channel_strategy),
+            #[cfg(target_family = "wasm")]
             ssh_tools: form.ssh_tools,
             open_sftp_on_connect: form.ssh_tools.sftp
                 && form.sftp_on_connect_policy
@@ -183,6 +194,14 @@ impl ConnectionFormModalSnapshot {
                 || !form.default_project_directory.trim().is_empty()
                 || !form.pre_connect_command.trim().is_empty()
                 || !form.post_connect_command.trim().is_empty(),
+            #[cfg(not(target_family = "wasm"))]
+            login_actions_enabled: form.login_editor.enabled,
+            #[cfg(target_family = "wasm")]
+            login_actions_enabled: false,
+            #[cfg(not(target_family = "wasm"))]
+            login_actions_step_count: form.login_editor.steps.len(),
+            #[cfg(target_family = "wasm")]
+            login_actions_step_count: 0,
             #[cfg(target_family = "wasm")]
             ble_can_open: form.ble.web_device_id.is_some()
                 && form.ble.selected_service_uuid.is_some_and(|uuid| {
@@ -231,15 +250,9 @@ impl ConnectionFormView {
         &self,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(form) = self
-            .connection_form_state(cx)
-            .form
-            .as_ref()
-            .map(ConnectionFormModalSnapshot::from_form)
-        else {
-            return div().into_any_element();
-        };
+    ) -> Option<Div> {
+        let form =
+            ConnectionFormModalSnapshot::from_form(self.connection_form_state(cx).form.as_ref()?);
         if form.gssapi_enabled && form.gssapi_credentials_available.is_none() {
             self.ensure_kerberos_credentials_availability(cx);
         }
@@ -381,7 +394,7 @@ impl ConnectionFormView {
                 .t("modals.new_connection.transport_local_terminal")
         } else if drill_down_mode {
             self.i18n.t("ssh.drill_down.title")
-        } else if prompt_mode || form.discovery {
+        } else if prompt_mode || form.ftp_login_prompt || form.discovery {
             self.i18n
                 .t("sessionManager.connect_prompt.title")
                 .replace("{{name}}", &form.name)
@@ -421,7 +434,7 @@ impl ConnectionFormView {
                 .replace("{{host}}", &parent_host)
                 .replace("<host>", "")
                 .replace("</host>", "")
-        } else if prompt_mode || form.discovery {
+        } else if prompt_mode || form.ftp_login_prompt || form.discovery {
             format!("{}@{}:{}", form.username, form.host, form.port)
         } else if duplicate_mode {
             self.i18n
@@ -524,7 +537,9 @@ impl ConnectionFormView {
                 && connect_timeout_valid
                 && ssh_keepalive_valid
         };
-        let primary_disabled = form.pending || !has_required_fields;
+        let primary_disabled = form.pending
+            || !has_required_fields
+            || (form.ftp_login_prompt && !form.password_present && !form.empty_password);
         // Editing a saved BLE profile can persist metadata changes without a
         // live scan because the stored device identity is reused on save; a
         // container profile keeps its stored address the same way.
@@ -532,15 +547,13 @@ impl ConnectionFormView {
             || !(has_required_fields
                 || (ble_mode && form.ble_profile_id.is_some())
                 || (container_mode && form.container_profile_saved));
-        let form_visible = self.connection_form_state(cx).presence.phase()
-            == oxideterm_gpui_ui::motion::ExitPhase::Visible;
         let viewport_margin = composer::studio_viewport_margin(window);
         let (modal_width, studio_fixed_height) = if drill_down_mode {
             let max_w = (f32::from(window.viewport_size().width) - viewport_margin * 2.0).max(0.0);
             // Drill-down renders 4 footer actions (Cancel, Save, Connect,
             // Save & Connect); 640px fits verbose European labels on one row.
             (640.0_f32.min(max_w), None)
-        } else if prompt_mode {
+        } else if prompt_mode || form.ftp_login_prompt {
             let max_w = (f32::from(window.viewport_size().width) - viewport_margin * 2.0).max(0.0);
             (520.0_f32.min(max_w), None)
         } else {
@@ -559,23 +572,6 @@ impl ConnectionFormView {
             &self.tokens,
             shows_transport_selector,
         );
-        let light = theme.is_light();
-        let modal_shadows = vec![
-            gpui::BoxShadow {
-                color: rgba(if light { 0x00000018 } else { 0x00000066 }).into(),
-                offset: point(px(0.0), px(20.0)),
-                blur_radius: px(44.0),
-                spread_radius: px(-8.0),
-                inset: false,
-            },
-            gpui::BoxShadow {
-                color: rgba(if light { 0x0000000c } else { 0x00000038 }).into(),
-                offset: point(px(0.0), px(4.0)),
-                blur_radius: px(12.0),
-                spread_radius: px(-2.0),
-                inset: false,
-            },
-        ];
         let uses_ssh_summary_navigation = ssh_submission_mode
             && !prompt_mode
             && !drill_down_mode
@@ -666,6 +662,9 @@ impl ConnectionFormView {
                 ConnectionFormDrawer::Terminal => {
                     (None, root_label, self.i18n.t("ssh.form.terminal_options"))
                 }
+                ConnectionFormDrawer::LoginActions => {
+                    (None, root_label, self.i18n.t("ssh.login_actions.title"))
+                }
                 ConnectionFormDrawer::Notes => {
                     (None, root_label, self.i18n.t("ssh.form.appearance"))
                 }
@@ -676,9 +675,9 @@ impl ConnectionFormView {
                 .w_full()
                 .h(px(40.0))
                 .px(px(studio_layout.content_padding_x - 6.0))
-                .bg(rgb(theme.bg_elevated))
+                .bg(rgb(theme.bg_panel))
                 .border_b_1()
-                .border_color(rgba((theme.border << 8) | 0xb3))
+                .border_color(oxideterm_gpui_ui::chrome_seam_color(&self.tokens, false))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -741,42 +740,8 @@ impl ConnectionFormView {
                 )
                 .into_any_element()
         });
-        // A long scrolling form uses an opaque theme surface: underlying text
-        // must not bleed through, and live backdrop blur would add GPU work
-        // to every scroll frame.
-        oxideterm_gpui_ui::modal::staged_overlay_root()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _event, window, cx| {
-                    // Tauri NewConnectionModal is a Radix Dialog; overlay
-                    // pointer-down calls onOpenChange(false), which closes and
-                    // restores focus to the active pane in native.
-                    this.close_new_connection_form(window, cx);
-                    cx.stop_propagation();
-                }),
-            )
-            .child(oxideterm_gpui_ui::modal::staged_overlay_scrim(
-                &self.tokens,
-                "new-connection-form-scrim",
-                oxideterm_gpui_ui::modal::TauriBackdropRole::Dialog,
-                true,
-            ))
-            .child(
-                oxideterm_gpui_ui::motion::form_transition(
-                    &self.tokens,
-                    "new-connection-form-enter",
-                    modal_container(&self.tokens)
-                .bg(rgb(theme.bg_elevated))
-                .shadow(modal_shadows)
-                .overflow_hidden()
-                .w(px(modal_width))
-                .when_some(studio_fixed_height, |container, h| container.h(px(h)))
-                .max_h(px(modal_max_height))
-                .flex()
-                .flex_col()
-                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                    cx.stop_propagation();
-                })
+        Some(
+            self.studio_dialog(modal_width, studio_fixed_height, modal_max_height)
                 .child(self.render_studio_top_chrome(
                     title,
                     Some(description),
@@ -1657,7 +1622,8 @@ impl ConnectionFormView {
                                     }
                                     let security_highlighted = !security_parts.is_empty()
                                         || form.single_channel_mode
-                                        || form.dedicated_new_terminal_connection;
+                                        || form.dedicated_new_terminal_connection
+                                        || !form.remote_env_detection;
                                     let security_summary = if !security_parts.is_empty() {
                                         security_parts.join(" · ")
                                     } else if security_highlighted {
@@ -1669,6 +1635,23 @@ impl ConnectionFormView {
                                         self.i18n.t("ssh.form.ssh_algorithms_custom")
                                     } else {
                                         self.i18n.t("ssh.form.ssh_algorithms_default")
+                                    };
+                                    let shows_login_actions = !demo_ssh
+                                        && !form.discovery
+                                        && matches!(
+                                            mode,
+                                            NewConnectionFormMode::NewConnection
+                                                | NewConnectionFormMode::EditProperties
+                                        );
+                                    let login_actions_summary = if form.login_actions_enabled {
+                                        self.i18n
+                                            .t("ssh.login_actions.summary_enabled")
+                                            .replace(
+                                                "{{count}}",
+                                                &form.login_actions_step_count.to_string(),
+                                            )
+                                    } else {
+                                        self.i18n.t("ssh.login_actions.summary_off")
                                     };
                                     let notes_trimmed = form.notes.trim();
                                     let notes_highlighted =
@@ -1719,6 +1702,16 @@ impl ConnectionFormView {
                                                 terminal_summary,
                                                 form.terminal_customized,
                                                 ConnectionFormDrawer::Terminal,
+                                                cx,
+                                            )))
+                                            .when(shows_login_actions, |row| row.child(self.form_hairline())
+                                            .child(self.render_connection_disclosure_row(
+                                                "ssh-summary-LoginActions",
+                                                LucideIcon::ListChecks,
+                                                self.i18n.t("ssh.login_actions.title"),
+                                                login_actions_summary,
+                                                form.login_actions_enabled,
+                                                ConnectionFormDrawer::LoginActions,
                                                 cx,
                                             )))
                                             .child(self.form_hairline())
@@ -1871,6 +1864,7 @@ impl ConnectionFormView {
                                                 self.render_connection_ssh_options(
                                                     form.agent_forwarding,
                                                     form.legacy_ssh_compatibility,
+                                                    form.ssh_tools,
                                                     studio_layout.content_width,
                                                     cx,
                                                 ),
@@ -1926,6 +1920,17 @@ impl ConnectionFormView {
                                                     )
                                                     .into_any_element(),
                                             ),
+                                            Some(ConnectionFormDrawer::LoginActions)
+                                                if matches!(
+                                                    mode,
+                                                    NewConnectionFormMode::NewConnection
+                                                        | NewConnectionFormMode::EditProperties
+                                                ) && form.transport
+                                                    == NewConnectionTransport::Ssh
+                                                    && !form.discovery =>
+                                            {
+                                                Some(self.render_login_actions(cx))
+                                            }
                                             Some(ConnectionFormDrawer::Notes) => Some(
                                                 div()
                                                     .flex()
@@ -1933,7 +1938,12 @@ impl ConnectionFormView {
                                                     .gap(px(self.tokens.metrics.modal_section_gap))
                                                     .when(shows_icon_field, |col| {
                                                         col.child(self.render_connection_appearance_options(cx))
-                                                            .child(div().h(px(1.0)).bg(rgb(theme.border)))
+                                                            .child(div().h(px(1.0)).bg(
+                                                                oxideterm_gpui_ui::hairline_divider_color(
+                                                                    &self.tokens,
+                                                                    false,
+                                                                ),
+                                                            ))
                                                     })
                                                     .child(self.render_connection_notes_fields(&form.notes, cx))
                                                     .into_any_element(),
@@ -2157,7 +2167,7 @@ impl ConnectionFormView {
                                         == Some(SavedConnectionPromptAction::Test)
                                     {
                                         self.i18n.t("ssh.form.test")
-                                    } else if self.connection_form_state(cx).saved_connection_prompt_action
+                                    } else if form.ftp_login_prompt || self.connection_form_state(cx).saved_connection_prompt_action
                                         == Some(SavedConnectionPromptAction::Connect)
                                     {
                                         self.i18n.t("ssh.form.connect")
@@ -2175,6 +2185,7 @@ impl ConnectionFormView {
                                     },
                                     true,
                                     if (edit_properties_mode || saved_profile_edit_mode)
+                                        && !form.ftp_login_prompt
                                         && self.connection_form_state(cx).saved_connection_prompt_action.is_none()
                                     {
                                         ConnectionButtonAction::Save
@@ -2239,27 +2250,7 @@ impl ConnectionFormView {
                         .when_some(left_cluster, |footer, left| footer.child(left))
                         .child(right_cluster)
                 }),
-                    form_visible,
-                ),
         )
-        .when(!form_visible, |backdrop| {
-            // The exiting payload remains mounted only for painting; this top
-            // event shield prevents stale form actions during delayed cleanup.
-            backdrop.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_scroll(|_event, _window, cx| cx.stop_propagation()),
-            )
-        })
-        .into_any_element()
     }
 
     #[cfg(target_family = "wasm")]
@@ -2287,10 +2278,10 @@ impl ConnectionFormView {
             .i18n
             .t("sessions.saved_next_hop.description")
             .replace("{{host}}", &parent_title);
-        let connections = self.environment.connections.clone();
+        let connections = &self.environment.connections;
         let has_connections = !connections.is_empty();
         let mut list = div().flex().flex_col().gap(px(4.0));
-        for connection in connections {
+        for connection in connections.iter() {
             list = list.child(self.render_drill_saved_next_hop_row(
                 parent_node_id.clone(),
                 connection,
@@ -2298,14 +2289,27 @@ impl ConnectionFormView {
             ));
         }
 
+        let modern = self.tokens.is_modern_shell();
         div()
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .rounded(px(self.tokens.radii.md))
+            .rounded(px(if modern {
+                self.tokens.radii.lg.max(10.0)
+            } else {
+                self.tokens.radii.md
+            }))
             .border_1()
-            .border_color(rgba((theme.border << 8) | 0x80))
-            .bg(rgba((theme.bg_card << 8) | 0x66))
+            .border_color(if modern {
+                oxideterm_gpui_ui::control_border_color(&self.tokens)
+            } else {
+                rgba((theme.border << 8) | 0x80)
+            })
+            .bg(if modern {
+                rgb(theme.bg_card)
+            } else {
+                rgba((theme.bg_card << 8) | 0x66)
+            })
             .p(px(12.0))
             .child(
                 div()
@@ -2350,7 +2354,7 @@ impl ConnectionFormView {
     fn render_drill_saved_next_hop_row(
         &self,
         parent_node_id: oxideterm_ssh::NodeId,
-        connection: oxideterm_connections::ConnectionInfo,
+        connection: &oxideterm_connections::ConnectionInfo,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.tokens.ui;
@@ -2394,7 +2398,7 @@ impl ConnectionFormView {
                             .text_size(px(self.tokens.metrics.ui_text_xs))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(rgb(theme.text))
-                            .child(connection.name),
+                            .child(connection.name.clone()),
                     )
                     .child(
                         div()

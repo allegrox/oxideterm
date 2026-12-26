@@ -93,6 +93,10 @@ impl LocalFormSubmission {
         self.request.pre_connect_command.as_deref()
     }
 
+    pub fn terminal(&self) -> &oxideterm_connections::ConnectionTerminalOptions {
+        &self.request.terminal
+    }
+
     pub fn title(
         &self,
         shell_label: Option<&str>,
@@ -132,6 +136,7 @@ impl ConnectionFlowEntity {
                 cwd: (!form.local_cwd.trim().is_empty()).then(|| form.local_cwd.trim().to_owned()),
                 pre_connect_command: (!form.pre_connect_command.trim().is_empty())
                     .then(|| form.pre_connect_command.trim().to_string()),
+                terminal: form.terminal.clone(),
                 group: (!connection_group_is_ungrouped(&form.group, i18n))
                     .then(|| form.group.trim().to_owned()),
             },
@@ -198,7 +203,7 @@ impl ConnectionFlowEntity {
         store: &mut ConnectionStore,
         settings: &PersistedSettings,
         i18n: &I18n,
-        mut parent_prefix: impl FnMut(&NodeId) -> anyhow::Result<Vec<crate::NewConnectionProxyHop>>,
+        router: &oxideterm_ssh::NodeRouter,
         reconnect_profile: impl FnOnce(&str) -> Option<&'a RemoteDesktopProfile>,
         cx: &mut Context<Self>,
     ) -> Option<ConnectionSubmission> {
@@ -301,11 +306,14 @@ impl ConnectionFlowEntity {
                 self.prepare_ssh_launch(store, settings, i18n, intent, cx)?,
             )),
             FormSubmission::Save { parent, connect } => {
+                let parent_prefix = |node: &NodeId| {
+                    crate::conversion::runtime_proxy_hops_for_parent_path(router, node, i18n)
+                };
                 let prefix = match parent.as_ref() {
                     Some(node) => parent_prefix(node),
                     None => Ok(Vec::new()),
                 };
-                let handoff = self.persist_ssh(store, prefix, i18n, cx)?;
+                let handoff = self.persist_ssh(store, &router.runtime_store(), prefix, i18n, cx)?;
                 let next = if connect {
                     // Read the live route again at launch; the persisted prefix isn't a runtime lease.
                     let route = parent

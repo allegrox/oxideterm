@@ -13,7 +13,7 @@ use std::{
 use clap::Args;
 use oxideterm_ssh_launch::{
     NativeConnectionHandoff, NativeConnectionLaunch, SavedConnectionLaunch, TemporarySshLaunch,
-    parse_connection_uri, parse_user_host_target,
+    normalize_ssh_display_name, parse_connection_uri, parse_user_host_target,
 };
 use zeroize::Zeroizing;
 
@@ -29,6 +29,8 @@ use crate::error::{CliError, CliResult};
 pub struct SshLaunchArgs {
     #[arg(help = "SSH target in user@host form")]
     pub target: String,
+    #[arg(long, help = "Display name only; defaults to user@host")]
+    pub name: Option<String>,
     #[arg(short = 'p', long, value_parser = clap::value_parser!(u16).range(1..))]
     pub port: Option<u16>,
     #[arg(long, help = "Read the SSH password from stdin")]
@@ -63,6 +65,7 @@ pub(crate) fn launch_saved_connection(connection_id: String) -> CliResult<()> {
 
 fn build_launch(args: SshLaunchArgs) -> CliResult<TemporarySshLaunch> {
     let default_username = current_username();
+    let name = args.name.as_deref().and_then(normalize_ssh_display_name);
     if args
         .target
         .trim_start()
@@ -80,6 +83,7 @@ fn build_launch(args: SshLaunchArgs) -> CliResult<TemporarySshLaunch> {
         if args.password_stdin {
             launch.password = Some(read_password_from_stdin()?);
         }
+        launch.name = name;
         return Ok(launch);
     }
     let (username, host) = parse_user_host_target(&args.target, default_username.as_deref())
@@ -96,6 +100,7 @@ fn build_launch(args: SshLaunchArgs) -> CliResult<TemporarySshLaunch> {
         None
     };
     Ok(TemporarySshLaunch {
+        name,
         username,
         host,
         port: args.port.unwrap_or(22),
@@ -236,4 +241,32 @@ fn spawn_macos_bundle(request_path: &Path) -> CliResult<()> {
         .spawn()
         .map(|_| ())
         .map_err(|error| CliError::new("native_gui_launch_failed", error.to_string(), false))
+}
+
+#[test]
+fn ssh_display_name_is_normalized_before_cli_handoff() {
+    use crate::args::{Cli, Command};
+    use clap::Parser;
+
+    let oversized = "界".repeat(171);
+    for target in ["alice@example.com", "ssh://alice@example.com"] {
+        for (raw, expected) in [
+            ("  网关 A  ", Some("网关 A")),
+            ("   ", None),
+            ("prod\n", None),
+            (oversized.as_str(), None),
+        ] {
+            let cli = Cli::parse_from(["oxideterm", "ssh", target, "--name", raw]);
+            let Command::Ssh(args) = cli.command else {
+                panic!("expected ssh command");
+            };
+            let launch = NativeConnectionLaunch::Ssh(build_launch(args).unwrap());
+            let wire = serde_json::to_value(NativeConnectionHandoff::from(launch)).unwrap();
+            assert_eq!(
+                wire["launch"].get("name"),
+                expected.map(serde_json::Value::from).as_ref(),
+                "target={target} name={raw:?}"
+            );
+        }
+    }
 }

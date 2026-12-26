@@ -2,6 +2,20 @@ name: Native Platform Checks
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main, experiment/rust-native-v2]
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rustfmt.toml'
+      - 'rust-toolchain.toml'
+      - 'scripts/release/conpty_runtime.py'
+      - 'scripts/ci/rust-scope.cjs'
+      - 'scripts/ci/test-conpty.ps1'
+      - 'scripts/ci/install-linux-deps.sh'
+      - '.github/actions/install-linux-deps/**'
+      - '.github/workflows/platform-checks.yml'
   pull_request:
     branches: [main, experiment/rust-native-v2]
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
@@ -12,6 +26,7 @@ on:
       - 'rustfmt.toml'
       - 'rust-toolchain.toml'
       - 'scripts/release/conpty_runtime.py'
+      - 'scripts/ci/rust-scope.cjs'
       - 'scripts/ci/test-conpty.ps1'
       - 'scripts/ci/install-linux-deps.sh'
       - '.github/actions/install-linux-deps/**'
@@ -19,6 +34,10 @@ on:
 
 permissions:
   contents: read
+
+env:
+  # Disable incremental compilation on ephemeral runners to avoid extra disk I/O and cache bloat.
+  CARGO_INCREMENTAL: '0'
 
 concurrency:
   group: native-platform-checks-${{ github.ref }}
@@ -51,7 +70,10 @@ jobs:
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: v1-rust
-          key: native-check-windows-x64
+          # Cache workspace crates too and avoid saving on failure/cancel so partial builds
+          # cannot poison an immutable GitHub Actions cache key.
+          key: native-check-windows-x64-ws
+          cache-workspace-crates: true
           cache-on-failure: false
 
       - name: Check Windows GPUI backend
@@ -59,7 +81,10 @@ jobs:
         run: cargo check -p gpui_platform_windows
 
       - name: Check Windows precompiled release shaders
-        if: steps.scope.outputs.rust == 'true'
+        if: steps.scope.outputs.rust == 'true' && steps.scope.outputs.gpui_windows_shaders == 'true'
+        env:
+          # Isolate release shader artifacts so target/release does not bloat the dev/test cache.
+          CARGO_TARGET_DIR: ${{ runner.temp }}/windows-release-check
         run: cargo check --release -p gpui_platform_windows
 
       - name: Test Windows frame and quit message handling
@@ -97,7 +122,7 @@ jobs:
   macos:
     name: macOS native check
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -120,7 +145,8 @@ jobs:
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: v1-rust
-          key: native-check-macos-arm64
+          key: native-check-macos-arm64-ws
+          cache-workspace-crates: true
           cache-on-failure: false
 
       - name: Check macOS GPUI backend

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="../../docs/media/readme-header/zh-Hans.png" alt="OxideTerm — 免费、原生的 SSH 客户端，专为远程服务器工作打造。" width="920">
+<img src="../../docs/media/readme-header/en.png" alt="OxideTerm — 免费、原生的 SSH 客户端，专为远程服务器工作打造。" width="920">
 
 ---
 
@@ -15,6 +15,7 @@
 [**下载**](https://github.com/AnalyseDeCircuit/oxideterm/releases/latest) ·
 [**文档**](https://oxideterm.app) ·
 [**更新日志**](../../.github/release-notes/stable-changelog.zh.md) ·
+[**常见问题**](#faq) ·
 [**报告问题**](https://github.com/AnalyseDeCircuit/oxideterm/issues)
 
 [English](../../README.md) | [简体中文](README.zh-Hans.md) | [繁體中文](README.zh-Hant.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Français](README.fr.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Italiano](README.it.md) | [Português](README.pt-BR.md) | [Tiếng Việt](README.vi.md)
@@ -34,7 +35,7 @@ OxideTerm 是一款免费开源的原生 SSH 客户端，支持 macOS、Windows 
 - **老工具一键迁移。** 支持导入 `~/.ssh/config`，以及 SecureCRT、Xshell、Termius、MobaXterm、WindTerm、Electerm、FinalShell 和 XTerminal 的会话，保存前可预览。
 - **全平台，全协议。** macOS、Windows 和 Linux（覆盖 x64、ARM64、RISC-V 和 LoongArch64），以及 [iOS 和 Android](https://github.com/AnalyseDeCircuit/OxideTerm-mobile)。支持 SSH、SFTP、RDP/VNC/SPICE、Mosh、Eternal Terminal、Docker、串口、Telnet 和 BLE，从老旧 OpenSSH 服务器到后量子密钥交换和 SM2/SM3/SM4 国密算法都能连。
 - **持续维护，不断更新。**
-- **省内存。** 基于 [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)（Zed 编辑器背后的框架）在 GPU 上绘制，无 Electron、无 WebView、无 GC。配合终端回滚压缩，空闲时 macOS 约 81 MB、Windows 约 24 MB。
+- **省内存。** 基于 [GPUI](https://gpui.rs/)（Zed 编辑器背后的框架）在 GPU 上绘制，无 Electron、无 WebView、无 GC。配合终端回滚压缩，空闲时 macOS 约 81 MB、Windows 约 24 MB。
 - **随心定制。** 应用与终端主题分开设置，内置主题编辑器，支持毛玻璃、图片与视频背景，单个标签页最多 16 个分屏。
 - **能离线，AI 可选。** 一个开关（或 `--offline` 参数）关掉更新检查、在线历史版本和插件市场请求，本地和内网连接照常工作，适合隔离网络。AI 默认关闭，不手动打开就完全不会用到。无论哪种情况，都不需要账号，也没有任何遥测。
 - **为编程 Agent 而生。** Claude Code 和 Codex 通过 ACP 接入，其他 Agent CLI 一键启动；通过 MCP，Agent 可以读取已打开的终端并连接主机，权限随时可撤回。另附 `SKILL.md` 技能和内置远程 IDE。
@@ -401,6 +402,23 @@ nix run github:AnalyseDeCircuit/oxideterm
 
 ---
 
+<a id="faq"></a>
+
+## 常见问题（FAQ）
+
+- **需要注册账号、开启遥测或启用 AI 吗？**
+  都不需要。没有账号系统和遥测，OxideSens AI 默认关闭。内网或隔离环境可通过 `--offline`（或在设置中开启离线模式）关闭更新检查、版本历史和插件市场请求，本地与内网连接照常使用。
+- **密码和私钥存放在哪里？**
+  凭据统一保存在系统钥匙串（macOS 钥匙串、Windows 凭据管理器或 Linux libsecret），内存中的敏感数据释放时会自动清零；普通配置文件仅保存非敏感元数据与安全引用。
+- **可以从其他 SSH 客户端迁移主机配置吗？**
+  可以。支持直接导入 `~/.ssh/config` 以及 SecureCRT、Xshell、Termius、MobaXterm、WindTerm、Electerm、FinalShell、XTerminal、PuTTY 和 `.oxide` 包，保存前可逐条预览。
+- **如果窗口无法正常绘制或黑屏怎么办？**
+  设置环境变量 `OXIDETERM_RENDER_PROFILE=compatibility` 后重新启动，更多 GPU、Wayland/X11 与输入法排障见[故障排查指南](../user-guide/zh-Hans/troubleshooting.md)。
+- **CLI、插件 API 和 MCP 文档在哪里？**
+  详见 [CLI 文档](../user-guide/zh-Hans/cli.md)、[插件开发与 API 指南](../user-guide/zh-Hans/plugin-development.md)、[AI 与 MCP 指南](../user-guide/zh-Hans/ai-and-mcp.md)以及完整的[中文用户指南](../user-guide/zh-Hans/README.md)。
+
+---
+
 <a id="build-from-source"></a>
 
 ## 从源码构建
@@ -478,7 +496,7 @@ oxideterm report --bundle ./oxideterm-report.zip
 OxideTerm 基于以下开源项目构建：
 
 - [russh](https://github.com/warp-tech/russh) 和 [aws-lc-rs](https://github.com/aws/aws-lc-rs)：SSH 协议与加密
-- [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)：来自 Zed 编辑器的 GPU 加速界面框架
+- [GPUI](https://gpui.rs/)：来自 Zed 编辑器的 GPU 加速界面框架
 - [Alacritty](https://github.com/alacritty/alacritty)：[OxideTerm 终端引擎](../../crates/terminal/oxideterm-terminal-engine/UPSTREAM.md)的屏幕、原生 PTY 和参考测试源自该项目
 - [portable-pty](https://github.com/wez/wezterm/tree/main/pty)：本地 Shell，在 Windows 上使用 ConPTY
 - [Tokio](https://tokio.rs)：异步运行时

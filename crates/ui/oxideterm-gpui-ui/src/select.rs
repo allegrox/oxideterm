@@ -2,8 +2,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, Bounds, CursorStyle, Div, Element, ElementId, GlobalElementId,
     InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Stateful, StatefulInteractiveElement, Styled, Window, div, px, rgb,
-    rgba, svg,
+    ParentElement, Pixels, Styled, Window, div, px, rgb, rgba, svg,
 };
 use oxideterm_theme::ThemeTokens;
 
@@ -98,7 +97,6 @@ pub fn open_select_key(key: &str, current: usize, len: usize) -> Option<OpenSele
     })
 }
 
-const TAURI_SELECT_TRIGGER_BG_ALPHA: u32 = 0x80;
 const TAURI_INLINE_SELECT_SELECTED_BG_ALPHA: u32 = 0x1f;
 const TAURI_INLINE_SELECT_HIGHLIGHT_BG_ALPHA: u32 = 0x26;
 const SELECT_OPTION_SURFACE_INSET_RATIO: f32 = 0.5;
@@ -201,6 +199,7 @@ pub enum SelectAnchorId {
     SettingsTerminalMousePriority,
     SettingsTerminalRightClickAction,
     SettingsTerminalSessionLogFileMode,
+    SettingsTerminalSessionLogSizeLimitPolicy,
     SettingsTerminalCursorStyle,
     SettingsTerminalBellStyle,
     SettingsRemoteShellIntegrationMode,
@@ -271,6 +270,9 @@ pub enum SelectAnchorId {
     AiSafetyMenu,
     AiContextPopover,
     AiAutocomplete,
+    KnowledgeFormatHeading,
+    KnowledgeFormatList,
+    KnowledgeFormatInsert,
     NewConnectionGroup,
     NewConnectionKeyAuthSource,
     NewConnectionManagedKey,
@@ -302,7 +304,9 @@ pub enum SelectAnchorId {
     NewConnectionSerialStopBits,
     NewConnectionSerialParity,
     NewConnectionSerialFlowControl,
+    NewConnectionSshTerm,
     NewConnectionTerminalEncoding,
+    NewConnectionTerminalEmulationMode,
     NewConnectionTerminalBackspaceSequence,
     NewConnectionTerminalDeleteSequence,
     NewConnectionTelnetInputLineEnding,
@@ -337,10 +341,14 @@ pub enum SelectAnchorId {
     TerminalProjectMenu,
     TerminalCastSeekbar,
     RemoteDesktopResizeMenu(u64),
+    RemoteDesktopKeysMenu(u64),
+    RemoteDesktopSpiceUsbMenu(u64),
+    RemoteDesktopSpiceDisplayMenu(u64),
     SessionManagerViewMode,
     SessionManagerSort,
     SessionManagerSidebarSort,
     SessionManagerBatchMove,
+    TitlebarTabScope,
 }
 
 impl SelectAnchorId {
@@ -482,7 +490,9 @@ impl SelectAnchorId {
                 | Self::NewConnectionSerialStopBits
                 | Self::NewConnectionSerialParity
                 | Self::NewConnectionSerialFlowControl
+                | Self::NewConnectionSshTerm
                 | Self::NewConnectionTerminalEncoding
+                | Self::NewConnectionTerminalEmulationMode
                 | Self::NewConnectionTerminalBackspaceSequence
                 | Self::NewConnectionTerminalDeleteSequence
                 | Self::NewConnectionTelnetInputLineEnding
@@ -676,71 +686,168 @@ pub fn select_inline_trigger_chrome(
     focused: bool,
     focus_visible: bool,
 ) -> Div {
+    let modern = tokens.is_modern_shell();
+    let (base_bg, hover_bg, base_border) = if modern {
+        modern_select_trigger_palette(tokens)
+    } else {
+        (
+            crate::surface::control_soft_fill_color(tokens),
+            crate::surface::control_soft_hover_color(tokens),
+            crate::surface::control_border_color(tokens),
+        )
+    };
     // Tauri SelectTrigger is h-9, border-theme-border/50, bg-theme-bg/50,
     // px-3, text-sm, and only shows the ring for keyboard focus-visible.
     let trigger = div()
         .w_full()
         .h(px(tokens.metrics.ui_control_height))
         .min_w(px(0.0))
-        .rounded(px(tokens.radii.md))
+        .rounded(px(if modern {
+            tokens.radii.md.max(8.0)
+        } else {
+            tokens.radii.md
+        }))
         .border_1()
         .border_color(if open || focused {
             rgb(tokens.ui.accent)
         } else {
-            rgba((tokens.ui.border << 8) | TAURI_SELECT_TRIGGER_BG_ALPHA)
+            base_border
         })
-        .bg(rgba((tokens.ui.bg_sunken << 8) | 0xd9))
+        .bg(base_bg)
+        .when(modern, |trigger| {
+            trigger.shadow(crate::surface::modern_control_shadow(tokens))
+        })
         .px(px(tokens.metrics.ui_control_padding_x))
         .flex()
         .items_center()
         .justify_between()
         .overflow_hidden()
         .text_size(px(tokens.metrics.ui_text_sm))
+        .when(modern, |trigger| {
+            trigger.font_weight(gpui::FontWeight::MEDIUM)
+        })
         .text_color(rgb(tokens.ui.text))
-        .cursor_pointer();
+        .cursor_pointer()
+        .hover({
+            let hover_border = if open || focused {
+                rgb(tokens.ui.accent)
+            } else {
+                crate::surface::control_hover_border_color(tokens)
+            };
+            move |style| style.bg(hover_bg).border_color(hover_border)
+        });
 
     select_trigger_focus_visible(tokens, trigger, focus_visible)
 }
 
 pub fn select_inline_menu(tokens: &ThemeTokens) -> Div {
+    let modern = tokens.is_modern_shell();
     // Inline menus are rendered in-flow instead of through a portal, but still
     // use SelectContent's panel chrome and event-island behavior.
     select_event_boundary(
         div()
             .w_full()
-            .rounded(px(tokens.radii.md))
+            .rounded(px(if modern {
+                tokens.radii.lg.max(10.0)
+            } else {
+                tokens.radii.md
+            }))
+            .when(modern, |menu| {
+                menu.clip_rounded()
+                    .p(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .shadow(crate::surface::theme_overlay_shadow(tokens))
+            })
             .border_1()
-            .border_color(rgb(tokens.ui.border))
-            .bg(rgb(tokens.ui.bg_panel))
+            .border_color(if modern {
+                crate::surface::modern_popover_border_color(tokens)
+            } else {
+                rgb(tokens.ui.border)
+            })
+            .bg(rgb(if modern {
+                tokens.ui.bg_elevated
+            } else {
+                tokens.ui.bg_panel
+            }))
             .overflow_hidden(),
     )
 }
 
 pub fn select_inline_option_row(tokens: &ThemeTokens, selected: bool, highlighted: bool) -> Div {
+    let modern = tokens.is_modern_shell();
+    let selected_bg = if modern {
+        crate::surface::color_with_alpha(
+            tokens.ui.accent,
+            if tokens.ui.is_light() { 0x16 } else { 0x24 },
+        )
+    } else {
+        rgba((tokens.ui.accent << 8) | TAURI_INLINE_SELECT_SELECTED_BG_ALPHA)
+    };
+    let hover_bg = if modern {
+        crate::surface::control_soft_hover_color(tokens)
+    } else {
+        rgb(tokens.ui.bg_hover)
+    };
     // Mirrors Radix SelectItem focus:bg-theme-bg-hover and selected indicator
     // semantics while letting callers render selectable/nonselectable labels.
     div()
         .w_full()
-        .h(px(tokens.metrics.ui_control_height))
+        .h(px(if modern {
+            (tokens.metrics.ui_control_height - 2.0).max(30.0)
+        } else {
+            tokens.metrics.ui_control_height
+        }))
         .px(px(tokens.metrics.ui_control_padding_x))
+        .when(modern, |row| row.rounded(px(tokens.radii.sm.max(6.0))))
         .flex()
         .items_center()
         .justify_between()
         .text_size(px(tokens.metrics.ui_text_sm))
+        .when(modern && selected, |row| {
+            row.font_weight(gpui::FontWeight::MEDIUM)
+        })
         .text_color(if selected {
-            rgb(tokens.ui.accent)
+            if modern {
+                rgb(tokens.ui.text_heading)
+            } else {
+                rgb(tokens.ui.accent)
+            }
         } else {
             rgb(tokens.ui.text)
         })
-        .bg(if highlighted {
-            rgba((tokens.ui.bg_hover << 8) | TAURI_INLINE_SELECT_HIGHLIGHT_BG_ALPHA)
+        .bg(if highlighted && !selected {
+            if modern {
+                hover_bg
+            } else {
+                rgba((tokens.ui.bg_hover << 8) | TAURI_INLINE_SELECT_HIGHLIGHT_BG_ALPHA)
+            }
         } else if selected {
-            rgba((tokens.ui.accent << 8) | TAURI_INLINE_SELECT_SELECTED_BG_ALPHA)
+            selected_bg
         } else {
             rgba(0x00000000)
         })
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(tokens.ui.bg_hover)))
+        .hover(move |style| {
+            style.bg(if selected && modern {
+                selected_bg
+            } else {
+                hover_bg
+            })
+        })
+}
+
+fn modern_select_trigger_palette(tokens: &ThemeTokens) -> (gpui::Rgba, gpui::Rgba, gpui::Rgba) {
+    if tokens.ui.is_light() {
+        (
+            rgb(tokens.ui.bg_card),
+            crate::surface::color_with_alpha(tokens.ui.bg_hover, 0x99),
+            crate::surface::color_with_alpha(tokens.ui.border_strong, 0x5c),
+        )
+    } else {
+        (rgba(0xffffff0d), rgba(0xffffff17), rgba(0xffffff1c))
+    }
 }
 
 fn select_trigger_chrome(
@@ -751,6 +858,21 @@ fn select_trigger_chrome(
     opacity: f32,
     show_chevron: bool,
 ) -> Div {
+    let modern = tokens.is_modern_shell();
+    let (base_bg, hover_bg, base_border) = if modern {
+        modern_select_trigger_palette(tokens)
+    } else {
+        (
+            crate::surface::control_soft_fill_color(tokens),
+            crate::surface::control_soft_hover_color(tokens),
+            crate::surface::control_border_color(tokens),
+        )
+    };
+    let chevron_size = if modern {
+        (tokens.metrics.ui_select_check_size - 1.0).max(11.0)
+    } else {
+        tokens.metrics.ui_select_check_size
+    };
     div()
         .h(px(tokens.metrics.ui_control_height))
         .w_full()
@@ -759,16 +881,31 @@ fn select_trigger_chrome(
         .items_center()
         .justify_between()
         .overflow_hidden()
-        .rounded(px(tokens.radii.md))
+        .rounded(px(if modern {
+            tokens.radii.md.max(8.0)
+        } else {
+            tokens.radii.md
+        }))
         .border_1()
-        .border_color(rgba(
-            (tokens.ui.border << 8) | TAURI_SELECT_TRIGGER_BG_ALPHA,
-        ))
-        .bg(rgba((tokens.ui.bg_sunken << 8) | 0xd9))
-        .px(px(tokens.metrics.ui_control_padding_x))
+        .border_color(base_border)
+        .bg(base_bg)
+        .when(modern && cursor == CursorStyle::PointingHand, |trigger| {
+            trigger.shadow(crate::surface::modern_control_shadow(tokens))
+        })
+        .pl(px(tokens.metrics.ui_control_padding_x))
+        .pr(px(if modern && show_chevron {
+            (tokens.metrics.ui_control_padding_x - 4.0).max(6.0)
+        } else {
+            tokens.metrics.ui_control_padding_x
+        }))
         .text_size(px(tokens.metrics.ui_text_sm))
+        .when(modern && !placeholder, |trigger| {
+            trigger.font_weight(gpui::FontWeight::MEDIUM)
+        })
         .text_color(rgb(if placeholder {
             tokens.ui.text_muted
+        } else if modern {
+            tokens.ui.text_heading
         } else {
             tokens.ui.text
         }))
@@ -776,9 +913,24 @@ fn select_trigger_chrome(
         // Native select-like controls share the same chrome. The caller owns
         // whether this is an interactive select cursor or a read-only display.
         .cursor(cursor)
+        .when(cursor == CursorStyle::PointingHand, |trigger| {
+            let hover_border = crate::surface::control_hover_border_color(tokens);
+            trigger.hover(move |style| style.bg(hover_bg).border_color(hover_border))
+        })
         .child(div().flex_1().min_w(px(0.0)).truncate().child(value))
         .when(show_chevron, |trigger| {
-            trigger.child(
+            let chevron_slot = if modern {
+                div()
+                    .ml(px(tokens.spacing.two))
+                    .size(px(20.0))
+                    .flex_none()
+                    .rounded(px(6.0))
+                    .bg(crate::surface::control_soft_fill_color(tokens))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(0.88)
+            } else {
                 div()
                     .ml(px(tokens.spacing.two))
                     .size(px(tokens.metrics.ui_select_check_size))
@@ -787,13 +939,16 @@ fn select_trigger_chrome(
                     .items_center()
                     .justify_center()
                     .text_color(rgb(tokens.ui.text_muted))
-                    .opacity(0.5)
+                    .opacity(0.72)
+            };
+            trigger.child(
+                chevron_slot
                     // Use the shared Lucide asset instead of a font glyph so
                     // select affordances render consistently across locales.
                     .child(
                         svg()
                             .path(SELECT_CHEVRON_DOWN_PATH)
-                            .size(px(tokens.metrics.ui_select_check_size))
+                            .size(px(chevron_size))
                             .text_color(rgb(tokens.ui.text_muted)),
                     ),
             )
@@ -810,7 +965,7 @@ pub fn select_trigger_focus_visible(tokens: &ThemeTokens, trigger: Div, focused:
     trigger.shadow(tauri_focus_visible_ring(tokens))
 }
 
-pub fn select_popup(tokens: &ThemeTokens, width: f32) -> Stateful<Div> {
+pub fn select_popup(tokens: &ThemeTokens, width: f32) -> crate::scroll::Scrollable<Div> {
     select_popup_with_max_height(tokens, width, tokens.metrics.ui_select_max_height)
 }
 
@@ -818,22 +973,29 @@ pub fn select_popup_with_max_height(
     tokens: &ThemeTokens,
     width: f32,
     max_height: f32,
-) -> Stateful<Div> {
+) -> crate::scroll::Scrollable<Div> {
+    use crate::scroll::ScrollableElement;
+    let modern = tokens.is_modern_shell();
+    let padding = if modern {
+        tokens.metrics.ui_menu_padding.max(4.0)
+    } else {
+        tokens.metrics.ui_menu_padding
+    };
     // Radix SelectContent is portal-hosted and pointer/wheel input inside it
     // does not bubble to the trigger row, scroll container, or terminal behind.
     menu_surface_chrome(tokens)
-        .id("select-popup-scroll")
         .min_w(px(width.max(tokens.metrics.ui_select_min_width)))
         .max_h(px(max_height))
-        .overflow_y_scroll()
-        .p(px(tokens.metrics.ui_menu_padding))
+        .p(px(padding))
         .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
             cx.stop_propagation();
         })
         .on_mouse_down(MouseButton::Right, |_event, _window, cx| {
             cx.stop_propagation();
         })
-        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .overflow_y_scrollbar()
+        .id("select-popup-scroll")
+        .stop_scroll_propagation()
 }
 
 pub fn select_event_boundary(menu: Div) -> Div {
@@ -852,11 +1014,11 @@ pub fn select_panel_popup_with_max_height(
     tokens: &ThemeTokens,
     width: f32,
     max_height: f32,
-) -> Stateful<Div> {
+) -> crate::scroll::Scrollable<Div> {
     select_popup_with_max_height(tokens, width, max_height)
 }
 
-pub fn select_overlay_popup(tokens: &ThemeTokens, width: f32) -> Stateful<Div> {
+pub fn select_overlay_popup(tokens: &ThemeTokens, width: f32) -> crate::scroll::Scrollable<Div> {
     select_popup(tokens, width)
 }
 
@@ -864,7 +1026,7 @@ pub fn select_overlay_popup_with_max_height(
     tokens: &ThemeTokens,
     width: f32,
     max_height: f32,
-) -> Stateful<Div> {
+) -> crate::scroll::Scrollable<Div> {
     select_popup_with_max_height(tokens, width, max_height)
 }
 
@@ -872,7 +1034,7 @@ pub fn select_panel_overlay_popup_with_max_height(
     tokens: &ThemeTokens,
     width: f32,
     max_height: f32,
-) -> Stateful<Div> {
+) -> crate::scroll::Scrollable<Div> {
     select_panel_popup_with_max_height(tokens, width, max_height)
 }
 
@@ -953,38 +1115,86 @@ fn select_item_with_state(
     highlighted: bool,
     interactive: bool,
 ) -> Div {
+    let modern = tokens.is_modern_shell();
     let surface_inset = tokens.metrics.ui_menu_padding * SELECT_OPTION_SURFACE_INSET_RATIO;
+    let item_radius = if modern {
+        tokens.radii.md.max(8.0)
+    } else {
+        tokens.radii.md
+    };
+    let selected_bg = if modern {
+        crate::surface::color_with_alpha(
+            tokens.ui.accent,
+            if tokens.ui.is_light() { 0x16 } else { 0x24 },
+        )
+    } else {
+        rgba((tokens.ui.bg_hover << 8) | 0x80)
+    };
+    let hover_bg = if modern {
+        if selected {
+            crate::surface::color_with_alpha(
+                tokens.ui.accent,
+                if tokens.ui.is_light() { 0x1f } else { 0x2e },
+            )
+        } else {
+            crate::surface::control_soft_hover_color(tokens)
+        }
+    } else {
+        rgb(tokens.ui.bg_hover)
+    };
     let option_surface = div()
         .absolute()
         .inset_0()
-        .m(px(surface_inset))
-        .rounded(px(tokens.radii.md))
+        .when(modern, |surface| surface.my(px(1.0)))
+        .when(!modern, |surface| surface.m(px(surface_inset)))
+        .rounded(px(item_radius))
         .bg(if highlighted && !selected {
-            rgba((tokens.ui.bg_hover << 8) | TAURI_INLINE_SELECT_HIGHLIGHT_BG_ALPHA)
+            if modern {
+                crate::surface::control_soft_hover_color(tokens)
+            } else {
+                rgba((tokens.ui.bg_hover << 8) | TAURI_INLINE_SELECT_HIGHLIGHT_BG_ALPHA)
+            }
         } else if selected {
-            rgba((tokens.ui.bg_hover << 8) | 0x80)
+            selected_bg
         } else {
             rgba(0x00000000)
         })
-        .when(highlighted && !selected, |surface| surface.shadow_sm())
+        .when(highlighted && !selected && !modern, |surface| {
+            surface.shadow_sm()
+        })
         .when(interactive, |surface| {
             // Keep the hover shadow inside a clipped row canvas so moving
             // directly between options clears and repaints the whole effect.
-            surface.hover(|hovered| hovered.bg(rgb(tokens.ui.bg_hover)).shadow_sm())
+            surface.hover(move |hovered| {
+                let hovered = hovered.bg(hover_bg);
+                if modern { hovered } else { hovered.shadow_sm() }
+            })
         });
 
-    menu_item_chrome(
-        tokens,
-        tokens.metrics.ui_menu_item_padding_x,
-        tokens.metrics.ui_menu_inset_padding_left,
-    )
-    .w_full()
-    .h(px(tokens.metrics.ui_control_height))
-    .min_w(px(0.0))
-    .text_size(px(tokens.metrics.ui_text_sm))
-    .overflow_hidden()
-    .child(option_surface)
-    .child(
+    let check_badge = if modern {
+        div()
+            .absolute()
+            .right(px(tokens.metrics.ui_menu_item_padding_x))
+            .size(px(18.0))
+            .rounded_full()
+            .when(selected, |slot| {
+                slot.bg(crate::surface::color_with_alpha(
+                    tokens.ui.accent,
+                    if tokens.ui.is_light() { 0x1e } else { 0x30 },
+                ))
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(selected, |slot| {
+                slot.child(
+                    svg()
+                        .path("lucide/check.svg")
+                        .size(px(11.0))
+                        .text_color(rgb(tokens.ui.accent)),
+                )
+            })
+    } else {
         div()
             .absolute()
             .right(px(tokens.metrics.ui_menu_item_padding_x))
@@ -999,18 +1209,55 @@ fn select_item_with_state(
                         .size(px(tokens.metrics.ui_select_check_size - 1.0))
                         .text_color(rgb(tokens.ui.accent)),
                 )
-            }),
+            })
+    };
+
+    menu_item_chrome(
+        tokens,
+        tokens.metrics.ui_menu_item_padding_x,
+        tokens.metrics.ui_menu_inset_padding_left,
     )
+    .w_full()
+    .h(px(if modern {
+        (tokens.metrics.ui_control_height - 2.0).max(30.0)
+    } else {
+        tokens.metrics.ui_control_height
+    }))
+    .min_w(px(0.0))
+    .text_size(px(tokens.metrics.ui_text_sm))
+    .when(modern && selected, |item| {
+        item.font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(rgb(tokens.ui.text_heading))
+    })
+    .overflow_hidden()
+    .child(option_surface)
+    .child(check_badge)
     .child(content)
 }
 
 pub fn select_label(tokens: &ThemeTokens, label: impl Into<String>) -> Div {
-    let label = label.into().to_uppercase();
+    let modern = tokens.is_modern_shell();
+    let label = if modern {
+        label.into()
+    } else {
+        label.into().to_uppercase()
+    };
     div()
         .px(px(tokens.metrics.ui_menu_item_padding_x))
-        .py(px(tokens.metrics.ui_menu_item_padding_y))
-        .text_size(px(tokens.metrics.ui_text_xs))
-        .font_weight(gpui::FontWeight::BOLD)
+        .when(modern, |el| el.pt(px(8.0)).pb(px(3.0)))
+        .when(!modern, |el| {
+            el.py(px(tokens.metrics.ui_menu_item_padding_y))
+        })
+        .text_size(px(if modern {
+            tokens.metrics.ui_text_2xs
+        } else {
+            tokens.metrics.ui_text_xs
+        }))
+        .font_weight(if modern {
+            gpui::FontWeight::SEMIBOLD
+        } else {
+            gpui::FontWeight::BOLD
+        })
         .text_color(rgb(tokens.ui.text_muted))
         .child(label)
 }

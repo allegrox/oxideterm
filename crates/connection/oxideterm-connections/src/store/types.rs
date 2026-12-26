@@ -262,9 +262,43 @@ impl ConnectionTerminalBellPolicy {
     }
 }
 
+pub const DEFAULT_TERMINAL_TYPE: &str = "xterm-256color";
+
+/// Validates an out-of-band TERM name sent during SSH, Telnet, Local, Container, or ET setup.
+pub fn is_valid_terminal_type(term: &str) -> bool {
+    !term.is_empty()
+        && term.len() <= 128
+        && term
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+._-".contains(&b))
+}
+
+/// Trims and validates a TERM name, returning None for empty or invalid values.
+pub fn normalize_terminal_type(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    is_valid_terminal_type(trimmed).then(|| trimmed.to_owned())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConnectionTerminalEmulationMode {
+    Xterm,
+    Vt320,
+    Vt220,
+    Vt100,
+    Vt52,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionTerminalOptions {
+    /// Out-of-band TERM name requested when starting SSH, Local, Telnet, Container, or ET sessions.
+    /// For SSH profiles, the canonical serialized field remains `ConnectionOptions::term_type`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term_type: Option<String>,
+    /// Local DEC/xterm emulation profile applied to the terminal state machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emulation_mode: Option<ConnectionTerminalEmulationMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoding: Option<ConnectionTerminalEncoding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -287,15 +321,33 @@ pub struct ConnectionTerminalOptions {
     pub bell_policy: ConnectionTerminalBellPolicy,
 }
 
+impl ConnectionOptions {
+    pub fn ssh_terminal(&self) -> ConnectionTerminalOptions {
+        let mut terminal = self.terminal.clone();
+        if terminal.term_type.is_none() {
+            terminal.term_type.clone_from(&self.term_type);
+        }
+        terminal
+    }
+}
+
 impl ConnectionTerminalOptions {
     pub fn inherits_application_defaults(&self) -> bool {
-        self.encoding.is_none()
+        self.term_type
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+            && self.emulation_mode.is_none()
+            && self.encoding.is_none()
             && self.backspace_sequence.is_none()
             && self.delete_sequence.is_none()
             && self.semantic_scheme.is_none()
             && self.highlight_rule_set.is_none()
             && self.session_log_policy == ConnectionTerminalSessionLogPolicy::Inherit
             && self.bell_policy == ConnectionTerminalBellPolicy::Inherit
+    }
+
+    pub fn normalize(&mut self) {
+        self.term_type = normalize_terminal_type(self.term_type.as_deref());
     }
 }
 
@@ -429,6 +481,16 @@ impl Default for ConnectionSshTools {
 }
 
 impl ConnectionSshTools {
+    /// Keep the user's choices intact when switching back to a multiplexed connection.
+    pub fn for_channel_strategy(mut self, strategy: SshChannelStrategy) -> Self {
+        if strategy.requires_dedicated_consumers() {
+            self.ide = false;
+            self.port_forwarding = false;
+            self.host_tools = false;
+        }
+        self
+    }
+
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -447,10 +509,43 @@ impl ConnectionSshTools {
     }
 }
 
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LoginActions {
+    pub enabled: bool,
+    pub timeout_secs: u64,
+    pub steps: Vec<LoginStep>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LoginStep {
+    pub expect: String,
+    pub regex: bool,
+    pub text: String,
+    pub credential_id: Option<String>,
+    pub enter: bool,
+}
+
+impl std::fmt::Debug for LoginActions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginActions")
+            .field("enabled", &self.enabled)
+            .field("steps", &self.steps.len())
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ConnectionOptions {
+    /// Local only: an imported or synchronized profile cannot authorize terminal input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_actions: Option<LoginActions>,
     #[serde(default, skip_serializing_if = "ConnectionSshTools::is_default")]
     pub ssh_tools: ConnectionSshTools,
+    #[serde(
+        default,
+        skip_serializing_if = "oxideterm_settings::HostToolOverrides::is_empty"
+    )]
+    pub host_tool_overrides: oxideterm_settings::HostToolOverrides,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_credential_id: Option<String>,
     /// Overrides the SSH TCP and protocol-handshake timeout for this host.
@@ -501,6 +596,9 @@ pub struct ConnectionOptions {
     /// Local command that must succeed before this profile opens a transport.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_connect_command: Option<String>,
+    /// Suppresses the hidden post-connect OS, shell, and home environment probe.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disable_remote_env_detection: bool,
     /// Terminal protocol behavior is host-specific; absent values inherit the
     /// application defaults so existing saved connections remain compatible.
     #[serde(
@@ -557,6 +655,11 @@ impl ConnectionSftpOnConnectPolicy {
 }
 
 impl ConnectionOptions {
+    pub fn available_ssh_tools(&self) -> ConnectionSshTools {
+        self.ssh_tools
+            .for_channel_strategy(self.ssh_channel_strategy)
+    }
+
     pub fn sftp_on_connect_policy(&self) -> ConnectionSftpOnConnectPolicy {
         ConnectionSftpOnConnectPolicy::from_flags(
             self.open_sftp_on_connect,
@@ -1042,6 +1145,10 @@ fn is_default_ssh_connect_timeout_seconds(value: &u64) -> bool {
 }
 
 impl SavedConnection {
+    pub fn profile_revision(&self) -> DateTime<Utc> {
+        self.updated_at.unwrap_or(self.created_at)
+    }
+
     pub fn touch(&mut self) {
         let now = Utc::now();
         self.last_used_at = Some(now);
@@ -1305,6 +1412,11 @@ pub struct LocalTerminalProfile {
     /// Local command that must succeed before the PTY starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_connect_command: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "ConnectionTerminalOptions::inherits_application_defaults"
+    )]
+    pub terminal: ConnectionTerminalOptions,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1322,6 +1434,7 @@ pub struct SaveLocalTerminalProfileRequest {
     pub shell_id: Option<String>,
     pub cwd: Option<String>,
     pub pre_connect_command: Option<String>,
+    pub terminal: ConnectionTerminalOptions,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -2952,6 +3065,7 @@ pub struct SaveConnectionRequest<Sftp = bool> {
     pub post_connect_command: Option<String>,
     pub default_project_directory: Option<String>,
     pub pre_connect_command: Option<String>,
+    pub disable_remote_env_detection: bool,
     pub terminal: ConnectionTerminalOptions,
 }
 

@@ -35,7 +35,11 @@ pub fn ai_sidebar_header(
         .px(px(tokens.spacing.three))
         .py(px(tokens.spacing.two))
         .border_b_1()
-        .border_color(bg_alpha(tokens, tokens.ui.border, AI_HEADER_BORDER_ALPHA))
+        .border_color(if tokens.is_modern_shell() {
+            crate::surface::hairline_divider_color(tokens, false)
+        } else {
+            bg_alpha(tokens, tokens.ui.border, AI_HEADER_BORDER_ALPHA)
+        })
         .child(
             div()
                 .flex()
@@ -128,7 +132,7 @@ pub fn ai_context_chip(
         .border_1()
         .border_color(border)
         .bg(bg)
-        .text_size(px(AI_TEXT_10))
+        .text_size(px(ai_text_2xs(tokens)))
         .font_weight(FontWeight::BOLD)
         .text_color(text)
         .child(icon)
@@ -162,25 +166,43 @@ pub fn ai_chat_input_chips(tokens: &ThemeTokens) -> Div {
 }
 
 pub fn ai_chat_input_frame(tokens: &ThemeTokens, focused: bool) -> Div {
+    let modern = tokens.is_modern_shell();
+    let theme = tokens.ui;
+    let radius = if modern {
+        tokens.radii.lg.max(10.0)
+    } else {
+        tokens.radii.lg
+    };
+    let fill = if modern {
+        if theme.is_light() {
+            rgb(theme.bg_card)
+        } else {
+            rgb(theme.bg_elevated)
+        }
+    } else {
+        crate::surface::control_field_fill_color(tokens)
+    };
+    let idle_border = if modern {
+        rgba((theme.border_strong << 8) | if theme.is_light() { 0x99 } else { 0x80 })
+    } else {
+        crate::surface::control_border_color(tokens)
+    };
     // The frame owns the only input surface; editor and footer remain transparent.
+    // Use `radii.lg` (or 14px in Modern) so nested send/stop buttons remain concentric.
     div()
         .relative()
         .w_full()
         .min_w_0()
         .flex()
         .flex_col()
-        .rounded(px(tokens.radii.sm))
+        .rounded(px(radius))
         .border_1()
         .border_color(if focused {
-            bg_alpha(tokens, tokens.ui.accent, AI_CHAT_INPUT_BORDER_ALPHA)
+            rgb(theme.accent)
         } else {
-            bg_alpha(tokens, tokens.ui.border, AI_CHAT_INPUT_BORDER_ALPHA)
+            idle_border
         })
-        .bg(bg_alpha(
-            tokens,
-            tokens.ui.bg_panel,
-            AI_CHAT_INPUT_PANEL_ALPHA,
-        ))
+        .bg(fill)
 }
 
 pub fn ai_chat_input_editor(tokens: &ThemeTokens, editor: impl IntoElement) -> Div {
@@ -221,7 +243,7 @@ pub fn ai_chat_input_status(tokens: &ThemeTokens, label: impl Into<String>, acti
         .min_w_0()
         .items_center()
         .gap(px(tokens.spacing.two))
-        .text_size(px(AI_TEXT_9))
+        .text_size(px(ai_text_2xs(tokens)))
         .font_weight(FontWeight::BOLD)
         .text_color(if active {
             rgb(tokens.ui.accent)
@@ -239,16 +261,38 @@ pub fn ai_send_button(
 ) -> Div {
     // Tauri ChatInput uses bespoke footer buttons, but keyboard focus still
     // follows browser :focus-visible. Keep that ring centralized in the button layer.
+    let modern = tokens.is_modern_shell();
+    let (bg, fg) = if modern {
+        if tokens.ui.is_light() {
+            (rgb(tokens.ui.text_heading), rgb(tokens.ui.bg_card))
+        } else {
+            (rgb(tokens.ui.text_heading), rgb(tokens.ui.bg_panel))
+        }
+    } else {
+        (rgb(tokens.ui.accent), rgb(tokens.ui.accent_text))
+    };
     div()
         .px(px(tokens.spacing.two + tokens.spacing.one / 2.0))
-        .py(px(tokens.spacing.one / 2.0))
-        .rounded(px(tokens.radii.md))
-        .bg(rgb(tokens.ui.accent))
-        .text_color(rgb(tokens.ui.bg))
-        .text_size(px(AI_TEXT_10))
+        .py(px(if modern {
+            tokens.spacing.one
+        } else {
+            tokens.spacing.one / 2.0
+        }))
+        .rounded(px(if modern {
+            tokens.radii.md.max(8.0)
+        } else {
+            tokens.radii.md
+        }))
+        .bg(bg)
+        .text_color(fg)
+        .text_size(px(ai_text_2xs(tokens)))
         .font_weight(FontWeight::BOLD)
-        .opacity(if disabled { 0.2 } else { 1.0 })
-        .cursor_pointer()
+        .opacity(if disabled { 0.35 } else { 1.0 })
+        .cursor(if disabled {
+            gpui::CursorStyle::OperationNotAllowed
+        } else {
+            gpui::CursorStyle::PointingHand
+        })
         .when(focus_visible, |button| {
             button.shadow(tauri_focus_visible_ring(tokens))
         })
@@ -270,7 +314,7 @@ pub fn ai_stop_button(
         .rounded(px(tokens.radii.md))
         .bg(tone_bg(tokens, AiTone::Red, AI_CHIP_BG_ALPHA))
         .text_color(rgb(tokens.ui.error))
-        .text_size(px(AI_TEXT_10))
+        .text_size(px(ai_text_2xs(tokens)))
         .font_weight(FontWeight::BOLD)
         .when(focus_visible, |button| {
             button.shadow(tauri_focus_visible_ring(tokens))
@@ -311,7 +355,7 @@ pub fn ai_autocomplete_item(
         .gap(px(tokens.spacing.two))
         .px(px(tokens.spacing.three))
         .py(px(tokens.spacing.one + tokens.spacing.one / 2.0))
-        .text_size(px(AI_TEXT_12))
+        .text_size(px(ai_text_xs(tokens)))
         .text_color(if active {
             rgb(tokens.ui.accent)
         } else {
@@ -333,7 +377,7 @@ pub fn ai_autocomplete_item(
             div()
                 .min_w_0()
                 .truncate()
-                .text_size(px(AI_TEXT_11))
+                .text_size(px(ai_text_2xs(tokens)))
                 .text_color(muted_text(tokens, AI_MUTED_TEXT_50_ALPHA))
                 .child(description.into()),
         )
@@ -359,7 +403,7 @@ pub fn ai_message_header_row(tokens: &ThemeTokens, role: AiMessageRole) -> Div {
 
 pub fn ai_message_author(tokens: &ThemeTokens, label: impl Into<String>) -> Div {
     div()
-        .text_size(px(AI_TEXT_11))
+        .text_size(px(ai_text_2xs(tokens)))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(muted_text(tokens, AI_MUTED_TEXT_50_ALPHA))
         .child(label.into())
@@ -368,8 +412,8 @@ pub fn ai_message_author(tokens: &ThemeTokens, label: impl Into<String>) -> Div 
 pub fn ai_message_time(tokens: &ThemeTokens, label: impl Into<String>, user: bool) -> Div {
     div()
         .flex_none()
-        .text_size(px(AI_TEXT_10))
-        .text_color(muted_text(tokens, AI_MUTED_TEXT_25_ALPHA))
+        .text_size(px(ai_text_2xs(tokens)))
+        .text_color(muted_text(tokens, AI_MUTED_TEXT_55_ALPHA))
         .when(user, |time| time.mr_auto())
         .when(!user, |time| time.ml_auto())
         .child(label.into())
@@ -383,7 +427,7 @@ pub fn ai_message_model_label(tokens: &ThemeTokens, label: impl Into<String>) ->
         .border_l_1()
         .border_color(bg_alpha(tokens, tokens.ui.border, AI_HEADER_BORDER_ALPHA))
         .pl(px(tokens.spacing.two))
-        .text_size(px(AI_TEXT_10))
+        .text_size(px(ai_text_2xs(tokens)))
         .font_weight(FontWeight::MEDIUM)
         .text_color(muted_text(tokens, 0.45))
         .child(label.into())
@@ -394,28 +438,40 @@ pub fn ai_message_body(
     role: AiMessageRole,
     content: impl IntoElement,
 ) -> Div {
-    let body = div()
+    let modern = tokens.is_modern_shell();
+    div()
         .w_full()
         .min_w_0()
         .mt(px(tokens.spacing.one))
         .when(role == AiMessageRole::User, |body| {
-            body.rounded(px(tokens.radii.md))
-                .border_1()
-                .border_color(bg_alpha(
-                    tokens,
-                    tokens.ui.accent,
-                    AI_USER_BUBBLE_BORDER_ALPHA,
-                ))
-                .bg(bg_alpha(tokens, tokens.ui.accent, AI_USER_BUBBLE_BG_ALPHA))
-                .px(px(tokens.spacing.three))
-                .py(px(tokens.spacing.two))
+            body.rounded(px(if modern {
+                tokens.radii.lg.max(10.0)
+            } else {
+                tokens.radii.md
+            }))
+            .border_1()
+            .border_color(bg_alpha(
+                tokens,
+                tokens.ui.accent,
+                if modern {
+                    0x38
+                } else {
+                    AI_USER_BUBBLE_BORDER_ALPHA
+                },
+            ))
+            .bg(bg_alpha(
+                tokens,
+                tokens.ui.accent,
+                if modern {
+                    if tokens.ui.is_light() { 0x12 } else { 0x1c }
+                } else {
+                    AI_USER_BUBBLE_BG_ALPHA
+                },
+            ))
+            .px(px(if modern { 14.0 } else { tokens.spacing.three }))
+            .py(px(if modern { 10.0 } else { tokens.spacing.two }))
         })
-        .child(content);
-    if role == AiMessageRole::User {
-        crate::surface::theme_card_surface_shadow(body, tokens)
-    } else {
-        body
-    }
+        .child(content)
 }
 
 pub fn ai_message_action(
@@ -436,7 +492,7 @@ pub fn ai_message_action(
         .px(px(tokens.spacing.one + tokens.spacing.one / 2.0))
         .py(px(tokens.spacing.one / 2.0))
         .rounded(px(tokens.radii.md))
-        .text_size(px(AI_TEXT_11))
+        .text_size(px(ai_text_2xs(tokens)))
         .text_color(color)
         .cursor_pointer()
         .hover(|style| {
@@ -464,7 +520,7 @@ pub fn ai_suggestion_chip(
         .border_color(bg_alpha(tokens, tokens.ui.border, AI_HEADER_BORDER_ALPHA))
         .px(px(tokens.spacing.two))
         .py(px(tokens.spacing.one))
-        .text_size(px(AI_TEXT_11))
+        .text_size(px(ai_text_2xs(tokens)))
         .text_color(muted_text(tokens, AI_MUTED_TEXT_70_ALPHA))
         .cursor_pointer()
         .hover(|style| {
@@ -494,7 +550,7 @@ pub fn ai_thinking_compact(
         .rounded(px(tokens.radii.sm))
         .px(px(tokens.spacing.one))
         .py(px(tokens.spacing.one))
-        .text_size(px(AI_TEXT_11))
+        .text_size(px(ai_text_2xs(tokens)))
         .text_color(rgb(tokens.ui.text_muted))
         .cursor_pointer()
         .hover(|style| {
@@ -531,7 +587,7 @@ pub fn ai_thinking_header(
         .px(px(tokens.spacing.one))
         .py(px(tokens.spacing.one))
         .rounded(px(tokens.radii.sm))
-        .text_size(px(AI_TEXT_11))
+        .text_size(px(ai_text_2xs(tokens)))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(tokens.ui.text_muted))
         .cursor_pointer()
@@ -547,7 +603,7 @@ pub fn ai_thinking_header(
             header.child(
                 div()
                     .ml_auto()
-                    .text_size(px(AI_TEXT_10))
+                    .text_size(px(ai_text_2xs(tokens)))
                     .text_color(bg_alpha(tokens, tokens.ui.accent, 0x99))
                     .child("..."),
             )
@@ -568,7 +624,7 @@ pub fn ai_thinking_content(
         .border_color(bg_alpha(tokens, tokens.ui.border, AI_HEADER_BORDER_ALPHA))
         .px(px(tokens.spacing.two))
         .py(px(tokens.spacing.one))
-        .text_size(px(AI_TEXT_12))
+        .text_size(px(ai_text_xs(tokens)))
         .line_height(px(20.0))
         .text_color(muted_text(tokens, AI_MUTED_TEXT_80_ALPHA))
         .whitespace_normal()
@@ -604,7 +660,7 @@ pub fn ai_warning_block(
                     div()
                         .min_w_0()
                         .flex_1()
-                        .text_size(px(AI_TEXT_12))
+                        .text_size(px(ai_text_xs(tokens)))
                         .line_height(px(20.0))
                         .child(message.into()),
                 ),
@@ -648,7 +704,7 @@ pub fn ai_guardrail_block(
                     div()
                         .min_w_0()
                         .flex_1()
-                        .text_size(px(AI_TEXT_12))
+                        .text_size(px(ai_text_xs(tokens)))
                         .line_height(px(20.0))
                         .text_color(muted_text(tokens, AI_MUTED_TEXT_85_ALPHA))
                         .child(message.into()),
@@ -674,7 +730,7 @@ pub fn ai_raw_block(
         .bg(bg_alpha(tokens, tokens.ui.bg, AI_PRE_BG_ALPHA))
         .px(px(tokens.spacing.two))
         .py(px(tokens.spacing.one + tokens.spacing.one / 2.0))
-        .text_size(px(AI_TEXT_10))
+        .text_size(px(ai_text_2xs(tokens)))
         .text_color(muted_text(tokens, 0.65))
         .whitespace_normal()
         .child(content.into())

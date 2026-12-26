@@ -9,7 +9,13 @@ use oxideterm_terminal_emulator::TerminalSearchMatch;
 
 #[test]
 fn terminal_element_batches_adjacent_cells_with_same_style() {
-    let snapshot = selection_snapshot("abc");
+    let log = "INFO worker request processed result=ok latency=12ms";
+    let mut snapshot = multirow_snapshot(&["abc", log, "  a  b c d   ", "x y z"]);
+    // A differently colored space is a boundary even between matching words.
+    snapshot.lines[2].cells_mut()[6].fg = TerminalColor::rgb(255, 0, 0);
+    snapshot.lines[2].refresh_signature();
+    snapshot.lines[3].cells_mut()[2].set_zerowidth("\u{301}".into());
+    snapshot.lines[3].refresh_signature();
     let layout = TerminalElement::new(
         snapshot,
         None,
@@ -27,6 +33,22 @@ fn terminal_element_batches_adjacent_cells_with_same_style() {
 
     assert_eq!(first_run.text, "abc");
     assert_eq!(first_run.cells, 3);
+    assert_eq!(
+        layout
+            .text_runs
+            .iter()
+            .skip(1)
+            .map(|r| (r.row, r.col, r.cells, r.style.len, r.text.as_ref()))
+            .collect::<Vec<_>>(),
+        [
+            (1, 0, log.len(), log.len(), log),
+            (2, 2, 4, 4, "a  b"),
+            (2, 7, 3, 3, "c d"),
+            (3, 0, 1, 1, "x"),
+            (3, 2, 1, 3, "y\u{301}"),
+            (3, 4, 1, 1, "z"),
+        ]
+    );
 }
 
 #[test]
@@ -218,7 +240,7 @@ fn terminal_element_shapes_combining_marks_and_wide_grapheme_clusters() {
 #[test]
 fn bidi_text_runs_preserve_content_start_and_wide_cell_geometry() {
     let mut mixed = selection_snapshot("");
-    mixed.lines = vec![row_from_text_with_wide_spacers("中文a\u{05fc}")];
+    mixed.lines = vec![row_from_text_with_wide_spacers("中文a\u{05fc}")].into();
     for (case, snapshot, expected) in [
         (
             "Arabic",
@@ -730,6 +752,8 @@ fn cursor_snapshot() -> TerminalSnapshot {
         wrapped: false,
         active_input: false,
         signature: 0,
+        timestamp_signature: None,
+        hints: Default::default(),
         cells: Arc::new(vec![
             TerminalCell::new(
                 ' ',
@@ -746,7 +770,8 @@ fn cursor_snapshot() -> TerminalSnapshot {
                 Default::default(),
             ),
         ]),
-    }];
+    }]
+    .into();
     for row in &mut snapshot.lines {
         row.refresh_signature();
     }

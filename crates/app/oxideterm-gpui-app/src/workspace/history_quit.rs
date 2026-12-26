@@ -36,7 +36,11 @@ fn start_app_quit(cx: &mut App) {
     };
     let i18n = first.read(cx).i18n.clone();
     for session in &sessions {
-        session.update(cx, |workspace, cx| workspace.stop_ai_for_quit(cx));
+        session.update(cx, |workspace, cx| {
+            workspace.finish_settings_slider_drag(cx);
+            workspace.flush_ssh_open_writes(cx);
+            workspace.stop_ai_for_quit(cx);
+        });
     }
     let task = cx.spawn(async move |cx| {
         loop {

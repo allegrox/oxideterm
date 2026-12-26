@@ -101,13 +101,25 @@ impl AuditFilter {
     }
 }
 
+enum AuditConfirmDialog {
+    ClearAudit,
+    EnableRecording,
+    ExportDetails {
+        format: oxideterm_audit::AuditExportFormat,
+        query: AuditQuery,
+        file_name: &'static str,
+        // Redacted preview text (up to 1,000 chars); zeroized on drop when dismissed.
+        preview: Zeroizing<String>,
+    },
+}
+
 pub struct AuditState {
     client: Option<AuditClient>,
-    records: Arc<Vec<AuditRecord>>,
+    records: Arc<Vec<Arc<AuditRecord>>>,
     recordings: AuditRecordings,
     view: AuditPage,
     sessions: AuditSessions,
-    selected: Option<AuditRecord>,
+    selected: Option<Arc<AuditRecord>>,
     query: AuditQuery,
     cursors: Vec<Option<i64>>,
     next_cursor: Option<i64>,
@@ -120,12 +132,14 @@ pub struct AuditState {
     time_filter: usize,
     policy: oxideterm_audit::AuditPolicy,
     policy_draft: Option<policy::AuditPolicyDraft>,
+    confirm_dialog: Option<AuditConfirmDialog>,
     settings_open: bool,
     settings_task: Option<gpui::Task<()>>,
     task: Option<gpui::Task<()>>,
     generation: u64,
     observer: Option<gpui::Task<()>>,
     last_health: Option<AuditHealth>,
+    requested_health: Option<AuditHealth>,
     scroll: UniformListScrollHandle,
     // Cancel page tasks and pending view operations before stopping collection.
     _registration: Option<oxideterm_audit::AuditRegistration>,
@@ -173,12 +187,14 @@ impl AuditState {
             time_filter: 0,
             policy: oxideterm_audit::AuditPolicy::default(),
             policy_draft: None,
+            confirm_dialog: None,
             settings_open: false,
             settings_task: None,
             task: None,
             generation: 0,
             observer: None,
             last_health: None,
+            requested_health: None,
             scroll: UniformListScrollHandle::new(),
         }
     }
@@ -214,6 +230,7 @@ impl gpui::Render for AuditView {
         }
         let content = self.render_audit_content(cx);
         let filter_menu = self.render_audit_filter_menu(cx);
+        let confirm_dialog = self.render_audit_confirm_dialog(cx);
         div()
             .relative()
             .w_full()
@@ -223,6 +240,15 @@ impl gpui::Render for AuditView {
             .flex_col()
             .track_focus(&self.inputs.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.audit.confirm_dialog.is_some() {
+                    if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                        this.audit.confirm_dialog = None;
+                        cx.notify();
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.handle_audit_filter_key(&event.keystroke.key, cx)
                     || this.handle_audit_input_key(event, window, cx)
                 {
@@ -246,6 +272,7 @@ impl gpui::Render for AuditView {
                 .child(content),
             )
             .children(filter_menu)
+            .children(confirm_dialog)
     }
 }
 
@@ -272,11 +299,13 @@ impl AuditView {
     }
 
     pub fn owns_keyboard(&self, window: &Window) -> bool {
-        self.audit_input_focused(window)
+        self.audit.confirm_dialog.is_some()
+            || self.audit_input_focused(window)
             || (self.audit.open_filter.is_some() && self.inputs.focus.is_focused(window))
     }
 
     pub fn dismiss_transients(&mut self, cx: &mut Context<Self>) {
+        self.audit.confirm_dialog = None;
         self.dismiss_filter(cx);
         self.blur_input(cx);
     }
@@ -329,22 +358,55 @@ impl AuditView {
                             return;
                         };
                         let health = client.health();
-                        if this.audit.last_health == Some(health) {
-                            return;
-                        }
                         let previous = this.audit.last_health.replace(health);
                         if health.error.is_some()
                             && previous.is_none_or(|last| last.error != health.error)
                         {
                             this.dispatch(AuditWindowRequest::StorageUnavailable, cx);
                         }
-                        if (this.bindings.is_showing)(cx)
-                            && this.audit.cursors.len() == 1
+                        // Compare against the version at query start, not the last timer
+                        // tick: writes that arrived during a slow read still need delivery.
+                        let dirty = this.audit.requested_health.is_none_or(|old| {
+                            old.ready != health.ready
+                                || old.expired != health.expired
+                                || old.maintenance_revision != health.maintenance_revision
+                                || match this.audit.view {
+                                    AuditPage::Events => this.audit.query.category.map_or(
+                                        old.revision != health.revision,
+                                        |c| {
+                                            old.category_revision[c as usize]
+                                                != health.category_revision[c as usize]
+                                        },
+                                    ),
+                                    AuditPage::Sessions => {
+                                        old.session_revision != health.session_revision
+                                    }
+                                    AuditPage::Recordings => {
+                                        old.recording_revision != health.recording_revision
+                                    }
+                                }
+                        });
+                        let first_page = match this.audit.view {
+                            AuditPage::Events => this.audit.cursors.len() == 1,
+                            AuditPage::Sessions => this.audit.sessions.cursors.len() == 1,
+                            AuditPage::Recordings => {
+                                this.audit.recordings.cursors.len() == 1
+                                    && this.audit.recordings.player.is_none()
+                            }
+                        };
+                        if dirty
+                            && first_page
                             && !this.audit.loading
+                            && (this.bindings.is_showing)(cx)
                         {
                             this.refresh_audit(false, cx);
+                        } else if previous.is_none_or(|old| {
+                            old.error != health.error
+                                || old.unrecorded != health.unrecorded
+                                || old.ready != health.ready
+                        }) {
+                            cx.notify();
                         }
-                        cx.notify();
                     })
                     .is_err()
                 {
@@ -369,6 +431,7 @@ impl AuditView {
         let Some(client) = self.audit.client.clone() else {
             return;
         };
+        self.audit.requested_health = Some(client.health());
         self.audit.generation += 1;
         let generation = self.audit.generation;
         let mut query = self.audit.query.clone();
@@ -391,7 +454,8 @@ impl AuditView {
                 }
                 match result {
                     Ok(page) => {
-                        this.audit.records = Arc::new(page.records);
+                        this.audit.records =
+                            Arc::new(page.records.into_iter().map(Arc::new).collect());
                         this.audit.next_cursor = page.next_cursor;
                         if reset {
                             this.audit.scroll = UniformListScrollHandle::new();
@@ -458,27 +522,23 @@ impl AuditView {
     }
 
     fn clear_audit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.audit.client.is_none() || self.audit.settings_task.is_some() {
+            return;
+        }
+        self.audit.open_filter = None;
+        self.audit.confirm_dialog = Some(AuditConfirmDialog::ClearAudit);
+        window.focus(&self.inputs.focus, cx);
+        cx.notify();
+    }
+
+    fn execute_clear_audit(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.audit.client.clone() else {
             return;
         };
-        let prompt = window.prompt(
-            gpui::PromptLevel::Warning,
-            &self.i18n.t("event_log.clear"),
-            Some(&self.i18n.t("event_log.audit.clear_confirm")),
-            &[
-                self.i18n.t("common.actions.cancel").as_str(),
-                self.i18n.t("event_log.clear").as_str(),
-            ],
-            cx,
-        );
+        if self.audit.settings_task.is_some() {
+            return;
+        }
         self.audit.settings_task = Some(cx.spawn(async move |weak, cx| {
-            if !matches!(prompt.await, Ok(1)) {
-                let _ = weak.update(cx, |this, cx| {
-                    this.audit.settings_task = None;
-                    cx.notify();
-                });
-                return;
-            }
             let before = chrono::Utc::now().timestamp_millis();
             let result = client.clear_before(before).await;
             let _ = weak.update(cx, |this, cx| {
@@ -491,6 +551,7 @@ impl AuditView {
                 cx.notify();
             });
         }));
+        cx.notify();
     }
 
     pub fn show_notification_events(
@@ -539,16 +600,16 @@ impl AuditView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(client) = self.audit.client.clone() else {
+        if self.audit.client.is_none() {
             return;
-        };
+        }
         let mut query = self.audit.query.clone();
         query.before_sequence = None;
         let name = match format {
             oxideterm_audit::AuditExportFormat::Json => "oxideterm-audit.json",
             oxideterm_audit::AuditExportFormat::Csv => "oxideterm-audit.csv",
         };
-        let prompt = if include_details {
+        if include_details {
             let sample = Zeroizing::new(
                 self.audit
                     .selected
@@ -574,33 +635,34 @@ impl AuditView {
                     })
                     .unwrap_or_default(),
             );
-            let sample = oxideterm_audit::redact(&sample);
-            let description = self
-                .i18n
-                .t("event_log.audit.export_details_confirm")
-                .replace(
-                    "{{preview}}",
-                    &sample.chars().take(1000).collect::<String>(),
-                );
-            Some(window.prompt(
-                gpui::PromptLevel::Warning,
-                &self.i18n.t("event_log.audit.export_details"),
-                Some(&description),
-                &[
-                    self.i18n.t("common.actions.cancel").as_str(),
-                    self.i18n.t("event_log.audit.export_details").as_str(),
-                ],
-                cx,
-            ))
-        } else {
-            None
+            let redacted = oxideterm_audit::redact(&sample);
+            let preview = Zeroizing::new(redacted.chars().take(1000).collect::<String>());
+            self.audit.open_filter = None;
+            self.audit.confirm_dialog = Some(AuditConfirmDialog::ExportDetails {
+                format,
+                query,
+                file_name: name,
+                preview,
+            });
+            window.focus(&self.inputs.focus, cx);
+            cx.notify();
+            return;
+        }
+        self.execute_export_audit(format, query, name, false, cx);
+    }
+
+    fn execute_export_audit(
+        &mut self,
+        format: oxideterm_audit::AuditExportFormat,
+        query: AuditQuery,
+        name: &'static str,
+        include_details: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.audit.client.clone() else {
+            return;
         };
         cx.spawn(async move |weak, cx| {
-            if let Some(prompt) = prompt {
-                if !matches!(prompt.await, Ok(1)) {
-                    return;
-                }
-            }
             let Ok(save) = weak.update(cx, |view, cx| (view.bindings.save_export)(name, cx)) else {
                 return;
             };
@@ -625,6 +687,226 @@ impl AuditView {
             });
         })
         .detach();
+    }
+
+    fn confirm_audit_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.audit.confirm_dialog.take() else {
+            return;
+        };
+        match dialog {
+            AuditConfirmDialog::ClearAudit => self.execute_clear_audit(cx),
+            AuditConfirmDialog::EnableRecording => {
+                let mut policy = self.audit.policy;
+                policy.record_output = true;
+                self.save_audit_policy(policy, cx);
+            }
+            AuditConfirmDialog::ExportDetails {
+                format,
+                query,
+                file_name,
+                ..
+            } => self.execute_export_audit(format, query, file_name, true, cx),
+        }
+    }
+
+    fn render_audit_confirm_dialog(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        use oxideterm_gpui_ui::{
+            modal::{
+                TAURI_POPOVER_LAYER_PRIORITY, dialog_content, dialog_footer, dialog_header,
+                dialog_title, dismissible_dialog_backdrop, overlay_content_boundary,
+            },
+            scroll::ScrollableElement,
+        };
+        let dialog = self.audit.confirm_dialog.as_ref()?;
+        let theme = self.tokens.ui;
+        let (title, confirm_label, destructive, icon_color, body_content) = match dialog {
+            AuditConfirmDialog::ClearAudit => (
+                self.i18n.t("event_log.clear"),
+                self.i18n.t("event_log.clear"),
+                true,
+                theme.error,
+                div()
+                    .text_size(px(self.tokens.metrics.ui_text_sm))
+                    .line_height(px(self.tokens.metrics.ui_text_sm * 1.45))
+                    .text_color(rgb(theme.text))
+                    .child(self.i18n.t("event_log.audit.clear_confirm"))
+                    .into_any_element(),
+            ),
+            AuditConfirmDialog::EnableRecording => (
+                self.i18n.t("event_log.recordings.enable"),
+                self.i18n.t("event_log.recordings.enable"),
+                false,
+                theme.warning,
+                div()
+                    .text_size(px(self.tokens.metrics.ui_text_sm))
+                    .line_height(px(self.tokens.metrics.ui_text_sm * 1.45))
+                    .text_color(rgb(theme.text))
+                    .child(self.i18n.t("event_log.recordings.consent"))
+                    .into_any_element(),
+            ),
+            AuditConfirmDialog::ExportDetails { preview, .. } => {
+                let template = self.i18n.t("event_log.audit.export_details_confirm");
+                let (lead, tail) = match template.split_once("{{preview}}") {
+                    Some((before, after)) => (before.trim().to_string(), after.trim().to_string()),
+                    None => (template, String::new()),
+                };
+                let preview_text = preview.trim().to_string();
+                (
+                    self.i18n.t("event_log.audit.export_details"),
+                    self.i18n.t("event_log.audit.export_details"),
+                    false,
+                    theme.warning,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .when(!lead.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_size(px(self.tokens.metrics.ui_text_sm))
+                                    .line_height(px(self.tokens.metrics.ui_text_sm * 1.45))
+                                    .text_color(rgb(theme.text))
+                                    .child(lead),
+                            )
+                        })
+                        .when(!preview_text.is_empty(), |col| {
+                            let modern = self.tokens.is_modern_shell();
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .max_h(px(220.0))
+                                    .rounded(px(if modern {
+                                        self.tokens.radii.md.max(8.0)
+                                    } else {
+                                        self.tokens.radii.md
+                                    }))
+                                    .border_1()
+                                    .border_color(if modern {
+                                        oxideterm_gpui_ui::control_border_color(&self.tokens)
+                                    } else {
+                                        rgb(theme.border)
+                                    })
+                                    .bg(if modern {
+                                        oxideterm_gpui_ui::control_field_fill_color(&self.tokens)
+                                    } else {
+                                        rgb(theme.bg_sunken)
+                                    })
+                                    .p(px(10.0))
+                                    .font_family(self.tokens.metrics.markdown_code_font_family)
+                                    .text_size(px(self.tokens.metrics.ui_text_xs))
+                                    .line_height(px(self.tokens.metrics.ui_text_xs * 1.5))
+                                    .text_color(rgb(theme.text_secondary))
+                                    .overflow_y_scrollbar()
+                                    .id("audit-export-preview-scroll")
+                                    .stop_scroll_propagation()
+                                    .child(preview_text),
+                            )
+                        })
+                        .when(!tail.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_size(px(self.tokens.metrics.ui_text_xs))
+                                    .line_height(px(self.tokens.metrics.ui_text_xs * 1.45))
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(tail),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            }
+        };
+
+        let card = dialog_content(&self.tokens)
+            .w(px(520.0))
+            .max_w(gpui::relative(0.92))
+            .max_h(gpui::relative(0.82))
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                dialog_header(&self.tokens).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(Self::render_lucide_icon(
+                            LucideIcon::AlertTriangle,
+                            16.0,
+                            rgb(icon_color),
+                        ))
+                        .child(dialog_title(&self.tokens, title)),
+                ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .max_h(px(360.0))
+                    .px(px(self.tokens.metrics.modal_body_padding))
+                    .py(px(14.0))
+                    .overflow_y_scrollbar()
+                    .id("audit-confirm-body-scroll")
+                    .stop_scroll_propagation()
+                    .child(body_content),
+            )
+            .child(
+                dialog_footer(&self.tokens)
+                    .child(self.workspace_toolbar_action_button(
+                        self.i18n.t("common.actions.cancel"),
+                        None,
+                        ToolbarButtonOptions {
+                            button: ButtonOptions {
+                                variant: ButtonVariant::Secondary,
+                                size: ButtonSize::Default,
+                                radius: ButtonRadius::Md,
+                                disabled: false,
+                            },
+                            ..ToolbarButtonOptions::default()
+                        },
+                        cx.listener(|this, _, _, cx| {
+                            this.audit.confirm_dialog = None;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ))
+                    .child(self.workspace_toolbar_action_button(
+                        confirm_label,
+                        None,
+                        ToolbarButtonOptions {
+                            button: ButtonOptions {
+                                variant: if destructive {
+                                    ButtonVariant::Destructive
+                                } else {
+                                    ButtonVariant::Default
+                                },
+                                size: ButtonSize::Default,
+                                radius: ButtonRadius::Md,
+                                disabled: false,
+                            },
+                            ..ToolbarButtonOptions::default()
+                        },
+                        cx.listener(|this, _, _, cx| {
+                            this.confirm_audit_dialog(cx);
+                            cx.stop_propagation();
+                        }),
+                    )),
+            );
+
+        let modal = dismissible_dialog_backdrop()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.audit.confirm_dialog = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .child(overlay_content_boundary(card));
+
+        Some(
+            gpui::deferred(modal)
+                .with_priority(TAURI_POPOVER_LAYER_PRIORITY)
+                .into_any_element(),
+        )
     }
 
     fn audit_icon_button(

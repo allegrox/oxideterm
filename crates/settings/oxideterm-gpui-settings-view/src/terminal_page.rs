@@ -712,6 +712,17 @@ impl SettingsControls<'_> {
                             settings.terminal.session_log.max_file_size_mib,
                             cx,
                         ),
+                        self.select_setting_row(
+                            "settings_view.terminal.session_log_size_limit_policy",
+                            "settings_view.terminal.session_log_size_limit_policy_hint",
+                            SettingsSelect::TerminalSessionLogSizeLimitPolicy,
+                            terminal_session_log_size_limit_policy_label(
+                                settings.terminal.session_log.size_limit_policy,
+                                &self.i18n,
+                            ),
+                            self.tokens.metrics.settings_select_width,
+                            cx,
+                        ),
                     ]),
                 )
             }
@@ -775,6 +786,68 @@ impl SettingsControls<'_> {
                         "settings_view.terminal.osc52_clipboard_read_hint",
                         settings.terminal.osc52_clipboard_read,
                         set_osc52_clipboard_read,
+                        cx,
+                    ));
+                }
+                if cfg!(target_family = "wasm") {
+                    rows.push(self.web_unavailable_terminal_row(
+                        "settings_view.terminal.osc_notifications",
+                        cx,
+                    ));
+                } else {
+                    rows.push(self.bool_row(
+                        "settings_view.terminal.osc_notifications",
+                        "settings_view.terminal.osc_notifications_hint",
+                        settings.terminal.osc_notifications,
+                        set_osc_notifications,
+                        cx,
+                    ));
+                }
+                if cfg!(target_family = "wasm") {
+                    rows.push(
+                        self.web_unavailable_terminal_row(
+                            "settings_view.terminal.osc_png_read",
+                            cx,
+                        ),
+                    );
+                } else {
+                    rows.push(self.bool_row(
+                        "settings_view.terminal.osc_png_read",
+                        "settings_view.terminal.osc_png_read_hint",
+                        settings.terminal.osc_png_read,
+                        set_osc_png_read,
+                        cx,
+                    ));
+                }
+                if cfg!(target_family = "wasm") {
+                    rows.push(
+                        self.web_unavailable_terminal_row(
+                            "settings_view.terminal.osc_png_write",
+                            cx,
+                        ),
+                    );
+                } else {
+                    rows.push(self.bool_row(
+                        "settings_view.terminal.osc_png_write",
+                        "settings_view.terminal.osc_png_write_hint",
+                        settings.terminal.osc_png_write,
+                        set_osc_png_write,
+                        cx,
+                    ));
+                }
+                if cfg!(target_family = "wasm") {
+                    rows.push(
+                        self.web_unavailable_terminal_row(
+                            "settings_view.terminal.local_resume",
+                            cx,
+                        ),
+                    );
+                } else {
+                    rows.push(self.bool_row(
+                        "settings_view.terminal.local_resume",
+                        "settings_view.terminal.local_resume_hint",
+                        settings.terminal.local_resume,
+                        set_local_resume,
                         cx,
                     ));
                 }

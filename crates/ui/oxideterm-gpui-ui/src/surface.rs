@@ -147,6 +147,107 @@ const SEMANTIC_SURFACE_BORDER_ALPHA: u32 = 0x80;
 const SEMANTIC_SURFACE_STRONG_BORDER_ALPHA: u32 = 0x99;
 const SEMANTIC_SURFACE_ACTIVE_ALPHA: u32 = 0x33;
 
+/// Shared 3-tier border/divider alpha vocabulary across crates:
+/// - `HAIRLINE_DIVIDER_ALPHA`: subtle in-card / list row hairlines
+/// - `CHROME_SEAM_ALPHA`: structural panel / tabbar / sidebar seams
+/// - `CONTROL_BORDER_ALPHA`: whisper silhouette on soft-fill controls
+pub const HAIRLINE_DIVIDER_ALPHA: u32 = 0x2e;
+pub const CHROME_SEAM_ALPHA: u32 = 0x45;
+pub const CONTROL_BORDER_ALPHA: u32 = 0x4d;
+pub const CONTROL_HOVER_BORDER_ALPHA: u32 = 0x80;
+
+pub fn hairline_divider_color(tokens: &ThemeTokens, has_background: bool) -> Rgba {
+    let alpha = if has_background {
+        0x1c
+    } else {
+        HAIRLINE_DIVIDER_ALPHA
+    };
+    color_with_alpha(tokens.ui.border, alpha)
+}
+
+pub fn chrome_seam_color(tokens: &ThemeTokens, has_background: bool) -> Rgba {
+    let alpha = if has_background {
+        0x20
+    } else {
+        CHROME_SEAM_ALPHA
+    };
+    color_with_alpha(tokens.ui.border, alpha)
+}
+
+pub fn control_border_color(tokens: &ThemeTokens) -> Rgba {
+    color_with_alpha(tokens.ui.border, CONTROL_BORDER_ALPHA)
+}
+
+pub fn control_hover_border_color(tokens: &ThemeTokens) -> Rgba {
+    color_with_alpha(tokens.ui.border_strong, CONTROL_HOVER_BORDER_ALPHA)
+}
+
+/// Crisp outer border for Modern floating menus, select popovers, and model pickers.
+pub fn modern_popover_border_color(tokens: &ThemeTokens) -> Rgba {
+    if tokens.ui.is_light() {
+        color_with_alpha(tokens.ui.border_strong, 0x66)
+    } else {
+        rgba(0xffffff24)
+    }
+}
+
+/// Whisper contact elevation for Modern raised controls (select triggers and
+/// elevated control buttons) without hard inset highlight artifacts.
+pub fn modern_control_shadow(tokens: &ThemeTokens) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: rgba(if tokens.ui.is_light() {
+            0x0000000a
+        } else {
+            0x00000022
+        })
+        .into(),
+        offset: point(px(0.0), px(1.0)),
+        blur_radius: px(2.0),
+        spread_radius: px(0.0),
+        inset: false,
+    }]
+}
+
+/// Subtle grounded lift for Modern primary/destructive CTA buttons.
+pub fn modern_primary_button_shadow(tokens: &ThemeTokens) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: rgba(if tokens.ui.is_light() {
+            0x00000014
+        } else {
+            0x0000002c
+        })
+        .into(),
+        offset: point(px(0.0), px(1.0)),
+        blur_radius: px(3.0),
+        spread_radius: px(0.0),
+        inset: false,
+    }]
+}
+
+/// Soft ink-tinted fill for routine controls (select triggers, secondary/field
+/// buttons, segmented tracks). Using foreground ink at low alpha lifts subtly
+/// above any card or panel surface and stays exempt from `TabSurface` clamping.
+pub fn control_soft_fill_color(tokens: &ThemeTokens) -> Rgba {
+    let alpha = if tokens.ui.is_light() { 0x0e } else { 0x10 };
+    color_with_alpha(tokens.ui.text, alpha)
+}
+
+pub fn control_soft_hover_color(tokens: &ThemeTokens) -> Rgba {
+    let alpha = if tokens.ui.is_light() { 0x17 } else { 0x1a };
+    color_with_alpha(tokens.ui.text, alpha)
+}
+
+/// Recessed field fill for editable text inputs: subtle dark ink wash on
+/// light themes and pure-black scrim on dark themes so `TabSurface` panel tint
+/// clamping never turns inputs transparent beside `control_soft_fill_color`.
+pub fn control_field_fill_color(tokens: &ThemeTokens) -> Rgba {
+    if tokens.ui.is_light() {
+        color_with_alpha(tokens.ui.text, 0x0d)
+    } else {
+        rgba(0x00000038)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MaterialRole {
     StickyHeader,
@@ -306,11 +407,18 @@ pub const fn default_surface_padding(kind: SurfaceKind) -> SurfacePadding {
 
 pub fn semantic_surface(tokens: &ThemeTokens, options: SurfaceOptions) -> Div {
     let chrome = surface_chrome(tokens, options);
+    let modern = tokens.is_modern_shell();
     let surface = div()
         .rounded(px(chrome.radius))
         .bg(chrome.background)
         .when(chrome.bordered, |surface| {
-            surface.border_1().border_color(chrome.border)
+            surface.border_1().border_color(
+                if modern && matches!(options.kind, SurfaceKind::Inspector | SurfaceKind::Panel) {
+                    control_border_color(tokens)
+                } else {
+                    chrome.border
+                },
+            )
         })
         .when(chrome.padding > 0.0, |surface| {
             surface.p(px(chrome.padding))
@@ -318,12 +426,17 @@ pub fn semantic_surface(tokens: &ThemeTokens, options: SurfaceOptions) -> Div {
 
     // Semantic surfaces keep old Tauri shadows available, but the caller now
     // chooses by native surface kind instead of by migration history.
+    // Flat in-plane cards rely on surface stepping and hairline borders rather
+    // than drop shadows (matching Open Vetta / MyPlayerGO).
     match options.kind {
         SurfaceKind::ElevatedPopover | SurfaceKind::TerminalOverlay => {
-            theme_overlay_surface_shadow(
-                material_surface(tokens, surface, MaterialRole::Popover),
-                tokens,
-            )
+            let overlay = material_surface(tokens, surface, MaterialRole::Popover);
+            let overlay = if modern {
+                overlay.clip_rounded()
+            } else {
+                overlay
+            };
+            theme_overlay_surface_shadow(overlay, tokens)
         }
         _ => surface,
     }
@@ -332,12 +445,23 @@ pub fn semantic_surface(tokens: &ThemeTokens, options: SurfaceOptions) -> Div {
 pub fn surface_chrome(tokens: &ThemeTokens, options: SurfaceOptions) -> SurfaceChrome {
     let theme = tokens.ui;
     let elevation = theme_elevation_spec(tokens);
+    let modern = tokens.is_modern_shell();
+    let card_radius = if modern {
+        tokens.radii.lg.max(10.0)
+    } else {
+        tokens.radii.lg
+    };
+    let row_radius = if modern {
+        tokens.radii.md.max(8.0)
+    } else {
+        tokens.radii.md
+    };
     let (base, alpha, border_alpha, radius, shadow_color) = match options.kind {
         SurfaceKind::Panel => (
             theme.bg_panel,
             SEMANTIC_SURFACE_PANEL_ALPHA,
             elevation.panel_border_alpha,
-            tokens.radii.lg,
+            card_radius,
             None,
         ),
         SurfaceKind::ElevatedPopover => (
@@ -346,14 +470,14 @@ pub fn surface_chrome(tokens: &ThemeTokens, options: SurfaceOptions) -> SurfaceC
             elevation
                 .card_border_alpha
                 .max(SEMANTIC_SURFACE_STRONG_BORDER_ALPHA),
-            tokens.radii.lg,
+            card_radius,
             Some(theme.bg_elevated),
         ),
         SurfaceKind::InsetGroup => (
             theme.bg_sunken,
             SEMANTIC_SURFACE_INSET_ALPHA,
             elevation.panel_border_alpha,
-            tokens.radii.md,
+            row_radius,
             None,
         ),
         SurfaceKind::EntityRow => (
@@ -368,21 +492,21 @@ pub fn surface_chrome(tokens: &ThemeTokens, options: SurfaceOptions) -> SurfaceC
                 0x00
             },
             0x00,
-            tokens.radii.md,
+            row_radius,
             None,
         ),
         SurfaceKind::Inspector => (
             theme.bg_card,
             theme_glass_card_background_alpha(tokens),
             elevation.card_border_alpha,
-            tokens.radii.lg,
+            card_radius,
             None,
         ),
         SurfaceKind::TerminalOverlay => (
             theme.bg_elevated,
             SEMANTIC_SURFACE_STRONG_ALPHA,
             SEMANTIC_SURFACE_BORDER_ALPHA,
-            tokens.radii.md,
+            if modern { card_radius } else { tokens.radii.md },
             Some(theme.bg_elevated),
         ),
     };
@@ -530,16 +654,119 @@ pub fn theme_card_shadow(tokens: &ThemeTokens) -> Vec<BoxShadow> {
     )
 }
 
+/// Crisp corner radius for the Modern inset workspace sheet (aligned with
+/// MyPlayerGO / Open Vetta) so corners stay refined without biting into dense
+/// terminal, SFTP, or IDE edge content.
+pub const MODERN_WORKSPACE_SHEET_RADIUS: f32 = 12.0;
+
+pub fn modern_workspace_sheet_radius(tokens: &ThemeTokens) -> f32 {
+    if tokens.radii.md <= 0.0 {
+        0.0
+    } else {
+        tokens.radii.lg.max(MODERN_WORKSPACE_SHEET_RADIUS)
+    }
+}
+
+/// Tight, airy elevation for the Modern workspace sheet whose blur footprint
+/// fits cleanly inside the outer gutter without getting clipped by `overflow_hidden`.
+pub fn modern_sheet_shadow(tokens: &ThemeTokens) -> Vec<BoxShadow> {
+    if tokens.ui.is_light() {
+        shadows_with_alpha(0x0d, 0x09, 2.0, 5.0, 2.0)
+    } else {
+        shadows_with_alpha(0x28, 0x18, 2.0, 5.0, 2.0)
+    }
+}
+
+/// Tight micro-elevation shadow for Modern active pills (tabs, rail icons,
+/// active sidebar rows, and segmented thumbs) that stays within compact paddings.
+pub fn modern_pill_shadow(tokens: &ThemeTokens) -> Vec<BoxShadow> {
+    if tokens.ui.is_light() {
+        vec![
+            BoxShadow {
+                color: rgba(0x0000000f).into(),
+                offset: point(px(0.0), px(0.5)),
+                blur_radius: px(1.5),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: rgba(0x00000008).into(),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(3.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ]
+    } else {
+        vec![
+            BoxShadow {
+                color: rgba(0x00000024).into(),
+                offset: point(px(0.0), px(0.5)),
+                blur_radius: px(1.5),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: rgba(0x00000014).into(),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(3.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ]
+    }
+}
+
 pub fn theme_overlay_shadow(tokens: &ThemeTokens) -> Vec<BoxShadow> {
     let elevation = theme_elevation_spec(tokens);
-    // Floating surfaces must remain visibly above cards in every palette.
-    shadows_with_alpha(
-        elevation.overlay_near_shadow_alpha,
-        elevation.overlay_far_shadow_alpha,
-        5.0,
-        18.0,
-        4.0,
-    )
+    let light = tokens.ui.is_light();
+    // Clean, airy two-stop floating shadow without hard 0px-blur inset bars.
+    let (near_alpha, far_alpha) = if light {
+        (0x0e, 0x12)
+    } else {
+        (
+            elevation.overlay_near_shadow_alpha.min(0x38),
+            elevation.overlay_far_shadow_alpha.min(0x2a),
+        )
+    };
+    vec![
+        BoxShadow {
+            color: rgba(near_alpha).into(),
+            offset: point(px(0.0), px(2.0)),
+            blur_radius: px(6.0),
+            spread_radius: px(0.0),
+            inset: false,
+        },
+        BoxShadow {
+            color: rgba(far_alpha).into(),
+            offset: point(px(0.0), px(8.0)),
+            blur_radius: px(20.0),
+            spread_radius: px(0.0),
+            inset: false,
+        },
+    ]
+}
+
+/// Overlay shadow calibrated from a surface background RGB hex when full
+/// `ThemeTokens` are not held by a lightweight popup or drag preview.
+pub fn theme_overlay_shadow_for_color(color: u32) -> Vec<BoxShadow> {
+    let (near_alpha, far_alpha) = if color_luma(color) >= TAURI_CARD_LIGHT_LUMA_THRESHOLD {
+        (0x18, 0x10)
+    } else {
+        (0x52, 0x34)
+    };
+    shadows_with_alpha(near_alpha, far_alpha, 5.0, 18.0, 4.0)
+}
+
+/// Overlay shadow calibrated from an `Rgba` surface fill (e.g. drag previews).
+pub fn theme_overlay_shadow_for_rgba(color: Rgba) -> Vec<BoxShadow> {
+    let luma = color.r * 0.2126 + color.g * 0.7152 + color.b * 0.0722;
+    let (near_alpha, far_alpha) = if luma >= TAURI_CARD_LIGHT_LUMA_THRESHOLD {
+        (0x18, 0x10)
+    } else {
+        (0x52, 0x34)
+    };
+    shadows_with_alpha(near_alpha, far_alpha, 5.0, 18.0, 4.0)
 }
 
 pub fn theme_card_surface_shadow(surface: Div, tokens: &ThemeTokens) -> Div {
@@ -583,21 +810,21 @@ fn theme_elevation_spec(tokens: &ThemeTokens) -> ThemeElevationSpec {
 
     let (card_border_alpha, panel_border_alpha) = if light {
         if card_separation < LOW_SURFACE_SEPARATION {
-            (0x59, 0x4d)
+            (0x48, 0x3d)
         } else if card_separation < MEDIUM_SURFACE_SEPARATION {
-            (0x4d, 0x40)
+            (0x3d, 0x33)
         } else {
-            (0x40, 0x38)
+            (0x33, 0x29)
         }
     } else if card_separation < LOW_SURFACE_SEPARATION {
-        (0xb3, 0x8f)
+        (0x8c, 0x70)
     } else if card_separation < MEDIUM_SURFACE_SEPARATION {
-        (0x99, 0x73)
+        (0x73, 0x5c)
     } else {
-        (0x80, 0x66)
+        (0x5c, 0x48)
     };
     let panel_border_alpha = if !light && panel_separation < LOW_SURFACE_SEPARATION {
-        panel_border_alpha.max(0x80)
+        panel_border_alpha.max(0x66)
     } else {
         panel_border_alpha
     };
@@ -609,13 +836,20 @@ fn theme_elevation_spec(tokens: &ThemeTokens) -> ThemeElevationSpec {
         (0x3d, 0x24)
     };
 
+    let (overlay_near, overlay_far) = if light {
+        // Keep floating shadows crisp and airy on light canvases instead of muddy dark halos.
+        (0x18, 0x10)
+    } else {
+        ((card_near + 0x14).min(0x66), (card_far + 0x10).min(0x40))
+    };
+
     ThemeElevationSpec {
         panel_border_alpha,
         card_border_alpha,
         card_near_shadow_alpha: card_near,
         card_far_shadow_alpha: card_far,
-        overlay_near_shadow_alpha: (card_near + 0x14).min(0x66),
-        overlay_far_shadow_alpha: (card_far + 0x10).min(0x40),
+        overlay_near_shadow_alpha: overlay_near,
+        overlay_far_shadow_alpha: overlay_far,
     }
 }
 

@@ -4,6 +4,7 @@
 use std::{collections::BTreeMap, fmt};
 
 use anyhow::{Result, bail};
+use oxideterm_settings::{HostToolChange, HostToolId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
@@ -49,7 +50,62 @@ pub struct SyncField {
     pub group: String,
 }
 
+/// Only explicit preferences get a register. A deleted register means inheritance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostToolField {
+    Enabled(HostToolId),
+    IntervalSecs(HostToolId),
+}
+
+impl HostToolField {
+    pub(super) fn group(self) -> String {
+        match self {
+            Self::Enabled(tool) => format!("host_tool:{}:enabled", tool.as_str()),
+            Self::IntervalSecs(tool) => format!("host_tool:{}:interval_secs", tool.as_str()),
+        }
+    }
+
+    pub(super) fn decode(self, value: &FieldValue) -> Result<(HostToolId, HostToolChange)> {
+        Ok(match self {
+            Self::Enabled(tool) => (tool, HostToolChange::Enabled(Some(value.decode()?))),
+            Self::IntervalSecs(tool) => {
+                let secs = value.decode::<u64>()?;
+                if !tool
+                    .interval_presets()
+                    .is_some_and(|values| values.contains(&secs))
+                {
+                    bail!("Invalid host tool sync interval");
+                }
+                (tool, HostToolChange::IntervalSecs(Some(secs)))
+            }
+        })
+    }
+}
+
 impl SyncField {
+    pub fn host_tool_field(&self) -> Result<Option<HostToolField>> {
+        let Some(suffix) = self.group.strip_prefix("host_tool:") else {
+            return Ok(None);
+        };
+        if self.resource.kind != ResourceKind::Connection {
+            bail!("Invalid host tool sync resource");
+        }
+        let (id, field) = suffix
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("Invalid host tool sync field"))?;
+        let tool = HostToolId::deserialize(serde::de::value::StrDeserializer::<
+            serde::de::value::Error,
+        >::new(id))
+        .map_err(|_| anyhow::anyhow!("Invalid host tool sync identifier"))?;
+        match field {
+            "enabled" => Ok(Some(HostToolField::Enabled(tool))),
+            "interval_secs" if tool.interval_presets().is_some() => {
+                Ok(Some(HostToolField::IntervalSecs(tool)))
+            }
+            _ => bail!("Invalid host tool sync field"),
+        }
+    }
+
     pub fn presence(resource: SyncResource) -> Self {
         Self {
             resource,
@@ -79,9 +135,9 @@ impl SyncField {
 }
 
 /// The CRDT stores only content digests. Potentially sensitive field values are
-/// owned here, encrypted on disk and zeroized when the replica is released.
+/// shared only while in use, encrypted on disk and zeroized on the last release.
 #[derive(Clone, Eq, PartialEq)]
-pub struct FieldValue(Zeroizing<Vec<u8>>);
+pub struct FieldValue(std::sync::Arc<Zeroizing<Vec<u8>>>);
 
 impl FieldValue {
     pub fn encode<T: Serialize>(value: &T) -> Result<Self> {
@@ -90,9 +146,8 @@ impl FieldValue {
         canonical.sort_all_objects();
         let bytes = serde_json::to_vec(&canonical);
         clear_json(&mut canonical);
-        Ok(Self(Zeroizing::new(bytes.map_err(|_| {
-            anyhow::anyhow!("Cannot encode sync field")
-        })?)))
+        let bytes = bytes.map_err(|_| anyhow::anyhow!("Cannot encode sync field"))?;
+        Ok(Self(Zeroizing::new(bytes).into()))
     }
 
     pub fn decode<T: DeserializeOwned>(&self) -> Result<T> {
@@ -144,7 +199,7 @@ impl Serialize for FieldValue {
 
 impl<'de> Deserialize<'de> for FieldValue {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Vec::<u8>::deserialize(deserializer).map(|value| Self(Zeroizing::new(value)))
+        Vec::<u8>::deserialize(deserializer).map(|value| Self(Zeroizing::new(value).into()))
     }
 }
 

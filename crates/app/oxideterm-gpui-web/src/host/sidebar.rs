@@ -1,7 +1,7 @@
 mod groups;
 use super::{chrome::glyph, *};
 use oxideterm_gpui_connections::session_manager::SessionManagerOpenTarget;
-use oxideterm_gpui_host_tools::rail::{self, overflow_tools, view::ToolRail};
+use oxideterm_gpui_host_tools::rail::{ToolOrder, view::ToolRail};
 use oxideterm_gpui_shell::{
     activity::{self, PRIMARY_SIDEBAR_CONTENT_TOP_INSET},
     chrome::{activity_button, context_rail_icon_button_options, context_rail_icon_color_hex},
@@ -35,12 +35,11 @@ struct ActiveNodeGroup {
 }
 
 impl Workspace {
-    pub(crate) fn files_navigator_visible(&self, cx: &App) -> bool {
+    pub(crate) fn files_navigator_visible(&self, _cx: &App) -> bool {
         matches!(
             self.rails.section,
             SidebarSection::Sessions | SidebarSection::Connections
         ) && !self.rails.left.collapsed()
-            && !self.settings.read(cx).settings(cx).sidebar_ui.zen_mode
     }
     pub(crate) fn show_files_navigator(&mut self, cx: &mut Context<Self>) {
         if !matches!(
@@ -56,7 +55,7 @@ impl Workspace {
             self.collapse(RailSide::Left, false, cx);
         }
     }
-    pub(super) fn collapse(&mut self, side: RailSide, close: bool, cx: &mut Context<Self>) {
+    pub(crate) fn collapse(&mut self, side: RailSide, close: bool, cx: &mut Context<Self>) {
         if close && side == RailSide::Left {
             self.session_sort_menu_open = false;
         }
@@ -71,7 +70,7 @@ impl Workspace {
             })
             .detach();
         }
-        self.save_display(cx);
+        self.save_rails(cx);
     }
 
     fn host_tools_dimmed(&self) -> bool {
@@ -168,6 +167,35 @@ impl Workspace {
         )
     }
 
+    pub(super) fn navigation_label(
+        &self,
+        section: SidebarSection,
+        cx: &App,
+    ) -> Option<&'static str> {
+        use SidebarSection::*;
+        Some(match section {
+            Sessions => "sidebar.panels.sessions",
+            Connections if self.demo => "sidebar.panels.session_manager",
+            Runtime if self.demo => "sidebar.panels.runtime",
+            Extensions if self.action_available(Action::Plugins, cx) => "sidebar.panels.plugins",
+            CloudSync if self.action_available(Action::CloudSync, cx) => {
+                "plugin.cloud_sync.panel_title"
+            }
+            Knowledge if self.demo => "sidebar.panels.knowledge",
+            Workspace if self.ready => {
+                if self.demo {
+                    "sidebar.actions.new_local_terminal"
+                } else {
+                    "menu.new_terminal"
+                }
+            }
+            Files if self.action_available(Action::Files, cx) => "sidebar.panels.files",
+            Notifications => "sidebar.panels.notifications",
+            Settings => "sidebar.tooltips.settings",
+            _ => return None,
+        })
+    }
+
     pub(super) fn left_activity_rail(
         &self,
         env: &ShellEnvironment,
@@ -175,106 +203,96 @@ impl Workspace {
     ) -> AnyElement {
         use SidebarSection::*;
         let divider = self.chrome_divider();
-        let primary =
-            activity::primary(
-                &self.tokens,
-                divider,
-                self.demo,
-                |section, icon| match section {
-                    Sessions => {
-                        Some(self.drawer_button(section, icon, "sidebar.panels.sessions", cx))
-                    }
-                    Connections if self.demo => Some(self.drawer_button(
-                        section,
-                        icon,
-                        "sidebar.panels.session_manager",
-                        cx,
-                    )),
-                    Runtime if self.demo => Some(self.page_button(
-                        Action::Runtime,
-                        icon,
-                        TabKind::Runtime,
-                        "sidebar.panels.runtime",
-                        cx,
-                    )),
-                    Extensions if self.action_available(Action::Plugins, cx) => {
-                        Some(self.page_button(
-                            Action::Plugins,
-                            icon,
-                            TabKind::PluginManager,
-                            "sidebar.panels.plugins",
-                            cx,
-                        ))
-                    }
-                    CloudSync if self.action_available(Action::CloudSync, cx) => {
-                        Some(self.page_button(
-                            Action::CloudSync,
-                            icon,
-                            TabKind::CloudSync,
-                            "plugin.cloud_sync.panel_title",
-                            cx,
-                        ))
-                    }
-                    Knowledge if self.demo => Some(self.page_button(
-                        Action::Knowledge,
-                        icon,
-                        TabKind::Knowledge,
-                        "sidebar.panels.knowledge",
-                        cx,
-                    )),
-                    _ => None,
-                },
-            );
+        let hidden = &self
+            .settings
+            .read(cx)
+            .settings(cx)
+            .sidebar_ui
+            .hidden_toolbar_items
+            .navigation;
+        let primary = activity::primary(&self.tokens, divider, self.demo, |section, icon| {
+            if hidden.contains(section.as_settings_key()) {
+                return None;
+            }
+            let label = self.navigation_label(section, cx)?;
+            match section {
+                Sessions => Some(self.drawer_button(section, icon, label, cx)),
+                Connections => Some(self.drawer_button(section, icon, label, cx)),
+                Runtime => {
+                    Some(self.page_button(Action::Runtime, icon, TabKind::Runtime, label, cx))
+                }
+                Extensions => {
+                    Some(self.page_button(Action::Plugins, icon, TabKind::PluginManager, label, cx))
+                }
+                CloudSync => {
+                    Some(self.page_button(Action::CloudSync, icon, TabKind::CloudSync, label, cx))
+                }
+                Knowledge => {
+                    Some(self.page_button(Action::Knowledge, icon, TabKind::Knowledge, label, cx))
+                }
+                _ => None,
+            }
+        });
         let body = activity::left_body(
             primary,
             activity::footer(&self.tokens, divider),
-            env.chrome_background,
-            |section, icon| match section {
-                Workspace if self.ready => Some(self.rail_button(
-                    icon,
-                    "sidebar.actions.new_local_terminal",
-                    self.i18n.t(if self.demo {
-                        "sidebar.actions.new_local_terminal"
-                    } else {
-                        "menu.new_terminal"
-                    }),
-                    false,
-                    false,
-                    self.sessions.values().filter(|s| s.node == "local").count() as u32,
-                    cx,
-                    |h, w, cx| h.action(Action::Terminal, w, cx),
-                )),
-                Files if self.action_available(Action::Files, cx) => Some(self.page_button(
-                    Action::Files,
-                    icon,
-                    TabKind::FileManager,
-                    "sidebar.panels.files",
-                    cx,
-                )),
-                Notifications => Some(self.page_button(
-                    Action::Notifications,
-                    icon,
-                    TabKind::NotificationCenter,
-                    "sidebar.panels.notifications",
-                    cx,
-                )),
-                Settings => Some(self.page_button(
-                    Action::Settings,
-                    icon,
-                    TabKind::Settings,
-                    "sidebar.tooltips.settings",
-                    cx,
-                )),
-                _ => None,
+            self.rail_fill(RailSide::Left, self.tokens.ui.shell_bg()),
+            |section, icon| {
+                if section != Settings && hidden.contains(section.as_settings_key()) {
+                    return None;
+                }
+                let label = self.navigation_label(section, cx)?;
+                match section {
+                    Workspace => Some(self.rail_button(
+                        icon,
+                        "sidebar.actions.new_local_terminal",
+                        self.i18n.t(label),
+                        false,
+                        false,
+                        0,
+                        cx,
+                        |h, w, cx| h.action(Action::Terminal, w, cx),
+                    )),
+                    Files => {
+                        Some(self.page_button(Action::Files, icon, TabKind::FileManager, label, cx))
+                    }
+                    Notifications => Some(self.page_button(
+                        Action::Notifications,
+                        icon,
+                        TabKind::NotificationCenter,
+                        label,
+                        cx,
+                    )),
+                    Settings => {
+                        Some(self.page_button(Action::Settings, icon, TabKind::Settings, label, cx))
+                    }
+                    _ => None,
+                }
             },
             None,
         );
-        activity_rail(RailSide::Left, !self.rails.left.collapsed(), body, env, cx)
+        activity_rail(
+            RailSide::Left,
+            self.rails.left.floating(),
+            !self.rails.left.collapsed(),
+            body,
+            env,
+            cx,
+        )
     }
 
-    fn tool_rail(&self) -> ToolRail<'_> {
+    fn tool_rail(&self, cx: &App) -> ToolRail<'_> {
         let m = self.tokens.metrics;
         ToolRail {
+            order: ToolOrder::new(
+                &self
+                    .settings
+                    .read(cx)
+                    .settings(cx)
+                    .sidebar_ui
+                    .hidden_toolbar_items
+                    .tools,
+            ),
             tokens: &self.tokens,
             header_height: if self.onboarding_locked() {
                 0.0
@@ -284,9 +302,6 @@ impl Workspace {
             inset: PRIMARY_SIDEBAR_CONTENT_TOP_INSET,
             lock_visible: false,
         }
-    }
-    fn context_tool_count(&self, w: &Window) -> usize {
-        self.tool_rail().visible_count(w)
     }
     fn context_tool_active(&self, tool: ContextSidebarTool, cx: &App) -> bool {
         !self.rails.right.collapsed()
@@ -306,7 +321,7 @@ impl Workspace {
     ) -> AnyElement {
         let visible = !self.rails.right.collapsed();
         let dimmed = self.host_tools_dimmed();
-        let count = self.context_tool_count(w);
+        let rail = self.tool_rail(cx);
 
         let assistant = self.rail_button(
             LucideIcon::Sparkles,
@@ -314,11 +329,11 @@ impl Workspace {
             self.i18n.t(Action::Assistant.key()),
             visible && self.rails.context_panel == ContextSidebarPanel::Assistant,
             false,
-            0,
+            u32::from(self.assistant.read(cx).state.read(cx).sidebar_attention()),
             cx,
             |h, w, cx| h.action(Action::Assistant, w, cx),
         );
-        let tools = self.tool_rail().column(
+        let tools = rail.column(
             w,
             assistant,
             self.tools.monitor.is_some(),
@@ -327,7 +342,8 @@ impl Workspace {
                 let active = tool.map_or_else(
                     || {
                         self.context_tools_menu.is_some()
-                            || rail::TOOLS[count..]
+                            || rail
+                                .overflow(w)
                                 .iter()
                                 .any(|t| self.context_tool_active(*t, cx))
                     },
@@ -366,20 +382,19 @@ impl Workspace {
                         h.context_tools_menu = None;
                     } else {
                         h.session_sort_menu_open = false;
-                        let overflow = overflow_tools(h.context_tool_count(w));
-                        if let Some(first) = overflow.first().copied() {
+                        let rail = h.tool_rail(cx);
+                        let overflow = rail.overflow(w);
+                        if !overflow.is_empty() {
                             let current =
                                 h.tools.monitor.as_ref().map(|m| m.read(cx).active_tool(cx));
-                            let highlighted = current
-                                .filter(|tool| overflow.contains(tool))
-                                .unwrap_or(first);
+                            let index = overflow
+                                .iter()
+                                .position(|tool| Some(*tool) == current)
+                                .unwrap_or(0);
+                            let highlighted = overflow[index];
                             h.popover_generation = h.popover_generation.wrapping_add(1);
                             h.context_tools_menu = Some(highlighted);
-                            if let Some(index) =
-                                overflow.iter().position(|tool| *tool == highlighted)
-                            {
-                                h.context_tools_menu_scroll.scroll_to_item(index);
-                            }
+                            h.context_tools_menu_scroll.scroll_to_item(index);
                             w.focus(&h.focus, cx);
                         }
                     }
@@ -387,8 +402,20 @@ impl Workspace {
                 })
             },
         );
-        let body = activity::right_body(&self.tokens, env.chrome_background, tools, None);
-        activity_rail(RailSide::Right, visible, body, env, cx)
+        let body = activity::right_body(
+            &self.tokens,
+            self.rail_fill(RailSide::Right, self.tokens.ui.shell_bg()),
+            tools,
+            None,
+        );
+        activity_rail(
+            RailSide::Right,
+            self.rails.right.floating(),
+            !self.rails.right.collapsed(),
+            body,
+            env,
+            cx,
+        )
     }
 
     pub(super) fn context_tools_key(
@@ -401,8 +428,11 @@ impl Workspace {
         if self.context_tools_menu.is_none() {
             return false;
         }
+        let rail = self.tool_rail(cx);
+        let count = rail.visible_count(w);
+        let order = rail.order;
         match overflow_key(
-            self.context_tool_count(w),
+            order.overflow_tools(count),
             key,
             &mut self.context_tools_menu,
             &self.context_tools_menu_scroll,
@@ -424,11 +454,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let highlighted = self.context_tools_menu?;
-        if self.settings.read(cx).settings(cx).sidebar_ui.zen_mode {
+        if self.rails.right.hidden() {
             self.context_tools_menu = None;
             return None;
         }
-        let menu = self.tool_rail().menu(
+        let menu = self.tool_rail(cx).menu(
             w,
             &self.i18n,
             highlighted,
@@ -477,21 +507,7 @@ impl Workspace {
                     });
                 }
                 let tool = monitor.read(cx).active_tool(cx);
-                let owner = cx.weak_entity();
-                let toggle = oxideterm_gpui_host_tools::monitoring_toggle(
-                    tool,
-                    &monitor.read(cx).monitoring,
-                    &t,
-                    move |tool, enabled, _, cx| {
-                        let _ = owner.update(cx, |h, cx| {
-                            if let Some(m) = &h.tools.monitor {
-                                m.update(cx, |m, cx| m.set_tool_enabled(tool, enabled, cx));
-                            }
-                            cx.notify();
-                        });
-                        cx.stop_propagation();
-                    },
-                );
+                let toggle = Some(monitor.read(cx).toolbar.clone().into_any_element());
                 (
                     tool.icon(),
                     tool.label_key(),
@@ -511,9 +527,9 @@ impl Workspace {
             title,
             toggle,
             content,
-            self.chrome_fill(t.ui.shell_bg()),
+            self.rail_fill(RailSide::Right, t.ui.shell_bg()),
             self.chrome_divider(),
-            self.chrome_fill(t.ui.shell_bg()),
+            self.rail_fill(RailSide::Right, t.ui.shell_bg()),
         ))
     }
 
@@ -529,7 +545,7 @@ impl Workspace {
         let empty = view.read(cx).text().is_empty();
         session_view::search_row(
             &t,
-            self.chrome_fill(theme.shell_bg()),
+            self.rail_fill(RailSide::Left, theme.shell_bg()),
             self.chrome_divider(),
         )
         .id(id)
@@ -605,7 +621,7 @@ impl Workspace {
             transition_gen,
             div()
                 .truncate()
-                .text_color(rgb(t.ui.text_muted))
+                .text_color(rgb(t.ui.text_secondary))
                 .child(self.i18n.t("sidebar.panels.sessions_header"))
                 .into_any_element(),
         );
@@ -682,7 +698,7 @@ impl Workspace {
                 });
             },
         );
-        let background = self.chrome_fill(t.ui.shell_bg());
+        let background = self.rail_fill(RailSide::Left, t.ui.shell_bg());
         let header = session_view::header(
             &t,
             div().w_full().min_w_0().occlude(),
@@ -1073,6 +1089,8 @@ impl Workspace {
                 theme.text_muted
             },
             reorder_hint: false,
+            dim_chevron: false,
+            trailing_actions: None,
         }
         .render(&t, row, cx.listener(toggle.clone()))
         .on_mouse_down(
@@ -1161,6 +1179,7 @@ impl Workspace {
                         cx.stop_propagation();
                     }),
                     cx.listener(move |h, _, w, cx| {
+                        h.dismiss_sidebar_overlay(cx);
                         h.activate_page(tab_id, cx);
                         h.pane_request(
                             ShellPaneRequest::Focus(

@@ -68,7 +68,9 @@ jobs:
         with:
           prefix-key: v1-rust
           key: ci-lld
-          cache-on-failure: true
+          cache-workspace-crates: true
+          # Avoid saving partial caches when cancel-in-progress or an early failure aborts the run.
+          cache-on-failure: false
 
       - name: Install Linux system dependencies
         if: steps.scope.outputs.rust == 'true'

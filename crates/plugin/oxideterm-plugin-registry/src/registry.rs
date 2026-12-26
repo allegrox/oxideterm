@@ -18,10 +18,15 @@ const PORTABLE_PLUGIN_PACKAGE_TARGET: &str = "any";
 #[derive(Clone, Debug, Default)]
 pub struct NativePluginRegistry {
     plugins: Vec<NativePluginInfo>,
+    // Discovery fixes the order; activation and permission changes update entries in place.
+    security_key_index: Option<usize>,
     diagnostics: Vec<NativePluginDiagnostic>,
+    manager_diagnostics: usize,
     contributions: NativePluginContributionStore,
     config: NativePluginGlobalConfig,
     config_path: PathBuf,
+    // The next snapshot can withdraw a correction without changing package files.
+    package_engines: HashMap<String, Option<oxideterm_plugin_manifest::NativePluginEngines>>,
     catalog_tags: HashMap<String, Vec<String>>,
     catalog_languages: Vec<(String, NativePluginLanguageDefinition)>,
 }
@@ -42,7 +47,7 @@ impl NativePluginRegistry {
         // Discovery owns the plugin root contract. Creating it here keeps
         // portable profiles, custom data directories, and older packages
         // consistent before users install or manually copy their first plugin.
-        let (mut plugins, mut diagnostics) = match fs::create_dir_all(&plugins_dir) {
+        let (plugins, diagnostics) = match fs::create_dir_all(&plugins_dir) {
             Ok(()) => discover_native_plugins_in_dir(&plugins_dir, &config),
             Err(error) => (
                 Vec::new(),
@@ -53,64 +58,120 @@ impl NativePluginRegistry {
                 }],
             ),
         };
-        let mut catalog_tags = HashMap::new();
-        let mut catalog_languages = Vec::new();
-        let installed_ids = plugins
+        let mut registry = Self {
+            security_key_index: plugins
+                .iter()
+                .position(|plugin| plugin.manifest.id == "com.oxideterm.auth.fido2"),
+            plugins,
+            diagnostics,
+            config,
+            config_path,
+            ..Self::default()
+        };
+        let installed_ids = registry
+            .plugins
             .iter()
             .map(|plugin| plugin.manifest.id.as_str())
             .collect::<Vec<_>>();
         match load_catalog_cache(settings_path, &installed_ids) {
             Ok(Some(catalog)) => {
-                catalog_languages = catalog
-                    .plugins
-                    .iter()
-                    .filter(|entry| Self::registry_entry_supports_current_version(entry))
-                    .filter_map(|entry| {
-                        entry
-                            .language
-                            .clone()
-                            .map(|language| (entry.id.clone(), language))
-                    })
-                    .collect();
-                catalog_tags = catalog
-                    .plugins
-                    .iter()
-                    .map(|entry| (entry.id.clone(), entry.tags.clone().unwrap_or_default()))
-                    .collect();
-                for plugin in &mut plugins {
-                    apply_catalog_compatibility(&mut plugin.manifest, &catalog);
-                    plugin.config = config
-                        .plugins
-                        .get(&plugin.manifest.id)
-                        .cloned()
-                        .unwrap_or_default();
-                    plugin.state = native_plugin_state_for_manifest(
-                        &plugin.manifest,
-                        &plugin.runtime_plan,
-                        &plugin.config,
-                    );
-                    if let Err(error) = validate_native_plugin_host(&plugin.manifest) {
-                        plugin.config.last_error = Some(error);
-                    }
-                }
+                registry.apply_catalog(&catalog);
             }
             Ok(None) => {}
-            Err(error) => diagnostics.push(NativePluginDiagnostic {
+            Err(error) => registry.diagnostics.push(NativePluginDiagnostic {
                 plugin_dir: catalog_cache_path(settings_path),
                 plugin_id: None,
                 message: error,
             }),
         }
-        let contributions = NativePluginContributionStore::from_plugins(&plugins);
-        Self {
-            plugins,
-            diagnostics,
-            contributions,
-            config,
-            config_path,
-            catalog_tags,
-            catalog_languages,
+        registry.contributions = NativePluginContributionStore::from_plugins(&registry.plugins);
+        registry
+    }
+
+    fn apply_catalog(&mut self, catalog: &NativePluginRegistryIndex) -> Vec<String> {
+        self.catalog_languages = catalog
+            .plugins
+            .iter()
+            .filter(|entry| {
+                entry.language.is_some() && Self::registry_entry_supports_current_version(entry)
+            })
+            .filter_map(|entry| {
+                entry
+                    .language
+                    .clone()
+                    .map(|language| (entry.id.clone(), language))
+            })
+            .collect();
+        self.catalog_tags = catalog
+            .plugins
+            .iter()
+            .map(|entry| (entry.id.clone(), entry.tags.clone().unwrap_or_default()))
+            .collect();
+        let by_id = catalog
+            .plugins
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry))
+            .collect::<HashMap<_, _>>();
+        let mut changed = Vec::new();
+        for plugin in &mut self.plugins {
+            let id = &plugin.manifest.id;
+            let correction = by_id
+                .get(id.as_str())
+                .and_then(|entry| compatibility::catalog_engines(entry, &plugin.manifest.version));
+            let previous = &mut plugin.manifest.engines;
+            if let Some(engines) = correction {
+                if previous.as_ref() == Some(engines) {
+                    continue;
+                }
+                self.package_engines
+                    .entry(id.clone())
+                    .or_insert_with(|| previous.take());
+                *previous = Some(engines.clone());
+            } else if let Some(original) = self.package_engines.remove(id) {
+                *previous = original;
+            } else {
+                continue;
+            }
+            changed.push(id.clone());
+            plugin.config = self
+                .config
+                .plugins
+                .get(&plugin.manifest.id)
+                .cloned()
+                .unwrap_or_default();
+            plugin.state = native_plugin_state_for_manifest(
+                &plugin.manifest,
+                &plugin.runtime_plan,
+                &plugin.config,
+            );
+            if let Err(error) = validate_native_plugin_host(&plugin.manifest) {
+                plugin.config.last_error = Some(error);
+            }
         }
+        changed
+    }
+
+    /// Apply a verified startup snapshot without rediscovering packages or reloading user config.
+    pub fn refresh_catalog(&mut self, catalog: &NativePluginRegistryIndex) -> Vec<String> {
+        let settings = settings_path_from_native_plugin_config_path(&self.config_path);
+        let cache = catalog_cache_path(&settings);
+        self.diagnostics
+            .retain(|diagnostic| diagnostic.plugin_dir != cache);
+        let changed = self.apply_catalog(catalog);
+        if !changed.is_empty() {
+            let mut contributions = NativePluginContributionStore::from_plugins(&self.plugins);
+            for plugin in &self.plugins {
+                if matches!(
+                    plugin.state,
+                    NativePluginState::Loading | NativePluginState::Active
+                ) {
+                    contributions
+                        .copy_runtime_plugin_from(&self.contributions, &plugin.manifest.id);
+                }
+            }
+            self.contributions = contributions;
+        }
+        changed
     }
 
     pub fn plugins(&self) -> &[NativePluginInfo] {
@@ -177,6 +238,14 @@ impl NativePluginRegistry {
             self.contributions
                 .copy_runtime_plugin_from(&previous.contributions, &plugin.manifest.id);
         }
+    }
+
+    pub fn installed_tags<'a>(&'a self, plugin: &'a NativePluginInfo) -> &'a [String] {
+        self.catalog_tags
+            .get(&plugin.manifest.id)
+            .map(Vec::as_slice)
+            .or(plugin.manifest.tags.as_deref())
+            .unwrap_or_default()
     }
 
     pub fn catalog_tags(&self, plugin_id: &str) -> &[String] {
@@ -327,26 +396,30 @@ impl NativePluginRegistry {
 
     /// Only the approved FIDO provider may receive private SSH key handles.
     pub fn security_key_executable(&self) -> Option<PathBuf> {
-        self.plugins.iter().find_map(|plugin| {
-            if plugin.manifest.id != "com.oxideterm.auth.fido2"
-                || !native_plugin_state_is_active_like(plugin.state)
-                || native_plugin_requires_permission_review(
-                    &plugin.manifest,
-                    &plugin.runtime_plan,
-                    &plugin.config,
-                )
-            {
-                return None;
-            }
-            let entry = plugin.runtime_plan.helper_entry(
-                "ssh-authentication",
-                "oxideterm-security-key",
-                1,
-            )?;
-            let root = plugin.install_dir.canonicalize().ok()?;
-            let command = root.join(entry).canonicalize().ok()?;
-            (command.starts_with(&root) && command.is_file()).then_some(command)
-        })
+        self.security_key_paths().map(|(_, executable)| executable)
+    }
+
+    /// Retain the configured path as well as the approved target so the signing
+    /// worker can detect a redirected helper immediately before launch.
+    pub fn security_key_paths(&self) -> Option<(PathBuf, PathBuf)> {
+        let plugin = self.plugins.get(self.security_key_index?)?;
+        if !native_plugin_state_is_active_like(plugin.state)
+            || native_plugin_requires_permission_review(
+                &plugin.manifest,
+                &plugin.runtime_plan,
+                &plugin.config,
+            )
+        {
+            return None;
+        }
+        let entry =
+            plugin
+                .runtime_plan
+                .helper_entry("ssh-authentication", "oxideterm-security-key", 1)?;
+        let root = plugin.install_dir.canonicalize().ok()?;
+        let source = plugin.install_dir.join(entry);
+        let command = source.canonicalize().ok()?;
+        (command.starts_with(&root) && command.is_file()).then_some((source, command))
     }
 
     pub fn file_preview_provider(&self, mime_type: &str) -> Option<(NativePluginInfo, String)> {
@@ -701,6 +774,24 @@ impl NativePluginRegistry {
             .is_ok_and(|host| registry_entry_supports_version(entry, &host))
     }
 
+    pub fn has_registry_update(entry: &NativePluginRegistryEntry, installed: &str) -> bool {
+        let Some(target) = native_plugin_host_target() else {
+            return false;
+        };
+        let Ok(host) = semver::Version::parse(oxideterm_environment::app_version()) else {
+            return false;
+        };
+        if entry.releases.is_empty() {
+            return Self::registry_entry_is_update(entry, installed)
+                && registry_entry_supports_version(entry, &host)
+                && (entry.packages.iter().any(|package| {
+                    package.target == target || package.target == PORTABLE_PLUGIN_PACKAGE_TARGET
+                }) || !entry.download_url.trim().is_empty());
+        }
+        matching_release(entry, &host, target, true)
+            .is_some_and(|release| native_plugin_version_is_newer(&release.version, installed))
+    }
+
     pub fn registry_entry_is_update(
         entry: &NativePluginRegistryEntry,
         installed_version: &str,
@@ -963,7 +1054,19 @@ impl NativePluginRegistry {
         }
     }
 
-    pub fn record_manager_error(&mut self, plugin_id: String, message: String) {
+    pub fn record_manager_error(&mut self, plugin_id: String, mut message: String) {
+        // Discovery diagnostics precede the rolling runtime suffix and must survive it.
+        const MAX_RUNTIME_DIAGNOSTICS: usize = 128;
+        const MAX_DIAGNOSTIC_BYTES: usize = 4096;
+        if message.len() > MAX_DIAGNOSTIC_BYTES {
+            message = message[..message.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)].to_owned();
+        }
+        if self.manager_diagnostics == MAX_RUNTIME_DIAGNOSTICS {
+            self.diagnostics
+                .remove(self.diagnostics.len() - self.manager_diagnostics);
+        } else {
+            self.manager_diagnostics += 1;
+        }
         // Manager-side persistence failures should be visible in the same
         // diagnostics stream as manifest validation failures instead of being
         // lost in stdout/stderr.
@@ -1261,16 +1364,12 @@ fn entry_at_release(
     entry: &NativePluginRegistryEntry,
     release: &NativePluginRegistryRelease,
 ) -> NativePluginRegistryEntry {
-    let mut selected = entry.clone();
-    selected.version = release.version.clone();
-    selected.engines = Some(release.effective_engines().clone());
-    selected.min_oxideterm_version = None;
-    selected.packages = release.packages.clone();
-    selected.download_url.clear();
-    selected.checksum = None;
-    selected.size = None;
-    selected.releases.clear();
-    selected
+    NativePluginRegistryEntry {
+        version: release.version.clone(),
+        engines: Some(release.effective_engines().clone()),
+        packages: release.packages.clone(),
+        ..catalog::metadata(entry)
+    }
 }
 
 fn select_registry_release_for(
@@ -1285,7 +1384,17 @@ fn select_registry_release_for(
             && (!require_compatible || registry_entry_supports_version(entry, &host)))
         .then(|| entry.clone());
     }
-    let release = entry
+    matching_release(entry, &host, target, require_compatible)
+        .map(|release| entry_at_release(entry, release))
+}
+
+fn matching_release<'a>(
+    entry: &'a NativePluginRegistryEntry,
+    host: &semver::Version,
+    target: &str,
+    require_compatible: bool,
+) -> Option<&'a NativePluginRegistryRelease> {
+    entry
         .releases
         .iter()
         .filter(|release| {
@@ -1299,16 +1408,15 @@ fn select_registry_release_for(
                     .effective_engines()
                     .oxideterm
                     .as_deref()
-                    .is_some_and(|requirement| host_version_matches(Some(requirement), &host))
+                    .is_some_and(|requirement| host_version_matches(Some(requirement), host))
         })
         .filter_map(|release| {
             semver::Version::parse(&release.version)
                 .ok()
                 .map(|version| (version, release))
         })
-        .max_by(|(left, _), (right, _)| left.cmp_precedence(right))?
-        .1;
-    Some(entry_at_release(entry, release))
+        .max_by(|(left, _), (right, _)| left.cmp_precedence(right))
+        .map(|(_, release)| release)
 }
 
 pub(crate) fn validate_native_plugin_registry(

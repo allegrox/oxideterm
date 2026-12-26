@@ -256,6 +256,8 @@ fn edit_properties_preserves_transport_policy_and_terminal_overrides() {
     saved_connection.options.open_sftp_on_connect = true;
 
     saved_connection.options.terminal = ConnectionTerminalOptions {
+        term_type: None,
+        emulation_mode: None,
         encoding: Some(oxideterm_connections::ConnectionTerminalEncoding::Gb18030),
         backspace_sequence: Some(
             oxideterm_connections::ConnectionTerminalBackspaceSequence::ControlH,
@@ -285,7 +287,17 @@ fn edit_properties_preserves_transport_policy_and_terminal_overrides() {
         oxideterm_connections::ConnectionSftpOnConnectPolicy::Enabled
     );
     assert_eq!(form.terminal, saved_connection.options.terminal);
-    assert_eq!(request.terminal, saved_connection.options.terminal);
+    assert_eq!(
+        request.terminal.encoding,
+        saved_connection.options.terminal.encoding
+    );
+    assert_eq!(request.terminal.term_type.as_deref(), Some(""));
+    saved_connection.options.term_type = Some("vt220".into());
+    let mut form = form_from_saved_connection(&saved_connection, None);
+    assert_eq!(form.terminal.term_type.as_deref(), Some("vt220"));
+    form.terminal.term_type = Some("tmux-256color".into());
+    let request = save_request_from_form(&mut form, Some(saved_connection.id.clone())).unwrap();
+    assert_eq!(request.terminal.term_type.as_deref(), Some("tmux-256color"));
 }
 
 #[test]
@@ -422,6 +434,48 @@ fn save_request_moves_all_visible_password_allocations_and_redacts_debug() {
     ] {
         assert!(!debug.contains(secret));
     }
+}
+
+#[test]
+fn ftp_saved_profile_prompts_before_login_and_keeps_temporary_password_out_of_storage() {
+    use crate::{form_state::NewConnectionSubmitAction as Action, submission::prepare_ftp_form};
+    use oxideterm_connections::FtpPassiveMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connections.json");
+    let mut store = ConnectionStore::load(&path).unwrap();
+    let i18n = oxideterm_i18n::I18n::default();
+    let settings = PersistedSettings::default();
+    let mut form = base_form();
+    form.transport = NewConnectionTransport::Ftp;
+    form.port = "21".into();
+    form.ftp_tls = false;
+    form.ftp_passive_mode = FtpPassiveMode::Pasv;
+    let (profile, _, _) =
+        prepare_ftp_form(&mut form, &mut store, &i18n, Action::Save, &settings).unwrap();
+    let mut connect = |form: &mut NewConnectionForm| {
+        prepare_ftp_form(form, &mut store, &i18n, Action::Connect, &settings)
+    };
+    assert!(connect(&mut form).is_none());
+    assert!(form.ftp_login_prompt && form.field_focused && !form.pending);
+    assert_eq!(form.focused_field, crate::NewConnectionField::Password);
+    assert!(connect(&mut form).is_none());
+    assert_eq!(
+        form.error,
+        Some(i18n.t("sessionManager.edit_properties.password_required"))
+    );
+    form.password = "temporary-ftp-secret".into();
+    let (_, options, _) = connect(&mut form).unwrap();
+    assert!(options.password.as_str() == "temporary-ftp-secret" && form.password.is_empty());
+    assert_eq!(options.passive_mode, oxideterm_ftp::PassiveMode::Pasv);
+    let reloaded = ConnectionStore::load_read_only(path).unwrap();
+    let saved = reloaded.get_ftp_profile(&profile.id).unwrap();
+    assert_eq!(saved.passive_mode, FtpPassiveMode::Pasv);
+    assert!(saved.password_keychain_id.is_none());
+    form.pending = false;
+    form.empty_password = true;
+    let (_, options, _) = connect(&mut form).expect("explicit empty login");
+    assert!(options.password.is_empty());
 }
 
 #[test]
@@ -620,4 +674,51 @@ fn standalone_sftp_empty_password_roundtrip_keeps_both_endpoints_independent() {
         assert_eq!(form.empty_password, !empty);
         assert_eq!(form.standalone_sftp_secondary.empty_password, empty);
     }
+}
+
+#[test]
+fn remote_env_detection_round_trips_through_form_saved_request_and_config() {
+    use crate::conversion::{build_ssh_config, form_from_runtime_config};
+    use std::io::Write;
+
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(br#"{"connections":[]}"#).unwrap();
+    let store = ConnectionStore::load_read_only(file.path()).unwrap();
+
+    let mut form = base_form();
+    form.auth_tab = SshAuthTab::Agent;
+    assert!(form.remote_env_detection);
+    let (config, _) = build_ssh_config(
+        &mut form,
+        &store,
+        &Default::default(),
+        &Default::default(),
+        RuntimeSecretHandoff::CopyForTest,
+    )
+    .unwrap();
+    assert!(!config.disable_remote_env_detection);
+    let restored = form_from_runtime_config(config, None, "Ungrouped".to_string());
+    assert!(restored.remote_env_detection);
+
+    let mut saved = saved_connection_fixture(SavedAuth::Agent);
+    saved.options.disable_remote_env_detection = true;
+    let mut form = form_from_saved_connection(&saved, None);
+    assert!(!form.remote_env_detection);
+    let request = save_request_from_form(&mut form, Some(saved.id.clone())).unwrap();
+    assert!(request.disable_remote_env_detection);
+
+    let mut form = base_form();
+    form.auth_tab = SshAuthTab::Agent;
+    form.remote_env_detection = false;
+    let (config, _) = build_ssh_config(
+        &mut form,
+        &store,
+        &Default::default(),
+        &Default::default(),
+        RuntimeSecretHandoff::CopyForTest,
+    )
+    .unwrap();
+    assert!(config.disable_remote_env_detection);
+    let restored = form_from_runtime_config(config, None, "Ungrouped".to_string());
+    assert!(!restored.remote_env_detection);
 }

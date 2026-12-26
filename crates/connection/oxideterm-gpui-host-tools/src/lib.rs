@@ -25,10 +25,11 @@ mod lifecycle;
 mod multiplexer;
 mod panel;
 pub use panel::{
-    HostToolsContextPanelView, HostToolsPanelFrame, HostToolsPanelWindow, monitoring_toggle,
-    render_host_panel, render_host_tool_monitoring_toggle,
+    HostToolsContextPanelView, HostToolsPanelFrame, HostToolsPanelWindow, render_host_panel,
 };
 pub mod rail;
+mod toolbar;
+pub use toolbar::HostToolsToolbar;
 mod topology;
 pub use topology::{
     CanvasActions, CanvasLabels, LocalGatewayTelemetry, RuntimeCanvasFilter, RuntimeCanvasState,
@@ -45,52 +46,50 @@ use gpui::{
 };
 use helpers::*;
 use oxideterm_connection_monitor::{
-    ConnectionPoolEntrySummary, ConnectionPoolMonitorStats, DockerActionKind,
-    FilesystemCommandCapability, GpuDevice, GpuProvider, GpuSnapshot, GpuSnapshotStatus, GpuUpdate,
-    LogCommandCapability, LogPreset, MetricsSource, MonitorValueLevel, PackageCommandCapability,
-    PackageFilter, PortCommandCapability, PortFilter, ProcessActionKind, ProcessCommandCapability,
-    ProcessFilter, ProcessSort, REDIS_KEY_EXISTS_SENTINEL, RedisCreateKind, RedisKeyMutation,
-    RedisValueWriteKind, ResourceFilesystemSnapshot, ResourceFilesystemStatus, ResourceLogEntry,
-    ResourceLogSnapshot, ResourceLogStatus, ResourceMetrics, ResourcePackageEntry,
-    ResourcePackageSnapshot, ResourcePackageStatus, ResourcePortEntry, ResourcePortSnapshot,
-    ResourcePortStatus, ResourceRedisDatabase, ResourceRedisEndpoint, ResourceRedisEndpointKind,
-    ResourceRedisKeyNode, ResourceRedisKeys, ResourceRedisSnapshot, ResourceRedisStatus,
-    ResourceRedisValueKind, ResourceScheduledTask, ResourceScheduledTaskSnapshot,
-    ResourceScheduledTaskStatus, ResourceService, ResourceServiceStatus, ResourceTmuxPane,
-    ResourceTmuxSession, ResourceTmuxSnapshot, ResourceTmuxStatus, ResourceTmuxWindow,
-    ResourceTopProcess, ScheduledTaskActionKind, ScheduledTaskCapability, ScheduledTaskFilter,
-    ServiceActionKind, ServiceCommandCapability, TmuxActionKind, TmuxCommandCapability,
-    build_docker_action_command, build_filesystem_diagnostic_command,
-    build_filesystem_snapshot_command, build_log_follow_command, build_log_snapshot_command,
-    build_package_inspect_command, build_package_snapshot_command, build_package_uninstall_command,
-    build_package_upgrade_command, build_port_diagnostic_command, build_port_snapshot_command,
-    build_process_action_command, build_scheduled_task_action_command,
-    build_scheduled_task_diagnostic_command, build_scheduled_task_logs_command,
-    build_scheduled_task_snapshot_command, build_service_action_command,
-    build_service_follow_logs_command, build_service_logs_command, build_tmux_action_command,
-    build_tmux_attach_command, build_tmux_new_session_command, build_tmux_rename_session_command,
-    build_tmux_rename_window_command, build_tmux_send_pane_command, build_tmux_snapshot_command,
-    format_bytes, gpu_device_row_signature, log_level_label_key, log_preset_label_key,
-    log_row_signature, package_filter_label_key, package_filter_manager, package_filter_options,
+    ConnectionPoolEntrySummary, ConnectionPoolMonitorStats, DockerActionKind, GpuDevice,
+    GpuProvider, GpuSnapshot, GpuSnapshotStatus, GpuUpdate, LogCommandCapability, LogPreset,
+    MetricsSource, MonitorValueLevel, PackageCommandCapability, PackageFilter,
+    PortCommandCapability, PortFilter, ProcessActionKind, ProcessFilter, ProcessSort,
+    REDIS_KEY_EXISTS_SENTINEL, RedisCreateKind, RedisKeyMutation, RedisValueWriteKind,
+    ResourceFilesystemSnapshot, ResourceFilesystemStatus, ResourceLogEntry, ResourceLogSnapshot,
+    ResourceLogStatus, ResourceMetrics, ResourcePackageEntry, ResourcePackageSnapshot,
+    ResourcePackageStatus, ResourcePortEntry, ResourcePortSnapshot, ResourcePortStatus,
+    ResourceRedisDatabase, ResourceRedisEndpoint, ResourceRedisEndpointKind, ResourceRedisKeyNode,
+    ResourceRedisKeys, ResourceRedisSnapshot, ResourceRedisStatus, ResourceRedisValueKind,
+    ResourceScheduledTask, ResourceScheduledTaskSnapshot, ResourceScheduledTaskStatus,
+    ResourceService, ResourceServiceStatus, ResourceTmuxPane, ResourceTmuxSession,
+    ResourceTmuxSnapshot, ResourceTmuxStatus, ResourceTmuxWindow, ResourceTopProcess,
+    ScheduledTaskActionKind, ScheduledTaskCapability, ScheduledTaskFilter, ServiceActionKind,
+    ServiceCommandCapability, TmuxActionKind, TmuxCommandCapability, build_docker_action_command,
+    build_filesystem_diagnostic_command, build_filesystem_snapshot_command,
+    build_log_follow_command, build_log_snapshot_command, build_package_inspect_command,
+    build_package_snapshot_command, build_package_uninstall_command, build_package_upgrade_command,
+    build_port_diagnostic_command, build_port_snapshot_command, build_process_action_command,
+    build_scheduled_task_action_command, build_scheduled_task_diagnostic_command,
+    build_scheduled_task_logs_command, build_scheduled_task_snapshot_command,
+    build_service_action_command, build_service_follow_logs_command, build_service_logs_command,
+    build_tmux_action_command, build_tmux_attach_command, build_tmux_new_session_command,
+    build_tmux_rename_session_command, build_tmux_rename_window_command,
+    build_tmux_send_pane_command, build_tmux_snapshot_command, format_bytes,
+    gpu_device_row_signature, log_level_label_key, log_preset_label_key, log_row_signature,
+    package_filter_label_key, package_filter_manager, package_filter_options,
     package_row_signature, package_status_label_key, parse_log_snapshot, parse_package_snapshot,
     parse_port_snapshot, parse_redis_key_mutation, parse_redis_keys, parse_redis_snapshot,
     parse_redis_value, percent_level, port_endpoint, port_filter_label_key, port_is_risky_exposure,
     port_row_signature, port_state_label_key, process_display_command, process_display_name,
     process_row_signature, process_state_label_key, redis_create_key_command,
-    redis_discovery_command, redis_key_mutation_command, redis_key_tree, redis_keys_command,
-    redis_keys_delete_command, redis_replace_value_command, redis_stdin_payload,
-    redis_stdin_payload_with_body, redis_value_command, redis_value_json, redis_value_rows,
-    redis_value_text, scheduled_task_active_label_key, scheduled_task_enabled_label_key,
-    scheduled_task_filter_label_key, scheduled_task_row_signature, scheduled_task_source_label_key,
-    service_action_succeeded, service_enabled_label_key, service_row_signature,
-    service_state_label_key, tmux_session_row_signature, visible_log_rows, visible_package_rows,
-    visible_port_rows, visible_process_rows, visible_scheduled_task_rows, visible_service_rows,
-    visible_tmux_session_rows,
+    redis_discovery_command_with_containers, redis_key_mutation_command, redis_key_tree_from,
+    redis_keys_command, redis_keys_delete_command, redis_replace_value_command,
+    redis_stdin_payload, redis_stdin_payload_with_body, redis_value_command, redis_value_json,
+    redis_value_rows, redis_value_text, scheduled_task_active_label_key,
+    scheduled_task_enabled_label_key, scheduled_task_filter_label_key,
+    scheduled_task_row_signature, scheduled_task_source_label_key, service_action_succeeded,
+    service_enabled_label_key, service_row_signature, service_state_label_key,
+    tmux_session_row_signature, visible_log_indices, visible_package_rows, visible_port_rows,
+    visible_process_indices, visible_scheduled_task_rows, visible_tmux_session_indices,
 };
 #[cfg(not(target_family = "wasm"))]
-use oxideterm_connection_monitor::{
-    GpuSamplingTask, ProfilerRegistry, start_gpu_sampling_on_with_interval,
-};
+use oxideterm_connection_monitor::{GpuSamplingTask, ProfilerRegistry};
 use oxideterm_gpui_ui::{
     ConfirmDialogAction, ConfirmDialogVariant, ConfirmDialogView,
     scroll::ScrollableElement,
@@ -102,7 +101,7 @@ use oxideterm_gpui_ui::{
 };
 use oxideterm_i18n::I18n;
 #[cfg(not(target_family = "wasm"))]
-use oxideterm_ssh::{ManagedKeyResolver, NodeRouter, SshConnectionRegistry, SshPromptHandler};
+use oxideterm_ssh::{NodeRouter, SshConnectionRegistry, SshPromptHandler};
 use oxideterm_theme::{AppUiColors, ThemeTokens};
 use oxideterm_topology::NodeId;
 #[cfg(not(target_family = "wasm"))]
@@ -119,8 +118,8 @@ use window_text::render_lucide_icon;
 
 pub use entity::HostToolsEntity;
 pub use events::{
-    HostToolsEvent, HostToolsNotice, HostToolsWindowIntent, HostToolsWindowRequest,
-    ScheduleActionNoticeKind,
+    HostToolRefreshState, HostToolsEvent, HostToolsNotice, HostToolsWindowIntent,
+    HostToolsWindowRequest, ScheduleActionNoticeKind,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use exec::{
@@ -144,7 +143,7 @@ pub use window_text::{
     HostToolsPlainTextImeFrame, HostToolsSecretImeFrame, HostToolsText, HostToolsTextRole,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ContextSidebarTool {
     Monitor,
     Gpu,

@@ -88,14 +88,23 @@ impl ManagerStyle<'_> {
     }
 
     pub fn native_plugin_card_surface(&self, has_background: bool) -> Div {
-        semantic_surface(
+        let card = semantic_surface(
             &self.tokens,
             SurfaceOptions::new(SurfaceKind::Inspector)
                 .padding(SurfacePadding::Spacious)
                 .has_background_image(has_background),
         )
+        .border_color(oxideterm_gpui_ui::chrome_seam_color(
+            &self.tokens,
+            has_background,
+        ))
         .w_full()
-        .min_w(px(0.0))
+        .min_w(px(0.0));
+        if has_background {
+            card
+        } else {
+            oxideterm_gpui_ui::theme_card_surface_shadow(card, &self.tokens)
+        }
     }
 
     pub fn render_native_plugin_url_disclaimer(&self) -> AnyElement {
@@ -132,7 +141,7 @@ impl ManagerStyle<'_> {
             .flex_none()
             .rounded(px(self.tokens.radii.md))
             .border_1()
-            .border_color(rgb(theme.border))
+            .border_color(rgb(if disabled { theme.border } else { theme.accent }))
             .bg(rgb(if disabled {
                 theme.bg_card
             } else {
@@ -145,19 +154,29 @@ impl ManagerStyle<'_> {
             .gap(px(6.0))
             .whitespace_nowrap()
             .text_size(px(self.tokens.metrics.ui_text_xs))
-            .text_color(rgb(if disabled { theme.text_muted } else { theme.bg }))
+            .text_color(rgb(if disabled {
+                theme.text_muted
+            } else {
+                theme.accent_text
+            }))
             .cursor(if disabled {
-                CursorStyle::Arrow
+                CursorStyle::OperationNotAllowed
             } else {
                 CursorStyle::PointingHand
             })
             .when(!disabled, |button| {
-                button.on_mouse_down(MouseButton::Left, listener)
+                button
+                    .hover(move |style| style.bg(rgb(theme.accent_hover)))
+                    .on_mouse_down(MouseButton::Left, listener)
             })
             .child(Self::render_lucide_icon(
                 icon,
                 13.0,
-                rgb(if disabled { theme.text_muted } else { theme.bg }),
+                rgb(if disabled {
+                    theme.text_muted
+                } else {
+                    theme.accent_text
+                }),
             ))
             .child(label)
             .into_any_element()
@@ -173,7 +192,7 @@ impl ManagerStyle<'_> {
         div()
             .rounded(px(self.tokens.radii.md))
             .border_1()
-            .border_color(rgb(theme.border))
+            .border_color(oxideterm_gpui_ui::control_border_color(&self.tokens))
             .bg(rgb(theme.bg_card))
             .px(px(10.0))
             .py(px(6.0))
@@ -229,7 +248,10 @@ impl ManagerStyle<'_> {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .child(self.plugin_page().detail("ID", manifest.id.clone()))
+                    .child(
+                        self.plugin_page()
+                            .detail(self.i18n.t("plugin.create_plugin_id"), manifest.id.clone()),
+                    )
                     .child(
                         self.plugin_page()
                             .detail(self.i18n.t("plugin.detail_entry"), main_entry),
@@ -463,6 +485,7 @@ impl ManagerView<'_> {
     pub fn render_native_plugin_marketplace_row(
         &self,
         entry: &plugin_host::NativePluginRegistryEntry,
+        installed_version: Option<&str>,
         has_background: bool,
     ) -> AnyElement {
         let theme = self.tokens.ui;
@@ -498,13 +521,7 @@ impl ManagerView<'_> {
                     .replace("{{requirement}}", &requirement)
             });
         let entry = compatible.as_ref().or(latest.as_ref()).unwrap_or(entry);
-        let installed_version = self
-            .entity
-            .registry()
-            .plugins()
-            .iter()
-            .find(|plugin| plugin.manifest.id == entry.id)
-            .map(|plugin| plugin.manifest.version.clone());
+        let installed_version = installed_version.map(str::to_owned);
         let update_available = compatible.is_some()
             && installed_version.as_deref().is_some_and(|version| {
                 plugin_host::NativePluginRegistry::registry_entry_is_update(entry, version)
@@ -691,10 +708,11 @@ impl ManagerView<'_> {
             .is_some_and(|package| !package.checksum.trim().is_empty());
         let capabilities = native_plugin_registry_capabilities_label(&self.i18n, entry);
         div()
+            .id(format!("plugin-update-row-{}", entry.id))
             .w_full()
             .rounded(px(self.tokens.radii.md))
             .border_1()
-            .border_color(rgb(theme.border))
+            .border_color(oxideterm_gpui_ui::control_border_color(&self.tokens))
             .bg(rgb(theme.bg_card))
             .p(px(10.0))
             .child(action_slot_row(

@@ -10,7 +10,8 @@ fn link_ranges_preserve_wide_combining_and_quoted_archive_columns() {
     let mut snapshot = selection_snapshot("");
     snapshot.lines = vec![row_from_text_with_wide_spacers(
         "e 中文 https://example.com/文). '报告 备份.TAR.GZ' noise",
-    )];
+    )]
+    .into();
     snapshot.cols = snapshot.lines[0].cells.len();
     snapshot.lines[0].cells_mut()[0].set_zerowidth("\u{301}".into());
     snapshot.lines[0].refresh_signature();
@@ -146,6 +147,27 @@ fn active_input_paths_are_hidden_while_completed_output_paths_remain_visible() {
             .collect::<Vec<_>>(),
         vec![(3, "./completed.log")]
     );
+    let mut cache = crate::element::TerminalLayoutCache::default();
+    assert!(
+        cache
+            .link_at(&snapshot, 0, 4, Some(is_archive_path))
+            .is_none()
+    );
+    assert!(cache.link_at(&snapshot, 3, 2, None).is_none());
+    assert_eq!(
+        cache
+            .link_at(&snapshot, 3, 2, Some(is_archive_path))
+            .unwrap()
+            .target
+            .as_ref(),
+        "./completed.log"
+    );
+    snapshot.lines[3].active_input = true;
+    assert!(
+        cache
+            .link_at(&snapshot, 3, 2, Some(is_archive_path))
+            .is_none()
+    );
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -203,6 +225,33 @@ fn path_links_resolve_and_percent_encode_file_urls() {
 
 #[test]
 fn wrapped_urls_and_paths_resolve_full_target_across_rows_without_merging_hard_breaks() {
+    let mut split = multirow_snapshot(&["htt", "ps:", "//a"]);
+    split.cols = 3;
+    for row in 0..2 {
+        split.lines[row].wrapped = true;
+        split.lines[row].refresh_signature();
+    }
+    let links = persistent_link_ranges_for_rows(&split, 1..2);
+    assert_eq!(
+        links
+            .iter()
+            .map(|l| (l.row, l.start_col, l.end_col, l.target.as_ref()))
+            .collect::<Vec<_>>(),
+        [(1, 0, 3, "https://a")]
+    );
+
+    // A conflict on the final row cancels the already mapped prefix too.
+    split.lines[2].cells_mut()[2].set_hyperlink(Some("https://explicit".to_owned()));
+    split.lines[2].refresh_signature();
+    let links = persistent_link_ranges_for_rows(&split, 0..3);
+    assert_eq!(
+        links
+            .iter()
+            .map(|l| (l.row, l.start_col, l.end_col, l.target.as_ref()))
+            .collect::<Vec<_>>(),
+        [(2, 2, 3, "https://explicit")]
+    );
+
     let mut wrapped_url =
         multirow_snapshot(&["'https://example.com", "/very/long/path?a=1&", "b=2'"]);
     wrapped_url.cols = 20;
@@ -358,10 +407,20 @@ fn wrapped_url_after_resize_and_viewport_scroll_preserves_full_target_and_cache_
         "continuation row of wrapped URL should be underlined"
     );
 
+    assert_eq!(
+        cache
+            .borrow_mut()
+            .link_at(&resized, 1, 3, None)
+            .unwrap()
+            .target
+            .as_ref(),
+        expected_url
+    );
     let mut broken = resized;
     broken.lines[0].cells_mut()[0].ch = 'x';
     broken.lines[0].refresh_signature();
     broken.logical_context.clear();
+    assert!(cache.borrow_mut().link_at(&broken, 1, 3, None).is_none());
     let after_layout = TerminalElement::<()>::new(
         broken,
         None,

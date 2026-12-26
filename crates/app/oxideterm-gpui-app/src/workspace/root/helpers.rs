@@ -99,6 +99,10 @@ pub(crate) fn tokens_from_settings(settings: &PersistedSettings, system_dark: bo
         oxideterm_settings::UiDensity::Comfortable => UiDensityProfile::Comfortable,
         oxideterm_settings::UiDensity::Spacious => UiDensityProfile::Spacious,
     });
+    tokens.apply_shell_style(match settings.appearance.ui_style {
+        oxideterm_settings::UiStyle::Classic => oxideterm_theme::UiShellStyle::Classic,
+        oxideterm_settings::UiStyle::Modern => oxideterm_theme::UiShellStyle::Modern,
+    });
     tokens.apply_ui_font_scale(
         settings.appearance.ui_font_size as f32 / oxideterm_settings::DEFAULT_UI_FONT_SIZE as f32,
     );
@@ -228,7 +232,7 @@ impl WorkspaceApp {
         icon_color: Rgba,
         options: oxideterm_gpui_ui::button::IconButtonOptions,
         tooltip: String,
-        element_id_prefix: &'static str,
+        element_id_prefix: impl Into<gpui::ElementId>,
         flex_none: bool,
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
         workspace: gpui::Entity<Self>,
@@ -237,7 +241,10 @@ impl WorkspaceApp {
         let tooltip_for_move = tooltip.clone();
         let tooltip_element_id = tooltip.clone();
         let tooltip_request_id = tooltip.clone();
+        let tooltip_for_press = tooltip.clone();
+        let tooltip_for_aria = tooltip.clone();
         let tooltip_workspace = workspace.clone();
+        let press_workspace = workspace.clone();
         let clear_workspace = workspace;
 
         // FileManager, SFTP, and launcher toolbar buttons all map to Tauri
@@ -249,7 +256,9 @@ impl WorkspaceApp {
             Self::render_lucide_icon(icon, icon_size, icon_color),
             options,
         )
-        .id((gpui::ElementId::from(element_id_prefix), tooltip_element_id))
+        .id((element_id_prefix.into(), tooltip_element_id))
+        .role(gpui::Role::Button)
+        .aria_label(tooltip_for_aria)
         .on_mouse_move(move |event: &MouseMoveEvent, _window, cx| {
             let _ = tooltip_workspace.update(cx, |this, cx| {
                 this.queue_workspace_tooltip(
@@ -269,7 +278,12 @@ impl WorkspaceApp {
             }
         })
         .when(actionable, |button| {
-            button.on_mouse_down(MouseButton::Left, listener)
+            button.on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                let _ = press_workspace.update(cx, |this, cx| {
+                    this.suppress_workspace_tooltip(&tooltip_for_press, cx);
+                });
+                listener(event, window, cx);
+            })
         })
         .when(!actionable, |button| {
             // Disabled browser buttons do not activate their parent row. Stop the
@@ -530,10 +544,9 @@ impl WorkspaceApp {
         detail: Option<String>,
         source: &'static str,
     ) {
-        let title = title.into();
-        let redacted_title = oxideterm_audit::redact(&title);
-        let redacted_detail = detail.as_deref().map(oxideterm_audit::redact);
-        let detail_str = redacted_detail.as_deref().map_or("", String::as_str);
+        let title = oxideterm_audit::redact_owned(title.into());
+        let detail = detail.map(oxideterm_audit::redact_owned);
+        let detail_str = detail.as_deref().unwrap_or_default();
         let node_id_str = node_id.as_ref().map(|id| id.0.as_str()).unwrap_or("");
         match severity {
             WorkspaceEventSeverity::Error | WorkspaceEventSeverity::Warn => {
@@ -542,7 +555,7 @@ impl WorkspaceApp {
                     severity = ?severity,
                     category = ?category,
                     node_id = %node_id_str,
-                    title = %redacted_title.as_str(),
+                    title = %title.as_str(),
                     detail = %detail_str,
                     "workspace event"
                 );
@@ -553,7 +566,7 @@ impl WorkspaceApp {
                     severity = ?severity,
                     category = ?category,
                     node_id = %node_id_str,
-                    title = %redacted_title.as_str(),
+                    title = %title.as_str(),
                     detail = %detail_str,
                     "workspace event"
                 );
@@ -579,10 +592,9 @@ impl WorkspaceApp {
         scope: WorkspaceNotificationScope,
         dedupe_key: Option<String>,
     ) {
-        let title = title.into();
-        let redacted_title = oxideterm_audit::redact(&title);
-        let redacted_body = body.as_deref().map(oxideterm_audit::redact);
-        let body_str = redacted_body.as_deref().map_or("", String::as_str);
+        let title = oxideterm_audit::redact_owned(title.into());
+        let body = body.map(oxideterm_audit::redact_owned);
+        let body_str = body.as_deref().unwrap_or_default();
         match severity {
             WorkspaceNotificationSeverity::Error
             | WorkspaceNotificationSeverity::Critical
@@ -590,7 +602,7 @@ impl WorkspaceApp {
                 tracing::warn!(
                     kind = ?kind,
                     severity = ?severity,
-                    title = %redacted_title.as_str(),
+                    title = %title.as_str(),
                     body = %body_str,
                     "workspace notification"
                 );
@@ -599,7 +611,7 @@ impl WorkspaceApp {
                 tracing::debug!(
                     kind = ?kind,
                     severity = ?severity,
-                    title = %redacted_title.as_str(),
+                    title = %title.as_str(),
                     body = %body_str,
                     "workspace notification"
                 );
@@ -905,7 +917,9 @@ impl WorkspaceApp {
     ) {
         self.session_sort_menu_open = false;
         self.chrome_menu = None;
+        self.rails.toolbar_menu = None;
         self.context_tools_menu = None;
+        self.detached_local_terminals_popover_open = false;
         // Tauri dialogs are Radix modal roots: opening one dismisses background
         // popovers and input focus before the overlay starts trapping events.
         self.release_active_remote_desktop_inputs(cx);
@@ -926,8 +940,7 @@ impl WorkspaceApp {
         // active IME-owned value before the modal replaces the focus owner.
         self.apply_focused_cloud_sync_input_draft(cx);
         self.focused_settings_input = None;
-        self.settings_workspace
-            .update(cx, |settings, _| settings.set_slider_drag(None));
+        self.finish_settings_slider_drag(cx);
         self.ime_marked_text = None;
         self.clear_all_workspace_tooltips(cx);
     }
@@ -1100,6 +1113,16 @@ impl WorkspaceApp {
         changed
     }
 
+    pub(in crate::workspace) fn dismiss_workspace_overlays_and_blur_inputs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_transient_workspace_overlays_from_outside_pointer(window, cx);
+        self.blur_text_inputs(cx);
+        self.clear_read_only_ime_selection(cx);
+    }
+
     pub(in crate::workspace) fn dismiss_transient_workspace_overlays_from_outside_pointer(
         &mut self,
         window: &mut Window,
@@ -1134,20 +1157,27 @@ impl WorkspaceApp {
         false
     }
 
-    pub(in crate::workspace) fn restore_session_tree_snapshot(&mut self) {
+    pub(in crate::workspace) fn load_session_tree_snapshot(
+        store: &ConnectionStore,
+        settings: &oxideterm_settings::PersistedSettings,
+    ) -> Option<oxideterm_ssh::NodeTreeSnapshot> {
         let path = default_session_tree_path();
-        let Ok(bytes) = fs::read(&path) else {
-            return;
-        };
+        let bytes = fs::read(&path).ok()?;
         let Ok(persisted) = serde_json::from_slice::<NodeTreePersistenceSnapshot>(&bytes) else {
-            tracing::warn!(path = %path.display(), "failed to parse session tree snapshot");
-            return;
+            tracing::warn!(path=%path.display(),"failed to parse session tree snapshot");
+            return None;
         };
-        let snapshot = oxideterm_session_adapter::restore::reconstruct_session_tree(
-            persisted,
-            &self.connection_store,
-            self.settings_store.settings(),
-        );
+        Some(
+            oxideterm_session_adapter::restore::reconstruct_session_tree(
+                persisted, store, settings,
+            ),
+        )
+    }
+
+    pub(in crate::workspace) fn restore_session_tree_snapshot(
+        &mut self,
+        snapshot: oxideterm_ssh::NodeTreeSnapshot,
+    ) {
         let restored = match oxideterm_gpui_ssh_runtime::nodes::restore_nodes(
             &self.node_router,
             &self.connection_store,
@@ -1169,11 +1199,39 @@ impl WorkspaceApp {
         }
     }
 
-    pub(in crate::workspace) fn persist_session_tree_snapshot(&self) {
+    pub(in crate::workspace) fn enqueue_session_tree_snapshot(&self) -> bool {
         // Build the disk projection inside the SSH runtime so secret-bearing
         // configs and endpoint tokens are never cloned into an app snapshot.
         let persisted = self.node_router.export_persistence_snapshot();
         let path = default_session_tree_path();
+        self.session_retention
+            .tree_writer
+            .pending
+            .lock()
+            .replace((path, persisted))
+            .is_none()
+    }
+
+    pub(in crate::workspace) fn persist_session_tree_snapshot(&self) {
+        self.enqueue_session_tree_snapshot();
+        self.session_retention.tree_writer.flush();
+    }
+}
+
+#[derive(Default)]
+pub(in crate::workspace) struct SessionTreeWriter {
+    pending: parking_lot::Mutex<Option<(std::path::PathBuf, NodeTreePersistenceSnapshot)>>,
+    serial: parking_lot::Mutex<()>,
+}
+
+impl SessionTreeWriter {
+    pub(in crate::workspace) fn flush(&self) {
+        // Take the latest snapshot only after acquiring the writer. An older
+        // background job must never overwrite a later structural edit or quit.
+        let _guard = self.serial.lock();
+        let Some((path, persisted)) = self.pending.lock().take() else {
+            return;
+        };
         if let Err(error) = write_session_tree_snapshot(&path, &persisted) {
             tracing::warn!(
                 path = %path.display(),

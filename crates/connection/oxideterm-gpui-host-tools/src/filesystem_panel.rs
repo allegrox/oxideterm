@@ -36,9 +36,6 @@ const HOST_FILESYSTEM_SIZE_COLUMN_WIDTH: f32 = 104.0;
 const HOST_FILESYSTEM_CONTEXT_COLUMNS_MIN_WIDTH: f32 = 720.0;
 const MONITOR_BORDER_ALPHA: u32 = 0x80;
 const MONITOR_TINT_ALPHA: u32 = 0x1a;
-const MONITOR_EMERALD: u32 = 0x34d399;
-const MONITOR_AMBER: u32 = 0xf59e0b;
-const MONITOR_RED: u32 = 0xef4444;
 
 /// Window-owned geometry and presentation for the non-secret filesystem search.
 pub struct FilesystemSearchFrame {
@@ -57,7 +54,6 @@ pub enum FilesystemAction {
     FocusSearch(MouseDownEvent),
     SelectFilter(FilesystemFilter),
     ToggleRow(usize),
-    Refresh,
     CopyPath(String),
     OpenDiagnostic(String),
 }
@@ -78,8 +74,12 @@ pub struct FilesystemPanelView<'a> {
     pub tokens: &'a ThemeTokens,
     pub i18n: &'a I18n,
     pub mono_font_family: SharedString,
-    pub interval_pill: Option<AnyElement>,
-    pub render_status: &'a dyn Fn(FilesystemStatusIcon, u32, String, &mut App) -> AnyElement,
+    pub render_status: &'a dyn Fn(
+        FilesystemStatusIcon,
+        u32,
+        String,
+        &mut gpui::Context<crate::HostToolsEntity>,
+    ) -> AnyElement,
     pub on_action: ActionHandler,
 }
 
@@ -95,7 +95,7 @@ fn mouse_action(
 }
 
 impl FilesystemPanelView<'_> {
-    pub fn render(mut self, connection_switcher: AnyElement, cx: &mut App) -> AnyElement {
+    pub fn render(self, cx: &mut gpui::Context<crate::HostToolsEntity>) -> AnyElement {
         let tokens = self.tokens;
         let i18n = self.i18n;
         let selected_id = self.connection_id;
@@ -106,7 +106,6 @@ impl FilesystemPanelView<'_> {
             .map(|snapshot| snapshot.status.clone())
             .unwrap_or_default();
 
-        let interval_pill = self.interval_pill.take();
         div()
             .id("host-filesystems-panel")
             .w_full()
@@ -129,14 +128,12 @@ impl FilesystemPanelView<'_> {
                     .gap_2()
                     .border_b_1()
                     .border_color(rgba((tokens.ui.border << 8) | MONITOR_BORDER_ALPHA))
-                    .child(connection_switcher)
                     .child(self.render_search())
                     .child(self.render_host_filesystem_filter_row(tokens, i18n))
                     .child(self.render_host_filesystem_status_row(
                         rows.len(),
                         selected_id.to_owned(),
                         status.clone(),
-                        interval_pill,
                         tokens,
                         i18n,
                     )),
@@ -242,7 +239,6 @@ impl FilesystemPanelView<'_> {
         visible_count: usize,
         selected_id: String,
         status: ResourceFilesystemStatus,
-        interval_pill: Option<AnyElement>,
         tokens: &ThemeTokens,
         i18n: &I18n,
     ) -> AnyElement {
@@ -278,7 +274,6 @@ impl FilesystemPanelView<'_> {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .children(interval_pill)
                     .child(icon_button_with_tooltip(
                         tokens,
                         "lucide/terminal.svg",
@@ -296,25 +291,6 @@ impl FilesystemPanelView<'_> {
                         "host-filesystem-diagnostic",
                         true,
                         self.mouse_action(FilesystemAction::OpenDiagnostic(selected_id)),
-                    ))
-                    .child(icon_button_with_tooltip(
-                        tokens,
-                        "lucide/refresh-cw.svg",
-                        13.0,
-                        rgb(theme.text),
-                        IconButtonOptions {
-                            size: 24.0,
-                            disabled: self.state.refresh_in_flight(),
-                            has_background: true,
-                            background: Some(rgb(theme.bg_hover)),
-                            hover_background: Some(rgb(theme.bg_panel)),
-                            idle_opacity: 1.0,
-                            ..IconButtonOptions::compact(24.0)
-                        },
-                        i18n.t("sidebar.host_filesystems.actions.refresh"),
-                        "host-filesystem-refresh",
-                        true,
-                        self.mouse_action(FilesystemAction::Refresh),
                     )),
             )
             .into_any_element()
@@ -331,7 +307,7 @@ impl FilesystemPanelView<'_> {
         tokens: &ThemeTokens,
         i18n: &I18n,
         mono_font_family: SharedString,
-        cx: &mut App,
+        cx: &mut gpui::Context<crate::HostToolsEntity>,
     ) -> AnyElement {
         let state = self.state.list_state(&rows, selected_id);
         if loading && rows.is_empty() {
@@ -354,12 +330,8 @@ impl FilesystemPanelView<'_> {
             ResourceFilesystemStatus::Error { message } => {
                 return (self.render_status)(
                     FilesystemStatusIcon::Warning,
-                    MONITOR_RED,
-                    crate::notice::i18n_replace(
-                        i18n,
-                        "sidebar.host_filesystems.error",
-                        &[("error", message)],
-                    ),
+                    tokens.ui.error,
+                    message,
                     cx,
                 );
             }
@@ -561,7 +533,7 @@ impl FilesystemPanelView<'_> {
                             .flex_1()
                             .truncate()
                             .text_size(px(tokens.metrics.ui_text_xs))
-                            .text_color(rgb(host_filesystem_path_color(entry, theme.text)))
+                            .text_color(rgb(host_filesystem_path_color(entry, tokens)))
                             .font_family(mono_font_family.clone())
                             .child(host_filesystem_blank_dash(&entry.path)),
                     )
@@ -589,7 +561,7 @@ impl FilesystemPanelView<'_> {
                             .text_size(px(tokens.metrics.ui_text_2xs))
                             .text_color(rgb(host_filesystem_percent_color(
                                 &entry.used_percent,
-                                theme.text_muted,
+                                tokens,
                             )))
                             .font_family(mono_font_family.clone())
                             .child(usage),
@@ -605,7 +577,7 @@ impl FilesystemPanelView<'_> {
                                 .text_size(px(tokens.metrics.ui_text_2xs))
                                 .text_color(rgb(host_filesystem_percent_color(
                                     &entry.inode_percent,
-                                    theme.text_muted,
+                                    tokens,
                                 )))
                                 .font_family(mono_font_family.clone())
                                 .child(inode),
@@ -639,7 +611,7 @@ impl FilesystemPanelView<'_> {
                                 .truncate()
                                 .text_size(px(tokens.metrics.ui_text_2xs))
                                 .text_color(rgb(if entry.read_only {
-                                    MONITOR_AMBER
+                                    theme.warning
                                 } else {
                                     theme.text_muted
                                 }))
@@ -765,8 +737,8 @@ impl FilesystemPanelView<'_> {
         }
         let severity = filesystem_entry_severity(entry);
         let color = match severity {
-            FilesystemEntrySeverity::Critical => MONITOR_RED,
-            FilesystemEntrySeverity::Warning => MONITOR_AMBER,
+            FilesystemEntrySeverity::Critical => tokens.ui.error,
+            FilesystemEntrySeverity::Warning => tokens.ui.warning,
             FilesystemEntrySeverity::Normal => tokens.ui.text_muted,
         };
         let mut row = div()
@@ -956,22 +928,22 @@ fn host_filesystem_size_label(value: &str) -> String {
     }
 }
 
-fn host_filesystem_path_color(entry: &ResourceFilesystemEntry, default_color: u32) -> u32 {
+fn host_filesystem_path_color(entry: &ResourceFilesystemEntry, tokens: &ThemeTokens) -> u32 {
     match filesystem_entry_severity(entry) {
-        FilesystemEntrySeverity::Critical => MONITOR_RED,
-        FilesystemEntrySeverity::Warning => MONITOR_AMBER,
-        FilesystemEntrySeverity::Normal => default_color,
+        FilesystemEntrySeverity::Critical => tokens.ui.error,
+        FilesystemEntrySeverity::Warning => tokens.ui.warning,
+        FilesystemEntrySeverity::Normal => tokens.ui.text,
     }
 }
 
-fn host_filesystem_percent_color(value: &str, muted_color: u32) -> u32 {
+fn host_filesystem_percent_color(value: &str, tokens: &ThemeTokens) -> u32 {
     match filesystem_percent_severity(value) {
-        FilesystemEntrySeverity::Critical => MONITOR_RED,
-        FilesystemEntrySeverity::Warning => MONITOR_AMBER,
+        FilesystemEntrySeverity::Critical => tokens.ui.error,
+        FilesystemEntrySeverity::Warning => tokens.ui.warning,
         FilesystemEntrySeverity::Normal if host_filesystem_percent_value(value) > 0 => {
-            MONITOR_EMERALD
+            tokens.ui.success
         }
-        FilesystemEntrySeverity::Normal => muted_color,
+        FilesystemEntrySeverity::Normal => tokens.ui.text_muted,
     }
 }
 

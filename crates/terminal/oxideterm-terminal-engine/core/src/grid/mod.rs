@@ -127,6 +127,7 @@ pub struct Grid<T: GridCell> {
     raw: Storage<T>,
     /// Complete logical lines above the writable ring. Small grids need no directory.
     archive: Option<Box<archive::Archive<T>>>,
+    drafts: Option<Box<archive::Drafts>>,
 
     /// Number of columns.
     columns: usize,
@@ -148,6 +149,8 @@ pub struct Grid<T: GridCell> {
     scrolled_out_lines: usize,
     // Independent of viewport damage: read-only history observers never consume this state.
     history_revision: u64,
+    // Appending screen rows preserves the historical prefix; direct edits do not.
+    history_edits: u64,
     history_cleared: u64,
 }
 
@@ -175,8 +178,10 @@ impl<'de, T: GridCell + Default + Deserialize<'de>> Deserialize<'de> for Grid<T>
             cursor: Cursor::default(),
             saved_cursor: Cursor::default(),
             archive: None,
+            drafts: None,
             scrolled_out_lines: 0,
             history_revision: 0,
+            history_edits: 0,
             history_cleared: 0,
         })
     }
@@ -187,9 +192,11 @@ impl<T: GridCell + Default> Grid<T> {
         Grid {
             raw: Storage::with_capacity(lines, columns),
             archive: None,
+            drafts: None,
             max_scroll_limit,
             scrolled_out_lines: 0,
             history_revision: 0,
+            history_edits: 0,
             history_cleared: 0,
             display_offset: 0,
             saved_cursor: Cursor::default(),
@@ -216,6 +223,7 @@ impl<T: GridCell + Default> Grid<T> {
     /// Approximate total bytes allocated for visible and scrollback rows in this grid.
     pub fn memory_bytes(&self) -> usize {
         self.raw.memory_bytes() + self.archive.as_ref().map_or(0, |pages| pages.bytes())
+            + self.drafts.as_deref().map_or(0, archive::Drafts::bytes)
     }
 
     pub fn scroll_display(&mut self, scroll: Scroll) {
@@ -343,12 +351,12 @@ impl<T: GridCell + Default> Grid<T> {
         T: ResetDiscriminant<D>,
         D: PartialEq,
     {
-        self.scroll_up_packing(region, positions, |row, reuse, _| row.compact_reusing(reuse));
+        self.scroll_up_packing(region, positions, |row, reuse, _, writer| row.compact_into(reuse, Some(writer)));
     }
 
     fn scroll_up_packing<D>(
         &mut self, region: &Range<Line>, positions: usize,
-        mut pack: impl FnMut(&mut Row<T>, Option<T::History>, usize) -> Option<(row::RowData<T>, usize)>,
+        mut pack: impl FnMut(&mut Row<T>, Option<T::History>, usize, &mut crate::history::PageWriter) -> Option<(row::RowData<T>, usize)>,
     )
     where T: ResetDiscriminant<D>, D: PartialEq {
         if positions != 0 && region.start != 0 {
@@ -412,18 +420,25 @@ impl<T: GridCell + Default> Grid<T> {
             }
         }
 
-        // Ensure all new lines are fully cleared.
+        // Publish once per scroll. No immutable row view escapes until
+        // the shared segment has its final bytes.
+        let retiring = region.start == 0 && positions != 0 && self.raw.len() > self.lines;
+        let segment = if retiring { self.archive.as_mut().and_then(|a| a.segments.pop()) } else { None };
+        let mut writer = crate::history::PageWriter::begin(segment, positions);
         for i in (region.end.0 - positions as i32..region.end.0).map(Line::from) {
             // Compact only rows crossing into retained history. Hand their dense allocations
             // directly to the exposed screen rows instead of reallocating full rows per scroll.
             let history_line = i - region.end.0;
             if region.start == 0 && history_line >= self.topmost_line() {
                 let offset = (history_line.0 + positions as i32) as usize;
-                self.raw.compact_history(history_line, i, &self.cursor.template, |row, reuse| pack(row, reuse, offset));
+                self.raw.compact_history(history_line, i, &self.cursor.template,
+                    |row, reuse| pack(row, reuse, offset, &mut writer));
                 continue;
             }
             self.raw[i].reset(&self.cursor.template);
         }
+        writer.publish();
+        if retiring { self.observe_history(positions); }
     }
 
     pub fn clear_viewport<D>(&mut self) -> usize
@@ -495,9 +510,9 @@ impl Grid<crate::screen::cell::Cell> {
     ) {
         let blank = crate::screen::cell::Cell::from(self.cursor.template.bg);
         self.prepare_scroll_up(region, positions);
-        self.scroll_up_packing(region, positions, |row, reuse, index| match line_at(index) {
-            Some(line) => row.pack_styled(line, &blank, reuse),
-            None => row.compact_reusing(reuse),
+        self.scroll_up_packing(region, positions, |row, reuse, index, writer| match line_at(index) {
+            Some(line) => row.pack_styled(line, &blank, reuse, writer),
+            None => row.compact_into(reuse, Some(writer)),
         });
     }
 
@@ -506,9 +521,9 @@ impl Grid<crate::screen::cell::Cell> {
         text_at: impl Fn(usize) -> Option<&'a str>,
     ) {
         self.prepare_scroll_up(region, positions);
-        self.scroll_up_packing(region, positions, |row, reuse, index| match text_at(index) {
-            Some(line) => Some(row.pack_ascii(line, style, reuse)),
-            None => row.compact_reusing(reuse),
+        self.scroll_up_packing(region, positions, |row, reuse, index, writer| match text_at(index) {
+            Some(line) => Some(row.pack_ascii(line, style, reuse, writer)),
+            None => row.compact_into(reuse, Some(writer)),
         });
     }
 
@@ -520,9 +535,9 @@ impl Grid<crate::screen::cell::Cell> {
         line_at: impl Fn(usize) -> Option<crate::unicode::MeasuredLine<'a>>,
     ) {
         self.prepare_scroll_up(region, positions);
-        self.scroll_up_packing(region, positions, |row, reuse, index| match line_at(index) {
-            Some(line) => Some(row.pack_utf8(line, style, reuse)),
-            None => row.compact_reusing(reuse),
+        self.scroll_up_packing(region, positions, |row, reuse, index, writer| match line_at(index) {
+            Some(line) => Some(row.pack_utf8(line, style, reuse, writer)),
+            None => row.compact_into(reuse, Some(writer)),
         });
     }
 }
@@ -530,6 +545,10 @@ impl Grid<crate::screen::cell::Cell> {
 impl<T: GridCell> Grid<T> {
     pub fn history_revision(&self) -> u64 {
         self.history_revision
+    }
+
+    pub fn history_prefix_stamp(&self) -> (u64, u64, usize) {
+        (self.history_edits, self.history_cleared, self.scrolled_out_lines)
     }
 
     pub fn history_cleared(&self) -> u64 {
@@ -571,6 +590,7 @@ impl<T: GridCell> Grid<T> {
         self.history_cleared = self.history_cleared.wrapping_add(1);
         // Explicitly purge all lines from history.
         self.archive = None;
+        self.drafts = None;
         self.raw.shrink_lines(self.history_size());
         self.raw.shrink_capacity();
 
@@ -658,6 +678,9 @@ impl<T: GridCell> IndexMut<Line> for Grid<T> {
     #[inline]
     fn index_mut(&mut self, index: Line) -> &mut Row<T> {
         self.history_revision = self.history_revision.wrapping_add(1);
+        if index.0 < 0 {
+            self.history_edits = self.history_edits.wrapping_add(1);
+        }
         if index.0 < self.hot_top() {
             let distance = (self.hot_top() - index.0) as usize;
             return self.archive.as_mut().unwrap().row_mut(distance);
@@ -667,6 +690,11 @@ impl<T: GridCell> IndexMut<Line> for Grid<T> {
 }
 
 impl<T: GridCell> Grid<T> {
+    #[inline]
+    pub(crate) fn swap_visible_row(&mut self, line: Line, row: &mut Row<T>) {
+        std::mem::swap(&mut self.raw[line], row);
+    }
+
     #[inline]
     pub fn cell(&self, point: Point) -> T::View<'_> {
         self[point.line].cell(point.column)
@@ -679,6 +707,11 @@ impl<T: GridCell> Grid<T> {
 
 /// Grid dimensions.
 pub trait Dimensions {
+    /// Hosts without a pixel grid report unknown dimensions.
+    fn cell_pixels(&self) -> (u16, u16) {
+        (0, 0)
+    }
+
     /// Total number of lines in the buffer, this includes scrollback and visible lines.
     fn total_lines(&self) -> usize;
 

@@ -49,6 +49,12 @@ impl AuditView {
         } else {
             self.render_audit_list(cx)
         };
+        let modern = self.tokens.is_modern_shell();
+        let seam = if modern {
+            oxideterm_gpui_ui::hairline_divider_color(&self.tokens, false)
+        } else {
+            rgb(theme.border)
+        };
         div()
             .flex_1()
             .min_h(px(0.0))
@@ -68,7 +74,7 @@ impl AuditView {
                     .items_center()
                     .gap_2()
                     .border_b_1()
-                    .border_color(rgb(theme.border))
+                    .border_color(seam)
                     .child(self.audit_view_button(AuditPage::Events, cx))
                     .child(self.audit_view_button(AuditPage::Sessions, cx))
                     .child(self.audit_view_button(AuditPage::Recordings, cx))
@@ -76,7 +82,7 @@ impl AuditView {
                     .child(
                         div()
                             .border_l_1()
-                            .border_color(rgb(theme.border))
+                            .border_color(seam)
                             .pl_2()
                             .child(self.render_audit_filter(AuditFilter::Severity, cx)),
                     )
@@ -151,7 +157,7 @@ impl AuditView {
                     .items_center()
                     .gap_2()
                     .border_b_1()
-                    .border_color(rgb(theme.border))
+                    .border_color(seam)
                     .child(self.render_audit_filter(AuditFilter::Time, cx))
                     .child(self.render_audit_filter(AuditFilter::Source, cx))
                     .child(self.render_audit_filter(AuditFilter::Outcome, cx))
@@ -200,7 +206,7 @@ impl AuditView {
                         .items_center()
                         .gap_3()
                         .border_b_1()
-                        .border_color(rgb(theme.border))
+                        .border_color(seam)
                         .child(self.render_audit_policy_inputs(cx))
                         .child(self.audit_icon_button(
                             LucideIcon::Trash2,
@@ -309,6 +315,17 @@ impl AuditView {
                                 AuditSeverity::Error => (LucideIcon::AlertCircle, theme.error),
                             };
                             let selected = selected_id.as_deref() == Some(record.id.as_str());
+                            let modern = this.tokens.is_modern_shell();
+                            let seam = if modern {
+                                oxideterm_gpui_ui::hairline_divider_color(&this.tokens, false)
+                            } else {
+                                rgb(theme.border)
+                            };
+                            let row_hover = if modern {
+                                oxideterm_gpui_ui::control_soft_hover_color(&this.tokens)
+                            } else {
+                                rgb(theme.bg_hover)
+                            };
                             Some(
                                 div()
                                     .id((gpui::ElementId::from("audit-record"), record.id.clone()))
@@ -319,10 +336,10 @@ impl AuditView {
                                     .items_center()
                                     .gap_3()
                                     .border_b_1()
-                                    .border_color(rgb(theme.border))
+                                    .border_color(seam)
                                     .cursor_pointer()
                                     .when(selected, |row| row.bg(rgba((theme.accent << 8) | 0x14)))
-                                    .hover(|row| row.bg(rgb(theme.bg_hover)))
+                                    .hover(move |row| row.bg(row_hover))
                                     .child(div().flex_none().child(Self::render_lucide_icon(
                                         icon,
                                         16.0,
@@ -489,168 +506,169 @@ impl AuditView {
                         cx,
                     )),
             )
-            .child(
+            .child({
+                use oxideterm_gpui_ui::scroll::ScrollableElement;
+                let mut fields: Vec<(&'static str, String)> = Vec::new();
+                if let Some(operation) = record.details.operation.as_ref() {
+                    fields.push((
+                        "event_log.audit.outcome",
+                        self.i18n
+                            .t(&format!("event_log.outcome.{}", operation.outcome.key())),
+                    ));
+                    fields.push((
+                        "event_log.audit.evidence",
+                        self.i18n
+                            .t(&format!("event_log.evidence.{}", operation.evidence.key())),
+                    ));
+                    fields.push((
+                        "event_log.audit.authorization",
+                        self.i18n.t(&format!(
+                            "event_log.authorization.{}",
+                            operation.authorization.key()
+                        )),
+                    ));
+                    if let Some(reference) = operation.authorization_ref.as_ref() {
+                        fields.push(("event_log.audit.authorization_ref", reference.to_string()));
+                    }
+                    if let Some(phase) = operation.phase {
+                        let key = match phase {
+                            oxideterm_audit::AuditPhase::Observation => "observation",
+                            oxideterm_audit::AuditPhase::Start => "start",
+                            oxideterm_audit::AuditPhase::Result => "result",
+                            oxideterm_audit::AuditPhase::Authorization => "authorization",
+                            oxideterm_audit::AuditPhase::Progress => "progress",
+                        };
+                        fields.push((
+                            "event_log.audit.phase",
+                            self.i18n.t(&format!("event_log.phase.{key}")),
+                        ));
+                    }
+                    if let Some(code) = operation.exit_code {
+                        fields.push(("event_log.audit.exit_code", code.to_string()));
+                    }
+                    if let Some(duration) = operation.duration_ms {
+                        fields.push(("event_log.audit.duration", format!("{duration} ms")));
+                    }
+                    if let Some(bytes) = operation.bytes {
+                        fields.push(("event_log.audit.bytes", bytes.to_string()));
+                    }
+                    if let Some(session) = operation.session_id.as_ref() {
+                        fields.push(("event_log.audit.session", session.to_string()));
+                    }
+                    if let Some(capture) = operation.capture {
+                        fields.push((
+                            "event_log.audit.capture",
+                            self.i18n.t(&format!("event_log.capture.{}", capture.key())),
+                        ));
+                    }
+                    if let Some(instance) = operation.recovered_by.as_ref() {
+                        fields.push(("event_log.audit.recovered_by", instance.to_string()));
+                    }
+                    if let Some(transport) = operation.transport_id.as_ref() {
+                        fields.push(("event_log.audit.transport", transport.to_string()));
+                    }
+                    if let Some(consumer) = operation.consumer_id.as_ref() {
+                        fields.push(("event_log.audit.consumer", consumer.to_string()));
+                    }
+                    if let Some(protocol) = operation.protocol.as_ref() {
+                        fields.push((
+                            "event_log.audit.protocol",
+                            self.i18n.t(&format!("event_log.protocol.{protocol}")),
+                        ));
+                    }
+                    if let Some(agent) = operation.agent_id.as_ref() {
+                        fields.push(("event_log.audit.agent", agent.to_string()));
+                    }
+                    if let Some(parent) = operation.parent_id.as_ref() {
+                        fields.push(("event_log.audit.parent_operation", parent.to_string()));
+                    }
+                    fields.push(("event_log.audit.operation", operation.id.to_string()));
+                }
+                fields.push(("event_log.audit.actor", record.details.actor.to_string()));
+                fields.push(("event_log.audit.device", record.details.device.to_string()));
+                if let Some(account) = record.details.remote_account.as_ref() {
+                    fields.push(("event_log.audit.remote_account", account.to_string()));
+                }
+                fields.push((
+                    "event_log.audit.source",
+                    record
+                        .details
+                        .operation
+                        .as_ref()
+                        .map(|operation| {
+                            self.i18n
+                                .t(&format!("event_log.source.{}", operation.source.key()))
+                        })
+                        .unwrap_or_else(|| record.details.source.to_string()),
+                ));
+
+                // Arrange structured metadata in 2 columns to halve vertical scrolling while
+                // keeping full-width target/detail rows readable.
+                let mut grid = div().w_full().flex().flex_col().gap(px(8.0));
+                for pair in fields.chunks(2) {
+                    let mut row = div().w_full().flex().items_start().gap(px(16.0));
+                    for (key, value) in pair {
+                        row = row.child(self.audit_detail_cell(key, value));
+                    }
+                    if pair.len() == 1 {
+                        row = row.child(div().flex_1().min_w(px(0.0)));
+                    }
+                    grid = grid.child(row);
+                }
+
                 div()
-                    .id("audit-detail")
                     .min_h(px(0.0))
-                    .overflow_y_scroll()
+                    .flex_1()
                     .px_3()
                     .pb_3()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .when_some(record.details.operation.as_ref(), |view, operation| {
-                        view.child(
-                            self.audit_detail_line(
-                                "event_log.audit.outcome",
-                                &self
-                                    .i18n
-                                    .t(&format!("event_log.outcome.{}", operation.outcome.key())),
-                            ),
-                        )
-                        .child(
-                            self.audit_detail_line(
-                                "event_log.audit.evidence",
-                                &self
-                                    .i18n
-                                    .t(&format!("event_log.evidence.{}", operation.evidence.key())),
-                            ),
-                        )
-                        .child(self.audit_detail_line(
-                            "event_log.audit.authorization",
-                            &self.i18n.t(&format!(
-                                "event_log.authorization.{}",
-                                operation.authorization.key()
-                            )),
-                        ))
-                        .when_some(operation.authorization_ref.as_ref(), |view, reference| {
-                            view.child(
-                                self.audit_detail_line(
-                                    "event_log.audit.authorization_ref",
-                                    reference,
-                                ),
-                            )
-                        })
-                        .when_some(operation.phase, |view, phase| {
-                            let key = match phase {
-                                oxideterm_audit::AuditPhase::Observation => "observation",
-                                oxideterm_audit::AuditPhase::Start => "start",
-                                oxideterm_audit::AuditPhase::Result => "result",
-                                oxideterm_audit::AuditPhase::Authorization => "authorization",
-                                oxideterm_audit::AuditPhase::Progress => "progress",
-                            };
-                            view.child(self.audit_detail_line(
-                                "event_log.audit.phase",
-                                &self.i18n.t(&format!("event_log.phase.{key}")),
-                            ))
-                        })
-                        .when_some(operation.exit_code, |view, code| {
-                            view.child(
-                                self.audit_detail_line(
-                                    "event_log.audit.exit_code",
-                                    &code.to_string(),
-                                ),
-                            )
-                        })
-                        .when_some(operation.duration_ms, |view, duration| {
-                            view.child(self.audit_detail_line(
-                                "event_log.audit.duration",
-                                &format!("{duration} ms"),
-                            ))
-                        })
-                        .when_some(operation.bytes, |view, bytes| {
-                            view.child(
-                                self.audit_detail_line("event_log.audit.bytes", &bytes.to_string()),
-                            )
-                        })
-                        .when_some(operation.session_id.as_ref(), |view, session| {
-                            view.child(self.audit_detail_line("event_log.audit.session", session))
-                        })
-                        .when_some(operation.capture, |view, capture| {
-                            view.child(self.audit_detail_line(
-                                "event_log.audit.capture",
-                                &self.i18n.t(&format!("event_log.capture.{}", capture.key())),
-                            ))
-                        })
-                        .when_some(operation.recovered_by.as_ref(), |view, instance| {
-                            view.child(
-                                self.audit_detail_line("event_log.audit.recovered_by", instance),
-                            )
-                        })
-                        .when_some(operation.transport_id.as_ref(), |view, transport| {
-                            view.child(
-                                self.audit_detail_line("event_log.audit.transport", transport),
-                            )
-                        })
-                        .when_some(operation.consumer_id.as_ref(), |view, consumer| {
-                            view.child(self.audit_detail_line("event_log.audit.consumer", consumer))
-                        })
-                        .when_some(operation.protocol.as_ref(), |view, protocol| {
-                            view.child(self.audit_detail_line(
-                                "event_log.audit.protocol",
-                                &self.i18n.t(&format!("event_log.protocol.{protocol}")),
-                            ))
-                        })
-                        .when_some(operation.agent_id.as_ref(), |view, agent| {
-                            view.child(self.audit_detail_line("event_log.audit.agent", agent))
-                        })
-                        .when_some(operation.parent_id.as_ref(), |view, parent| {
-                            view.child(
-                                self.audit_detail_line("event_log.audit.parent_operation", parent),
-                            )
-                        })
-                        .child(self.audit_detail_line("event_log.audit.operation", &operation.id))
-                    })
-                    .child(self.audit_detail_line("event_log.audit.actor", &record.details.actor))
-                    .child(self.audit_detail_line("event_log.audit.device", &record.details.device))
-                    .when_some(record.details.remote_account.as_ref(), |view, account| {
-                        view.child(
-                            self.audit_detail_line("event_log.audit.remote_account", account),
-                        )
-                    })
-                    .child(
-                        self.audit_detail_line(
-                            "event_log.audit.source",
-                            &record
-                                .details
-                                .operation
-                                .as_ref()
-                                .map(|operation| {
-                                    self.i18n
-                                        .t(&format!("event_log.source.{}", operation.source.key()))
-                                })
-                                .unwrap_or_else(|| record.details.source.to_string()),
-                        ),
-                    )
+                    .overflow_y_scrollbar()
+                    .id("audit-detail")
+                    .stop_scroll_propagation()
+                    .child(grid)
                     .when_some(record.details.target.as_ref(), |view, target| {
-                        view.child(self.audit_detail_line("event_log.audit.target", target))
+                        view.child(self.audit_detail_cell("event_log.audit.target", target))
                     })
                     .when_some(record.details.detail.as_ref(), |view, detail| {
-                        view.child(div().child(audit_detail(&self.i18n, record, detail)))
+                        view.child(
+                            div()
+                                .text_size(px(self.tokens.metrics.ui_text_xs))
+                                .text_color(rgb(theme.text))
+                                .child(audit_detail(&self.i18n, record, detail)),
+                        )
                     })
                     .child(
                         div()
                             .text_size(px(self.tokens.metrics.ui_text_xs))
                             .text_color(rgb(theme.text_muted))
                             .child(self.i18n.t("event_log.audit.identity_note")),
-                    ),
-            )
+                    )
+            })
             .into_any_element()
     }
 
-    fn audit_detail_line(&self, key: &str, value: &str) -> gpui::Div {
+    fn audit_detail_cell(&self, key: &str, value: &str) -> gpui::Div {
         div()
+            .flex_1()
+            .min_w(px(0.0))
             .flex()
-            .gap_3()
-            .text_size(px(self.tokens.metrics.ui_text_xs))
+            .flex_col()
+            .gap(px(2.0))
             .child(
                 div()
-                    .w(px(96.0))
-                    .flex_none()
+                    .text_size(px(self.tokens.metrics.ui_text_2xs))
                     .text_color(rgb(self.tokens.ui.text_muted))
                     .child(self.i18n.t(key)),
             )
-            .child(div().flex_1().min_w(px(0.0)).child(value.to_string()))
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .text_size(px(self.tokens.metrics.ui_text_xs))
+                    .text_color(rgb(self.tokens.ui.text))
+                    .child(value.to_string()),
+            )
     }
 }
 

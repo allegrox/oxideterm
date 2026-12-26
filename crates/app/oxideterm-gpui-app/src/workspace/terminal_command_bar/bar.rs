@@ -83,7 +83,18 @@ impl WorkspaceApp {
         // inference so local shells that are currently inside SSH show the
         // remote identity consistently in both places.
         let target_label = {
-            let raw = self.terminal_command_active_target_label(cx);
+            let mut raw = self.terminal_command_active_target_label(cx);
+            if !self.privacy_mode
+                && !self.app_lock.locked
+                && let Some(pane) = self.active_pane(cx)
+            {
+                let path =
+                    oxideterm_gpui_terminal::activity::context(&pane.read(cx).program_activity);
+                if !path.is_empty() {
+                    raw.push_str(" · ");
+                    raw.push_str(&path);
+                }
+            }
             if self.privacy_mode {
                 oxideterm_gpui_ui::mask_text_endpoints(&raw)
             } else {
@@ -97,16 +108,25 @@ impl WorkspaceApp {
                 .terminal
                 .command_bar
                 .show_current_directory;
-        let cwd_snapshot = cwd_display_enabled
-            .then(|| self.active_terminal_cwd_snapshot(cx))
-            .flatten();
-        let cwd_supported =
-            cwd_display_enabled && self.active_terminal_cwd_scope_and_pane(cx).is_some();
-        let git_snapshot = self.active_terminal_git_snapshot(cx);
         let project_tasks_enabled = self.terminal_project_tasks_enabled();
+        let target = self.active_terminal_cwd_scope_and_pane(cx);
+        let cwd_supported = cwd_display_enabled && target.is_some();
+        let directory = std::cell::OnceCell::new();
+        let lookup = || {
+            directory.get_or_init(|| {
+                target
+                    .clone()
+                    .and_then(|(scope, id)| self.terminal_cwd_snapshot_for_pane(scope, id, cx))
+            })
+        };
+        let git_snapshot = self
+            .git_key_with_directory(cx, || lookup().clone())
+            .and_then(|key| self.terminal_tools.read(cx).git_snapshot(&key));
         let project_snapshot = project_tasks_enabled
-            .then(|| self.active_terminal_project_snapshot(cx))
-            .flatten();
+            .then(|| lookup().as_ref().and_then(Self::project_key_from_directory))
+            .flatten()
+            .and_then(|key| self.terminal_tools.read(cx).project_snapshot(&key));
+        let cwd_snapshot = cwd_display_enabled.then(|| lookup().clone()).flatten();
         let active_pane_id = self.active_pane_id(cx);
         let split_controls_visible = matches!(
             self.active_terminal_kind(cx),
@@ -131,8 +151,6 @@ impl WorkspaceApp {
                     .update(cx, |runtime, cx| runtime.ssh_latency(&node, visible, cx))
             });
         let can_split = self.can_split_active_pane(cx);
-        let broadcast_targets =
-            self.terminal_broadcast_target_panes(active_pane_id.unwrap_or(PaneId(0)), cx);
         let broadcast_enabled = active_pane_id
             .and_then(|pane| self.terminal.read(cx).broadcast.sync_groups().member(pane))
             .is_some_and(|member| {
@@ -145,7 +163,11 @@ impl WorkspaceApp {
                         .enabled(member.group)
             });
         let broadcast_label = if broadcast_enabled {
-            broadcast_targets.len().to_string()
+            let mut count = 0;
+            if let Some(id) = active_pane_id {
+                self.visit_broadcast_targets(id, cx, |_, _| count += 1);
+            }
+            count.to_string()
         } else {
             String::new()
         };
@@ -163,9 +185,29 @@ impl WorkspaceApp {
         let timestamps_active = self.active_terminal_timestamps_enabled(cx);
         let long_line_view_active = self.active_terminal_long_line_view_enabled(cx);
         let highlight_override_active = self.active_terminal_highlight_override(cx);
+        let (encoding_override_active, emulation_override_active, term_type_pending_reconnect) =
+            self.active_pane(cx)
+                .map(|pane| {
+                    let pane = pane.read(cx);
+                    let non_utf8 =
+                        pane.supports_encoding_switch() && !pane.terminal_encoding().is_utf8();
+                    let custom_emulation = pane.supports_emulation_switch()
+                        && pane.emulation_mode() != oxideterm_terminal::TerminalEmulationMode::Auto;
+                    (
+                        non_utf8,
+                        custom_emulation,
+                        pane.term_type_override_pending_reconnect(),
+                    )
+                })
+                .unwrap_or((false, false, false));
         let options_popover_open = self.is_terminal_options_popover_open();
         let options_has_active_indicator = !options_popover_open
-            && (timestamps_active || highlight_override_active || remote_integration_pending);
+            && (timestamps_active
+                || highlight_override_active
+                || remote_integration_pending
+                || encoding_override_active
+                || emulation_override_active
+                || term_type_pending_reconnect);
         let overlays = [
             self.privilege_credential_picker_is_current(cx)
                 .then(|| self.render_privilege_credential_picker(cx)),
@@ -190,6 +232,14 @@ impl WorkspaceApp {
             divider: self.workspace_chrome_divider(),
             host: Box::new(ToolWindow(cx.weak_entity())),
             content: BarContent {
+                buttons: oxideterm_gpui_command_sender::toolbar::Buttons::new(
+                    &self
+                        .settings_store
+                        .settings()
+                        .sidebar_ui
+                        .hidden_toolbar_items
+                        .terminal,
+                ),
                 overlays,
                 directory: cwd_supported.then(|| {
                     (
@@ -219,13 +269,21 @@ impl WorkspaceApp {
         }
         .into_any_element()
     }
-    fn toolbar_action(
+    pub(super) fn toolbar_action(
         &mut self,
         action: ToolbarAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match action {
+            ToolbarAction::Customize(position) => {
+                use oxideterm_gpui_shell::{ShellHost, ShellRequest, toolbar_menu::Area};
+                self.request(
+                    ShellRequest::CustomizeToolbar(Area::Terminal, position),
+                    window,
+                    cx,
+                );
+            }
             ToolbarAction::Visibility => {
                 let visible = self
                     .terminal_command_sender
@@ -290,11 +348,14 @@ impl WorkspaceApp {
     }
 
     fn render_terminal_recording_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pending = oxideterm_gpui_terminal_tools::capture::pending_label(cx).map(str::to_owned);
         capture_menu(
             &self.tokens,
             &self.i18n,
             self.active_terminal_session_log_status(cx),
             self.active_terminal_session_log_available(cx),
+            self.active_terminal_recording_status(cx).state != TerminalRecordingState::Idle,
+            pending.as_deref(),
             |item, disabled, action| {
                 self.workspace_context_menu_styled_action(
                     item,
@@ -303,6 +364,13 @@ impl WorkspaceApp {
                     ContextMenuActionableStyle::default(),
                     |this| this.terminal_recording_menu_open = false,
                     move |this, _, window, cx| match action {
+                        CaptureAction::SavePending | CaptureAction::DiscardPending => {
+                            use oxideterm_gpui_terminal_tools::capture::SessionCaptureHost;
+                            this.resolve_pending_capture(
+                                matches!(action, CaptureAction::SavePending),
+                                cx,
+                            );
+                        }
                         CaptureAction::Record => this.start_active_terminal_recording(cx),
                         CaptureAction::OpenCast => this.open_terminal_cast_file(window, cx),
                         CaptureAction::StartLog => {
@@ -311,6 +379,7 @@ impl WorkspaceApp {
                         CaptureAction::PauseLog => this.pause_active_terminal_session_log(cx),
                         CaptureAction::ResumeLog => this.resume_active_terminal_session_log(cx),
                         CaptureAction::StopLog => this.stop_active_terminal_session_log(cx),
+                        CaptureAction::SaveOutput => this.save_active_terminal_output_to_file(cx),
                         CaptureAction::OpenLog => this.open_active_terminal_session_log(cx),
                         CaptureAction::OpenFolder => this.open_terminal_session_log_directory(cx),
                     },
@@ -417,6 +486,13 @@ impl WorkspaceApp {
         } else {
             "terminal.broadcast.sync_disabled"
         };
+        let status_color = if member.isolated {
+            theme.warning
+        } else if enabled {
+            theme.accent
+        } else {
+            theme.text_muted
+        };
         Some(
             div()
                 .w_full()
@@ -434,17 +510,11 @@ impl WorkspaceApp {
                 .border_b_1()
                 .border_color(self.workspace_chrome_divider())
                 .text_size(px(self.tokens.metrics.ui_text_xs))
-                .text_color(rgb(if member.isolated {
-                    theme.warning
-                } else if enabled {
-                    theme.accent
-                } else {
-                    theme.text_muted
-                }))
+                .text_color(rgb(status_color))
                 .child(Self::render_lucide_icon(
                     LucideIcon::Radio,
                     12.0,
-                    rgb(theme.accent),
+                    rgb(status_color),
                 ))
                 .child(
                     div()

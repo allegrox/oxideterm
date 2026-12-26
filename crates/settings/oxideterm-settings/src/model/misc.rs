@@ -447,6 +447,11 @@ impl Default for ExperimentalSettings {
     }
 }
 
+pub use oxideterm_remote_desktop::{
+    RemoteDesktopKeyMappingRule, RemoteDesktopKeyboardSettings, RemoteDesktopLocalShortcut,
+    RemoteDesktopModifierPreset, remote_desktop_code_keycap,
+};
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeybindingSettings {
@@ -455,6 +460,8 @@ pub struct KeybindingSettings {
     pub priority: ShortcutPriority,
     #[serde(default)]
     pub terminal_actions: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub remote_desktop: RemoteDesktopKeyboardSettings,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -949,6 +956,9 @@ pub struct PersistedSettings {
     pub diagnostics: DiagnosticsSettings,
     #[serde(default)]
     pub host_tools: HostToolsSettings,
+    // Device-only preferences must stay outside the synchronised hostTools defaults.
+    #[serde(default, skip_serializing_if = "crate::HostToolOverrides::is_empty")]
+    pub local_host_tools: crate::HostToolOverrides,
     #[serde(flatten)]
     pub extra: ExtraFields,
 }
@@ -986,6 +996,7 @@ impl Default for PersistedSettings {
             discovery_sources: Vec::new(),
             diagnostics: DiagnosticsSettings::default(),
             host_tools: HostToolsSettings::default(),
+            local_host_tools: crate::HostToolOverrides::default(),
             extra: ExtraFields::new(),
         }
     }
@@ -995,9 +1006,20 @@ impl PersistedSettings {
     pub fn record_command_palette_use(&mut self, command_id: &str) {
         const MAX_COMMAND_PALETTE_MRU_ENTRIES: usize = 20;
 
+        if self
+            .command_palette_mru
+            .first()
+            .is_some_and(|id| id == command_id)
+            && self.command_palette_mru.len() <= MAX_COMMAND_PALETTE_MRU_ENTRIES
+            && !self.command_palette_mru[1..]
+                .iter()
+                .any(|id| id == command_id)
+        {
+            return;
+        }
         self.command_palette_mru
             .retain(|candidate| candidate != command_id);
-        self.command_palette_mru.insert(0, command_id.to_string());
+        self.command_palette_mru.insert(0, command_id.to_owned());
         self.command_palette_mru
             .truncate(MAX_COMMAND_PALETTE_MRU_ENTRIES);
     }

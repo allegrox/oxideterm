@@ -137,8 +137,27 @@ pub(crate) fn composed_layer(
     let readability = background
         .readability
         .filter(|overlay| overlay.opacity > 0.0);
+    // When a light theme sits over a dark wallpaper, soften the wallpaper with a
+    // subtle white veil so frosted white UI surfaces stay clean instead of turning muddy gray.
+    let auto_light_veil = if !background.scene.dark {
+        let existing = readability.map_or(0.0, |overlay| overlay.opacity);
+        image
+            .as_ref()
+            .and_then(|img| crate::cache::cached_image_luminance(img.id))
+            .filter(|&luma| luma < 0.45)
+            .map(|luma| {
+                let darkness = ((0.45 - luma) / 0.45).clamp(0.0, 1.0);
+                let target =
+                    (darkness * 0.36 * background.opacity.clamp(0.0, 1.0)).clamp(0.0, 0.36);
+                (target - existing).max(0.0)
+            })
+            .filter(|&alpha| alpha > 0.01)
+    } else {
+        None
+    };
     if effect.is_none()
         && readability.is_none()
+        && auto_light_veil.is_none()
         && offset.is_none()
         && camera.is_none()
         && lighting.is_none()
@@ -177,6 +196,11 @@ pub(crate) fn composed_layer(
                 if particles { None } else { effect_offset },
                 1.6,
             ))
+        })
+        .when_some(auto_light_veil, |layer, opacity| {
+            layer.child(div().absolute().inset_0().bg(rgba(
+                (0xffffff_u32 << 8) | (opacity.clamp(0.0, 1.0) * 255.0).round() as u32,
+            )))
         })
         .when_some(lighting, |layer, (color, strength)| {
             layer.child(div().absolute().inset_0().bg(rgba(
@@ -342,7 +366,7 @@ impl Player {
             && !window.is_minimized()
             && !cx.reduce_motion();
         self.clock.set_running(
-            self.active && self.current.is_some() && !self.ended,
+            self.active && self.current.is_some() && !self.ended && self.error.is_none(),
             Instant::now(),
         );
         // A shared window background and its previews can sync several times
@@ -367,7 +391,11 @@ impl Player {
         if self.error.is_some() || self.ended {
             return;
         }
-        if self.stream.is_none() {
+        if self.stream.is_none()
+            && self.decode.is_none()
+            && self.candidate.is_none()
+            && self.uploading.is_none()
+        {
             let device = self.native_device(window);
             let stream = if let Some(device) = device {
                 MediaStream::spawn_native(self.source.path.clone(), 1, device)
@@ -381,7 +409,18 @@ impl Player {
                 stream
             };
             match stream {
-                Ok(stream) => self.stream = Some(stream),
+                Ok(stream) => {
+                    // A replacement decoder starts at zero. The last texture may still
+                    // be displayed, but its clock must not make the worker replay old loops.
+                    self.clock = PlaybackClock::default();
+                    self.timer = None;
+                    self.presented_at = Duration::ZERO;
+                    self.sampled_sequence = 0;
+                    self.presentation = None;
+                    self.clock
+                        .set_running(self.active && self.current.is_some(), Instant::now());
+                    self.stream = Some(stream);
+                }
                 Err(error) => {
                     self.fail(error, cx);
                     return;
@@ -777,6 +816,7 @@ impl Player {
         self.decode = None;
         self.timer = None;
         self.candidate = None;
+        self.candidate_info = None;
         self.active = false;
         self.presentation = None;
         self.clock.set_running(false, Instant::now());

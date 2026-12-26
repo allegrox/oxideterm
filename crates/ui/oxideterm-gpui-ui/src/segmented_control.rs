@@ -101,6 +101,27 @@ pub fn segmented_control(
     let previous_left = previous_index as f32 * item_width;
     let animate = should_animate_selection(options, active_index, previous_index);
     let id = id.into();
+    let modern = tokens.is_modern_shell();
+    let sunken_pill_radius = if modern {
+        tokens.radii.sm.max(6.0)
+    } else {
+        tokens.radii.sm
+    };
+    let compact_pill_radius = if modern {
+        tokens.radii.md.max(8.0)
+    } else {
+        tokens.radii.md
+    };
+    let active_pill_border = if modern && !tokens.ui.is_light() {
+        rgba(0xffffff22)
+    } else {
+        crate::surface::control_border_color(tokens)
+    };
+    let active_pill_shadow = if modern {
+        crate::surface::modern_control_shadow(tokens)
+    } else {
+        theme_card_shadow(tokens)
+    };
     // The outer control already supplies its inset. The moving highlight must
     // fill the option cell so its size matches the pre-animation selection.
     let indicator = div()
@@ -108,36 +129,68 @@ pub fn segmented_control(
         .top(px(0.0))
         .bottom(px(0.0))
         .w(relative(item_width))
-        .rounded(px(tokens.radii.md));
+        .rounded(px(compact_pill_radius));
     let indicator = match options.layout {
         SegmentedControlLayout::Underline { .. } => indicator
             .top(gpui::auto())
             .h(px(2.0))
             .rounded_none()
             .bg(rgb(tokens.ui.accent)),
-        SegmentedControlLayout::Sunken => indicator
-            .rounded(px(tokens.radii.sm))
-            .bg(rgb(tokens.ui.bg_card))
-            .border_1()
-            .border_color(rgba((tokens.ui.border << 8) | 0xc0)),
+        SegmentedControlLayout::Sunken => {
+            let active_pill_bg = if tokens.ui.is_light() {
+                tokens.ui.bg_card
+            } else {
+                tokens.ui.bg_elevated
+            };
+            indicator
+                .rounded(px(sunken_pill_radius))
+                .child(crate::surface::opaque_control_surface(
+                    div()
+                        .size_full()
+                        .rounded(px(sunken_pill_radius))
+                        .bg(rgb(active_pill_bg))
+                        .border_1()
+                        .border_color(active_pill_border)
+                        .shadow(active_pill_shadow),
+                ))
+        }
         SegmentedControlLayout::Fill => indicator.bg(rgba((tokens.ui.accent << 8) | 0x26)),
-        SegmentedControlLayout::Compact { .. } => indicator
-            .border_1()
-            .border_color(color_for_background(
-                tokens.ui.border,
-                options.has_background_image,
-                0xb3,
+        SegmentedControlLayout::Compact { .. } => {
+            let active_pill_bg = if tokens.ui.is_light() {
+                tokens.ui.bg_card
+            } else {
+                tokens.ui.bg_elevated
+            };
+            indicator.child(crate::surface::opaque_control_surface(
+                div()
+                    .size_full()
+                    .rounded(px(compact_pill_radius))
+                    .border_1()
+                    .border_color(active_pill_border)
+                    .bg(rgb(active_pill_bg))
+                    .shadow(active_pill_shadow),
             ))
-            .bg(color_for_background(
-                tokens.ui.bg_panel,
-                options.has_background_image,
-                theme_glass_card_background_alpha(tokens),
-            ))
-            .shadow(theme_card_shadow(tokens)),
+        }
     };
-    let indicator = selection_indicator(tokens, id, indicator, previous_left, active_left, animate);
+    let indicator_id = ElementId::NamedChild(std::sync::Arc::new(id.clone()), "indicator".into());
+    let tablist_id = ElementId::NamedChild(std::sync::Arc::new(id), "tablist".into());
+    let indicator = selection_indicator(
+        tokens,
+        indicator_id,
+        indicator,
+        previous_left,
+        active_left,
+        animate,
+    );
 
-    let mut inner = div().relative().w_full().flex().flex_row().child(indicator);
+    let mut inner = div()
+        .id(tablist_id)
+        .role(gpui::Role::TabList)
+        .relative()
+        .w_full()
+        .flex()
+        .flex_row()
+        .child(indicator);
     for item in items {
         inner = inner.child(item);
     }
@@ -146,15 +199,23 @@ pub fn segmented_control(
         SegmentedControlLayout::Sunken => sunken_segmented_track(tokens).child(inner.h_full()),
         SegmentedControlLayout::Fill => div()
             .w_full()
-            .rounded(px(tokens.radii.lg))
+            .rounded(px(if modern {
+                tokens.radii.lg.max(10.0)
+            } else {
+                tokens.radii.lg
+            }))
             .border_1()
-            .border_color(rgb(tokens.ui.border))
+            .border_color(if modern {
+                crate::surface::control_border_color(tokens)
+            } else {
+                rgb(tokens.ui.border)
+            })
             .bg(color_for_background(
                 tokens.ui.bg_card,
                 options.has_background_image,
                 theme_glass_card_background_alpha(tokens),
             ))
-            .shadow(theme_card_shadow(tokens))
+            .when(!modern, |card| card.shadow(theme_card_shadow(tokens)))
             .p(px(8.0))
             .child(inner),
         SegmentedControlLayout::Compact { width } | SegmentedControlLayout::Underline { width } => {
@@ -244,23 +305,43 @@ pub fn estimate_segmented_control_width<'a>(
 
 pub fn sunken_segmented_track(tokens: &ThemeTokens) -> Div {
     crate::segmented_tabs(tokens)
-        .h(px(tokens.metrics.ui_tabs_list_height + 2.0))
-        .rounded(px(tokens.radii.md))
-        .bg(rgba((tokens.ui.bg_sunken << 8) | 0xc8))
-        .border_1()
-        .border_color(rgba((tokens.ui.border << 8) | 0x66))
-        .p(px(2.0))
 }
 
 pub fn sunken_segmented_item(tokens: &ThemeTokens, label: String, selected: bool) -> Div {
-    crate::segmented_tab(tokens, label, selected)
-        .bg(rgba(0x00000000))
+    // SegmentedControl paints its own sliding indicator behind items, so keep
+    // each cell's fill transparent while preserving typography and focus ring.
+    let theme = tokens.ui;
+    let focus_ring = crate::button::tauri_focus_visible_ring(tokens);
+    div()
+        .flex_1()
         .h_full()
         .min_h_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .rounded(px(tokens.radii.sm))
+        .px(px(tokens.metrics.ui_tabs_trigger_padding_x))
         .py_0()
         .whitespace_normal()
         .text_align(gpui::TextAlign::Center)
+        .text_size(px(tokens.metrics.ui_text_sm))
         .line_height(px(tokens.metrics.ui_text_sm + 2.0))
+        .font_weight(if selected {
+            gpui::FontWeight::SEMIBOLD
+        } else {
+            gpui::FontWeight::MEDIUM
+        })
+        .text_color(if selected {
+            rgb(theme.text_heading)
+        } else {
+            rgb(theme.text_muted)
+        })
+        .when(!selected, |trigger| {
+            trigger.hover(move |style| style.text_color(rgb(theme.text)))
+        })
+        .focus_visible(move |style| style.shadow(focus_ring))
+        .child(label)
 }
 
 pub fn segmented_control_item(tokens: &ThemeTokens, label: String, active: bool) -> Div {

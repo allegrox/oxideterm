@@ -125,9 +125,7 @@ impl ConnectionsViews {
                 store,
                 settings,
                 i18n,
-                |parent| {
-                    crate::conversion::runtime_proxy_hops_for_parent_path(router, parent, i18n)
-                },
+                router,
                 |id| match &standalone.record(id)?.launch {
                     StandaloneConnectionLaunch::RestoredRemoteDesktop { profile } => Some(profile),
                     _ => None,
@@ -199,6 +197,7 @@ impl ConnectionsViews {
 
     pub fn send_preflight(
         &self,
+        runtime: tokio::runtime::Handle,
         mut config: SshConfig,
         title: String,
         intent: SshConnectionIntent,
@@ -225,6 +224,7 @@ impl ConnectionsViews {
             return;
         }
         crate::workers::preflight(
+            runtime,
             config,
             title,
             intent,
@@ -328,7 +328,7 @@ pub fn interactive_retry(
             return Some(InteractiveRetry::Edit(profile.id.clone()));
         };
         let options = SshTerminalConnectionOptions {
-            terminal: profile.options.terminal.clone(),
+            terminal: profile.options.ssh_terminal(),
             dedicated_new_terminal_connection: profile.options.dedicated_new_terminal_connection,
             sftp_on_connect_policy: profile.options.sftp_on_connect_policy(),
             ssh_tools: profile.options.ssh_tools,

@@ -42,8 +42,7 @@ impl WorkspaceApp {
     fn mark_active_notification_center_view_read(&mut self) {
         match self.notification_center.active_view {
             WorkspaceActivityView::Notifications => {
-                self.notification_center.notifications.unread_count = 0;
-                self.notification_center.notifications.unread_critical_count = 0;
+                self.notification_center.notifications.mark_all_read();
             }
             WorkspaceActivityView::EventLog => {
                 self.notification_center.event_log.mark_read();
@@ -57,7 +56,7 @@ impl WorkspaceApp {
         let frame = NotificationFrame {
             tokens: self.tokens,
             i18n: self.i18n.clone(),
-            notifications: self.notification_center.notifications.clone(),
+            notifications: self.notification_center.notifications.snapshot.clone(),
             active_view: self.notification_center.active_view,
             has_background: self.background_surface_active("notification_center"),
             actions: NotificationActions::Audit,

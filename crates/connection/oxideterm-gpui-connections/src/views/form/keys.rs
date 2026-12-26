@@ -73,6 +73,14 @@ impl ConnectionFormState {
         let Some(form) = self.form.as_mut() else {
             return (FormKeyAction::NotHandled, false);
         };
+        // The saved FTP prompt has no other editable fields. Never let Tab
+        // move secret input into an invisible host or path field.
+        if form.ftp_login_prompt && key == "tab" {
+            form.field_focused = !form.empty_password;
+            form.focused_field = NewConnectionField::Password;
+            cx.notify();
+            return (FormKeyAction::Handled, form.field_focused);
+        }
         if !form.field_focused {
             return match key {
                 "escape" if form.transport_picker_open || form.appearance_popover_open => {
@@ -177,6 +185,12 @@ impl ConnectionFormState {
                 | NewConnectionField::UpstreamProxyUsername
         );
 
+        #[cfg(not(target_family = "wasm"))]
+        let focused_field_accepts_ime = focused_field_accepts_ime
+            || matches!(
+                form.focused_field,
+                NewConnectionField::LoginExpect | NewConnectionField::LoginText
+            );
         if uses_text_edit_modifier {
             let mut show_caret = false;
             match key {
@@ -239,6 +253,27 @@ impl ConnectionFormState {
             "enter" => (FormKeyAction::Submit, false),
             "tab" if tunnel_fields.is_some_and(<[_]>::is_empty) => (FormKeyAction::Handled, false),
             "tab" => {
+                #[cfg(not(target_family = "wasm"))]
+                if form.transport == NewConnectionTransport::Ssh
+                    && form.login_editor.enabled
+                    && form.active_drawer
+                        == Some(crate::form_state::ConnectionFormDrawer::LoginActions)
+                {
+                    use NewConnectionField::*;
+                    let mut fields = vec![LoginTimeout, LoginExpect];
+                    if form.login_editor.current().credential_id.is_none() {
+                        fields.push(LoginText);
+                    }
+                    if let Some(i) = fields.iter().position(|f| *f == form.focused_field) {
+                        form.focused_field =
+                            fields[(i + if modifiers.shift { fields.len() - 1 } else { 1 })
+                                % fields.len()];
+                        form.field_focused = true;
+                        clear_connection_selection(form);
+                        cx.notify();
+                        return (FormKeyAction::Handled, true);
+                    }
+                }
                 form.focused_field = if let Some(fields) = tunnel_fields {
                     let index = fields
                         .iter()

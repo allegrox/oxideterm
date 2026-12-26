@@ -146,7 +146,13 @@ impl WorkspaceApp {
         })
     }
 
-    pub(in crate::workspace) fn remove_ssh_node_record(&mut self, node_id: &NodeId) {
+    pub(in crate::workspace) fn remove_ssh_node_record(
+        &mut self,
+        node_id: &NodeId,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal_tools
+            .update(cx, |tools, cx| tools.forget_node_metadata(node_id, cx));
         self.forwarding_service
             .registry()
             .forget_inactive_session(&self.forwarding_session_id_for_node(node_id));
@@ -167,7 +173,7 @@ impl WorkspaceApp {
         self.public_mcp
             .invalidate_disconnected_nodes(&removed_nodes);
         for node_id in &removed_nodes {
-            self.remove_ssh_node_record(node_id);
+            self.remove_ssh_node_record(node_id, cx);
             self.saved_ssh_nodes
                 .retain(|_, saved_node_id| saved_node_id != node_id);
         }
@@ -308,7 +314,7 @@ impl WorkspaceApp {
                         }
                     }
                     self.resume_forward_starts(&node_id, &projected_readiness, cx);
-                    self.persist_session_tree_snapshot();
+                    self.queue_ssh_open_writes(Vec::new(),true,cx);
                     let connection_chain_node = self
                         .workspace_runtime
                         .read(cx)
@@ -600,6 +606,8 @@ runtime.resume_recovered_terminals(&node_id,&connection_id,recovered_connections
                 if let Some(node) = self.ssh_nodes.get_mut(&node_id) {
                     node.readiness = state.clone();
                 }
+                self.ide_workspace
+                    .update(cx, |ide, cx| ide.access_route_changed(&node_id, cx));
                 self.sync_ai_runtime_node_owner(&node_id, &state, cx);
                 self.resume_forward_starts(&node_id, &state, cx);
                 if node_readiness_became_ready(previous.as_ref(), &state) {
@@ -846,8 +854,25 @@ runtime.resume_recovered_terminals(&node_id,&connection_id,recovered_connections
                 );
                 true
             }
+            runtime_entity::NodeRuntimeEffect::CommandChannelChanged { connection_id } => {
+                self.ide_workspace.update(cx, |workspace, cx| {
+                    workspace.command_channel_changed(&connection_id, cx)
+                });
+                self.host_tools.update(cx, |tools, cx| {
+                    tools.command_channels_changed(&connection_id, cx)
+                });
+                self.refresh_port_scan_availability(&connection_id, cx);
+                false
+            }
             runtime_entity::NodeRuntimeEffect::RemoteEnvironmentReady { connection_id } => {
                 self.remote_environment_ready(&connection_id, cx);
+                self.ide_workspace.update(cx, |workspace, cx| {
+                    workspace.command_channel_changed(&connection_id, cx)
+                });
+                self.host_tools.update(cx, |tools, cx| {
+                    tools.command_channels_changed(&connection_id, cx)
+                });
+                self.refresh_port_scan_availability(&connection_id, cx);
                 false
             }
             runtime_entity::NodeRuntimeEffect::TerminalEndpointChanged => {
@@ -1182,10 +1207,6 @@ runtime.resume_recovered_terminals(&node_id,&connection_id,recovered_connections
                 affected_nodes,
             } => (connection_id, affected_nodes),
             runtime_entity::GraceClaim::Skip => return,
-            runtime_entity::GraceClaim::Exhausted => {
-                self.finish_reconnect_job(node_id, Err("Pipeline queue exhausted".to_string()), cx);
-                return;
-            }
         };
         let node_title = node.title.clone();
         let snapshot = self.node_reconnect_snapshot(node_id, &affected_nodes, cx);
@@ -1212,18 +1233,9 @@ runtime.resume_recovered_terminals(&node_id,&connection_id,recovered_connections
         self.log_reconnect_phase(node_id, ReconnectPhase::Snapshot, None);
 
         let node_id = node_id.clone();
-        let affected_transfer_nodes = affected_nodes
-            .iter()
-            .filter_map(|affected_node_id| {
-                self.node_router
-                    .connection_id_for_node(affected_node_id)
-                    .map(|connection_id| (affected_node_id.clone(), connection_id))
-            })
-            .collect::<Vec<_>>();
         let grace_probe_request = runtime_entity::ReconnectGraceProbeRequest {
             node_id,
             connection_id,
-            affected_transfer_nodes,
             old_connections_by_node,
             old_connection_count,
             progress_store: self.sftp_progress_store.clone(),
@@ -1284,7 +1296,7 @@ runtime.resume_recovered_terminals(&node_id,&connection_id,recovered_connections
 
     fn schedule_next_reconnect_cascade_node(&self, node_id: &NodeId, cx: &mut Context<Self>) {
         self.workspace_runtime.update(cx, |runtime, cx| {
-            runtime.schedule_next_reconnect_cascade(node_id, RECONNECT_CASCADE_DELAY, cx);
+            runtime.schedule_next_reconnect_cascade(node_id, cx);
         });
     }
 
@@ -1293,6 +1305,7 @@ runtime.resume_recovered_terminals(&node_id,&connection_id,recovered_connections
         generation: u64,
         cx: &mut Context<Self>,
     ) -> bool {
+        let mut started = false;
         while let Some((node_id, _parent_handoff)) = self
             .workspace_runtime
             .update(cx, |runtime, _cx| runtime.next_eligible_child(generation))
@@ -1303,10 +1316,12 @@ runtime.resume_recovered_terminals(&node_id,&connection_id,recovered_connections
                 None,
                 cx,
             ) {
-                return true;
+                started = true;
+            } else {
+                self.schedule_next_reconnect_cascade_node(&node_id, cx);
             }
         }
-        false
+        started
     }
 
     fn finish_reconnect_job(
@@ -1365,8 +1380,8 @@ runtime.resume_recovered_terminals(&node_id,&connection_id,recovered_connections
                 }
                 self.push_reconnect_notice(title, detail, variant, cx);
             }
-            self.workspace_runtime.update(cx, |runtime, _cx| {
-                runtime.release_reconnect_pipeline(node_id);
+            self.workspace_runtime.update(cx, |runtime, cx| {
+                runtime.release_reconnect_pipeline(node_id, cx);
             });
             let cleanup_node_id = node_id.clone();
             let started_at = job.started_at;

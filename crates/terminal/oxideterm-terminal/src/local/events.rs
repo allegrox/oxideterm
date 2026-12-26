@@ -23,6 +23,7 @@ impl LocalProtocolReplies {
             .try_iter()
             .filter_map(|event| {
                 let text = match event {
+                    AlacEvent::PtyWriteC1(bytes)=>return Some(Cow::Owned(bytes)),
                     AlacEvent::PtyWrite(text) => text,
                     AlacEvent::ColorRequest(index, formatter) => formatter(
                         color_for_alacritty_request(index, &self.palette, term.colors()),
@@ -87,6 +88,7 @@ impl EventListener for LocalEventListener {
         if matches!(
             &event,
             AlacEvent::PtyWrite(_)
+                | AlacEvent::PtyWriteC1(_)
                 | AlacEvent::ColorRequest(..)
                 | AlacEvent::TextAreaSizeRequest(_)
                 | AlacEvent::ColorSchemeRequest
@@ -119,14 +121,19 @@ impl EventListener for LocalEventListener {
 
 #[derive(Clone)]
 pub enum TerminalEvent {
+    SaveResume(Arc<crate::resume::Update>),
+    MimeClipboard(Arc<crate::mime_clipboard::Request>),
+    Activity(crate::signals::Signals),
     Output(Vec<u8>),
     /// Classified text only, never used for raw recording or replay.
     PrintableOutput(Vec<u8>),
     TriggerMatched(oxideterm_terminal_triggers::TriggerMatched),
+    LoginAction(Option<Box<crate::login::Notice>>),
     PrivilegePrompt(TerminalPrivilegePromptEvent),
     TitleChanged(String),
     TitleReset,
     Bell,
+    Notification(oxideterm_terminal_engine::event::NotificationWhen),
     Wakeup,
     BlinkChanged(bool),
     ChildExited(Option<i32>),

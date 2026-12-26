@@ -63,6 +63,7 @@ impl std::ops::DerefMut for TerminalCell {
 /// Heap-backed metadata omitted from the common single-codepoint, non-hyperlink cell.
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
 pub struct TerminalCellExtra {
+    pub sized: Option<oxideterm_terminal_attributes::SizedCell>,
     zerowidth: String,
     hyperlink: Option<String>,
     underline_color: Option<TerminalColor>,
@@ -123,6 +124,7 @@ impl TerminalCell {
             self.0 = CellStorage::Inline(**self);
         } else {
             self.set_shared_extra(Arc::new(TerminalCellExtra {
+                sized: None,
                 zerowidth,
                 hyperlink,
                 underline_color,
@@ -148,6 +150,10 @@ impl TerminalCell {
         }
     }
 
+    pub fn set_sized(&mut self, sized: oxideterm_terminal_attributes::SizedCell) {
+        self.update_extra(|extra| extra.sized = Some(sized));
+    }
+
     pub fn set_zerowidth(&mut self, zerowidth: String) {
         self.update_extra(|extra| extra.zerowidth = zerowidth);
     }
@@ -171,6 +177,15 @@ impl TerminalStyleOrigin {
     const BACKGROUND_EXPLICIT: u8 = 1 << 1;
     const FOREGROUND_DEFAULT_BACKGROUND: u8 = 1 << 2;
     const LEADING_WIDE_SPACER: u8 = 1 << 3;
+
+    /// The upper nibble holds slow/rapid blink, overline and frame, in that order.
+    pub const fn with_effects(self, effects: u8) -> Self {
+        Self((self.0 & 15) | (effects << 4))
+    }
+
+    pub const fn effects(self) -> u8 {
+        self.0 >> 4
+    }
 
     pub const fn new(foreground_explicit: bool, background_explicit: bool) -> Self {
         Self(
@@ -342,6 +357,115 @@ impl TerminalAttrs {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowContentSignature {
+    pub digest: u64,
+    // The niche keeps the optional digest at two words; partial edits can
+    // reuse the known right edge without scanning the whole padding suffix.
+    end: std::num::NonZeroUsize,
+}
+
+/// Negative results are authoritative only for the current cell buffer.
+/// An untracked edit must fall back to the original full inspection.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RowHints(u8);
+
+impl RowHints {
+    pub fn rendition(self) -> u8 {
+        self.0 >> 6
+    }
+    pub fn with_rendition(self, kind: u8) -> Self {
+        Self((self.0 & 63) | (kind << 6))
+    }
+    pub fn column_scale(self) -> usize {
+        1 + usize::from(self.rendition() != 0)
+    }
+    const KNOWN: u8 = 1;
+    const BIDI: u8 = 2;
+    const COLON: u8 = 4;
+    const LINK: u8 = 8;
+    const MIXED_TAIL: u8 = 16;
+    const HTTP_START: u8 = 32;
+
+    pub fn may_have_bidi(self) -> bool {
+        self.0 & (Self::KNOWN | Self::BIDI) != Self::KNOWN
+    }
+    pub fn may_have_colon(self) -> bool {
+        self.0 & (Self::KNOWN | Self::COLON) != Self::KNOWN
+    }
+    pub fn may_have_links(self) -> bool {
+        self.0 & (Self::KNOWN | Self::LINK) != Self::KNOWN
+    }
+    pub fn may_start_http(self) -> bool {
+        self.0 & (Self::KNOWN | Self::HTTP_START) != Self::KNOWN
+    }
+
+    fn observe(&mut self, cell: &TerminalCell) {
+        // Only rule out known LTR ranges. Extra scalars may themselves be RTL
+        // or contain part of a URL, even when the base character is ASCII.
+        if !matches!(cell.ch as u32, 0..=127 | 0x3040..=0x30ff | 0x3400..=0x9fff | 0xac00..=0xd7a3)
+        {
+            self.0 |= Self::BIDI;
+        }
+        if cell.ch == ':' {
+            self.0 |= Self::COLON;
+        }
+        if cell.ch == 'h' {
+            self.0 |= Self::HTTP_START;
+        }
+        if let Some(extra) = cell.extra() {
+            if !extra.zerowidth.is_empty() {
+                self.0 |= Self::BIDI | Self::COLON | Self::HTTP_START;
+            }
+            if extra.hyperlink.is_some() {
+                self.0 |= Self::LINK;
+            }
+        }
+    }
+}
+
+fn has_content(cell: &TerminalCell) -> bool {
+    !cell.ch.is_whitespace()
+        || !cell.zerowidth().is_empty()
+        || cell.style_origin.foreground_explicit()
+        || cell.style_origin.background_explicit()
+        || cell.style_origin.effects() != 0
+        || cell.extra().is_some_and(|e| e.sized.is_some())
+        || cell.attrs != Default::default()
+        || cell.hyperlink().is_some()
+}
+
+/// Accumulate facts while converting the grid. Repeated viewport padding
+/// needs only one observation; its actual paint is still part of the key.
+#[derive(Default)]
+pub struct RowScan {
+    hints: RowHints,
+    end: usize,
+    tail: Option<TerminalPaint>,
+}
+
+impl RowScan {
+    #[inline]
+    pub fn observe(&mut self, col: usize, cell: &TerminalCell) {
+        self.hints.observe(cell);
+        if has_content(cell) {
+            self.end = col + 1;
+            self.tail = None;
+            self.hints.0 &= !RowHints::MIXED_TAIL;
+        } else if cell.extra().is_some() || *self.tail.get_or_insert(**cell) != **cell {
+            self.hints.0 |= RowHints::MIXED_TAIL;
+        }
+    }
+
+    fn inspect(cells: &[TerminalCell]) -> Self {
+        let mut scan = Self::default();
+        for (col, cell) in cells.iter().enumerate() {
+            scan.observe(col, cell);
+        }
+        scan
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TerminalRow {
     /// Stable presentation identity assigned by the pane. Zero means unassigned.
@@ -352,7 +476,10 @@ pub struct TerminalRow {
     pub cells: Arc<Vec<TerminalCell>>,
     pub wrapped: bool,
     pub active_input: bool,
+    pub hints: RowHints,
     pub signature: u64,
+    /// Output identity excludes input focus and unstyled trailing grid padding.
+    pub timestamp_signature: Option<RowContentSignature>,
 }
 
 impl TerminalRow {
@@ -380,18 +507,171 @@ impl TerminalRow {
     pub fn cells_mut(&mut self) -> &mut Vec<TerminalCell> {
         // Snapshot rows can share unchanged cell buffers across frames. Writers
         // use copy-on-write so older snapshots remain stable.
+        self.hints = RowHints::default().with_rendition(self.hints.rendition());
         Arc::make_mut(&mut self.cells)
     }
 
     pub fn refresh_signature(&mut self) {
-        self.signature = self.compute_signature();
+        self.finish_scan(RowScan::inspect(&self.cells));
+    }
+
+    pub fn finish_scan(&mut self, scan: RowScan) {
+        self.hints =
+            RowHints(scan.hints.0 | RowHints::KNOWN).with_rendition(self.hints.rendition());
+        (self.signature, self.timestamp_signature) = self.signatures(&scan);
     }
 
     pub fn compute_signature(&self) -> u64 {
-        let mut hasher = ROW_SIGNATURE_HASHER.build_hasher();
-        self.wrapped.hash(&mut hasher);
-        self.cells.hash(&mut hasher);
-        hasher.finish() ^ u64::from(self.active_input)
+        self.signatures(&RowScan::inspect(&self.cells)).0
+    }
+
+    fn signatures(&self, scan: &RowScan) -> (u64, Option<RowContentSignature>) {
+        let end = scan.end;
+        let uniform = scan.hints.0 & RowHints::MIXED_TAIL == 0;
+        let (paint, content) = self.cell_digest(0..self.cells.len(), end, uniform);
+        let mut header = ROW_SIGNATURE_HASHER.build_hasher();
+        self.wrapped.hash(&mut header);
+        if self.hints.rendition() != 0 {
+            self.hints.rendition().hash(&mut header);
+        }
+        let timestamp = std::num::NonZeroUsize::new(end).map(|end| RowContentSignature {
+            digest: content ^ header.finish(),
+            end,
+        });
+        self.cells.len().hash(&mut header);
+        if uniform && end < self.cells.len() {
+            self.cells[end].hash(&mut header);
+        }
+        (
+            header.finish() ^ u64::from(self.active_input) ^ paint,
+            timestamp,
+        )
+    }
+
+    const SIGNATURE_BLOCK: usize = 16;
+
+    // Hash the common payload once. The paint key also covers origin flags,
+    // underline colors and padding. Position disambiguates swapped blocks.
+    fn cell_digest(
+        &self,
+        columns: std::ops::Range<usize>,
+        content_end: usize,
+        uniform: bool,
+    ) -> (u64, u64) {
+        const BLOCK: usize = TerminalRow::SIGNATURE_BLOCK;
+        let first = columns.start / BLOCK;
+        let limit = if uniform {
+            content_end
+        } else {
+            self.cells.len()
+        };
+        if first * BLOCK >= limit {
+            return (0, 0);
+        }
+        let end = (columns.end.div_ceil(BLOCK) * BLOCK).min(limit);
+        let mut paint = 0;
+        let mut content = 0;
+        for (offset, block) in self.cells[first * BLOCK..end].chunks(BLOCK).enumerate() {
+            let index = first + offset;
+            let n = content_end.saturating_sub(index * BLOCK).min(block.len());
+            let mut hash = ROW_SIGNATURE_HASHER.build_hasher();
+            index.hash(&mut hash);
+            n.hash(&mut hash);
+            let mut details = ROW_SIGNATURE_HASHER.build_hasher();
+            index.hash(&mut details);
+            let mut origins = 0u128;
+            for (i, cell) in block[..n].iter().enumerate() {
+                cell.ch.hash(&mut hash);
+                cell.fg.hash(&mut hash);
+                cell.bg.hash(&mut hash);
+                cell.attrs.hash(&mut hash);
+                cell.wide.hash(&mut hash);
+                if let Some(extra) = cell.extra() {
+                    i.hash(&mut details);
+                    extra.underline_color.hash(&mut details);
+                    if !extra.zerowidth.is_empty() || extra.hyperlink.is_some() {
+                        i.hash(&mut hash);
+                        extra.zerowidth.hash(&mut hash);
+                        extra.hyperlink.hash(&mut hash);
+                    }
+                }
+                origins = (origins << 8) | u128::from(cell.style_origin.0);
+            }
+            let common = hash.finish();
+            if n != 0 {
+                content ^= common;
+            }
+            origins.hash(&mut details);
+            block[n..].hash(&mut details);
+            paint ^= common.rotate_left(17) ^ details.finish();
+        }
+        (paint, content)
+    }
+
+    /// Patch a fixed-width row without hashing or copying unaffected cells
+    /// when the previous frame has already been released by its readers.
+    pub fn replace_columns(
+        &mut self,
+        columns: std::ops::Range<usize>,
+        replace: impl FnOnce(&mut [TerminalCell]),
+    ) {
+        // Cursor travel can span a full row even for a short edit. When
+        // touching most blocks, one complete hash costs less than two deltas.
+        let old_end = self.timestamp_signature.map_or(0, |s| s.end.get());
+        let uniform = self.hints.0 & RowHints::MIXED_TAIL == 0;
+        if self.hints.0 & RowHints::KNOWN == 0
+            || (columns.end >= old_end && (!uniform || columns.end == self.cells.len()))
+            || (columns.end.div_ceil(Self::SIGNATURE_BLOCK) - columns.start / Self::SIGNATURE_BLOCK)
+                * 2
+                >= self.cells.len().div_ceil(Self::SIGNATURE_BLOCK)
+        {
+            replace(&mut Arc::make_mut(&mut self.cells)[columns]);
+            self.refresh_signature();
+        } else {
+            let (paint, content) = self.cell_digest(columns.clone(), old_end, uniform);
+            replace(&mut Arc::make_mut(&mut self.cells)[columns.clone()]);
+            // Retaining a positive hint can only trigger extra inspection.
+            // New RTL cells, colons and hyperlinks must be visible immediately.
+            for cell in &self.cells[columns.clone()] {
+                self.hints.observe(cell);
+            }
+            let end = if old_end > columns.end {
+                old_end
+            } else {
+                let end = self.cells[..columns.end]
+                    .iter()
+                    .rposition(has_content)
+                    .map_or(0, |i| i + 1);
+                if self.cells[end..columns.end]
+                    .iter()
+                    .any(|cell| cell != &self.cells[columns.end])
+                {
+                    self.refresh_signature();
+                    return;
+                }
+                end
+            };
+            // When an edit spans a gap, untouched blocks can switch between
+            // padding and interior spaces. Rebuild only on that boundary case.
+            if old_end != end
+                && (old_end.min(end)
+                    < columns.start / Self::SIGNATURE_BLOCK * Self::SIGNATURE_BLOCK
+                    || old_end == 0
+                    || end == 0)
+            {
+                self.refresh_signature();
+                return;
+            }
+            let (new_paint, new_content) = self.cell_digest(columns, end, uniform);
+            self.signature ^= paint ^ new_paint;
+            if let (Some(timestamp), Some(end)) = (
+                &mut self.timestamp_signature,
+                std::num::NonZeroUsize::new(end),
+            ) {
+                timestamp.digest ^= content ^ new_content;
+                timestamp.end = end;
+            }
+        }
     }
 
     /// Active-input semantics can change with no change to the cell buffer.
@@ -525,6 +805,8 @@ mod tests {
             wrapped: false,
             active_input: false,
             signature: 0,
+            timestamp_signature: None,
+            hints: Default::default(),
         };
         row.refresh_signature();
         let first = row.signature;
@@ -533,5 +815,39 @@ mod tests {
         row.refresh_signature();
 
         assert_ne!(first, row.signature);
+
+        // A wide viewport uses the delta path even when the edit straddles
+        // a block boundary. Swapping distinct cells must not cancel out.
+        row.cells_mut().resize(120, test_cell('a'));
+        row.cells_mut()[15].ch = 'b';
+        row.refresh_signature();
+        let before = row.clone();
+        row.replace_columns(15..17, |pair| pair.swap(0, 1));
+        assert_eq!((row.cells[15].ch, row.cells[16].ch), ('a', 'b'));
+        assert_eq!((before.cells[15].ch, before.cells[16].ch), ('b', 'a'));
+        assert_ne!(row.signature, before.signature);
+        assert_eq!(row.signature, row.compute_signature());
+        assert_ne!(row.timestamp_signature, before.timestamp_signature);
+        let content = row.timestamp_signature;
+        row.cells_mut().resize(186, test_cell(' '));
+        row.refresh_signature();
+        assert_eq!(row.timestamp_signature, content);
+        row.replace_columns(155..156, |cells| cells[0].ch = 'x');
+        assert_ne!(row.timestamp_signature, content);
+        row.replace_columns(155..156, |cells| cells[0].ch = ' ');
+        assert_eq!(row.timestamp_signature, content);
+        let plain = row.signature;
+        row.replace_columns(120..121, |cells| cells[0].ch = 'x');
+        assert_eq!(row.signature, row.compute_signature());
+        row.replace_columns(120..121, |cells| cells[0].ch = ' ');
+        assert_eq!(row.signature, plain);
+        // A blank carrying a distinct paint must invalidate the row even
+        // though it is outside the timestamp's meaningful content.
+        row.replace_columns(166..167, |cells| {
+            cells[0].bg = TerminalColor::rgb(12, 34, 56)
+        });
+        assert_ne!(row.signature, plain);
+        assert_eq!(row.signature, row.compute_signature());
+        assert_eq!(row.timestamp_signature, content);
     }
 }

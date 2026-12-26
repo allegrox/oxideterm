@@ -5,11 +5,11 @@
 // project (https://github.com/alacritty/alacritty).
 // Adapted by OxideTerm from vte 0.15.0, src/ansi.rs. See ../../NOTICE.
 
-use std::str::{self, FromStr};
+use std::str;
 
 use log::debug;
 
-use super::{CursorIcon, CursorShape, Handler, NamedColor, Rgb};
+use super::{CursorShape, Handler, NamedColor, Rgb};
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Hyperlink {
@@ -84,6 +84,7 @@ pub(super) fn parse_number(input: &[u8]) -> Option<u8> {
 
 #[inline]
 pub(super) fn dispatch(handler: &mut impl Handler, params: &[&[u8]], bell_terminated: bool) {
+    use crate::event::NotificationWhen;
     let terminator = if bell_terminated { "\x07" } else { "\x1b\\" };
 
     // OSC payloads can contain clipboard text, tokens or private URLs.
@@ -96,6 +97,41 @@ pub(super) fn dispatch(handler: &mut impl Handler, params: &[&[u8]], bell_termin
     }
 
     match params[0] {
+        b"5522" => handler.mime_clipboard(params),
+        b"7577" if params.len() == 2 => handler.resume_program(params[1]),
+        b"7501" | b"3008" | b"133" | b"633" => handler.program_activity(params),
+        b"9" if params.get(1) == Some(&b"4".as_slice()) => handler.program_activity(params),
+        // Never forward remote text, identifiers, links or buttons to the desktop.
+        b"9" if params.len() >= 2 && !params[1].is_empty() => {
+            // Numeric subcommands belong to ConEmu (e.g. OSC 9;4 progress).
+            if params.len() == 2 || !params[1].iter().all(u8::is_ascii_digit) {
+                handler.request_notification(&[], NotificationWhen::Always, true, true);
+            }
+        },
+        b"777" if params.get(1) == Some(&b"notify".as_slice()) && params[2..].iter().any(|field| !field.is_empty()) => {
+            handler.request_notification(&[], NotificationWhen::Always, true, true);
+        },
+        b"99" if params.len() >= 3 && params[1].len() <= 1024 => {
+            let mut when = NotificationWhen::Always;
+            let mut id = &[][..];
+            let mut done = true;
+            for field in params[1].split(|b| *b == b':') {
+                match field {
+                    b"p=title" | b"p=body" | b"d=1" | b"o=always" => (),
+                    b"o=unfocused" => when = when.max(NotificationWhen::Unfocused),
+                    b"o=invisible" => when = NotificationWhen::Invisible,
+                    b"d=0" => done = false,
+                    _ if field.starts_with(b"i=") => {
+                        id = &field[2..];
+                        if id.len() > 64 { return; }
+                    },
+                    // Only the final title/body chunk may trigger attention.
+                    _ if field.starts_with(b"p=") || field.starts_with(b"d=") || field.starts_with(b"o=") => return,
+                    _ => (),
+                }
+            }
+            handler.request_notification(id, when, done, params[2..].iter().any(|field| !field.is_empty()));
+        },
         // Set window title.
         b"0" | b"2" => {
             if params.len() >= 2 {
@@ -213,10 +249,8 @@ pub(super) fn dispatch(handler: &mut impl Handler, params: &[&[u8]], bell_termin
 
         // Set mouse cursor shape.
         b"22" if params.len() == 2 => {
-            let shape = String::from_utf8_lossy(params[1]);
-            match CursorIcon::from_str(&shape) {
-                Ok(cursor_icon) => handler.set_mouse_cursor_icon(cursor_icon),
-                Err(_) => debug!("unrecognized OSC 22 cursor shape"),
+            if let Ok(shape) = str::from_utf8(params[1]) {
+                handler.mouse_pointer(shape);
             }
         },
 

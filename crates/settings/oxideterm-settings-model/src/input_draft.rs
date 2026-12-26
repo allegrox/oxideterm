@@ -316,7 +316,9 @@ pub fn persisted_settings_input_value(
             .map(|p| oxideterm_ai::provider_proxy::ProviderProxy::read(p).no_proxy)
             .unwrap_or_default(),
         SettingsInput::AiProxyPassword(_) | SettingsInput::AiProviderNewModel(_) => String::new(),
-        SettingsInput::AiProviderApiKey(_) => String::new(),
+        SettingsInput::AiProviderApiKey(_)
+        | SettingsInput::AiProviderNewHeaderKey(_)
+        | SettingsInput::AiProviderNewHeaderValue(_) => String::new(),
         SettingsInput::AiAcpAgentDisplayName(index) => settings
             .ai
             .acp_agents
@@ -394,8 +396,8 @@ pub fn persisted_settings_input_value(
     Some(value)
 }
 
-pub fn apply_persisted_settings_input_draft(
-    settings: &mut PersistedSettings,
+pub fn apply_background_input_draft(
+    style: &mut oxideterm_settings::BackgroundStyle,
     input: SettingsInput,
     draft: &str,
 ) -> SettingsInputDraftApply {
@@ -412,20 +414,13 @@ pub fn apply_persisted_settings_input_draft(
                 };
                 Some(color)
             };
-            let effect = settings
-                .terminal
-                .background_effect
-                .get_or_insert_with(Default::default);
+            let effect = style.effect.get_or_insert_with(Default::default);
             if let Some(color) = color {
                 let colors = effect.colors.get_or_insert([0x6fa8dc, 0x75c9bb]);
                 colors[index] = color;
             } else {
                 effect.colors = None;
             }
-            SettingsInputDraftApply::Applied
-        }
-        SettingsInput::TerminalCustomFontFamily => {
-            settings.terminal.custom_font_family = draft.trim().to_string();
             SettingsInputDraftApply::Applied
         }
         SettingsInput::BackgroundMaxWidth
@@ -449,19 +444,35 @@ pub fn apply_persisted_settings_input_draft(
                 Some(value)
             };
             match input {
-                SettingsInput::BackgroundMaxWidth => settings.terminal.background_max_width = value,
-                SettingsInput::BackgroundMaxHeight => {
-                    settings.terminal.background_max_height = value
-                }
+                SettingsInput::BackgroundMaxWidth => style.max_width = value,
+                SettingsInput::BackgroundMaxHeight => style.max_height = value,
                 SettingsInput::BackgroundEffectMaxFps => {
-                    settings
-                        .terminal
-                        .background_effect
-                        .get_or_insert_with(Default::default)
-                        .max_fps = value;
+                    style.effect.get_or_insert_with(Default::default).max_fps = value;
                 }
-                _ => settings.terminal.background_max_fps = value,
+                _ => style.max_fps = value,
             }
+            SettingsInputDraftApply::Applied
+        }
+        _ => SettingsInputDraftApply::Unhandled,
+    }
+}
+
+pub fn apply_persisted_settings_input_draft(
+    settings: &mut PersistedSettings,
+    input: SettingsInput,
+    draft: &str,
+) -> SettingsInputDraftApply {
+    match input {
+        input if input.is_background() => {
+            let mut style = settings.terminal.background_style();
+            let result = apply_background_input_draft(&mut style, input, draft);
+            if matches!(result, SettingsInputDraftApply::Applied) {
+                settings.terminal.apply_background_style(style);
+            }
+            result
+        }
+        SettingsInput::TerminalCustomFontFamily => {
+            settings.terminal.custom_font_family = draft.trim().to_string();
             SettingsInputDraftApply::Applied
         }
         SettingsInput::TerminalCjkFontFamily => {
@@ -1671,6 +1682,24 @@ mod tests {
             Some("")
         );
         assert!(!settings.ai.user_context_windows.contains_key("openai"));
+
+        // Filtering and pinning must not redirect the editor to a different JSON slot.
+        settings.ai.providers.insert(0, serde_json::Value::Null);
+        settings.ai.providers[1]["models"] = serde_json::json!(["other", null, "gpt-4o", "gpt-5"]);
+        settings.ai.active_provider_id = Some("openai".into());
+        settings.ai.active_model = Some("gpt-5".into());
+        let (panels, _) = crate::ai_model_context_window_panels(&settings, "gpt", false).unwrap();
+        let panel = &panels[0];
+        assert_eq!(
+            panel.models,
+            [(3, "gpt-5".to_owned()), (2, "gpt-4o".to_owned())]
+        );
+        let pinned = SettingsInput::AiModelContextWindow(panel.provider_index, panel.models[0].0);
+        apply_persisted_settings_input_draft(&mut settings, pinned, "128k");
+        assert_eq!(
+            settings.ai.user_context_windows["openai"],
+            serde_json::json!({"gpt-5":128000})
+        );
     }
 
     #[test]

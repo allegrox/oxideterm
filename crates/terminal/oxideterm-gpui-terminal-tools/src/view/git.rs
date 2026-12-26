@@ -5,6 +5,7 @@
 
 use super::*;
 mod paths;
+pub(super) use paths::PathRows;
 use paths::terminal_git_path_label;
 impl PanelView {
     pub(super) fn render_terminal_git_branch_picker(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -33,8 +34,8 @@ impl PanelView {
             )
             .gap(px(6.0))
             .absolute()
-            // The retired command input no longer adds a second row below the toolbar.
-            .bottom(px(TERMINAL_COMMAND_TOOLBAR_HEIGHT))
+            // Anchor cleanly above the 32px command bar with the shared popover gap.
+            .bottom(px(TERMINAL_COMMAND_BAR_POPOVER_BOTTOM))
             .left(px(left))
             .occlude()
             .text_size(px(12.0))
@@ -47,7 +48,7 @@ impl PanelView {
         );
 
         if let Some(snapshot) = snapshot {
-            panel = panel.child(self.render_terminal_git_context_header(snapshot, cx));
+            panel = panel.child(self.render_terminal_git_context_header(&snapshot, cx));
         }
         panel = panel.child(self.render_terminal_git_section_tabs(
             active_section,
@@ -77,7 +78,7 @@ impl PanelView {
 
     pub(super) fn render_terminal_git_context_header(
         &self,
-        snapshot: oxideterm_environment::GitRepositorySnapshot,
+        snapshot: &oxideterm_environment::GitRepositorySnapshot,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.tokens.ui;
@@ -86,9 +87,10 @@ impl PanelView {
         } else {
             snapshot.branch.display_text().to_string()
         };
-        let repo_root = snapshot.repo_root;
-        let repository_name = terminal_git_path_label(&repo_root).file_name.to_string();
-        let status = snapshot.status;
+        let repository_name = terminal_git_path_label(&snapshot.repo_root)
+            .file_name
+            .to_string();
+        let status = &snapshot.status;
         let upstream = status.upstream().map(str::to_string);
         let ahead = status.ahead();
         let behind = status.behind();
@@ -116,7 +118,7 @@ impl PanelView {
                 LucideIcon::ArrowDown,
                 (behind > 0).then_some(behind),
                 if behind > 0 {
-                    rgba(0x67e8f9ff)
+                    rgb(theme.info)
                 } else {
                     rgb(theme.text_muted)
                 },
@@ -128,7 +130,7 @@ impl PanelView {
                 LucideIcon::ArrowUp,
                 (ahead > 0).then_some(ahead),
                 if ahead > 0 {
-                    rgba(0x86efacff)
+                    rgb(theme.success)
                 } else {
                     rgb(theme.text_muted)
                 },
@@ -337,8 +339,8 @@ impl PanelView {
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _event, _window, cx| {
-                this.terminal.update(cx, |terminal, _cx| {
-                    terminal.set_git_panel_active_section(section);
+                this.terminal.update(cx, |terminal, cx| {
+                    terminal.set_git_panel_active_section(section, cx);
                 });
                 cx.stop_propagation();
                 cx.notify();
@@ -385,11 +387,22 @@ impl PanelView {
         } else {
             let has_visible_branches = !visible_branches.is_empty();
             if has_visible_branches {
-                let mut list = div().flex().flex_col().gap(px(2.0));
-                for branch in visible_branches {
-                    list = list.child(self.render_terminal_git_branch_row(branch, cx));
-                }
-                section = section.child(list);
+                let owner = cx.entity();
+                let state = self.terminal.read(cx).git_list_state();
+                section = section.child(directory::directory_list(
+                    state,
+                    directory::list_spec(),
+                    visible_branches.len(),
+                    move |i, cx| {
+                        owner.update(cx, |view, cx| {
+                            view.render_terminal_git_branch_row(
+                                i,
+                                visible_branches[i].as_ref().clone(),
+                                cx,
+                            )
+                        })
+                    },
+                ));
             } else if query_checkout_candidate.is_none()
                 && query_create_candidate.is_none()
                 && query_remote_tracking_candidate.is_none()
@@ -439,14 +452,36 @@ impl PanelView {
     }
 
     pub(super) fn render_terminal_git_changes_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (changed_paths, staged_count) = self
-            .active_terminal_git_snapshot(cx)
-            .map(|snapshot| {
-                let status = snapshot.status;
-                (status.paths().to_vec(), status.staged())
-            })
-            .unwrap_or_default();
-
+        use oxideterm_environment::GitProbeState;
+        let state = self
+            .git_key
+            .as_ref()
+            .and_then(|k| self.terminal.read(cx).git_probe_state(k));
+        let snapshot = self.active_terminal_git_snapshot(cx);
+        match state {
+            Some(GitProbeState::Ready) => {}
+            Some(GitProbeState::Loading) if snapshot.is_some() => {}
+            None | Some(GitProbeState::Loading | GitProbeState::Unknown) => {
+                return self.render_terminal_git_branch_message(
+                    LucideIcon::LoaderCircle,
+                    self.i18n.t("terminal.git.loading_status"),
+                );
+            }
+            _ => {
+                return self
+                    .render_terminal_git_branch_error(self.i18n.t("terminal.git.status_failed"));
+            }
+        }
+        let Some(snapshot) = snapshot else {
+            return self
+                .render_terminal_git_branch_error(self.i18n.t("terminal.git.status_failed"));
+        };
+        let changed_paths = snapshot.status.paths();
+        let staged_count = snapshot.status.staged();
+        if changed_paths.is_empty() && snapshot.status.is_dirty() {
+            return self
+                .render_terminal_git_branch_error(self.i18n.t("terminal.git.status_failed"));
+        }
         if changed_paths.is_empty() {
             return self.render_terminal_git_clean_changes_state();
         }
@@ -456,7 +491,7 @@ impl PanelView {
             .flex_col()
             .gap(px(8.0))
             .child(self.render_terminal_git_commit_controls(staged_count, cx))
-            .child(self.render_terminal_git_path_list(changed_paths, cx))
+            .child(self.render_terminal_git_path_list(snapshot, cx))
             .into_any_element()
     }
 
@@ -531,7 +566,7 @@ impl PanelView {
                         .px(px(4.0))
                         .truncate()
                         .text_size(px(11.0))
-                        .text_color(rgba(0xfca5a5ff))
+                        .text_color(rgb(theme.error))
                         .child(error),
                 )
             })
@@ -551,7 +586,7 @@ impl PanelView {
             .child(Self::render_lucide_icon(
                 LucideIcon::CheckCircle,
                 18.0,
-                rgba(0x86efacff),
+                rgb(theme.success),
             ))
             .child(
                 div()
@@ -974,7 +1009,7 @@ impl PanelView {
             .gap(px(2.0))
             .text_size(px(10.0))
             .text_color(color)
-            .bg(rgba(0x00000026))
+            .bg(rgba((self.tokens.ui.bg_sunken << 8) | 0xb3))
             .child(Self::render_lucide_icon(icon, 10.0, color))
             .child(count.to_string())
             .into_any_element()
@@ -998,7 +1033,7 @@ impl PanelView {
             .idle_text_tone(ActionChipTextTone::Primary)
             .hover_border_accent(true);
         let foreground = if has_error {
-            rgba(0xfca5a5ff)
+            rgb(self.tokens.ui.error)
         } else {
             action_chip_foreground(&self.tokens, options)
         };
@@ -1026,6 +1061,7 @@ impl PanelView {
 
     pub(super) fn render_terminal_git_branch_row(
         &self,
+        index: usize,
         branch: oxideterm_environment::GitBranchReference,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1082,9 +1118,10 @@ impl PanelView {
             .hover(move |style| style.bg(rgb(theme.bg_hover)))
             .on_mouse_move(cx.listener({
                 move |this, _event: &MouseMoveEvent, _window, cx| {
-                    if this.terminal.update(cx, |terminal, _cx| {
-                        terminal.set_git_branch_highlight(&branch_name)
-                    }) {
+                    if this
+                        .terminal
+                        .update(cx, |terminal, _cx| terminal.set_git_branch_highlight(index))
+                    {
                         cx.notify();
                     }
                 }

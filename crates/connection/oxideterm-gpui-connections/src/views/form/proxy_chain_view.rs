@@ -230,7 +230,7 @@ impl ConnectionFormView {
                     .tunnel
                     .as_ref()
                     .and_then(|tunnel| tunnel.host_id.as_deref());
-                let connections = self.environment.connections.clone();
+                let connections = &self.environment.connections;
                 if connections.is_empty() {
                     popup = popup.child(
                         div()
@@ -240,7 +240,8 @@ impl ConnectionFormView {
                             .child(self.i18n.t("ssh_tunnel.choose_host")),
                     );
                 }
-                for host in connections {
+                for host in connections.iter() {
+                    let host_id = host.id.clone();
                     let selected = selected_id == Some(host.id.as_str());
                     let label = format!(
                         "{} · {}@{}:{}",
@@ -252,7 +253,7 @@ impl ConnectionFormView {
                         false,
                         cx.listener(move |this, _, _, cx| {
                             this.close_new_connection_select(cx);
-                            this.request(FormAction::SelectTunnelHost(host.id.clone()), None, cx);
+                            this.request(FormAction::SelectTunnelHost(host_id.clone()), None, cx);
                             cx.stop_propagation();
                             cx.notify();
                         }),
@@ -334,7 +335,7 @@ impl ConnectionFormView {
                         cx.notify();
                     }),
                 ));
-                for connection in self.environment.connections.clone() {
+                for connection in self.environment.connections.iter() {
                     let selected = selected_connection_id == Some(connection.id.as_str());
                     let connection_id = connection.id.clone();
                     let label = format!(
@@ -567,6 +568,126 @@ impl ConnectionFormView {
                         cx.listener(move |this, _event, _window, cx| {
                             this.close_new_connection_select(cx);
                             this.set_new_connection_upstream_proxy_auth(auth, secondary, cx);
+                            cx.stop_propagation();
+                        }),
+                    ));
+                }
+            }
+            NewConnectionSelect::SshTerm => {
+                let (selected_term, custom_open) = self
+                    .connection_form_state(cx)
+                    .form
+                    .as_ref()
+                    .map(|form| {
+                        let trimmed = form
+                            .terminal
+                            .term_type
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let is_custom = form.terminal_term_custom
+                            || trimmed
+                                .as_deref()
+                                .is_some_and(|s| !TERMINAL_TYPE_PRESETS.contains(&s));
+                        (trimmed, is_custom)
+                    })
+                    .unwrap_or((None, false));
+                let default_label = self
+                    .i18n
+                    .t("ssh.form.terminal_use_application_default")
+                    .replace("{{value}}", DEFAULT_TERMINAL_TYPE);
+                popup = popup.child(select_option_action(
+                    select_option(
+                        &self.tokens,
+                        default_label,
+                        !custom_open && selected_term.is_none(),
+                    ),
+                    false,
+                    false,
+                    cx.listener(|this, _event, _window, cx| {
+                        this.close_new_connection_select(cx);
+                        this.select_terminal_term(None, cx);
+                        cx.stop_propagation();
+                    }),
+                ));
+                for &term in TERMINAL_TYPE_PRESETS {
+                    let is_selected = !custom_open && selected_term.as_deref() == Some(term);
+                    popup = popup.child(select_option_action(
+                        select_option(&self.tokens, term.to_string(), is_selected),
+                        false,
+                        false,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.close_new_connection_select(cx);
+                            this.select_terminal_term(Some(term), cx);
+                            cx.stop_propagation();
+                        }),
+                    ));
+                }
+                popup = popup.child(select_option_action(
+                    select_option(
+                        &self.tokens,
+                        self.i18n.t("ssh.form.term_type_custom_option"),
+                        custom_open,
+                    ),
+                    false,
+                    false,
+                    cx.listener(|this, _event, _window, cx| {
+                        this.close_new_connection_select(cx);
+                        this.select_custom_terminal_term(cx);
+                        cx.stop_propagation();
+                    }),
+                ));
+            }
+            NewConnectionSelect::TerminalEmulationMode => {
+                let selected = self
+                    .connection_form_state(cx)
+                    .form
+                    .as_ref()
+                    .and_then(|form| form.terminal.emulation_mode);
+                let default_label = self
+                    .i18n
+                    .t("ssh.form.terminal_use_application_default")
+                    .replace("{{value}}", &self.i18n.t("ssh.form.emulation_mode_auto"));
+                popup = popup.child(select_option_action(
+                    select_option(&self.tokens, default_label, selected.is_none()),
+                    false,
+                    false,
+                    cx.listener(|this, _event, _window, cx| {
+                        this.close_new_connection_select(cx);
+                        this.set_new_connection_terminal_emulation_mode(None, cx);
+                        cx.stop_propagation();
+                    }),
+                ));
+                for (mode, label_key) in [
+                    (
+                        ConnectionTerminalEmulationMode::Xterm,
+                        "ssh.form.emulation_mode_xterm",
+                    ),
+                    (
+                        ConnectionTerminalEmulationMode::Vt320,
+                        "ssh.form.emulation_mode_vt320",
+                    ),
+                    (
+                        ConnectionTerminalEmulationMode::Vt220,
+                        "ssh.form.emulation_mode_vt220",
+                    ),
+                    (
+                        ConnectionTerminalEmulationMode::Vt100,
+                        "ssh.form.emulation_mode_vt100",
+                    ),
+                    (
+                        ConnectionTerminalEmulationMode::Vt52,
+                        "ssh.form.emulation_mode_vt52",
+                    ),
+                ] {
+                    popup = popup.child(select_option_action(
+                        select_option(&self.tokens, self.i18n.t(label_key), selected == Some(mode)),
+                        false,
+                        false,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.close_new_connection_select(cx);
+                            this.set_new_connection_terminal_emulation_mode(Some(mode), cx);
                             cx.stop_propagation();
                         }),
                     ));
@@ -1730,7 +1851,17 @@ impl ConnectionFormView {
         }
         let theme = self.tokens.ui;
         let light = theme.is_light();
-        let top_radius = oxideterm_gpui_ui::modal::rounded_shell_child_radius(self.tokens.radii.lg);
+        let modern = self.tokens.is_modern_shell();
+        let top_radius = oxideterm_gpui_ui::modal::rounded_shell_child_radius(if modern {
+            self.tokens.radii.lg.max(12.0)
+        } else {
+            self.tokens.radii.lg
+        });
+        let seam = if modern {
+            oxideterm_gpui_ui::hairline_divider_color(&self.tokens, false)
+        } else {
+            rgb(theme.border)
+        };
         let modal_shadows = vec![
             gpui::BoxShadow {
                 color: rgba(if light { 0x00000018 } else { 0x00000066 }).into(),
@@ -1850,7 +1981,7 @@ impl ConnectionFormView {
                             .rounded_t(px(top_radius))
                             .bg(rgb(theme.bg_panel))
                             .border_b_1()
-                            .border_color(rgb(theme.border))
+                            .border_color(seam)
                             .px(px(20.0))
                             .py(px(13.0))
                             .flex()
@@ -2105,7 +2236,7 @@ impl ConnectionFormView {
                                     .gap(px(12.0))
                                     .pt(px(12.0))
                                     .border_t_1()
-                                    .border_color(rgb(theme.border))
+                                    .border_color(seam)
                                     .child(self.render_connection_checkbox(
                                         "jump-kerberos",
                                         self.i18n.t("ssh.form.kerberos_preferred"),
@@ -2162,7 +2293,7 @@ impl ConnectionFormView {
                                     .gap(px(20.0))
                                     .pt(px(12.0))
                                     .border_t_1()
-                                    .border_color(rgb(theme.border))
+                                    .border_color(seam)
                                     .child(self.render_connection_checkbox(
                                         "jump-agent-forwarding",
                                         self.i18n.t("ssh.form.agent_forwarding"),
@@ -2360,9 +2491,17 @@ impl ConnectionFormView {
                 } else {
                     "proxy-chain-collapsed"
                 })
-                .rounded(px(self.tokens.radii.md))
+                .rounded(px(if self.tokens.is_modern_shell() {
+                    self.tokens.radii.lg.max(10.0)
+                } else {
+                    self.tokens.radii.md
+                }))
                 .border_1()
-                .border_color(rgb(theme.border))
+                .border_color(if self.tokens.is_modern_shell() {
+                    oxideterm_gpui_ui::control_border_color(&self.tokens)
+                } else {
+                    rgb(theme.border)
+                })
                 .bg(rgb(theme.bg_card))
                 .px(px(12.0))
                 .py(px(10.0))
@@ -2819,9 +2958,17 @@ impl ConnectionFormView {
                     .min_w_0()
                     .when(!is_last, |card| card.mb(px(8.0)))
                     .border_1()
-                    .border_color(rgb(theme.border))
+                    .border_color(if self.tokens.is_modern_shell() {
+                        oxideterm_gpui_ui::control_border_color(&self.tokens)
+                    } else {
+                        rgb(theme.border)
+                    })
                     .bg(rgb(theme.bg_card))
-                    .rounded(px(self.tokens.radii.md))
+                    .rounded(px(if self.tokens.is_modern_shell() {
+                        self.tokens.radii.lg.max(10.0)
+                    } else {
+                        self.tokens.radii.md
+                    }))
                     .px(px(12.0))
                     .py(px(9.0))
                     .flex()

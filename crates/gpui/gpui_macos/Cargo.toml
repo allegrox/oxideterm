@@ -55,11 +55,10 @@ default-features = false
 package = "gpui"
 
 [target.'cfg(target_os = "macos")'.dependencies.accesskit]
-version = "0.24.0"
-features = ["enumn"]
+workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies.accesskit_macos]
-version = "0.26.0"
+workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies.anyhow]
 version = "1.0.86"
@@ -304,6 +303,8 @@ version = "1.1"
 features = ["serde"]
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+# Exposes AppKit's typed NSEvent constructor for native key routing tests.
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSGraphicsContext"] }
 
 [lints.clippy]
 dbg_macro = "deny"

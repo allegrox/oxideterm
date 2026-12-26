@@ -68,21 +68,14 @@ impl WorkspaceApp {
                 "context-sidebar-title",
                 title_role,
                 self.i18n.t(title_key),
-                theme.text,
+                theme.text_secondary,
                 cx,
             ),
         );
         let title =
             self.render_window_drag_content_region("context-sidebar-titlebar-title", title, cx);
-        let toggle = if self.rails.context_panel == ContextSidebarPanel::HostTools {
-            oxideterm_gpui_host_tools::render_host_tool_monitoring_toggle(
-                self.host_tools.read(cx).active_tool(),
-                &self.settings_store.settings().host_tools,
-                &self.tokens,
-            )
-        } else {
-            None
-        };
+        let toggle = (self.rails.context_panel == ContextSidebarPanel::HostTools)
+            .then(|| self.host_tools_panel.read(cx).toolbar().into_any_element());
         let content = match self.rails.context_panel {
             ContextSidebarPanel::Assistant => self.ai.transcript.clone().into_any_element(),
             ContextSidebarPanel::HostTools => self.host_tools_panel.clone().into_any_element(),
@@ -93,9 +86,9 @@ impl WorkspaceApp {
             title,
             toggle,
             content,
-            self.workspace_chrome_background(theme.shell_bg()),
+            self.rail_surface_background(RailSide::Right, theme.shell_bg()),
             self.workspace_chrome_divider(),
-            self.workspace_sidebar_background(theme.shell_bg()),
+            self.rail_surface_background(RailSide::Right, theme.shell_bg()),
         );
         if self.window_background_preferences().is_some()
             || oxideterm_gpui_ui::in_app_frosted_glass_enabled()
@@ -163,8 +156,10 @@ impl WorkspaceApp {
         let sidebar = session_view::panel(
             &self.tokens,
             transition_gen,
-            self.workspace_sidebar_background(theme.shell_bg()),
-            oxideterm_gpui_ui::in_app_frosted_glass_blur(16.0),
+            self.rail_surface_background(RailSide::Left, theme.shell_bg()),
+            (!self.rails.left.floating())
+                .then(|| oxideterm_gpui_ui::in_app_frosted_glass_blur(16.0))
+                .flatten(),
             header,
             search,
             sidebar_content,
@@ -218,7 +213,7 @@ impl WorkspaceApp {
             "sidebar-header-title",
             title_key,
             title,
-            theme.text_muted,
+            theme.text_secondary,
             cx,
         );
         let title_element = session_view::header_title(&self.tokens, transition_gen, title);
@@ -231,7 +226,7 @@ impl WorkspaceApp {
             &self.tokens,
             self.sidebar_placement_menu_target(cx),
             title_region,
-            self.workspace_chrome_background(theme.shell_bg()),
+            self.rail_surface_background(RailSide::Left, theme.shell_bg()),
             self.workspace_chrome_divider(),
         )
         .when(
@@ -433,7 +428,7 @@ impl WorkspaceApp {
             let split_line_color = if self.embedded_sftp_sidebar_resizing {
                 rgb(self.tokens.ui.accent)
             } else {
-                rgb(self.tokens.ui.border)
+                self.workspace_chrome_divider()
             };
             let split_hover_bg =
                 rgba((self.tokens.ui.accent << 8) | EMBEDDED_SFTP_SPLIT_HOVER_ALPHA);

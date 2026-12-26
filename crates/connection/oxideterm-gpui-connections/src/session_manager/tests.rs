@@ -143,7 +143,7 @@ fn discovery_projection_routes_the_displayed_source_and_target(cx: &mut gpui::Te
         source_name: "East".into(),
         ..west.clone()
     };
-    let item = SessionManagerDisplayItem::Discovery(west.clone());
+    let item = SessionManagerDisplayItem::Discovery(west.clone().into());
     assert_eq!(item.subtitle(), "db.internal · West · production");
     assert_eq!(
         item.open_target(),
@@ -461,6 +461,161 @@ fn session_display_sort_preserves_each_column_and_direction() {
 }
 
 #[test]
+fn custom_sort_orders_manual_items_first_and_falls_back_to_previous_field_sort() {
+    let base_saved = saved_connection_fixture(SavedAuth::Agent);
+    let make = |id: &str, name: &str, seconds: Option<u8>| {
+        let mut connection = ConnectionInfo::from(&base_saved);
+        connection.id = id.into();
+        connection.name = name.into();
+        connection.last_used_at = seconds.map(|s| format!("2026-01-01T00:00:0{s}+00:00"));
+        SessionManagerDisplayItem::Connection(connection)
+    };
+    let base = vec![
+        make("a", "Delta", Some(1)),
+        make("b", "Alpha", Some(4)),
+        make("c", "Charlie", Some(2)),
+        make("d", "Bravo", Some(3)),
+    ];
+    let manual_order = vec!["connection:c".to_owned(), "connection:a".to_owned()];
+
+    // Ordered entries stay in manual_order; unordered entries follow fallback (Name Asc: Alpha, Bravo).
+    let mut by_name = base.clone();
+    super::catalog::sort_session_manager_items_with_order(
+        &mut by_name,
+        SessionSortField::Custom,
+        SortDirection::Asc,
+        SessionSortField::Name,
+        SortDirection::Asc,
+        &manual_order,
+    );
+    assert_eq!(
+        by_name
+            .iter()
+            .map(SessionManagerDisplayItem::id)
+            .collect::<Vec<_>>(),
+        ["c", "a", "b", "d"]
+    );
+
+    // Same manual_order with LastUsed Desc fallback puts b (4s) before d (3s), while Name Desc flips them.
+    let mut by_name_desc = base;
+    super::catalog::sort_session_manager_items_with_order(
+        &mut by_name_desc,
+        SessionSortField::Custom,
+        SortDirection::Asc,
+        SessionSortField::Name,
+        SortDirection::Desc,
+        &manual_order,
+    );
+    assert_eq!(
+        by_name_desc
+            .iter()
+            .map(SessionManagerDisplayItem::id)
+            .collect::<Vec<_>>(),
+        ["c", "a", "d", "b"]
+    );
+
+    // Group tree custom order applies independently to roots and subgroups, with alphabetical fallback.
+    let paths: HashSet<String> = [
+        "DEV",
+        "PROD",
+        "UAT",
+        "中文组",
+        "PROD/DB",
+        "PROD/API",
+        "PROD/Web",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let mut group_order = vec![
+        "UAT".to_owned(),
+        "中文组".to_owned(),
+        "PROD/Web".to_owned(),
+        "PROD/DB".to_owned(),
+    ];
+    let (roots, children) = super::catalog::group_tree_from_paths_with_order(paths, &group_order);
+    assert_eq!(roots, ["UAT", "中文组", "DEV", "PROD"]);
+    assert_eq!(children["PROD"], ["PROD/Web", "PROD/DB", "PROD/API"]);
+
+    assert!(rename_group_in_manual_order(
+        &mut group_order,
+        "PROD",
+        "Production"
+    ));
+    assert_eq!(
+        group_order,
+        ["UAT", "中文组", "Production/Web", "Production/DB"]
+    );
+    assert!(remove_group_from_manual_order(
+        &mut group_order,
+        "Production"
+    ));
+    assert_eq!(group_order, ["UAT", "中文组"]);
+}
+
+#[test]
+fn reorder_manual_keys_handles_before_after_multi_select_and_preserves_other_groups() {
+    let mut order = Vec::new();
+    let group1: Vec<String> = ["a", "b", "c", "d"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let group2: Vec<String> = ["x", "y", "z"].into_iter().map(str::to_owned).collect();
+
+    assert!(reorder_manual_keys(
+        &mut order,
+        &group1,
+        &["d".to_owned()],
+        "b",
+        SessionManagerDropPlacement::Before,
+    ));
+    assert_eq!(order, ["a", "d", "b", "c"]);
+
+    // Reordering group2 must not disturb group1's order.
+    assert!(reorder_manual_keys(
+        &mut order,
+        &group2,
+        &["z".to_owned()],
+        "x",
+        SessionManagerDropPlacement::After,
+    ));
+    assert_eq!(order, ["a", "d", "b", "c", "x", "z", "y"]);
+
+    // Cross-group multi-select insert preserves dragged slice order and removes moved keys from group1.
+    let group2_now: Vec<String> = ["x", "z", "y"].into_iter().map(str::to_owned).collect();
+    assert!(reorder_manual_keys(
+        &mut order,
+        &group2_now,
+        &["d".to_owned(), "b".to_owned()],
+        "z",
+        SessionManagerDropPlacement::After,
+    ));
+    let group1_remaining: Vec<&str> = order
+        .iter()
+        .map(String::as_str)
+        .filter(|k| matches!(*k, "a" | "c"))
+        .collect();
+    let group2_reordered: Vec<&str> = order
+        .iter()
+        .map(String::as_str)
+        .filter(|k| matches!(*k, "x" | "y" | "z" | "d" | "b"))
+        .collect();
+    assert_eq!(group1_remaining, ["a", "c"]);
+    assert_eq!(group2_reordered, ["x", "z", "d", "b", "y"]);
+
+    // Dropping a selection onto one of its own members is a no-op.
+    let before_noop = order.clone();
+    assert!(!reorder_manual_keys(
+        &mut order,
+        &group2_now,
+        &["x".to_owned()],
+        "x",
+        SessionManagerDropPlacement::After,
+    ));
+    assert_eq!(order, before_noop);
+}
+
+#[test]
 fn recent_sessions_grid_preserves_ties_and_excludes_unused_connections() {
     let mut connection = saved_connection_fixture(SavedAuth::Agent);
     connection.group = None;
@@ -558,10 +713,14 @@ fn session_tree_projection_preserves_nested_groups_and_ungrouped_items() {
                 depth: 0,
             },
         ]);
-        assert_eq!(
-            session_manager_tree_rows(&items, &roots, &children, &expanded, false),
-            expected
-        );
+        let rows = session_manager_tree_rows(&items, &roots, &children, &expanded, false);
+        assert_eq!(rows, expected);
+        let rails = catalog::tree_rails(&rows);
+        assert_eq!(rails[1], (vec![], false));
+        if nested_expanded {
+            assert_eq!(rails[2], (vec![true], true));
+        }
+        assert_eq!(rails[rows.len() - 3], (vec![], true));
     }
 }
 
@@ -929,14 +1088,19 @@ fn openable_group_paths_covers_ancestors_and_skips_declared_empty_groups() {
 
     // A tunnels-only or fully empty folder must not enable Connect Group, and
     // "Fleet" qualifies only through its nested Web subgroup.
+    let (_, dialog_groups) = groups::group_membership(&store, &[], false);
     assert_eq!(
-        openable_group_paths(&store),
+        dialog_groups,
         HashSet::from([
             "Fleet".to_owned(),
             "Fleet/Web".to_owned(),
             "Edge".to_owned()
         ])
     );
+    let (counts, openable) = groups::group_membership(&store, &[], true);
+    assert_eq!(counts["Fleet"], 1);
+    assert_eq!(counts["Fleet/Web"], 1);
+    assert_eq!(openable, dialog_groups);
 }
 
 #[test]
@@ -1389,7 +1553,7 @@ fn group_subtree_selection_and_tri_state_checkbox_cover_nested_groups() {
     read_only.group = Some("prod".into());
 
     let items = vec![prod_root, prod_nested, sibling_prefix, read_only];
-    let targets = group_selection_targets(&items, "prod");
+    let targets = group_selection_targets(&items)["prod"].to_vec();
     assert_eq!(
         targets,
         vec![
@@ -1542,11 +1706,11 @@ fn catalog_protocol_badges_mark_ssh_and_other_connection_types() {
         })
         .unwrap();
 
-    let state = SessionManagerState::default();
-    let rows: HashMap<String, CatalogRow> = state
-        .display_catalog(&store, Vec::new())
-        .into_iter()
-        .map(CatalogRow::from)
+    let mut state = SessionManagerState::default();
+    let frame = CatalogEnvironment::desktop_frame(&state, &store, None, true, None, false, true);
+    let rows: HashMap<_, _> = frame
+        .items
+        .iter()
         .map(|row| (row.name.clone(), row))
         .collect();
 
@@ -1569,4 +1733,37 @@ fn catalog_protocol_badges_mark_ssh_and_other_connection_types() {
         assert_eq!(row.protocol_badge.as_deref(), badge, "badge for {name}");
         assert_eq!(row.protocol_badge_tone(), tone, "tone for {name}");
     }
+
+    state.search_query = "SSH.TEST".into();
+    let masked = CatalogEnvironment::desktop_frame(&state, &store, None, true, None, true, false);
+    assert_eq!(
+        masked.items.iter().map(|row| row.id()).collect::<Vec<_>>(),
+        ["ssh-1"]
+    );
+    assert!(!masked.items[0].subtitle.contains("ssh.test"));
+    assert_eq!(masked.items[0].protocol_badge, None);
+    let shown = CatalogEnvironment::desktop_frame(&state, &store, None, true, None, false, true);
+    assert_eq!(shown.items[0].subtitle, "ops@ssh.test:22");
+    state.search_query = "beijing".into();
+    assert!(
+        CatalogEnvironment::desktop_frame(&state, &store, None, true, None, false, true)
+            .items
+            .is_empty()
+    );
+    store.rename_connection("ssh-1", "北京".into()).unwrap();
+    let renamed = CatalogEnvironment::desktop_frame(&state, &store, None, true, None, false, true);
+    assert_eq!(
+        renamed
+            .items
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect::<Vec<_>>(),
+        ["北京"]
+    );
+    store.rename_connection("ssh-1", "Tokyo".into()).unwrap();
+    assert!(
+        CatalogEnvironment::desktop_frame(&state, &store, None, true, None, false, true)
+            .items
+            .is_empty()
+    );
 }

@@ -7,9 +7,10 @@ impl AiAssistantSidebarView {
             .items_center()
             .gap(px(4.0))
             .child(self.views.model_trigger.clone())
-            .when_some(self.render_ai_reasoning_indicator(cx), |group, indicator| {
-                group.child(indicator)
-            });
+            .when_some(
+                self.render_ai_reasoning_indicator(cx),
+                |group, indicator| group.child(indicator),
+            );
         let trailing = div()
             .flex_none()
             .flex()
@@ -79,7 +80,7 @@ impl AiAssistantSidebarView {
                 .min_w_0()
                 .items_center()
                 .gap(px(4.0))
-                .text_size(px(9.0))
+                .text_size(px(self.tokens.metrics.ui_text_2xs))
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(rgb(self.tokens.ui.accent))
                 .child(Self::render_lucide_icon(
@@ -389,7 +390,7 @@ impl AiAssistantSidebarView {
                             .when_some(method.description, |column, description| {
                                 column.child(
                                     div()
-                                        .text_size(px(10.0))
+                                        .text_size(px(self.tokens.metrics.ui_text_2xs))
                                         .text_color(rgb(self.tokens.ui.text_muted))
                                         .child(description),
                                 )
@@ -397,7 +398,7 @@ impl AiAssistantSidebarView {
                             .when_some(setup_hint, |column, hint| {
                                 column.child(
                                     div()
-                                        .text_size(px(10.0))
+                                        .text_size(px(self.tokens.metrics.ui_text_2xs))
                                         .text_color(rgb(self.tokens.ui.text_muted))
                                         .child(hint),
                                 )
@@ -520,24 +521,15 @@ impl AiAssistantSidebarView {
         ai_status_indicator(
             &self.tokens,
             label,
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .child(Self::render_lucide_icon(
-                    LucideIcon::Wrench,
-                    10.0,
-                    rgb(if enabled {
-                        self.tokens.ui.accent
-                    } else {
-                        self.tokens.ui.text_muted
-                    }),
-                ))
-                .child(Self::render_lucide_icon(
-                    LucideIcon::Settings,
-                    10.0,
-                    rgba((self.tokens.ui.text_muted << 8) | 0xb3),
-                )),
+            Self::render_lucide_icon(
+                LucideIcon::Wrench,
+                11.0,
+                rgb(if enabled {
+                    self.tokens.ui.accent
+                } else {
+                    self.tokens.ui.text_muted
+                }),
+            ),
             enabled,
         )
         .on_mouse_down(
@@ -638,7 +630,7 @@ impl AiAssistantSidebarView {
                 .min_w_0()
                 .items_center()
                 .gap(px(4.0))
-                .text_size(px(10.0))
+                .text_size(px(self.tokens.metrics.ui_text_2xs))
                 .text_color(rgb(self.tokens.ui.text_muted))
                 .child(Self::render_lucide_icon(
                     LucideIcon::ListChecks,
@@ -662,10 +654,11 @@ impl AiAssistantSidebarView {
             .flex()
             .flex_none()
             .items_center()
+            .gap(px(2.0))
             .rounded(px(self.tokens.radii.md))
             .px(px(self.tokens.spacing.one))
             .py(px(self.tokens.spacing.one / 2.0))
-            .text_size(px(10.0))
+            .text_size(px(self.tokens.metrics.ui_text_2xs))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(if open {
                 rgb(self.tokens.ui.text)
@@ -685,6 +678,11 @@ impl AiAssistantSidebarView {
             })
             // The compact value stays English because it is a protocol level.
             .child(selected.display_name())
+            .child(Self::render_lucide_icon(
+                LucideIcon::ChevronDown,
+                10.0,
+                rgb(self.tokens.ui.text_muted),
+            ))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {

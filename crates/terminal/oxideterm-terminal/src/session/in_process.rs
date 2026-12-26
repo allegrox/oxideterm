@@ -15,12 +15,28 @@ enum InProcessEvent {
 pub struct InProcessTerminalHandle {
     commands: tokio::sync::mpsc::Receiver<SshTransportCommand>,
     size: tokio::sync::watch::Receiver<(u16, u16)>,
-    events: crate::backpressure::ByteBoundedSender<InProcessEvent>,
+    events: std::sync::Arc<crate::backpressure::ByteBoundedSender<InProcessEvent>>,
     shutdown: tokio_util::sync::CancellationToken,
     exited: bool,
 }
 
+/// The foreground command can wait on output capacity while its owner polls input.
+#[derive(Clone)]
+pub struct InProcessOutput(std::sync::Arc<crate::backpressure::ByteBoundedSender<InProcessEvent>>);
+
+impl InProcessOutput {
+    pub async fn send(&self, bytes: Vec<u8>) -> std::io::Result<()> {
+        let len = bytes.len();
+        self.0.send_async(InProcessEvent::Output(bytes), len).await
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+    }
+}
+
 impl InProcessTerminalHandle {
+    pub fn output(&self) -> InProcessOutput {
+        InProcessOutput(self.events.clone())
+    }
+
     pub fn latest_size(&self) -> (u16, u16) {
         *self.size.borrow()
     }
@@ -137,7 +153,7 @@ impl TerminalSession {
             InProcessTerminalHandle {
                 commands,
                 size: size_rx,
-                events: event_tx,
+                events: std::sync::Arc::new(event_tx),
                 shutdown,
                 exited: false,
             },
@@ -304,8 +320,24 @@ impl TerminalSessionBackend for InProcessTerminalSession {
         self.parser_state.set_encoding(encoding)
     }
 
+    fn set_graphics_limits(&mut self, limits: crate::GraphicsLimits) {
+        self.parser_state.set_graphics_limits(limits);
+    }
+
     fn set_palette(&mut self, palette: TerminalPalette) {
         self.parser_state.set_palette(palette)
+    }
+
+    fn function_key(&self,n:u8,shift:bool,alt:bool)->Option<std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>> {
+        self.parser_state.display_term().lock().function_key(n,shift,alt)
+    }
+
+    fn set_legacy_keys(&mut self,keys:oxideterm_terminal_engine::attributes::LegacyKeys) {
+        self.parser_state.set_legacy_keys(keys);
+    }
+
+    fn set_emulation_mode(&mut self, mode: crate::TerminalEmulationMode) {
+        self.parser_state.set_emulation_mode(mode);
     }
 
     fn set_unicode_width_policy(&mut self, policy: crate::UnicodeWidthPolicy) {
@@ -314,6 +346,13 @@ impl TerminalSessionBackend for InProcessTerminalSession {
 
     fn set_output_processor(&mut self, processor: Option<TerminalOutputProcessor>) {
         self.parser_state.set_output_processor(processor)
+    }
+
+    fn set_manual_recording(
+        &mut self,
+        feed: Option<oxideterm_terminal_recording::RecordingFeed>,
+    ) -> Result<()> {
+        self.parser_state.set_manual_recording(feed)
     }
 
     fn set_output_capture(&mut self, capture: crate::OutputCapture) {

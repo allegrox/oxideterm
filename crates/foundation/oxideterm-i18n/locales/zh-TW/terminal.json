@@ -1,5 +1,17 @@
 {
   "terminal": {
+    "toolbar_customize": {
+      "restore_defaults": "恢復預設顯示",
+      "sender_toggle": "命令輸入列開關",
+      "sender_expand": "命令傳送面板",
+      "directory": "工作目錄",
+      "git": "Git 狀態",
+      "project": "專案任務",
+      "latency": "SSH 延遲",
+      "search": "搜尋"
+    },
+    "function_key_confirm": "傳送程式為此功能鍵定義的內容？其中可能包含會立即執行的命令。",
+    "function_key_send": "僅傳送一次",
     "demo_shell_welcome": "瀏覽器模擬終端機。輸入 help 查看可用指令。",
     "ssh_latency": {
       "measured": "SSH 往返延遲：{{millis}} ms，包含網路和伺服器回應時間。{{seconds}} 秒前更新。",
@@ -146,7 +158,8 @@
       "clear_screen": "清除螢幕",
       "copy_edit_submenu": "複製與編輯",
       "commands_submenu": "命令區塊",
-      "session_view_submenu": "工作階段與檢視"
+      "session_view_submenu": "工作階段與檢視",
+      "encoding_submenu": "編碼"
     },
     "modem": {
       "timeout": "等待對端回應逾時。請啟動對端的傳輸程式後重試。",
@@ -197,6 +210,11 @@
       "line_ending_none": "原樣"
     },
     "recording": {
+      "interrupted": "錄製中斷或無法使用",
+      "pending": "錄影會保留到結束應用程式前，可從錄製選單重新儲存。",
+      "retry_save": "儲存待處理的錄影",
+      "discard_pending": "捨棄待處理的錄影",
+      "read_failed": "無法讀取錄影",
       "started": "終端錄製已開始",
       "discarded": "終端錄製已丟棄",
       "saved": "終端錄製已儲存",
@@ -235,7 +253,10 @@
       "stop": "停止工作階段日誌",
       "open_file": "開啟目前日誌",
       "open_directory": "開啟日誌資料夾",
-      "open_failed": "無法開啟工作階段日誌"
+      "open_failed": "無法開啟工作階段日誌",
+      "save_output_to_file": "儲存工作階段輸出至檔案...",
+      "output_saved": "已儲存終端輸出",
+      "output_save_failed": "儲存終端輸出失敗"
     },
     "highlight_override": {
       "title": "醒目提示",
@@ -533,6 +554,8 @@
       "group_staged": "已暫存",
       "group_modified": "未暫存",
       "group_untracked": "未追蹤",
+      "loading_status": "正在檢查 Git 狀態…",
+      "status_failed": "無法取得完整的 Git 狀態。",
       "clean_title": "工作樹乾淨",
       "clean_description": "此儲存庫沒有本機變更。",
       "path_action_stage": "暫存",
@@ -668,7 +691,9 @@
       "ssh": "SSH",
       "agent_choice_hint": "純 Shell 不安裝代理；使用代理會在所選環境的 ~/.oxideterm/oxideterm-agent 安裝或重用代理。",
       "sftp_unavailable": "SFTP 無法使用，請選擇 SSH。",
-      "ssh_unavailable": "SSH 檔案存取啟動失敗。請檢查環境；如需互動式登入，請先在終端機完成，再以右鍵選擇「轉換為 IDE」。",
+      "ssh_unavailable": "SSH 檔案存取啟動失敗",
+      "ssh_probe_failed": "SSH 命令通道無法使用，請重新連線至伺服器。",
+      "ssh_login_hint": "如需互動式登入，請先在終端機完成登入，再以滑鼠右鍵按一下該終端機，選擇「轉換為 IDE」。",
       "ssh_shell": "SSH（Shell 通道）",
       "agent_installing": "正在安裝代理：{{percent}}%（{{transferred}} / {{total}} KiB）",
       "agent_starting": "正在啟動代理…"
@@ -745,7 +770,14 @@
       "section_rules": "規則",
       "timestamps": "行級時間戳記",
       "long_line": "長行檢視",
-      "back": "返回"
+      "back": "返回",
+      "emulation_submenu": "終端模式",
+      "emulation_live_section": "本機模擬模式（立即生效）",
+      "term_reconnect_section": "TERM（重新連線後生效）",
+      "term_reconnect_apply": "重新連線以套用 TERM"
+    },
+    "encoding_hint": {
+      "detected": "偵測到非 UTF-8 輸出"
     }
   },
   "search": {

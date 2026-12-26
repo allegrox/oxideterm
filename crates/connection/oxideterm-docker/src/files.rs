@@ -10,8 +10,7 @@ use std::path::{Component, Path, PathBuf};
 
 use bytes::Bytes;
 use futures_util::StreamExt;
-use k8s_openapi::api::core::v1::Pod;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 use crate::types::{ContainerConnectionConfig, ContainerError, EngineTarget};
 
@@ -165,6 +164,46 @@ pub async fn read_container_file(
     }
 }
 
+// Use positional arguments only. EOF on an interrupted exec pipe is not proof
+// of a complete write. Keep the old inode visible until size and metadata match.
+const POD_WRITE_FILE: &str = r#"
+set -eu
+target=$1
+if [ -L "$target" ]; then
+    target=$(readlink -f "$target") || exit 1
+    [ -f "$target" ] || exit 1
+fi
+case "$target" in /*) ;; *) exit 1 ;; esac
+parent=${target%/*}
+stage=$(mktemp -d "$parent/.oxideterm.XXXXXXXX") || exit 1
+trap 'rm -f "$stage/data"; rmdir "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+identity() {
+    stat -c '%d:%i:%h:%u:%g:%a' "$1" 2>/dev/null || stat -f '%d:%i:%l:%u:%g:%Lp' "$1"
+}
+original=
+if [ -e "$target" ]; then
+    [ -f "$target" ] && [ -w "$target" ] && [ ! -L "$target" ] || exit 1
+    original=$(identity "$target")
+    case "${original#*:*:}" in 1:*:*:*) ;; *) exit 1 ;; esac
+    cp -p "$target" "$stage/data"
+fi
+cat > "$stage/data"
+[ "$(wc -c < "$stage/data")" -eq "$2" ] || exit 1
+if [ "$target" != "$1" ]; then
+    [ -L "$1" ] && [ "$(readlink -f "$1")" = "$target" ] || exit 1
+fi
+if [ -n "$original" ]; then
+    staged=$(identity "$stage/data")
+    [ "${staged#*:*:}" = "${original#*:*:}" ] || exit 1
+    [ ! -L "$target" ] && [ "$(identity "$target")" = "$original" ] || exit 1
+    mv -f "$stage/data" "$target"
+else
+    [ ! -e "$target" ] && [ ! -L "$target" ] || exit 1
+    ln "$stage/data" "$target"
+fi
+"#;
+
 pub async fn write_container_file(
     config: &ContainerConnectionConfig,
     path: &str,
@@ -189,101 +228,24 @@ pub async fn write_container_file(
                 .map_err(|error| ContainerError::Exec(error.to_string()))
         }
         EngineTarget::Kube { .. } => {
-            let _ = exec_shell_script(config, "cat > \"$1\"", &[&target], Some(bytes), 64 * 1024)
-                .await?;
+            let _ = exec_shell_script(
+                config,
+                POD_WRITE_FILE,
+                &[&target, &bytes.len().to_string()],
+                Some(bytes),
+                64 * 1024,
+            )
+            .await?;
             Ok(())
         }
     }
 }
 
-pub async fn download_container_path_to_local(
-    config: &ContainerConnectionConfig,
-    remote_path: &str,
-    local_path: &Path,
-    is_dir: bool,
-) -> Result<u64, ContainerError> {
-    let target = normalize_container_path(remote_path);
-    match &config.engine {
-        EngineTarget::DockerSocket { socket_path } => {
-            let docker = crate::engine::connect_daemon(socket_path)?;
-            let tar_bytes =
-                collect_docker_archive(&docker, &config.container_id, &target, None).await?;
-            if is_dir {
-                unpack_directory_tar(&tar_bytes, local_path, true)
-            } else {
-                let data = extract_single_file_from_tar(&tar_bytes, usize::MAX)?;
-                write_local_file(local_path, &data)?;
-                Ok(data.len() as u64)
-            }
-        }
-        EngineTarget::Kube { .. } => {
-            if is_dir {
-                let tar_bytes = exec_shell_script(
-                    config,
-                    "tar -cf - -C \"$1\" .",
-                    &[&target],
-                    None,
-                    usize::MAX,
-                )
-                .await?;
-                unpack_directory_tar(&tar_bytes, local_path, false)
-            } else {
-                let data = exec_shell_script(config, "cat -- \"$1\"", &[&target], None, usize::MAX)
-                    .await?;
-                write_local_file(local_path, &data)?;
-                Ok(data.len() as u64)
-            }
-        }
-    }
-}
-
-pub async fn upload_local_path_to_container(
-    config: &ContainerConnectionConfig,
-    local_path: &Path,
-    remote_path: &str,
-    is_dir: bool,
-) -> Result<u64, ContainerError> {
-    let target = normalize_container_path(remote_path);
-    if !is_dir {
-        let bytes = std::fs::read(local_path)
-            .map_err(|error| ContainerError::Exec(format!("Failed to read local file: {error}")))?;
-        let len = bytes.len() as u64;
-        write_container_file(config, &target, &bytes).await?;
-        return Ok(len);
-    }
-
-    match &config.engine {
-        EngineTarget::DockerSocket { socket_path } => {
-            let (parent, name) = split_parent_and_name(&target)?;
-            let (tar_bytes, total_bytes) = pack_directory_tar(local_path, Some(&name))?;
-            let docker = crate::engine::connect_daemon(socket_path)?;
-            docker
-                .upload_to_container(
-                    &config.container_id,
-                    Some(bollard::query_parameters::UploadToContainerOptions {
-                        path: parent,
-                        ..Default::default()
-                    }),
-                    bollard::body_full(Bytes::from(tar_bytes)),
-                )
-                .await
-                .map_err(|error| ContainerError::Exec(error.to_string()))?;
-            Ok(total_bytes)
-        }
-        EngineTarget::Kube { .. } => {
-            let (tar_bytes, total_bytes) = pack_directory_tar(local_path, None)?;
-            let _ = exec_shell_script(
-                config,
-                "mkdir -p -- \"$1\" && tar -xf - -C \"$1\"",
-                &[&target],
-                Some(&tar_bytes),
-                64 * 1024,
-            )
-            .await?;
-            Ok(total_bytes)
-        }
-    }
-}
+mod transfer;
+pub use transfer::{
+    download_container_path_to_local, download_with_progress, upload_local_path_to_container,
+    upload_with_progress,
+};
 
 pub async fn mkdir_container_dir(
     config: &ContainerConnectionConfig,
@@ -338,6 +300,22 @@ async fn exec_shell_script(
     stdin_bytes: Option<&[u8]>,
     max_stdout_bytes: usize,
 ) -> Result<Vec<u8>, ContainerError> {
+    let EngineTarget::DockerSocket { socket_path } = &config.engine else {
+        let mut stdin = stdin_bytes;
+        let mut output = Vec::new();
+        transfer::kube_stream(
+            config,
+            script,
+            args,
+            stdin
+                .as_mut()
+                .map(|s| s as &mut (dyn tokio::io::AsyncRead + Unpin + Send)),
+            &mut output,
+            max_stdout_bytes,
+        )
+        .await?;
+        return Ok(output);
+    };
     let mut last_error = None;
     for shell in ["/bin/sh", "sh"] {
         let mut argv = Vec::with_capacity(args.len() + 4);
@@ -346,7 +324,15 @@ async fn exec_shell_script(
         argv.push(script.to_string());
         argv.push("--".to_string());
         argv.extend(args.iter().map(|arg| (*arg).to_string()));
-        match exec_capture(config, &argv, stdin_bytes, max_stdout_bytes).await {
+        match exec_capture_docker(
+            socket_path,
+            &config.container_id,
+            &argv,
+            stdin_bytes,
+            max_stdout_bytes,
+        )
+        .await
+        {
             Ok(stdout) => return Ok(stdout),
             Err(ContainerError::NoShell(message)) => last_error = Some(message),
             Err(error) => return Err(error),
@@ -355,38 +341,6 @@ async fn exec_shell_script(
     Err(ContainerError::NoShell(last_error.unwrap_or_else(|| {
         "POSIX sh is unavailable in this container".to_string()
     })))
-}
-
-async fn exec_capture(
-    config: &ContainerConnectionConfig,
-    argv: &[String],
-    stdin_bytes: Option<&[u8]>,
-    max_stdout_bytes: usize,
-) -> Result<Vec<u8>, ContainerError> {
-    match &config.engine {
-        EngineTarget::DockerSocket { socket_path } => {
-            exec_capture_docker(
-                socket_path,
-                &config.container_id,
-                argv,
-                stdin_bytes,
-                max_stdout_bytes,
-            )
-            .await
-        }
-        EngineTarget::Kube { context, namespace } => {
-            exec_capture_kube(
-                context.as_deref(),
-                namespace,
-                &config.container_id,
-                config.pod_container.as_deref(),
-                argv,
-                stdin_bytes,
-                max_stdout_bytes,
-            )
-            .await
-        }
-    }
 }
 
 async fn exec_capture_docker(
@@ -477,87 +431,6 @@ async fn exec_capture_docker(
     Ok(stdout)
 }
 
-async fn exec_capture_kube(
-    context: Option<&str>,
-    namespace: &str,
-    pod_name: &str,
-    pod_container: Option<&str>,
-    argv: &[String],
-    stdin_bytes: Option<&[u8]>,
-    max_stdout_bytes: usize,
-) -> Result<Vec<u8>, ContainerError> {
-    let (client, _) = crate::engine::kube_client_for(context).await?;
-    let pods: kube::Api<Pod> = kube::Api::namespaced(client, namespace);
-    let params = kube::api::AttachParams {
-        container: pod_container.map(str::to_owned),
-        stdin: stdin_bytes.is_some(),
-        stdout: true,
-        stderr: true,
-        tty: false,
-        ..Default::default()
-    };
-    let mut attached = pods
-        .exec(pod_name, argv, &params)
-        .await
-        .map_err(|error| ContainerError::Exec(error.to_string()))?;
-
-    if let Some(payload) = stdin_bytes
-        && let Some(mut stdin) = attached.stdin()
-    {
-        stdin
-            .write_all(payload)
-            .await
-            .map_err(|error| ContainerError::Exec(error.to_string()))?;
-        let _ = stdin.shutdown().await;
-    }
-
-    let mut stdout = Vec::new();
-    if let Some(mut reader) = attached.stdout() {
-        let mut buf = [0_u8; 8192];
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .await
-                .map_err(|error| ContainerError::Exec(error.to_string()))?;
-            if n == 0 {
-                break;
-            }
-            if stdout.len().saturating_add(n) > max_stdout_bytes {
-                return Err(ContainerError::FileTooLarge);
-            }
-            stdout.extend_from_slice(&buf[..n]);
-        }
-    }
-
-    let mut stderr = Vec::new();
-    if let Some(reader) = attached.stderr() {
-        let _ = reader.take(16 * 1024).read_to_end(&mut stderr).await;
-    }
-
-    if let Some(status_rx) = attached.take_status()
-        && let Some(status) = status_rx.await
-        && status.status.as_deref() == Some("Failure")
-    {
-        let detail = String::from_utf8_lossy(&stderr).trim().to_string();
-        let message = if !detail.is_empty() {
-            detail
-        } else {
-            status
-                .message
-                .unwrap_or_else(|| "Pod command failed".to_string())
-        };
-        if crate::types::classify_shell_start_error(&message)
-            == crate::types::ShellFallback::MissingExecutable
-        {
-            return Err(ContainerError::NoShell(message));
-        }
-        return Err(ContainerError::Exec(message));
-    }
-
-    let _ = attached.join().await;
-    Ok(stdout)
-}
-
 async fn collect_docker_archive(
     docker: &bollard::Docker,
     container_id: &str,
@@ -627,115 +500,6 @@ fn pack_single_file_tar(file_name: &str, bytes: &[u8]) -> Result<Vec<u8>, Contai
     builder
         .into_inner()
         .map_err(|error| ContainerError::Exec(format!("Failed to finalize archive: {error}")))
-}
-
-fn pack_directory_tar(
-    local_dir: &Path,
-    archive_prefix: Option<&str>,
-) -> Result<(Vec<u8>, u64), ContainerError> {
-    let mut builder = tar::Builder::new(Vec::new());
-    let mut total_bytes = 0_u64;
-    let base_prefix = archive_prefix.map(PathBuf::from).unwrap_or_default();
-    if let Some(prefix) = archive_prefix {
-        builder.append_dir(prefix, local_dir).map_err(|error| {
-            ContainerError::Exec(format!("Failed to archive directory: {error}"))
-        })?;
-    }
-    append_dir_recursive(&mut builder, local_dir, &base_prefix, &mut total_bytes)?;
-    let bytes = builder
-        .into_inner()
-        .map_err(|error| ContainerError::Exec(format!("Failed to finalize archive: {error}")))?;
-    Ok((bytes, total_bytes))
-}
-
-fn append_dir_recursive(
-    builder: &mut tar::Builder<Vec<u8>>,
-    dir: &Path,
-    prefix: &Path,
-    total_bytes: &mut u64,
-) -> Result<(), ContainerError> {
-    let entries = std::fs::read_dir(dir).map_err(|error| {
-        ContainerError::Exec(format!("Failed to read local directory: {error}"))
-    })?;
-    for entry in entries {
-        let entry = entry
-            .map_err(|error| ContainerError::Exec(format!("Directory entry error: {error}")))?;
-        let path = entry.path();
-        let file_type = entry
-            .file_type()
-            .map_err(|error| ContainerError::Exec(format!("File metadata error: {error}")))?;
-        if file_type.is_symlink() {
-            continue;
-        }
-        let target_in_tar = prefix.join(entry.file_name());
-        if file_type.is_dir() {
-            builder.append_dir(&target_in_tar, &path).map_err(|error| {
-                ContainerError::Exec(format!("Failed to archive folder: {error}"))
-            })?;
-            append_dir_recursive(builder, &path, &target_in_tar, total_bytes)?;
-        } else if file_type.is_file() {
-            if let Ok(meta) = entry.metadata() {
-                *total_bytes = total_bytes.saturating_add(meta.len());
-            }
-            builder
-                .append_path_with_name(&path, &target_in_tar)
-                .map_err(|error| {
-                    ContainerError::Exec(format!("Failed to archive file: {error}"))
-                })?;
-        }
-    }
-    Ok(())
-}
-
-fn unpack_directory_tar(
-    tar_bytes: &[u8],
-    local_dir: &Path,
-    strip_top: bool,
-) -> Result<u64, ContainerError> {
-    std::fs::create_dir_all(local_dir)
-        .map_err(|error| ContainerError::Exec(format!("Failed to create destination: {error}")))?;
-    let mut archive = tar::Archive::new(Cursor::new(tar_bytes));
-    let entries = archive
-        .entries()
-        .map_err(|error| ContainerError::Exec(format!("Invalid container archive: {error}")))?;
-    let mut total_bytes = 0_u64;
-    for entry in entries {
-        let mut entry =
-            entry.map_err(|error| ContainerError::Exec(format!("Archive entry error: {error}")))?;
-        let entry_type = entry.header().entry_type();
-        let raw_path = entry
-            .path()
-            .map_err(|error| ContainerError::Exec(format!("Archive path error: {error}")))?
-            .into_owned();
-        let Some(destination) = safe_tar_extract_path(local_dir, &raw_path, strip_top) else {
-            continue;
-        };
-        if entry_type.is_dir() {
-            std::fs::create_dir_all(&destination).map_err(|error| {
-                ContainerError::Exec(format!("Failed to create directory: {error}"))
-            })?;
-        } else if entry_type.is_file() {
-            let mut data = Vec::new();
-            entry
-                .read_to_end(&mut data)
-                .map_err(|error| ContainerError::Exec(format!("Archive read failed: {error}")))?;
-            write_local_file(&destination, &data)?;
-            total_bytes = total_bytes.saturating_add(data.len() as u64);
-        }
-    }
-    Ok(total_bytes)
-}
-
-fn write_local_file(path: &Path, bytes: &[u8]) -> Result<(), ContainerError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|error| {
-            ContainerError::Exec(format!("Failed to create local parent directory: {error}"))
-        })?;
-    }
-    std::fs::write(path, bytes)
-        .map_err(|error| ContainerError::Exec(format!("Failed to write local file: {error}")))
 }
 
 /// Parses POSIX `ls -la` output (GNU coreutils, BusyBox/Alpine, BSD) into sorted
@@ -858,6 +622,40 @@ crw-rw-rw- 1 root root 1, 3 Dec  4 10:04 null
             safe_tar_extract_path(dest, Path::new("top/../../evil.txt"), true),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pod_save_keeps_previous_file_on_short_input_and_preserves_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::process::{Command, Stdio};
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("config 'main'");
+        let link = directory.path().join("linked config");
+        std::fs::write(&file, b"previous").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        symlink(&file, &link).unwrap();
+        let save = |length: &str| {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", POD_WRITE_FILE, "--"])
+                .arg(&link)
+                .arg(length)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"new").unwrap();
+            child.wait().unwrap().success()
+        };
+        assert!(!save("4"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"previous");
+        assert!(save("3"));
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
     }
 
     #[test]

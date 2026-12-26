@@ -33,6 +33,8 @@ pub struct ContainerStat {
     pub mem_usage_bytes: u64,
 }
 
+pub(super) const DOCKER_STATS_FIELDS: &str = "{{.Container}}\\t{{.Name}}\\t{{.CPUPerc}}\\t{{.MemUsage}}\\t{{.MemPerc}}\\t{{.NetIO}}\\t{{.BlockIO}}\\t{{.PIDs}}";
+
 pub fn stats_command(os_type: &str, instance: &ContainerInstance) -> Result<String, String> {
     let program = instance.engine.program();
     let prefix = instance.cli_prefix()?;
@@ -44,9 +46,11 @@ pub fn stats_command(os_type: &str, instance: &ContainerInstance) -> Result<Stri
     // Docker's `stats` context has no JSON projection before CLI 23.0 (the
     // `json` keyword does not exist and `{{json .}}` yields `{}`), so Docker
     // prints explicit fields. nerdctl projects its formatted stats record as JSON.
+    let docker_format;
     let format = match instance.engine {
         ContainerEngine::Docker => {
-            "--format '{{.Container}}\\t{{.Name}}\\t{{.CPUPerc}}\\t{{.MemUsage}}\\t{{.MemPerc}}\\t{{.NetIO}}\\t{{.BlockIO}}\\t{{.PIDs}}'"
+            docker_format = format!("--format '{DOCKER_STATS_FIELDS}'");
+            docker_format.as_str()
         }
         ContainerEngine::Nerdctl => "--format '{{json .}}'",
         _ => "--format json",
@@ -215,18 +219,16 @@ fn fill_sort_values(stat: &mut ContainerStat) {
 }
 
 fn parse_stat(object: &Map<String, Value>) -> ContainerStat {
+    let object = super::parse::Fields::new(object);
     let field = |names: &[&str]| -> String {
         names
             .iter()
             .find_map(|name| {
-                object
-                    .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                    .and_then(|(_, value)| match value {
-                        Value::String(text) => Some(text.clone()),
-                        Value::Number(number) => Some(number.to_string()),
-                        _ => None,
-                    })
+                object.get(name).and_then(|value| match value {
+                    Value::String(text) => Some(text.clone()),
+                    Value::Number(number) => Some(number.to_string()),
+                    _ => None,
+                })
             })
             .unwrap_or_default()
     };

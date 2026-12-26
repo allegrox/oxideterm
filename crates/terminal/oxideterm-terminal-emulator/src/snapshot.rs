@@ -19,10 +19,11 @@ pub struct TerminalSnapshot {
     pub rows: usize,
     pub cursor_col: usize,
     pub cursor_row: usize,
+    pub mouse_cursor: Option<&'static str>,
     pub cursor_shape: TerminalCursorShape,
     pub display_offset: usize,
     pub scrollback_lines: usize,
-    pub lines: Vec<TerminalRow>,
+    pub lines: SnapshotRows,
     /// Cache provenance for raw emulator rows; composed or synthetic snapshots have none.
     #[doc(hidden)]
     pub row_reuse: Option<Arc<TerminalSnapshotRowReuse>>,
@@ -30,8 +31,201 @@ pub struct TerminalSnapshot {
     pub images: Vec<TerminalImageSnapshot>,
 }
 
+/// Copy-on-write at both viewport and cell granularity. A paint-only
+/// snapshot owns a single reference, not one reference per row.
+#[derive(Clone, Debug, Default)]
+pub struct SnapshotRows(Arc<RowStorage>);
+
+#[derive(Clone, Debug, Default)]
+struct RowStorage {
+    rows: Vec<TerminalRow>,
+    layout: std::sync::OnceLock<(std::ops::Range<usize>, u64)>,
+    // One predecessor digest, never a chain of frames or cell buffers.
+    edit: Option<LayoutEdit>,
+    replacement: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct LayoutEdit {
+    pub previous_rows: u64,
+    pub previous_context: u64,
+    pub ranges: Arc<[std::ops::Range<usize>]>,
+}
+
+impl SnapshotRows {
+    /// Only fully identified, disjoint source sets prove a cold viewport.
+    /// Overlapping numeric ranges conservatively take the normal reuse path.
+    pub fn disjoint_sources(&self, previous: &Self) -> bool {
+        let bounds = |rows: &Self| {
+            rows.iter().try_fold((usize::MAX, 0), |(lo, hi), row| {
+                (row.source_id != 0).then_some((lo.min(row.source_id), hi.max(row.source_id)))
+            })
+        };
+        !self.is_empty()
+            && !previous.is_empty()
+            && matches!((bounds(self), bounds(previous)), (Some((a, b)), Some((c, d))) if a > d || c > b)
+    }
+
+    pub fn mark_replacement(&mut self) {
+        if let Some(rows) = Arc::get_mut(&mut self.0) {
+            rows.replacement = true;
+        }
+    }
+
+    pub fn is_replacement(&self) -> bool {
+        self.0.replacement
+    }
+
+    fn digest(&self, rows: std::ops::Range<usize>) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        rows.fold(0, |digest, index| {
+            let row = &self[index];
+            let mut hash = DefaultHasher::new();
+            index.hash(&mut hash);
+            row.source_id.hash(&mut hash);
+            if row.source_id == 0 {
+                row.line_id.hash(&mut hash);
+            }
+            row.signature.hash(&mut hash);
+            row.wrapped.hash(&mut hash);
+            row.active_input.hash(&mut hash);
+            digest ^ hash.finish()
+        })
+    }
+
+    pub(crate) fn begin_edit(&self, ranges: &[std::ops::Range<usize>]) -> Option<(u64, u64)> {
+        let (visible, signature) = self.0.layout.get()?;
+        let count: usize = ranges.iter().map(|range| range.len()).sum();
+        if *visible != (0..self.len()) || count == 0 || count * 2 >= self.len() {
+            return None;
+        }
+        Some((
+            *signature,
+            ranges
+                .iter()
+                .fold(*signature, |s, r| s ^ self.digest(r.clone())),
+        ))
+    }
+
+    // The removed terms and replacement terms cover the same logical rows,
+    // including both sides of a newly joined or split wrap boundary.
+    pub(crate) fn finish_edit(
+        &mut self,
+        (previous_rows, unchanged): (u64, u64),
+        previous_context: u64,
+        ranges: Vec<std::ops::Range<usize>>,
+    ) {
+        let signature = ranges
+            .iter()
+            .fold(unchanged, |s, r| s ^ self.digest(r.clone()));
+        let visible = 0..self.len();
+        if let Some(storage) = Arc::get_mut(&mut self.0) {
+            storage.layout = std::sync::OnceLock::from((visible, signature));
+            storage.edit = Some(LayoutEdit {
+                previous_rows,
+                previous_context,
+                ranges: ranges.into(),
+            });
+        }
+    }
+
+    pub fn layout_edit(&self, visible: &std::ops::Range<usize>) -> Option<&LayoutEdit> {
+        if *visible != (0..self.len()) {
+            return None;
+        }
+        self.0.edit.as_ref()
+    }
+
+    /// Cache only the first viewport, not every clip requested during scrolling.
+    /// A mutable borrow invalidates the digest even on a synthetic snapshot.
+    pub fn layout_signature(&self, visible: std::ops::Range<usize>) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let compute = || {
+            let mut start = visible.start.min(self.len());
+            let mut end = visible.end.min(self.len());
+            while start > 0 && self[start - 1].wrapped {
+                start -= 1;
+            }
+            while end > start && end < self.len() && self[end - 1].wrapped {
+                end += 1;
+            }
+            let mut hash = DefaultHasher::new();
+            (start, end).hash(&mut hash);
+            hash.finish() ^ self.digest(start..end)
+        };
+        let (range, signature) = self.0.layout.get_or_init(|| (visible.clone(), compute()));
+        if *range == visible {
+            *signature
+        } else {
+            compute()
+        }
+    }
+}
+
+impl From<Vec<TerminalRow>> for SnapshotRows {
+    fn from(rows: Vec<TerminalRow>) -> Self {
+        Self(Arc::new(RowStorage {
+            rows,
+            layout: Default::default(),
+            edit: None,
+            replacement: false,
+        }))
+    }
+}
+
+impl FromIterator<TerminalRow> for SnapshotRows {
+    fn from_iter<I: IntoIterator<Item = TerminalRow>>(iter: I) -> Self {
+        Vec::from_iter(iter).into()
+    }
+}
+
+impl std::ops::Deref for SnapshotRows {
+    type Target = Vec<TerminalRow>;
+    fn deref(&self) -> &Self::Target {
+        &self.0.rows
+    }
+}
+
+impl std::ops::DerefMut for SnapshotRows {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        let storage = Arc::make_mut(&mut self.0);
+        storage.layout.take();
+        storage.edit = None;
+        storage.replacement = false;
+        &mut storage.rows
+    }
+}
+
+impl<'a> IntoIterator for &'a SnapshotRows {
+    type Item = &'a TerminalRow;
+    type IntoIter = std::slice::Iter<'a, TerminalRow>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut SnapshotRows {
+    type Item = &'a mut TerminalRow;
+    type IntoIter = std::slice::IterMut<'a, TerminalRow>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+impl IntoIterator for SnapshotRows {
+    type Item = TerminalRow;
+    type IntoIter = std::vec::IntoIter<TerminalRow>;
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::unwrap_or_clone(self.0).rows.into_iter()
+    }
+}
+
 #[derive(Debug)]
 pub struct TerminalSnapshotRowReuse {
+    pub(crate) reverse_video: bool,
+    pub(crate) history: (u64, u64, u64),
+    pub(crate) prefix: (u64, u64, usize),
+    pub(crate) history_len: usize,
     pub(crate) palette: crate::TerminalPalette,
     pub(crate) overrides: [Option<Rgb>; COUNT],
     pub(crate) revisions: Vec<u64>,
@@ -39,11 +233,12 @@ pub struct TerminalSnapshotRowReuse {
 
 /// Immutable text captured under the same emulator lock as the visible rows.
 /// Only wrapped lines need off-screen context; rendering still uses viewport coordinates.
+#[derive(Clone)]
 pub struct TerminalLogicalContext {
-    pub text: Arc<zeroize::Zeroizing<String>>,
+    pub text: Arc<crate::TerminalLogicalText>,
     pub signature: u64,
+    pub mapping_signature: u64,
     pub cols: usize,
-    pub members: Arc<Vec<TerminalLogicalMember>>,
     pub start_line: usize,
     pub end_line: usize,
     pub active_input: bool,
@@ -58,11 +253,36 @@ pub struct TerminalLogicalMember {
     pub byte_start: usize,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct TerminalLogicalContextRow {
     pub source_id: usize,
+    pub(crate) column_signature: u64,
     /// UTF-8 offsets in the full logical text, paired with physical columns.
     pub columns: Arc<Vec<(usize, usize)>>,
+}
+
+impl TerminalLogicalContext {
+    /// Folded and clipped views can start in the middle of a context.
+    /// Verify identity before using the common aligned-row shortcut.
+    pub fn columns_for(&self, offset: usize, source_id: usize) -> Option<&[(usize, usize)]> {
+        self.rows
+            .get(offset)
+            .filter(|row| row.source_id == source_id)
+            .or_else(|| self.rows.iter().find(|row| row.source_id == source_id))
+            .map(|row| row.columns.as_slice())
+    }
+}
+
+impl TerminalLogicalContextRow {
+    pub fn mapping_signature(rows: &[Self]) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        for row in rows {
+            row.source_id.hash(&mut hash);
+            row.column_signature.hash(&mut hash);
+        }
+        hash.finish()
+    }
 }
 
 impl std::fmt::Debug for TerminalLogicalContext {
@@ -75,7 +295,25 @@ impl std::fmt::Debug for TerminalLogicalContext {
 }
 
 impl TerminalSnapshot {
+    /// Search covers retained history as well as the viewport. Synthetic
+    /// snapshots cannot certify a content hit from visible cells alone.
+    pub fn shares_content_with(&self, previous: &Self) -> bool {
+        matches!((&self.row_reuse, &previous.row_reuse),
+            (Some(next), Some(old)) if next.history == old.history)
+    }
+
     /// The grid position is independent of blink phase and cursor shape.
+    pub fn context_signature(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut key = DefaultHasher::new();
+        for context in &self.logical_context {
+            context.signature.hash(&mut key);
+            context.active_input.hash(&mut key);
+            context.mapping_signature.hash(&mut key);
+        }
+        key.finish()
+    }
+
     pub fn cursor_at(&self, row: usize, col: usize) -> bool {
         self.cursor_row == row
             && self.cursor_col == col
@@ -86,6 +324,10 @@ impl TerminalSnapshot {
     }
 
     pub fn logical_context_for_row(&self, row: usize) -> Option<&TerminalLogicalContext> {
+        self.logical_context_arc_for_row(row).map(Arc::as_ref)
+    }
+
+    pub fn logical_context_arc_for_row(&self, row: usize) -> Option<&Arc<TerminalLogicalContext>> {
         let source = self.lines.get(row)?.source_id;
         if source == 0 {
             return None;
@@ -93,7 +335,6 @@ impl TerminalSnapshot {
         self.logical_context
             .iter()
             .find(|context| context.rows.iter().any(|row| row.source_id == source))
-            .map(AsRef::as_ref)
     }
 
     pub fn with_generation(mut self, generation: u64) -> Self {
@@ -186,6 +427,8 @@ mod tests {
             wrapped: false,
             active_input: false,
             signature: 0,
+            timestamp_signature: None,
+            hints: Default::default(),
         };
         previous_row.refresh_signature();
 
@@ -197,10 +440,11 @@ mod tests {
             rows: 1,
             cursor_col: 0,
             cursor_row: 0,
+            mouse_cursor: None,
             cursor_shape: TerminalCursorShape::Block,
             display_offset: 0,
             scrollback_lines: 0,
-            lines: vec![previous_row],
+            lines: vec![previous_row].into(),
             images: Vec::new(),
         };
         for (ch, expected_reused) in [('a', 1), ('b', 0)] {
@@ -232,6 +476,8 @@ mod tests {
             wrapped: false,
             active_input: false,
             signature: 0,
+            timestamp_signature: None,
+            hints: Default::default(),
         };
         first_row.refresh_signature();
         let mut second_row = TerminalRow {
@@ -242,6 +488,8 @@ mod tests {
             wrapped: false,
             active_input: false,
             signature: 0,
+            timestamp_signature: None,
+            hints: Default::default(),
         };
         second_row.refresh_signature();
         let previous = TerminalSnapshot {
@@ -252,10 +500,11 @@ mod tests {
             rows: 2,
             cursor_col: 0,
             cursor_row: 1,
+            mouse_cursor: None,
             cursor_shape: TerminalCursorShape::Block,
             display_offset: 1,
             scrollback_lines: 1,
-            lines: vec![first_row, second_row],
+            lines: vec![first_row, second_row].into(),
             images: Vec::new(),
         };
 
@@ -267,6 +516,8 @@ mod tests {
             wrapped: false,
             active_input: false,
             signature: 0,
+            timestamp_signature: None,
+            hints: Default::default(),
         };
         moved_row.refresh_signature();
         let mut new_bottom_row = TerminalRow {
@@ -277,6 +528,8 @@ mod tests {
             wrapped: false,
             active_input: false,
             signature: 0,
+            timestamp_signature: None,
+            hints: Default::default(),
         };
         new_bottom_row.refresh_signature();
         let mut next = TerminalSnapshot {
@@ -287,10 +540,11 @@ mod tests {
             rows: 2,
             cursor_col: 0,
             cursor_row: 1,
+            mouse_cursor: None,
             cursor_shape: TerminalCursorShape::Block,
             display_offset: 0,
             scrollback_lines: 1,
-            lines: vec![moved_row, new_bottom_row],
+            lines: vec![moved_row, new_bottom_row].into(),
             images: Vec::new(),
         };
 

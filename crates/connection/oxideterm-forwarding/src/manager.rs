@@ -4,6 +4,7 @@
 use std::{
     collections::HashMap,
     net::TcpListener as StdTcpListener,
+    sync::atomic::{AtomicU64, Ordering},
     sync::mpsc::Sender,
     sync::{Arc, Mutex, Weak},
     time::Duration,
@@ -16,10 +17,7 @@ use crate::{
     ForwardEvent, ForwardEventDeliverySender, ForwardRule, ForwardRuleSnapshot, ForwardStats,
     ForwardStatus, ForwardType, ForwardUpdate, ForwardingError, PortDetectionSnapshot,
     PortDetectionTracker,
-    detection::{
-        PORT_SCAN_MAX_OUTPUT_SIZE, PORT_SCAN_TIMEOUT_SECS, REMOTE_OS_PROBE_TIMEOUT_SECS,
-        REMOTE_OS_PROBE_UNIX, REMOTE_OS_PROBE_WINDOWS, RemotePortScanPlatform,
-    },
+    detection::{PORT_SCAN_MAX_OUTPUT_SIZE, PORT_SCAN_TIMEOUT_SECS},
     dynamic::DynamicForward,
     local::LocalForward,
     remote::RemoteForward,
@@ -34,10 +32,10 @@ pub struct ForwardingManager {
     remote_forwards: DashMap<String, RemoteForward>,
     dynamic_forwards: DashMap<String, DynamicForward>,
     stopped_forwards: DashMap<String, ForwardRule>,
+    rules_revision: AtomicU64,
     closing_rules: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     suspension: tokio::sync::Mutex<()>,
     port_detection: Mutex<PortDetectionTracker>,
-    port_scan_platform: Mutex<Option<RemotePortScanPlatform>>,
 }
 
 pub(crate) struct ForwardingStopBatch {
@@ -140,10 +138,10 @@ impl ForwardingManager {
             remote_forwards: DashMap::new(),
             dynamic_forwards: DashMap::new(),
             stopped_forwards: DashMap::new(),
+            rules_revision: AtomicU64::new(0),
             closing_rules: Mutex::default(),
             suspension: tokio::sync::Mutex::default(),
             port_detection: Mutex::new(PortDetectionTracker::default()),
-            port_scan_platform: Mutex::new(None),
         }
     }
 
@@ -513,7 +511,9 @@ impl ForwardingManager {
             }
             self.stopped_forwards
                 .remove(rule_id)
-                .map(|_| ())
+                .map(|_| {
+                    self.rules_revision.fetch_add(1, Ordering::Release);
+                })
                 .ok_or_else(|| ForwardingError::NotFound(rule_id.to_string()))
         }
         .await;
@@ -582,19 +582,39 @@ impl ForwardingManager {
         self.local_forwards.len() + self.remote_forwards.len() + self.dynamic_forwards.len()
     }
 
+    pub fn rules_revision(&self) -> u64 {
+        self.rules_revision.load(Ordering::Acquire)
+    }
+
     pub fn list_forwards(&self) -> Vec<ForwardRule> {
+        let mut rules = self.unsorted_forwards();
+        rules.sort_by(|left, right| left.id.cmp(&right.id));
+        rules
+    }
+
+    pub(crate) fn unsorted_forwards(&self) -> Vec<ForwardRule> {
         let mut rules = Vec::new();
         rules.extend(self.local_forwards.iter().map(|entry| entry.rule()));
         rules.extend(self.remote_forwards.iter().map(|entry| entry.rule()));
         rules.extend(self.dynamic_forwards.iter().map(|entry| entry.rule()));
         rules.extend(self.stopped_forwards.iter().map(|entry| entry.clone()));
-        rules.sort_by(|left, right| left.id.cmp(&right.id));
         rules
     }
 
     /// Collects active and stopped forwards together with live byte/connection counters
     /// without triggering event delivery side effects.
     pub fn list_forward_snapshots(&self) -> Vec<ForwardRuleSnapshot> {
+        let mut snapshots = self.unsorted_snapshots();
+        snapshots.sort_by(|left, right| {
+            left.rule
+                .bind_port
+                .cmp(&right.rule.bind_port)
+                .then_with(|| left.rule.id.cmp(&right.rule.id))
+        });
+        snapshots
+    }
+
+    pub(crate) fn unsorted_snapshots(&self) -> Vec<ForwardRuleSnapshot> {
         let connection_id = self.ssh_connection_handle().connection_id().to_owned();
         let mut snapshots = Vec::new();
         snapshots.extend(self.local_forwards.iter().map(|entry| ForwardRuleSnapshot {
@@ -633,35 +653,27 @@ impl ForwardingManager {
                     stats: ForwardStats::default(),
                 }),
         );
-        snapshots.sort_by(|left, right| {
-            left.rule
-                .bind_port
-                .cmp(&right.rule.bind_port)
-                .then_with(|| left.rule.id.cmp(&right.rule.id))
-        });
         snapshots
     }
 
     pub fn get_stats(&self, rule_id: &str) -> Result<ForwardStats, ForwardingError> {
+        let stats = self.read_stats(rule_id)?;
+        self.emit_stats_updated(rule_id, stats.clone());
+        Ok(stats)
+    }
+
+    pub fn read_stats(&self, rule_id: &str) -> Result<ForwardStats, ForwardingError> {
         if let Some(forward) = self.local_forwards.get(rule_id) {
-            let stats = forward.stats();
-            self.emit_stats_updated(rule_id, stats.clone());
-            return Ok(stats);
+            return Ok(forward.stats());
         }
         if let Some(forward) = self.dynamic_forwards.get(rule_id) {
-            let stats = forward.stats();
-            self.emit_stats_updated(rule_id, stats.clone());
-            return Ok(stats);
+            return Ok(forward.stats());
         }
         if let Some(forward) = self.remote_forwards.get(rule_id) {
-            let stats = forward.stats();
-            self.emit_stats_updated(rule_id, stats.clone());
-            return Ok(stats);
+            return Ok(forward.stats());
         }
         if self.stopped_forwards.contains_key(rule_id) {
-            let stats = ForwardStats::default();
-            self.emit_stats_updated(rule_id, stats.clone());
-            return Ok(stats);
+            return Ok(ForwardStats::default());
         }
         Err(ForwardingError::NotFound(rule_id.to_string()))
     }
@@ -732,9 +744,16 @@ impl ForwardingManager {
     }
 
     pub async fn scan_remote_ports(&self) -> Result<PortDetectionSnapshot, ForwardingError> {
-        let platform = self.detect_remote_port_scan_platform().await;
-        // Clone the handle before awaiting so reconnect can replace it while a probe is running.
         let ssh_connection = self.current_ssh_connection();
+        let transport = ssh_connection.transport_identity();
+        let env = ssh_connection
+            .wait_for_remote_env(Duration::from_secs(PORT_SCAN_TIMEOUT_SECS))
+            .await
+            .ok_or(oxideterm_ssh::SshTransportError::CommandChannelUnavailable)?;
+        if transport.is_none() || transport != self.current_ssh_connection().transport_identity() {
+            return Err(oxideterm_ssh::SshTransportError::CommandChannelUnavailable.into());
+        }
+        let platform = crate::detection::classify_unix_platform(&env.os_type);
         let output = ssh_connection
             .run_command(
                 platform.scan_command(),
@@ -767,66 +786,6 @@ impl ForwardingManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .ignore_port(port);
-    }
-
-    async fn detect_remote_port_scan_platform(&self) -> RemotePortScanPlatform {
-        if let Some(platform) = *self
-            .port_scan_platform
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-        {
-            return platform;
-        }
-
-        // The Windows fallback acquires the same connection slot, so no guard may cross this await.
-        let ssh_connection = self.current_ssh_connection();
-        let platform = match ssh_connection
-            .run_command(
-                REMOTE_OS_PROBE_UNIX,
-                Duration::from_secs(REMOTE_OS_PROBE_TIMEOUT_SECS),
-                PORT_SCAN_MAX_OUTPUT_SIZE,
-            )
-            .await
-        {
-            Ok(output) => {
-                let platform = crate::detection::classify_remote_platform(&output);
-                if platform == RemotePortScanPlatform::Unknown {
-                    self.detect_windows_port_scan_platform().await
-                } else {
-                    platform
-                }
-            }
-            Err(_) => self.detect_windows_port_scan_platform().await,
-        };
-
-        *self
-            .port_scan_platform
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(platform);
-        platform
-    }
-
-    async fn detect_windows_port_scan_platform(&self) -> RemotePortScanPlatform {
-        // Keep the connection mutex out of the remote command lifetime.
-        let ssh_connection = self.current_ssh_connection();
-        match ssh_connection
-            .run_command(
-                REMOTE_OS_PROBE_WINDOWS,
-                Duration::from_secs(REMOTE_OS_PROBE_TIMEOUT_SECS),
-                PORT_SCAN_MAX_OUTPUT_SIZE,
-            )
-            .await
-        {
-            Ok(output) => {
-                let platform = crate::detection::classify_remote_platform(&output);
-                if platform == RemotePortScanPlatform::Windows {
-                    RemotePortScanPlatform::Windows
-                } else {
-                    RemotePortScanPlatform::Unknown
-                }
-            }
-            Err(_) => RemotePortScanPlatform::Unknown,
-        }
     }
 
     pub(crate) fn begin_stop_all(&self) -> ForwardingStopBatch {
@@ -873,6 +832,7 @@ impl ForwardingManager {
             })
             .collect();
 
+        self.rules_revision.fetch_add(1, Ordering::Release);
         ForwardingStopBatch {
             local_forwards,
             dynamic_forwards,
@@ -1093,10 +1053,6 @@ impl ForwardingManager {
             .ssh_connection
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = ssh_connection;
-        *self
-            .port_scan_platform
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     pub fn local_bind_port_available(bind_address: &str, bind_port: u16) -> bool {
@@ -1122,6 +1078,7 @@ impl ForwardingManager {
     }
 
     fn emit_status_changed(&self, forward_id: &str, status: ForwardStatus, error: Option<String>) {
+        self.rules_revision.fetch_add(1, Ordering::Release);
         self.emit(ForwardEvent::StatusChanged {
             forward_id: forward_id.to_string(),
             session_id: self.session_id.clone(),

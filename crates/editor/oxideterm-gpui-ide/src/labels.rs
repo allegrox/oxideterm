@@ -7,6 +7,8 @@
 /// the crate testable without depending on the app-level locale crate.
 #[derive(Clone, Debug)]
 pub struct IdeLabels {
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) i18n: oxideterm_i18n::I18n,
     pub markdown_edit: String,
     pub markdown_preview: String,
     pub markdown_details: String,
@@ -130,11 +132,21 @@ pub struct IdeLabels {
     pub agent_manual_update_current_compatibility_version: String,
     pub agent_manual_update_expected_compatibility_version: String,
     pub agent_retry_btn: String,
+    pub status_git_branch: String,
+    pub status_unsaved_count: String,
+    pub status_line: String,
+    pub status_column: String,
+    pub status_plain_text: String,
+    pub markdown_code_copy: String,
+    pub markdown_code_copied: String,
+    pub markdown_callouts: [String; 5],
 }
 
 impl Default for IdeLabels {
     fn default() -> Self {
         Self {
+            #[cfg(not(target_family = "wasm"))]
+            i18n: oxideterm_i18n::I18n::new(oxideterm_i18n::Locale::En),
             markdown_edit: "Edit Markdown".into(),
             markdown_preview: "Preview Markdown".into(),
             markdown_details: "Details".into(),
@@ -159,7 +171,7 @@ impl Default for IdeLabels {
             agent_installing: "Installing agent: {{percent}}% ({{transferred}} / {{total}} KiB)".into(),
             agent_starting: "Starting agent…".into(),
             agent_choice_hint: "Choose how to access files. Agents are retained in ~/.oxideterm/oxideterm-agent.".into(),
-            ssh_unavailable: "SSH file access failed. Complete interactive login in a terminal, then right-click it and choose Convert to IDE.".into(),
+            ssh_unavailable: "SSH file access failed".into(),
             ssh_shell: "SSH (shell channel)".into(),
             sftp_unavailable: "SFTP is unavailable. Choose SSH.".into(),
             access_modes: ["SFTP", "SSH"].map(str::to_owned),
@@ -210,6 +222,7 @@ impl Default for IdeLabels {
             find_next: "Next match (Enter)".into(),
             find_previous: "Previous match (Shift+Enter)".into(),
             match_case: "Match case".into(),
+            whole_word: "Whole word".into(),
             toggle_replace: "Toggle replace".into(),
             insert_newline: "Insert newline".into(),
             close_search: "Close search (Esc)".into(),
@@ -279,6 +292,15 @@ impl Default for IdeLabels {
             agent_manual_update_expected_compatibility_version:
                 "Required compatibility version: {{version}}".into(),
             agent_retry_btn: "Retry Deploy".into(),
+            status_git_branch: "git: {{branch}}".into(),
+            status_unsaved_count: "{{count}} unsaved".into(),
+            status_line: "Line".into(),
+            status_column: "Column".into(),
+            status_plain_text: "Plain text".into(),
+            markdown_code_copy: "Copy".into(),
+            markdown_code_copied: "Copied".into(),
+            markdown_callouts: ["Note", "Tip", "Important", "Warning", "Caution"]
+                .map(str::to_owned),
         }
     }
 }
@@ -293,6 +315,7 @@ impl IdeLabels {
             find_next: i18n.t("ide.find_next"),
             find_previous: i18n.t("ide.find_previous"),
             match_case: i18n.t("ide.match_case"),
+            whole_word: i18n.t("settings_view.terminal.triggers.whole_word"),
             toggle_replace: i18n.t("ide.toggle_replace"),
             insert_newline: i18n.t("ide.insert_newline"),
             close_search: i18n.t("ide.close_search"),
@@ -306,6 +329,8 @@ impl IdeLabels {
 
     pub fn localized(i18n: &oxideterm_i18n::I18n) -> Self {
         IdeLabels {
+            #[cfg(not(target_family = "wasm"))]
+            i18n: i18n.clone(),
             markdown_edit: i18n.t("ide.markdown_edit"),
             markdown_preview: i18n.t("ide.markdown_preview"),
             markdown_details: i18n.t("markdown.html_details"),
@@ -433,6 +458,20 @@ impl IdeLabels {
             agent_manual_update_expected_compatibility_version: i18n
                 .t("ide.agent_manual_update_expected_compatibility_version"),
             agent_retry_btn: i18n.t("ide.agent_retry_btn"),
+            status_git_branch: i18n.t("ide.status_git_branch"),
+            status_unsaved_count: i18n.t("ide.status_unsaved_count"),
+            status_line: i18n.t("sftp.preview.line"),
+            status_column: i18n.t("sftp.preview.column"),
+            status_plain_text: i18n.t("settings_view.knowledge.format_plain_text"),
+            markdown_code_copy: i18n.t("markdown.code_copy"),
+            markdown_code_copied: i18n.t("markdown.code_copied"),
+            markdown_callouts: [
+                i18n.t("markdown.callout.note"),
+                i18n.t("markdown.callout.tip"),
+                i18n.t("markdown.callout.important"),
+                i18n.t("markdown.callout.warning"),
+                i18n.t("markdown.callout.caution"),
+            ],
         }
     }
 

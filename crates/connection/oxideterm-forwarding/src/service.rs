@@ -540,6 +540,18 @@ impl ForwardingRuntimeService {
             .is_some_and(|tools| tools.port_forwarding)
     }
 
+    fn single_channel_node(&self, node_id: &NodeId) -> bool {
+        self.node_router.requires_dedicated_consumers(node_id)
+    }
+
+    fn forwarding_disabled_error(&self, node_id: &NodeId) -> String {
+        if self.single_channel_node(node_id) {
+            self.single_channel_forwarding_error.as_ref().clone()
+        } else {
+            "Port forwarding is disabled for this SSH node".into()
+        }
+    }
+
     pub fn stop_node_forwards_for_policy(&self, node_id: NodeId) {
         let service = self.clone();
         self.task_runtime.spawn(async move {
@@ -644,19 +656,11 @@ impl ForwardingRuntimeService {
             ));
     }
 
-    pub fn public_mcp_forward_is_persisted(&self, forward_id: &str) -> bool {
+    pub fn public_mcp_saved_owners(&self, ids: &HashSet<&str>) -> HashMap<String, String> {
         self.registry
-            .list_all_saved_forwards()
-            .iter()
-            .any(|forward| forward.id == forward_id)
-    }
-
-    pub fn public_mcp_forward_owner_connection_id(&self, forward_id: &str) -> Option<String> {
-        self.registry
-            .list_all_saved_forwards()
-            .into_iter()
-            .find(|forward| forward.id == forward_id)
-            .and_then(|forward| forward.owner_connection_id)
+            .saved_store()
+            .map(|store| store.saved_owners(ids))
+            .unwrap_or_default()
     }
 
     async fn finish_mcp_forward_mutation(
@@ -669,7 +673,7 @@ impl ForwardingRuntimeService {
         original: Option<&ForwardRule>,
     ) -> Result<PublicMcpForwardMutation, String> {
         if !self.enforce_forward_policy(node_id, manager, &rule).await? {
-            return Err("Port forwarding is disabled for this SSH node".into());
+            return Err(self.forwarding_disabled_error(node_id));
         }
         let result = {
             let state = self
@@ -912,7 +916,7 @@ impl ForwardingRuntimeService {
     ) -> Result<ForwardStats, String> {
         self.manager_for_node(node_id)
             .ok_or_else(|| "The forward manager is unavailable".to_owned())?
-            .get_stats(forward_id)
+            .read_stats(forward_id)
             .map_err(|error| error.to_string())
     }
 
@@ -1058,23 +1062,25 @@ impl ForwardingRuntimeService {
         let manager = self.manager_for_node(node_id);
         let hidden_forward_ids = self.remote_desktop_tunnel_forward_ids();
         let mut names = HashMap::new();
-        let mut rules: Vec<_> = self
+        let mut rules: HashMap<_, _> = self
             .saved_records_for_node(node_id)
             .into_iter()
             .map(|saved| {
                 if let Some(profile) = saved.tunnel {
                     names.insert(saved.rule.id.clone(), profile.name);
                 }
-                saved.rule
+                (saved.rule.id.clone(), saved.rule)
             })
             .collect();
         // Runtime state wins, but a stopped saved rule does not need a live SSH manager.
-        for rule in manager.iter().flat_map(|manager| manager.list_forwards()) {
-            rules.retain(|saved| saved.id != rule.id);
-            rules.push(rule);
+        for rule in manager
+            .iter()
+            .flat_map(|manager| manager.unsorted_forwards())
+        {
+            rules.insert(rule.id.clone(), rule);
         }
         let mut rules = rules
-            .into_iter()
+            .into_values()
             .filter(|rule| {
                 !hidden_forward_ids.contains(&rule.id)
                     && Self::remote_desktop_tunnel_lease_id(rule).is_none()
@@ -1087,7 +1093,7 @@ impl ForwardingRuntimeService {
             .filter_map(|rule| {
                 manager
                     .as_ref()?
-                    .get_stats(&rule.id)
+                    .read_stats(&rule.id)
                     .ok()
                     .map(|stats| (rule.id.clone(), stats))
             })

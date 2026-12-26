@@ -9,16 +9,16 @@ use oxideterm_connections::{
 };
 use oxideterm_forwarding::{ForwardingRegistry, PersistedForwardDto};
 use oxideterm_settings::{
-    PersistedSettings, SettingsStore, export_oxide_settings_snapshot_json,
-    merge_oxide_settings_snapshot, migrate_legacy_theme_selection,
+    HostToolOverrides, OxideSettingsMerge, PersistedSettings, SettingsStore,
+    merge_oxide_settings_snapshot, migrate_legacy_theme_selection, oxide_settings_section,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 use super::model::PrivateJson;
-use super::{FieldValue, ResourceKind, SyncField, SyncResource, SyncValues};
+use super::{FieldValue, HostToolField, ResourceKind, SyncField, SyncResource, SyncValues};
 use crate::{
     OXIDE_APP_SETTINGS_SECTION_IDS, SyncScope, operation::StructuredUploadItemFilter,
     plugin_settings,
@@ -133,13 +133,9 @@ impl ConfigurationView {
             migrate_legacy_theme_selection(settings);
         }
         let merged = merge_oxide_settings_snapshot(&PersistedSettings::default(), json, None)?;
+        let source = PrivateJson(merged.to_value());
         for section in OXIDE_APP_SETTINGS_SECTION_IDS {
-            let section_json = Zeroizing::new(export_oxide_settings_snapshot_json(
-                &merged,
-                Some(&HashSet::from([section.to_string()])),
-                true,
-            )?);
-            let mut selected = PrivateJson(serde_json::from_str(&section_json)?);
+            let mut selected = PrivateJson(oxide_settings_section(&source.0, section, true));
             let Some(fields) = envelope.0.get("settings") else {
                 continue;
             };
@@ -271,13 +267,13 @@ impl ConfigurationView {
         for record in commands.categories {
             view.insert(ResourceKind::QuickCommandCategory, &record.id, &record)?;
         }
+        let source = PrivateJson(settings.settings().to_value());
         for section in OXIDE_APP_SETTINGS_SECTION_IDS {
-            let json = Zeroizing::new(export_oxide_settings_snapshot_json(
-                settings.settings(),
-                Some(&HashSet::from([section.to_string()])),
+            let mut value = PrivateJson(oxide_settings_section(
+                &source.0,
+                section,
                 scope.include_local_terminal_env_vars,
-            )?);
-            let mut value = PrivateJson(serde_json::from_str(&json)?);
+            ));
             value.0.as_object_mut().unwrap().remove("exportedAt");
             let fields = PrivateJson(
                 value
@@ -295,6 +291,7 @@ impl ConfigurationView {
             view.put(&resource, "configuration", &value.0)?;
             view.insert_settings(&resource, Vec::new(), &fields.0)?;
         }
+        drop(source);
         for record in
             plugin_settings::load_plugin_settings(settings.path()).map_err(anyhow::Error::msg)?
         {
@@ -337,8 +334,17 @@ impl ConfigurationView {
         scope: &SyncScope,
         filter: &StructuredUploadItemFilter,
     ) -> BTreeSet<SyncResource> {
+        Self::select_values(&self.values, known, scope, filter)
+    }
+
+    pub(crate) fn select_values(
+        values: &SyncValues,
+        known: impl Iterator<Item = SyncResource>,
+        scope: &SyncScope,
+        filter: &StructuredUploadItemFilter,
+    ) -> BTreeSet<SyncResource> {
         let mut selected: BTreeSet<_> = known
-            .chain(self.values.keys().map(|field| field.resource.clone()))
+            .chain(values.keys().map(|field| field.resource.clone()))
             .filter(|resource| {
                 let within = |ids: &Option<BTreeSet<String>>| {
                     ids.as_ref().is_none_or(|ids| ids.contains(&resource.id))
@@ -423,7 +429,7 @@ impl ConfigurationView {
             })
             .collect();
         let mut dependencies = BTreeSet::new();
-        for (field, value) in &self.values {
+        for (field, value) in values {
             if field.group != "configuration" || !selected.contains(&field.resource) {
                 continue;
             }
@@ -451,7 +457,7 @@ impl ConfigurationView {
         }
         let mut login_revisions = BTreeMap::new();
         if scope.sync_sensitive_credentials {
-            for (field, value) in &self.values {
+            for (field, value) in values {
                 if field.resource.kind == ResourceKind::SshLoginCredential
                     && field.group == "configuration"
                     && (selected.contains(&field.resource)
@@ -471,8 +477,7 @@ impl ConfigurationView {
         }
         selected.extend(dependencies);
         if scope.sync_sensitive_credentials {
-            for field in self
-                .values
+            for field in values
                 .keys()
                 .filter(|field| field.resource.kind == ResourceKind::Credential)
             {
@@ -506,29 +511,25 @@ impl ConfigurationView {
         selected
     }
 
-    pub fn select_merged(
-        &self,
-        values: SyncValues,
-        known: impl Iterator<Item = SyncResource>,
-        scope: &SyncScope,
-        filter: &StructuredUploadItemFilter,
-    ) -> BTreeSet<SyncResource> {
-        Self {
-            values,
-            originals: BTreeMap::new(),
-        }
-        .selected(known, scope, filter)
-    }
-
     pub fn resolved_connections(
         &self,
         values: &SyncValues,
     ) -> Result<ResolvedConnectionConfiguration> {
         let now = chrono::Utc::now().to_rfc3339();
         let mut records = Vec::new();
+        let mut overrides = BTreeMap::<&str, HostToolOverrides>::new();
+        for (field, value) in values {
+            if let Some(preference) = field.host_tool_field()? {
+                let (tool, change) = preference.decode(value)?;
+                overrides
+                    .entry(&field.resource.id)
+                    .or_default()
+                    .set(tool, change)?;
+            }
+        }
         for resource in active_resources(values, ResourceKind::Connection)? {
             let mut value = self.record(&resource, values)?;
-            let options = value
+            let mut options: Option<oxideterm_connections::ConnectionOptions> = value
                 .0
                 .as_object_mut()
                 .unwrap()
@@ -536,6 +537,16 @@ impl ConfigurationView {
                 .map(serde_json::from_value)
                 .transpose()
                 .map_err(|_| anyhow::anyhow!("Invalid resolved connection options"))?;
+            if let Some(options) = &mut options {
+                anyhow::ensure!(
+                    options.host_tool_overrides.is_empty(),
+                    "Duplicate host tool sync source"
+                );
+                options.host_tool_overrides =
+                    overrides.remove(resource.id.as_str()).unwrap_or_default();
+            } else if overrides.contains_key(resource.id.as_str()) {
+                anyhow::bail!("Host tool preferences require connection options");
+            }
             let payload = serde_json::from_value(value.0.clone())
                 .map_err(|_| anyhow::anyhow!("Invalid resolved connection configuration"))?;
             records.push(SavedConnectionSyncRecord {
@@ -592,14 +603,22 @@ impl ConfigurationView {
         values: &SyncValues,
         current: &PersistedSettings,
     ) -> Result<PersistedSettings> {
-        let mut next = current.clone();
-        for resource in active_resources(values, ResourceKind::AppSettings)? {
+        let sections = active_resources(values, ResourceKind::AppSettings)?;
+        if sections.is_empty() {
+            return Ok(current.clone());
+        }
+        let mut merge = OxideSettingsMerge::new(current);
+        for resource in sections {
             let mut envelope =
                 PrivateJson(required_value(values, &resource, "configuration")?.decode()?);
             let mut settings = PrivateJson(Value::Object(Map::new()));
+            let start = SyncField {
+                resource: resource.clone(),
+                group: String::new(),
+            };
             for (field, value) in values
-                .iter()
-                .filter(|(field, _)| field.resource == resource)
+                .range(start..)
+                .take_while(|(field, _)| field.resource == resource)
             {
                 if let Some(path) = field.group.strip_prefix("setting:") {
                     let path: Vec<String> = serde_json::from_str(path)
@@ -608,13 +627,9 @@ impl ConfigurationView {
                 }
             }
             envelope.0["settings"] = std::mem::take(&mut settings.0);
-            let encoded = Zeroizing::new(serde_json::to_string(&envelope.0)?);
-            next = merge_oxide_settings_snapshot(
-                &next,
-                &encoded,
-                Some(&HashSet::from([resource.id])),
-            )?;
+            merge.apply(&mut envelope.0, Some(&HashSet::from([resource.id])))?;
         }
+        let mut next = merge.finish()?;
         crate::credentials::preserve_global_proxy_reference(current, &mut next);
         Ok(next)
     }
@@ -685,6 +700,25 @@ impl ConfigurationView {
             if let Some(display) = object.remove(*name) {
                 let display = PrivateJson(display);
                 self.put(&resource, name, &display.0)?;
+            }
+        }
+        // The connection keeps ownership of the fields, but unrelated edits
+        // must not turn a polling change into a conflict on all SSH options.
+        if kind == ResourceKind::Connection
+            && let Some(preferences) = object
+                .get_mut("options")
+                .and_then(Value::as_object_mut)
+                .and_then(|options| options.remove("host_tool_overrides"))
+        {
+            let overrides: HostToolOverrides = serde_json::from_value(preferences)
+                .map_err(|_| anyhow::anyhow!("Invalid host tool overrides"))?;
+            for (tool, preference) in overrides.iter() {
+                if let Some(enabled) = preference.enabled {
+                    self.put(&resource, &HostToolField::Enabled(tool).group(), &enabled)?;
+                }
+                if let Some(secs) = preference.interval_secs {
+                    self.put(&resource, &HostToolField::IntervalSecs(tool).group(), &secs)?;
+                }
             }
         }
         self.put(&resource, "configuration", &value.0)
@@ -950,6 +984,8 @@ mod tests {
         CLEARED_PROFILE_CREDENTIAL_KIND, CredentialOwner, CredentialSlot, CredentialTarget,
         PROFILE_CREDENTIAL_KIND,
     };
+    use oxideterm_settings::export_oxide_settings_snapshot_json;
+    use zeroize::Zeroizing;
 
     #[test]
     fn theme_selections_survive_cloud_upgrade_and_section_selection() {
@@ -1159,8 +1195,8 @@ mod tests {
             &metadata | &sensitive
         );
         assert_eq!(
-            view.select_merged(
-                view.values.clone(),
+            ConfigurationView::select_values(
+                &view.values,
                 std::iter::empty(),
                 &SyncScope {
                     sync_sensitive_credentials: false,

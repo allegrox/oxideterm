@@ -40,10 +40,13 @@ Use `oxideterm <command> --help` for subcommands and `oxideterm <command> <subco
 oxideterm terminal --cwd ~/project
 oxideterm terminal --cwd ~/project -- python3 -i
 oxideterm ssh alice@example.com -p 2222
+oxideterm ssh alice@example.com --name 'Production gateway'
 oxideterm open 'rdp://alice@desktop.example.com'
 oxideterm open 'vnc://desktop.example.com:5901'
 oxideterm open 'spice://vm.example.com:5900'
 ```
+
+`ssh --name` labels a temporary SSH connection without changing its username, host, port or authentication. The title defaults to `user@host` if the name is omitted, blank, longer than 512 UTF-8 bytes, or contains any control character. These checks run before trimming surrounding spaces. Use a non-sensitive label: it appears in the sidebar and CLI output.
 
 Without `--cwd`, a local terminal starts in the calling shell’s working directory. To run a program in the new tab, put it and its arguments after `--`. To use shell syntax such as a pipeline, invoke a shell explicitly, for example `-- /bin/sh -lc 'git log --oneline | head'`.
 

@@ -4,12 +4,18 @@ use oxideterm_i18n::I18n;
 use oxideterm_theme::ThemeTokens;
 
 pub enum ShellRequest {
+    CustomizeToolbar(crate::toolbar_menu::Area, Point<Pixels>),
+    ToolbarChoice(crate::toolbar_menu::Choice),
     ExitZen,
     HoverZenStrip(bool),
     HoverZenPill(bool),
     Toggle(RailSide),
+    TogglePanel(RailSide),
+    ToggleFloating,
+    Pin(RailSide),
+    DismissOverlay,
     Select(SidebarSection),
-    BeginResize(RailSide, Pixels),
+    BeginResize(RailSide),
     DragResize(Pixels),
     EndResize,
     ShowToggleHint(RailSide, String, Point<Pixels>),
@@ -22,9 +28,13 @@ pub trait ShellHost: Sized + 'static {
 
 pub struct ShellEnvironment {
     pub swap_sidebars: bool,
+    pub tab_leading_inset: f32,
+    pub attention: [bool; 2],
     pub tokens: ThemeTokens,
     pub i18n: I18n,
     pub zen_mode: bool,
+    pub titlebar_visible: bool,
+    pub tabbar_visible: bool,
     pub chrome_locked: bool,
     pub chrome_background: Rgba,
     pub divider: Rgba,

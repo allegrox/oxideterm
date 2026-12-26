@@ -1,8 +1,10 @@
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use serde_json::json;
-
-const DEFAULT_MERGE_THRESHOLD: Duration = Duration::from_millis(16);
+mod reader;
+mod search;
+mod writer;
+pub use reader::{IndexedCast, valid_size};
+pub use writer::{PendingCast, RecordedCast, RecordingFeed, TerminalRecorder};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TerminalRecordingState {
@@ -50,14 +52,6 @@ pub enum AsciicastEventKind {
 }
 
 impl AsciicastEventKind {
-    fn from_char(kind: char) -> Self {
-        match kind {
-            'i' => Self::Input,
-            'r' => Self::Resize,
-            _ => Self::Output,
-        }
-    }
-
     pub fn as_char(&self) -> char {
         match self {
             Self::Output => 'o',
@@ -74,92 +68,51 @@ pub struct AsciicastEvent {
     pub data: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
+pub struct AsciicastMarker {
+    pub at: f64,
+    pub label: String,
+}
+
+#[derive(Clone)]
 pub struct AsciicastRecording {
     pub file_name: String,
     pub width: usize,
     pub height: usize,
     pub duration: f64,
     pub events: Vec<AsciicastEvent>,
+    // Keep metadata out of the terminal replay and output search paths.
+    pub markers: Vec<AsciicastMarker>,
+    pub exit_status: Option<i32>,
+}
+
+impl std::fmt::Debug for AsciicastRecording {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AsciicastRecording")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("duration", &self.duration)
+            .field("event_count", &self.events.len())
+            .field("marker_count", &self.markers.len())
+            .field("exit_status", &self.exit_status)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AsciicastRecording {
     pub fn parse(file_name: impl Into<String>, content: &str) -> Result<Self, String> {
-        let file_name = file_name.into();
-        let mut lines = content.lines();
-        let header_line = lines.next().ok_or_else(|| "empty cast file".to_string())?;
-        let header: serde_json::Value =
-            serde_json::from_str(header_line).map_err(|error| error.to_string())?;
-        let version = header
-            .get("version")
-            .and_then(|value| value.as_u64())
-            .unwrap_or(1);
-        let width = header
-            .get("width")
-            .and_then(|value| value.as_u64())
-            .unwrap_or(80) as usize;
-        let height = header
-            .get("height")
-            .and_then(|value| value.as_u64())
-            .unwrap_or(24) as usize;
         let mut events = Vec::new();
-        if version == 2 {
-            for line in lines {
-                let value: serde_json::Value =
-                    serde_json::from_str(line).map_err(|error| error.to_string())?;
-                let Some(array) = value.as_array() else {
-                    continue;
-                };
-                let Some(at) = array.first().and_then(|value| value.as_f64()) else {
-                    continue;
-                };
-                let kind = array
-                    .get(1)
-                    .and_then(|value| value.as_str())
-                    .and_then(|value| value.chars().next())
-                    .map(AsciicastEventKind::from_char)
-                    .unwrap_or(AsciicastEventKind::Output);
-                let data = array
-                    .get(2)
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                events.push(AsciicastEvent { at, kind, data });
-            }
-        } else if let Some(stdout) = header.get("stdout").and_then(|value| value.as_array()) {
-            let mut at = 0.0;
-            for item in stdout {
-                let Some(array) = item.as_array() else {
-                    continue;
-                };
-                at += array
-                    .first()
-                    .and_then(|value| value.as_f64())
-                    .unwrap_or(0.0);
-                let data = array
-                    .get(1)
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                events.push(AsciicastEvent {
-                    at,
-                    kind: AsciicastEventKind::Output,
-                    data,
-                });
-            }
-        }
-        let duration = header
-            .get("duration")
-            .and_then(|value| value.as_f64())
-            .unwrap_or_else(|| events.last().map(|event| event.at).unwrap_or(0.0));
-
-        Ok(Self {
-            file_name,
-            width,
-            height,
-            duration,
-            events,
-        })
+        let mut recording = reader::parse(
+            file_name.into(),
+            std::io::Cursor::new(content),
+            || false,
+            |event| {
+                events.push(event);
+                Ok(())
+            },
+        )?;
+        recording.events = events;
+        Ok(recording)
     }
 }
 
@@ -208,11 +161,23 @@ impl TerminalRecordingPlayback {
     }
 
     pub fn toggle_playing(&mut self) {
-        self.playing = !self.playing;
+        if self.playing {
+            self.advance_to_now();
+            self.playing = false;
+        } else {
+            if self.position >= self.recording.duration {
+                self.seek_ratio(0.);
+            }
+            self.playing = true;
+        }
         self.last_tick = self.playing.then(Instant::now);
     }
 
     pub fn set_speed(&mut self, speed: f64) {
+        if !speed.is_finite() || speed <= 0. {
+            return;
+        }
+        self.advance_to_now();
         self.speed = speed;
     }
 
@@ -224,7 +189,7 @@ impl TerminalRecordingPlayback {
         let Some(last_tick) = self.last_tick.replace(now) else {
             return;
         };
-        self.position = (self.position + last_tick.elapsed().as_secs_f64() * self.speed)
+        self.position = (self.position + now.duration_since(last_tick).as_secs_f64() * self.speed)
             .min(self.recording.duration.max(0.0));
         if self.position >= self.recording.duration {
             self.playing = false;
@@ -233,8 +198,18 @@ impl TerminalRecordingPlayback {
     }
 
     pub fn seek_ratio(&mut self, ratio: f64) {
+        self.last_tick = self.playing.then(Instant::now);
         self.position = (self.recording.duration * ratio.clamp(0.0, 1.0)).max(0.0);
         self.replayed_event_index = 0;
+    }
+
+    pub fn seek_time(&mut self, seconds: f64) {
+        let to = seconds.clamp(0., self.recording.duration);
+        if to < self.position {
+            self.reset_replay();
+        }
+        self.position = to;
+        self.last_tick = self.playing.then(Instant::now);
     }
 
     pub fn reset_replay(&mut self) {
@@ -258,182 +233,14 @@ impl TerminalRecordingPlayback {
     }
 
     pub fn search(&self, query: &str) -> Vec<TerminalRecordingSearchResult> {
-        let needle = query.trim().to_lowercase();
-        if needle.is_empty() {
-            return Vec::new();
+        let mut search = search::Search::new(query);
+        for event in &self.recording.events {
+            if !search.push(event) {
+                break;
+            }
         }
-        self.recording
-            .events
-            .iter()
-            .filter(|event| matches!(event.kind, AsciicastEventKind::Output))
-            .filter_map(|event| {
-                let snippet = terminal_recording_search_snippet(&event.data, &needle)?;
-                Some(TerminalRecordingSearchResult {
-                    at: event.at,
-                    snippet,
-                })
-            })
-            .take(50)
-            .collect()
+        search.finish()
     }
-}
-
-#[derive(Clone, Debug)]
-struct RecordingEvent {
-    at: Duration,
-    kind: AsciicastEventKind,
-    data: String,
-}
-
-pub struct TerminalRecorder {
-    state: TerminalRecordingState,
-    cols: usize,
-    rows: usize,
-    started_at: SystemTime,
-    started_at_instant: Instant,
-    paused_at: Option<Instant>,
-    paused_duration: Duration,
-    events: Vec<RecordingEvent>,
-    options: TerminalRecordingOptions,
-}
-
-impl TerminalRecorder {
-    pub fn start(cols: usize, rows: usize, options: TerminalRecordingOptions) -> Self {
-        Self {
-            state: TerminalRecordingState::Recording,
-            cols,
-            rows,
-            started_at: SystemTime::now(),
-            started_at_instant: Instant::now(),
-            paused_at: None,
-            paused_duration: Duration::ZERO,
-            events: Vec::new(),
-            options,
-        }
-    }
-
-    pub fn status(&self) -> TerminalRecordingStatus {
-        TerminalRecordingStatus {
-            state: self.state,
-            elapsed: self.elapsed(),
-            event_count: self.events.len(),
-        }
-    }
-
-    pub fn pause(&mut self) {
-        if self.state != TerminalRecordingState::Recording {
-            return;
-        }
-        self.paused_at = Some(Instant::now());
-        self.state = TerminalRecordingState::Paused;
-    }
-
-    pub fn resume(&mut self) {
-        if self.state != TerminalRecordingState::Paused {
-            return;
-        }
-        if let Some(paused_at) = self.paused_at.take() {
-            self.paused_duration += paused_at.elapsed();
-        }
-        self.state = TerminalRecordingState::Recording;
-    }
-
-    pub fn record_output(&mut self, bytes: &[u8]) {
-        if self.state != TerminalRecordingState::Recording || bytes.is_empty() {
-            return;
-        }
-        self.events.push(RecordingEvent {
-            at: self.elapsed(),
-            kind: AsciicastEventKind::Output,
-            data: String::from_utf8_lossy(bytes).into_owned(),
-        });
-    }
-
-    pub fn record_input(&mut self, data: &str) {
-        if self.state != TerminalRecordingState::Recording
-            || !self.options.capture_input
-            || data.is_empty()
-        {
-            return;
-        }
-        self.events.push(RecordingEvent {
-            at: self.elapsed(),
-            kind: AsciicastEventKind::Input,
-            data: data.to_string(),
-        });
-    }
-
-    pub fn record_resize(&mut self, cols: usize, rows: usize) {
-        self.cols = cols;
-        self.rows = rows;
-        if self.state != TerminalRecordingState::Recording {
-            return;
-        }
-        self.events.push(RecordingEvent {
-            at: self.elapsed(),
-            kind: AsciicastEventKind::Resize,
-            data: format!("{cols}x{rows}"),
-        });
-    }
-
-    pub fn stop(mut self) -> String {
-        if self.state == TerminalRecordingState::Paused {
-            self.resume();
-        }
-        let duration = self.elapsed();
-        let events = merge_output_events(self.events, DEFAULT_MERGE_THRESHOLD);
-        let timestamp = self
-            .started_at
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or_default();
-        let mut header = json!({
-            "version": 2,
-            "width": self.cols,
-            "height": self.rows,
-            "timestamp": timestamp,
-            "duration": seconds(duration),
-            "env": { "TERM": "xterm-256color" },
-        });
-        if let Some(title) = self.options.title.filter(|title| !title.is_empty()) {
-            header["title"] = json!(title);
-        }
-        if let Some(theme) = self.options.theme {
-            header["theme"] = json!({
-                "fg": theme.fg,
-                "bg": theme.bg,
-                "palette": theme.palette,
-            });
-        }
-
-        let mut cast = String::new();
-        cast.push_str(&header.to_string());
-        cast.push('\n');
-        for event in events {
-            cast.push('[');
-            cast.push_str(&format!("{:.6}", seconds(event.at)));
-            cast.push(',');
-            cast.push('"');
-            cast.push(event.kind.as_char());
-            cast.push('"');
-            cast.push(',');
-            cast.push_str(&serde_json::to_string(&event.data).unwrap_or_else(|_| "\"\"".into()));
-            cast.push_str("]\n");
-        }
-        cast
-    }
-
-    fn elapsed(&self) -> Duration {
-        let mut elapsed = self.started_at_instant.elapsed();
-        if let Some(paused_at) = self.paused_at {
-            elapsed = elapsed.saturating_sub(paused_at.elapsed());
-        }
-        elapsed.saturating_sub(self.paused_duration)
-    }
-}
-
-fn seconds(duration: Duration) -> f64 {
-    duration.as_secs_f64()
 }
 
 pub fn format_recording_elapsed(duration: Duration) -> String {
@@ -448,74 +255,8 @@ pub fn format_cast_time(seconds: f64) -> String {
 
 pub fn parse_cast_resize(value: &str) -> Option<(usize, usize)> {
     let (cols, rows) = value.split_once('x')?;
-    Some((cols.parse().ok()?, rows.parse().ok()?))
-}
-
-fn terminal_recording_search_snippet(data: &str, needle: &str) -> Option<String> {
-    let plain = strip_cast_control_sequences(data)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let lower = plain.to_lowercase();
-    let found = lower.find(needle)?;
-    let start = plain[..found]
-        .char_indices()
-        .rev()
-        .nth(24)
-        .map_or(0, |(i, _)| i);
-    let end = plain[found..]
-        .char_indices()
-        .nth(96)
-        .map_or(plain.len(), |(i, _)| found + i);
-    let mut snippet = plain[start..end].trim().to_string();
-    if start > 0 {
-        snippet.insert_str(0, "...");
-    }
-    if end < plain.len() {
-        snippet.push_str("...");
-    }
-    Some(snippet)
-}
-
-fn strip_cast_control_sequences(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' {
-            if matches!(chars.peek(), Some('[' | ']' | 'P' | '_' | '^')) {
-                while let Some(next) = chars.next() {
-                    if next.is_ascii_alphabetic() || matches!(next, '\u{7}' | '\\') {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        if ch.is_control() && ch != '\n' && ch != '\t' {
-            continue;
-        }
-        output.push(ch);
-    }
-    output
-}
-
-fn merge_output_events(
-    events: Vec<RecordingEvent>,
-    merge_threshold: Duration,
-) -> Vec<RecordingEvent> {
-    let mut merged: Vec<RecordingEvent> = Vec::with_capacity(events.len());
-    for event in events {
-        if let Some(last) = merged.last_mut()
-            && matches!(last.kind, AsciicastEventKind::Output)
-            && matches!(event.kind, AsciicastEventKind::Output)
-            && event.at.saturating_sub(last.at) < merge_threshold
-        {
-            last.data.push_str(&event.data);
-            continue;
-        }
-        merged.push(event);
-    }
-    merged
+    let (cols, rows) = (cols.parse().ok()?, rows.parse().ok()?);
+    valid_size(cols, rows).then_some((cols, rows))
 }
 
 #[cfg(test)]
@@ -551,6 +292,10 @@ mod tests {
 
         let header: serde_json::Value = serde_json::from_str(cast.lines().next().unwrap()).unwrap();
         assert_eq!(header["version"], 2);
+        assert_eq!(
+            (header["width"].as_u64(), header["height"].as_u64()),
+            (Some(80), Some(24))
+        );
         assert_eq!(header["theme"]["fg"], "#c0c0c0");
         assert_eq!(header["theme"]["bg"], "#000000");
         assert_eq!(header["theme"]["palette"], palette);
@@ -560,23 +305,161 @@ mod tests {
     }
 
     #[test]
+    fn producer_boundaries_preserve_utf8_resize_and_retryable_export() {
+        let recorder = TerminalRecorder::try_live(
+            80,
+            24,
+            TerminalRecordingOptions {
+                title: None,
+                capture_input: false,
+                theme: None,
+            },
+        )
+        .unwrap();
+        let mut feed = None;
+        RecordingFeed::install(&mut feed, Some(recorder.feed()), 80, 24);
+        let mut block = vec![b'x'; 65535];
+        block.push(0xf0);
+        feed.as_mut().unwrap().output(&block);
+        feed.as_mut().unwrap().output(&[0x9f, 0x99, 0x82]);
+        RecordingFeed::install(&mut feed, None, 80, 24);
+        RecordingFeed::install(&mut feed, Some(recorder.feed()), 100, 32);
+        feed.as_mut().unwrap().resize(100, 32);
+        let pending = recorder.finish();
+        // Output already ahead of the stop barrier still belongs to the recording.
+        feed.as_mut().unwrap().output_owned(b"tail".to_vec());
+        drop(feed);
+        let mut file = pending.wait().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(file.save(dir.path()).is_err());
+        let path = dir.path().join("retry.cast");
+        file.save(&path).unwrap();
+        let recording =
+            AsciicastRecording::parse("retry", &std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!((recording.width, recording.height), (80, 24));
+        let changes: Vec<_> = recording
+            .events
+            .iter()
+            .filter(|e| e.kind == AsciicastEventKind::Resize)
+            .map(|e| e.data.as_str())
+            .collect();
+        assert_eq!(changes, ["100x32"]);
+        let output: String = recording
+            .events
+            .iter()
+            .filter(|e| e.kind == AsciicastEventKind::Output)
+            .map(|e| e.data.as_str())
+            .collect();
+        assert_eq!(output, format!("{}🙂tail", "x".repeat(65535)));
+        assert_eq!(recording.events.last().unwrap().data, "tail");
+    }
+
+    #[test]
+    fn indexed_search_tracks_original_unicode_across_control_and_page_boundaries() {
+        let cast = format!(
+            "{{\"version\":2,\"width\":80,\"height\":24,\"duration\":0.1}}\n[0.1,\"o\",\"{}İ中con\\u001b]0;private\"]\n[0.2,\"o\",\" title\\u0007nec\\u001b[3\"]\n[0.3,\"o\",\"1mtion\"]\n",
+            "x".repeat(65536)
+        );
+        let (meta, source) =
+            IndexedCast::read("x".into(), std::io::Cursor::new(cast), || false).unwrap();
+        assert_eq!(meta.duration, 0.3);
+        assert!(source.search("private", || false).unwrap().is_empty());
+        let hits = source.search("中connection", || false).unwrap();
+        assert_eq!(hits[0].at, 0.3);
+        assert!(hits[0].snippet.ends_with("İ中connection"));
+        let mut playback = TerminalRecordingPlayback::new(meta);
+        playback.seek_time(0.2);
+        assert_eq!(playback.position(), 0.2);
+        playback.seek_ratio(1.);
+        playback.toggle_playing();
+        assert_eq!(playback.position(), 0.);
+        assert!(playback.playing());
+    }
+
+    #[test]
+    fn invalid_cast_dimensions_clocks_and_versions_are_rejected() {
+        for invalid in [
+            "{\"version\":4}",
+            "{\"version\":2,\"width\":999999999}",
+            "{\"version\":3,\"term\":{\"cols\":65535,\"rows\":65535}}",
+            "{\"version\":2}\n[0,\"r\",\"0x100\"]",
+            "{\"version\":2}\n[0,\"r\",\"3000x3000\"]",
+            "{\"version\":2}\n[-1,\"o\",\"abc\"]",
+            "{\"version\":2}\n[1,\"o\",\"a\"]\n[0.5,\"o\",\"b\"]",
+        ] {
+            assert!(
+                AsciicastRecording::parse("invalid", invalid).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
     fn parses_and_searches_asciicast_playback() {
         let cast = concat!(
             "{\"version\":2,\"width\":80,\"height\":24,\"duration\":2.0}\n",
+            "[0.25,\"m\",\"chapter one\"]\n",
             "[0.5,\"o\",\"hello world\"]\n",
+            "[0.75,\"other\",\"not terminal output\"]\n",
             "[1.0,\"r\",\"100x30\"]\n"
         );
         let recording = AsciicastRecording::parse("demo.cast", cast).unwrap();
         assert_eq!(recording.file_name, "demo.cast");
         assert_eq!(recording.width, 80);
         assert_eq!(recording.height, 24);
+        assert_eq!(recording.markers[0].at, 0.25);
+        assert_eq!(recording.markers[0].label, "chapter one");
 
         let mut playback = TerminalRecordingPlayback::new(recording);
         assert_eq!(playback.search("world")[0].at, 0.5);
+        assert!(playback.search("chapter").is_empty());
         playback.seek_ratio(0.5);
         let events = playback.take_due_events();
         assert_eq!(events.len(), 2);
         assert!(matches!(events[0].kind, AsciicastEventKind::Output));
         assert_eq!(parse_cast_resize(&events[1].data), Some((100, 30)));
+    }
+
+    #[test]
+    fn asciicast_v3_seek_counts_non_rendered_intervals_and_exit() {
+        let cast = r##"{"version":3,"term":{"cols":132,"rows":43,"type":"xterm-256color"}}
+# No comment or blank line consumes an interval.
+[0.1,"o","first"]
+[0.2,"i","hidden input"]
+
+[0.1,"m","hidden chapter"]
+[0.1,"other","hidden extension"]
+[0.25,"r","110x33"]
+[0.25,"o","# 结果"]
+[0.5,"x","7"]
+"##;
+        let recording = AsciicastRecording::parse("demo.cast", cast).unwrap();
+        assert_eq!((recording.width, recording.height), (132, 43));
+        assert_eq!(recording.markers[0].at, 0.4);
+        assert_eq!(recording.markers[0].label, "hidden chapter");
+        assert_eq!(recording.exit_status, Some(7));
+        assert_eq!(recording.duration, 1.5);
+
+        let mut playback = TerminalRecordingPlayback::new(recording);
+        assert!(playback.search("hidden").is_empty());
+        assert_eq!(playback.search("结果")[0].at, 1.0);
+        playback.seek_ratio(1.0);
+        let events = playback.take_due_slice();
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| (e.at, e.kind.as_char(), e.data.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (0.1, 'o', "first"),
+                (0.3, 'i', "hidden input"),
+                (0.75, 'r', "110x33"),
+                (1.0, 'o', "# 结果")
+            ]
+        );
+        playback.seek_ratio(0.5);
+        let events = playback.take_due_slice();
+        assert_eq!(events.len(), 3);
+        assert_eq!(parse_cast_resize(&events[2].data), Some((110, 33)));
     }
 }

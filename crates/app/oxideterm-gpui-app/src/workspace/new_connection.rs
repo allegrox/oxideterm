@@ -357,7 +357,11 @@ impl WorkspaceApp {
                 if changed {
                     self.persist_session_tree_snapshot();
                 }
-                if !self.ensure_node_connection_started_without_ancestors(&node_id, cx) {
+                if self.ensure_node_connection_started_without_ancestors(&node_id, cx) {
+                    self.workspace_runtime.update(cx, |runtime, _| {
+                        runtime.mark_interactive_proxy_step(&node_id);
+                    });
+                } else {
                     self.cancel_active_proxy_connect_run(cx);
                     self.report_proxy_session_tree_error(
                         format!("failed to start SSH node {}", node_id.0),
@@ -601,7 +605,9 @@ impl WorkspaceApp {
                 .remote_desktop_plugin_capabilities(RemoteDesktopProtocol::Spice)
                 .cloned(),
             panel_glass: self.settings_background_active(),
-            ..ConnectionFormEnvironment::from_store(&self.connection_store, settings)
+            ..self
+                .connections
+                .form_environment(&self.connection_store, settings)
         }
     }
 

@@ -69,6 +69,8 @@ x11rb::atom_manager! {
         _NET_WM_STATE_HIDDEN,
         _NET_WM_STATE_FOCUSED,
         _NET_ACTIVE_WINDOW,
+        _NET_CURRENT_DESKTOP,
+        _NET_WORKAREA,
         _NET_WM_SYNC_REQUEST,
         _NET_WM_SYNC_REQUEST_COUNTER,
         _NET_WM_BYPASS_COMPOSITOR,
@@ -85,6 +87,32 @@ x11rb::atom_manager! {
         _GTK_EDGE_CONSTRAINTS,
         _NET_CLIENT_LIST_STACKING,
     }
+}
+
+fn surface_bounds(
+    bounds: Bounds<Pixels>,
+    scale: f32,
+    frame: Option<(WindowDecorations, Pixels)>,
+    client_supported: bool,
+) -> Bounds<DevicePixels> {
+    let bounds = bounds.to_device_pixels(scale);
+    match frame {
+        // Round each side just like _GTK_FRAME_EXTENTS; rounding the entire
+        // expanded rectangle can cause drift at fractional scales.
+        Some((WindowDecorations::Client, inset)) if client_supported => {
+            bounds.dilate(DevicePixels((f32::from(inset) * scale).round() as i32))
+        }
+        _ => bounds,
+    }
+}
+
+fn visible_bounds(mut outer: Bounds<Pixels>, scale: f32, insets: [u32; 4]) -> Bounds<Pixels> {
+    let [left, right, top, bottom] = insets.map(|dp| px(dp as f32 / scale));
+    outer.origin.x += left;
+    outer.origin.y += top;
+    outer.size.width -= left + right;
+    outer.size.height -= top + bottom;
+    outer
 }
 
 fn query_render_extent(
@@ -292,6 +320,7 @@ pub struct X11WindowState {
     fullscreen: bool,
     client_side_decorations_supported: bool,
     decorations: WindowDecorations,
+    frame_inset: Option<Pixels>,
     edge_constraints: Option<EdgeConstraints>,
     pub handle: AnyWindowHandle,
     last_insets: [u32; 4],
@@ -313,6 +342,24 @@ impl X11WindowState {
     fn is_maximized(&self) -> bool {
         // A maximized window that gets minimized will still retain its maximized state.
         !self.hidden && self.maximized_vertical && self.maximized_horizontal
+    }
+
+    // Server decorations hide edge constraints from the application, but the
+    // WM still owns the size when switching a tiled window back to client mode.
+    fn tiling(&self) -> Tiling {
+        if self.fullscreen || self.is_maximized() {
+            Tiling::tiled()
+        } else if let Some(edges) = &self.edge_constraints {
+            edges.to_tiling()
+        } else {
+            // Chromium's X11 fallback treats single-axis maximization as tiling.
+            Tiling {
+                top: self.maximized_vertical,
+                bottom: self.maximized_vertical,
+                left: self.maximized_horizontal,
+                right: self.maximized_horizontal,
+            }
+        }
     }
 }
 
@@ -493,6 +540,7 @@ impl X11WindowState {
 
         let display = Rc::new(X11Display::resolve_for_window(
             xcb,
+            atoms,
             scale_factor,
             params.display_id,
             x_main_screen_index,
@@ -501,6 +549,8 @@ impl X11WindowState {
 
         let visual_set = find_visuals(xcb, x_screen_index)?;
 
+        let client_side_decorations_supported =
+            client_side_decorations_supported && visual_set.transparent.is_some();
         let visual = match visual_set.transparent {
             Some(visual) => visual,
             None => {
@@ -537,7 +587,22 @@ impl X11WindowState {
                     | xproto::EventMask::VISIBILITY_CHANGE,
             );
 
-        let mut bounds = params.bounds.to_device_pixels(scale_factor);
+        #[cfg(target_os = "linux")]
+        let initial_frame = params.initial_client_inset;
+        #[cfg(not(target_os = "linux"))]
+        let initial_frame = None;
+        let mut bounds = surface_bounds(
+            params.bounds,
+            scale_factor,
+            initial_frame,
+            client_side_decorations_supported,
+        );
+        // Do not reapply the legacy X offset to persisted frame coordinates.
+        let create_x = if initial_frame.is_some() {
+            bounds.origin.x.0
+        } else {
+            bounds.origin.x.0 + 2
+        };
         if bounds.size.width.0 == 0 || bounds.size.height.0 == 0 {
             log::warn!(
                 "Window bounds contain a zero value. height={}, width={}. Falling back to defaults.",
@@ -555,7 +620,7 @@ impl X11WindowState {
                     visual.depth,
                     x_window,
                     visual_set.root,
-                    bounds.origin.x.0 + 2,
+                    create_x,
                     bounds.origin.y.0,
                     bounds.size.width.0,
                     bounds.size.height.0
@@ -565,7 +630,7 @@ impl X11WindowState {
                 visual.depth,
                 x_window,
                 visual_set.root,
-                (bounds.origin.x.0 + 2) as i16,
+                create_x as i16,
                 bounds.origin.y.0 as i16,
                 bounds.size.width.0 as u16,
                 bounds.size.height.0 as u16,
@@ -869,7 +934,11 @@ impl X11WindowState {
                 handle,
                 background_appearance: WindowBackgroundAppearance::Opaque,
                 client_side_decorations_supported,
-                decorations: WindowDecorations::Server,
+                // The initial surface already includes the requested frame.
+                decorations: initial_frame.map_or(WindowDecorations::Server, |(mode, _)| mode),
+                frame_inset: initial_frame
+                    .filter(|_| client_side_decorations_supported)
+                    .map(|(_, inset)| inset),
                 last_insets: [0, 0, 0, 0],
                 edge_constraints: None,
                 accesskit_adapter: None,
@@ -1076,6 +1145,27 @@ impl X11Window {
 }
 
 impl X11WindowStatePtr {
+    fn resize_surface(&self, size: Size<DevicePixels>) {
+        let width = size.width.0 as u32;
+        let height = size.height.0 as u32;
+        check_reply(
+            || {
+                format!(
+                    "X11 ConfigureWindow failed. width: {}, height: {}",
+                    width, height
+                )
+            },
+            self.xcb.configure_window(
+                self.x_window,
+                &xproto::ConfigureWindowAux::new()
+                    .width(width)
+                    .height(height),
+            ),
+        )
+        .log_err();
+        xcb_flush(&self.xcb);
+    }
+
     pub(super) fn is_secure_input(&self) -> bool {
         self.state
             .borrow()
@@ -1233,7 +1323,16 @@ impl X11WindowStatePtr {
         }
     }
 
+    pub(super) fn is_hidden_by_wm(&self) -> bool {
+        self.state.borrow().hidden
+    }
+
     pub fn refresh(&self, mut request_frame_options: RequestFrameOptions) {
+        // Expose can precede the window manager's visibility update. The refresh
+        // loop restarts when the window becomes visible again.
+        if !self.state.borrow().visibility.is_visible() {
+            return;
+        }
         let callback = self.callbacks.borrow_mut().request_frame.take();
         if let Some(mut fun) = callback {
             // Expose events can present a frame before the refresh timer runs,
@@ -1293,7 +1392,10 @@ impl X11WindowStatePtr {
         let mut state = self.state.borrow_mut();
         if let Some(mut input_handler) = state.input_handler.take() {
             drop(state);
-            input_handler.replace_and_mark_text_in_range(None, &text, None);
+            // A late empty XIM preedit must not delete a new selection.
+            if !text.is_empty() || input_handler.marked_text_range().is_some() {
+                input_handler.replace_and_mark_text_in_range(None, &text, None);
+            }
             let mut state = self.state.borrow_mut();
             state.input_handler = Some(input_handler);
         }
@@ -1475,22 +1577,11 @@ impl PlatformWindow for X11Window {
         if self.is_maximized() {
             WindowBounds::Maximized(state.bounds)
         } else {
-            let mut bounds = state.bounds;
-            let [left, right, top, bottom] = state.last_insets;
-
-            let [left, right, top, bottom] = [
-                px((left as f32) / state.scale_factor),
-                px((right as f32) / state.scale_factor),
-                px((top as f32) / state.scale_factor),
-                px((bottom as f32) / state.scale_factor),
-            ];
-
-            bounds.origin.x += left;
-            bounds.origin.y += top;
-            bounds.size.width -= left + right;
-            bounds.size.height -= top + bottom;
-
-            WindowBounds::Windowed(bounds)
+            WindowBounds::Windowed(visible_bounds(
+                state.bounds,
+                state.scale_factor,
+                state.last_insets,
+            ))
         }
     }
 
@@ -1502,27 +1593,8 @@ impl PlatformWindow for X11Window {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let state = self.0.state.borrow();
-        let size = size.to_device_pixels(state.scale_factor);
-        let width = size.width.0 as u32;
-        let height = size.height.0 as u32;
-
-        check_reply(
-            || {
-                format!(
-                    "X11 ConfigureWindow failed. width: {}, height: {}",
-                    width, height
-                )
-            },
-            self.0.xcb.configure_window(
-                self.0.x_window,
-                &xproto::ConfigureWindowAux::new()
-                    .width(width)
-                    .height(height),
-            ),
-        )
-        .log_err();
-        xcb_flush(&self.0.xcb);
+        self.0
+            .resize_surface(size.to_device_pixels(self.scale_factor()));
     }
 
     fn scale_factor(&self) -> f32 {
@@ -1932,52 +2004,22 @@ impl PlatformWindow for X11Window {
 
         match state.decorations {
             WindowDecorations::Server => Decorations::Server,
-            WindowDecorations::Client => {
-                let tiling = if state.fullscreen {
-                    Tiling::tiled()
-                } else if let Some(edge_constraints) = &state.edge_constraints {
-                    edge_constraints.to_tiling()
-                } else {
-                    // https://source.chromium.org/chromium/chromium/src/+/main:ui/ozone/platform/x11/x11_window.cc;l=2519;drc=1f14cc876cc5bf899d13284a12c451498219bb2d
-                    Tiling {
-                        top: state.maximized_vertical,
-                        bottom: state.maximized_vertical,
-                        left: state.maximized_horizontal,
-                        right: state.maximized_horizontal,
-                    }
-                };
-                Decorations::Client { tiling }
-            }
+            WindowDecorations::Client => Decorations::Client {
+                tiling: state.tiling(),
+            },
         }
     }
 
     fn set_client_inset(&self, inset: Pixels) {
+        let tiling = match self.window_decorations() {
+            Decorations::Client { tiling } => tiling,
+            Decorations::Server => Tiling::tiled(),
+        };
         let mut state = self.0.state.borrow_mut();
 
-        let dp = (f32::from(inset) * state.scale_factor) as u32;
-
-        let insets = if state.fullscreen {
-            [0, 0, 0, 0]
-        } else if let Some(edge_constraints) = &state.edge_constraints {
-            let left = if edge_constraints.left_tiled { 0 } else { dp };
-            let top = if edge_constraints.top_tiled { 0 } else { dp };
-            let right = if edge_constraints.right_tiled { 0 } else { dp };
-            let bottom = if edge_constraints.bottom_tiled { 0 } else { dp };
-
-            [left, right, top, bottom]
-        } else {
-            let (left, right) = if state.maximized_horizontal {
-                (0, 0)
-            } else {
-                (dp, dp)
-            };
-            let (top, bottom) = if state.maximized_vertical {
-                (0, 0)
-            } else {
-                (dp, dp)
-            };
-            [left, right, top, bottom]
-        };
+        let dp = (f32::from(inset) * state.scale_factor).round() as u32;
+        let insets = [tiling.left, tiling.right, tiling.top, tiling.bottom]
+            .map(|tiled| if tiled { 0 } else { dp });
 
         if state.last_insets != insets {
             state.last_insets = insets;
@@ -2034,18 +2076,30 @@ impl PlatformWindow for X11Window {
             return;
         };
 
-        match decorations {
-            WindowDecorations::Server => {
-                state.decorations = WindowDecorations::Server;
-                state.update_transparency();
-            }
-            WindowDecorations::Client => {
-                state.decorations = WindowDecorations::Client;
-                state.update_transparency();
-            }
-        }
-
+        // Snapshot the old extents before publishing the new ones. Use the
+        // same per-edge rounding as startup, including at fractional DPI.
+        let switch = state
+            .frame_inset
+            .filter(|_| state.decorations != decorations && !state.tiling().is_tiled())
+            .map(|inset| {
+                let visible = visible_bounds(state.bounds, state.scale_factor, state.last_insets);
+                let outer = surface_bounds(
+                    visible,
+                    state.scale_factor,
+                    Some((decorations, inset)),
+                    true,
+                );
+                (inset, outer.size)
+            });
+        state.decorations = decorations;
+        state.update_transparency();
         drop(state);
+        if let Some((inset, size)) = switch {
+            self.set_client_inset(inset);
+            self.0.resize_surface(size);
+        } else if decorations == WindowDecorations::Server {
+            self.set_client_inset(px(0.0));
+        }
         let mut callbacks = self.0.callbacks.borrow_mut();
         if let Some(appearance_changed) = callbacks.appearance_changed.as_mut() {
             appearance_changed();
@@ -2132,6 +2186,52 @@ impl PlatformWindow for X11Window {
 
         if let Some(adapter) = state.accesskit_adapter.as_mut() {
             adapter.set_root_window_bounds(outer, inner);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_surface_adds_only_supported_client_margins() {
+        let saved = Bounds::new(
+            gpui::point(px(100.), px(60.)),
+            gpui::size(px(1100.), px(720.)),
+        );
+        let client = Some((WindowDecorations::Client, px(20.)));
+        let server = Some((WindowDecorations::Server, px(20.)));
+        let surface = surface_bounds(saved, 1.5, client, true);
+        assert_eq!(
+            surface.origin,
+            gpui::point(DevicePixels(120), DevicePixels(60))
+        );
+        assert_eq!(
+            surface.size,
+            gpui::size(DevicePixels(1710), DevicePixels(1140))
+        );
+        for (frame, supported) in [(server, true), (client, false), (None, true)] {
+            assert_eq!(
+                surface_bounds(saved, 1.5, frame, supported).to_pixels(1.5),
+                saved
+            );
+        }
+        // At 125% a 20px shadow occupies 25 device pixels on each edge.
+        let mut outer = surface_bounds(saved, 1.25, client, true);
+        for _ in 0..3 {
+            let visible = visible_bounds(outer.to_pixels(1.25), 1.25, [25; 4]);
+            outer = surface_bounds(visible, 1.25, server, true);
+            assert_eq!(
+                outer.size,
+                gpui::size(DevicePixels(1375), DevicePixels(900))
+            );
+            let visible = visible_bounds(outer.to_pixels(1.25), 1.25, [0; 4]);
+            outer = surface_bounds(visible, 1.25, client, true);
+            assert_eq!(
+                outer.size,
+                gpui::size(DevicePixels(1425), DevicePixels(950))
+            );
         }
     }
 }

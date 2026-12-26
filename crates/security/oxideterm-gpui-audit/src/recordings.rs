@@ -25,14 +25,15 @@ use super::{AUDIT_ROW_HEIGHT, AuditPage, AuditView, audit_time};
 #[derive(Default)]
 pub(super) struct AuditRecordings {
     items: Arc<Vec<Arc<RecordingSummary>>>,
-    cursors: Vec<Option<(i64, String)>>,
+    pub(super) cursors: Vec<Option<(i64, String)>>,
     next_cursor: Option<(i64, String)>,
     session_id: Option<String>,
-    player: Option<AuditPlayer>,
+    pub(super) player: Option<AuditPlayer>,
     playback_task: Option<gpui::Task<()>>,
 }
 
-struct AuditPlayer {
+pub(super) struct AuditPlayer {
+    resume: async_channel::Sender<()>,
     recording: Arc<RecordingSummary>,
     pane: Entity<TerminalPane>,
     pending: VecDeque<StoredRecordingFrame>,
@@ -184,6 +185,7 @@ impl AuditView {
         };
         let before = self.audit.recordings.cursors.last().cloned().flatten();
         let session_id = self.audit.recordings.session_id.clone();
+        self.audit.requested_health = Some(client.health());
         self.audit.generation += 1;
         let generation = self.audit.generation;
         self.audit.loading = true;
@@ -233,28 +235,10 @@ impl AuditView {
             self.save_audit_policy(policy, cx);
             return;
         }
-        let prompt = window.prompt(
-            gpui::PromptLevel::Warning,
-            &self.i18n.t("event_log.recordings.enable"),
-            Some(&self.i18n.t("event_log.recordings.consent")),
-            &[
-                self.i18n.t("common.actions.cancel").as_str(),
-                self.i18n.t("event_log.recordings.enable").as_str(),
-            ],
-            cx,
-        );
-        self.audit.settings_task = Some(cx.spawn(async move |weak, cx| {
-            let enabled = matches!(prompt.await, Ok(1));
-            let _ = weak.update(cx, |this, cx| {
-                this.audit.settings_task = None;
-                if enabled {
-                    let mut policy = this.audit.policy;
-                    policy.record_output = true;
-                    this.save_audit_policy(policy, cx);
-                }
-                cx.notify();
-            });
-        }));
+        self.audit.open_filter = None;
+        self.audit.confirm_dialog = Some(super::AuditConfirmDialog::EnableRecording);
+        window.focus(&self.inputs.focus, cx);
+        cx.notify();
     }
 
     fn open_audit_recording(
@@ -276,7 +260,9 @@ impl AuditView {
             "audit_content_view",
             Some(&recording.id),
         );
+        let (resume, wake) = async_channel::bounded(1);
         self.audit.recordings.player = Some(AuditPlayer {
+            resume,
             ended_at_ms: recording.ended_at_ms,
             gaps: recording.has_expired_content
                 || matches!(
@@ -301,9 +287,9 @@ impl AuditView {
         self.audit.recordings.playback_task = Some(cx.spawn(async move |weak, cx| {
             loop {
                 Timer::after(Duration::from_millis(16)).await;
-                let Ok(request) = weak.update(cx, |this, cx| {
+                let Ok((request, idle)) = weak.update(cx, |this, cx| {
                     let Some(player) = this.audit.recordings.player.as_mut() else {
-                        return None;
+                        return (None, true);
                     };
                     let was_playing = player.playing;
                     let was_seeking = player.seek_to_ms.is_some();
@@ -372,10 +358,18 @@ impl AuditView {
                     if was_playing || was_seeking || request.is_some() {
                         cx.notify();
                     }
-                    request
+                    (
+                        request,
+                        !player.playing
+                            && player.seek_to_ms.is_none()
+                            && player.view_operation.is_none(),
+                    )
                 }) else {
                     break;
                 };
+                if idle && wake.recv().await.is_err() {
+                    break;
+                }
                 if let Some((id, cursor, generation)) = request {
                     let result = client
                         .read_recording_page(id.clone(), cursor, None, 4)
@@ -426,6 +420,7 @@ impl AuditView {
                                 this.audit.error = Some(error);
                                 player.playing = false;
                                 player.eof = true;
+                                player.seek_to_ms = None;
                                 player.gaps = true;
                             }
                         }
@@ -439,16 +434,23 @@ impl AuditView {
 
     fn seek_audit_recording(&mut self, target_ms: i64, cx: &mut Context<Self>) {
         if let Some(player) = &mut self.audit.recordings.player {
-            player
-                .pane
-                .update(cx, |pane, cx| pane.reset_recording_playback(80, 24, cx));
-            player.generation += 1;
-            player.pending.clear();
-            player.cursor = None;
-            player.eof = false;
-            player.buffering = true;
-            player.position_ms = 0;
-            player.seek_to_ms = Some(target_ms.max(0));
+            let target = target_ms.max(0);
+            // Preserve parser/grid state and already decoded frames on forward seeks.
+            // A restart or backward seek must reconstruct terminal state from the beginning.
+            if target == 0 || target < player.seek_to_ms.unwrap_or(player.position_ms) {
+                player
+                    .pane
+                    .update(cx, |pane, cx| pane.reset_recording_playback(80, 24, cx));
+                player.generation += 1;
+                player.pending.clear();
+                player.cursor = None;
+                player.eof = false;
+                player.position_ms = 0;
+            }
+            player.buffering = player.pending.is_empty() && !player.eof;
+            player.poll_after = Instant::now();
+            player.seek_to_ms = Some(target);
+            let _ = player.resume.try_send(());
             player.last_tick = Instant::now();
         }
         cx.notify();
@@ -487,6 +489,9 @@ impl AuditView {
                     |this, _, _, cx| {
                         if let Some(p) = &mut this.audit.recordings.player {
                             p.playing = !p.playing;
+                            if p.playing {
+                                let _ = p.resume.try_send(());
+                            }
                             p.last_tick = Instant::now();
                         }
                         cx.notify();
@@ -629,7 +634,17 @@ impl AuditView {
             tauri_virtual_uniform_list("audit-recording-list", items.len(), self.audit.scroll.clone(), TauriVirtualListSpec::new(px(AUDIT_ROW_HEIGHT), 4), move |range, _, app| owner.update(app, |this, cx| {
                 range.filter_map(|index| items.get(index).map(|recording| {
                     let recording = recording.clone();
-                    div().id(("audit-recording", index)).w_full().h(px(AUDIT_ROW_HEIGHT)).px_3().flex().items_center().gap_3().border_b_1().border_color(rgb(theme.border)).hover(|v| v.bg(rgb(theme.bg_hover))).cursor_pointer()
+                    let seam = if this.tokens.is_modern_shell() {
+                        oxideterm_gpui_ui::hairline_divider_color(&this.tokens, false)
+                    } else {
+                        rgb(theme.border)
+                    };
+                    let row_hover = if this.tokens.is_modern_shell() {
+                        oxideterm_gpui_ui::control_soft_hover_color(&this.tokens)
+                    } else {
+                        rgb(theme.bg_hover)
+                    };
+                    div().id(("audit-recording", index)).w_full().h(px(AUDIT_ROW_HEIGHT)).px_3().flex().items_center().gap_3().border_b_1().border_color(seam).hover(move |v| v.bg(row_hover)).cursor_pointer()
                         .child(Self::render_lucide_icon(LucideIcon::Play, 16.0, rgb(theme.text_muted)))
                         .child(div().flex_1().min_w(px(0.0)).flex().flex_col().gap_1()
                             .child(div().truncate().child(recording.details.endpoint.as_ref().map(|s| s.to_string()).unwrap_or_else(|| this.i18n.t("event_log.audit.unknown_target"))))
@@ -638,6 +653,11 @@ impl AuditView {
                         .into_any_element()
                 })).collect()
             })).into_any_element()
+        };
+        let seam = if self.tokens.is_modern_shell() {
+            oxideterm_gpui_ui::hairline_divider_color(&self.tokens, false)
+        } else {
+            rgb(theme.border)
         };
         div()
             .flex_1()
@@ -658,7 +678,7 @@ impl AuditView {
                     .items_center()
                     .gap_2()
                     .border_b_1()
-                    .border_color(rgb(theme.border))
+                    .border_color(seam)
                     .child(self.audit_view_button(AuditPage::Events, cx))
                     .child(self.audit_view_button(AuditPage::Sessions, cx))
                     .child(self.audit_view_button(AuditPage::Recordings, cx))
@@ -691,7 +711,7 @@ impl AuditView {
                         .flex_col()
                         .gap_2()
                         .border_b_1()
-                        .border_color(rgb(theme.border))
+                        .border_color(seam)
                         .child(
                             div()
                                 .flex()

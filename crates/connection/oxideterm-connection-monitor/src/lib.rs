@@ -26,6 +26,8 @@ mod port;
 mod process;
 mod profiler;
 mod redis;
+#[cfg(not(target_family = "wasm"))]
+mod sampling;
 mod scheduled_task;
 mod service;
 mod shell;
@@ -65,7 +67,8 @@ pub use gpu::{GpuSamplingTask, start_gpu_sampling_on, start_gpu_sampling_on_with
 pub use log::{
     LogCaptureCommand, LogCommandCapability, LogPreset, ResourceLogEntry, ResourceLogSnapshot,
     ResourceLogStatus, build_log_follow_command, build_log_snapshot_command, log_level_label_key,
-    log_preset_label_key, log_row_signature, parse_log_snapshot, visible_log_rows,
+    log_preset_label_key, log_row_signature, parse_log_snapshot, visible_log_indices,
+    visible_log_rows,
 };
 pub use metrics::{
     CpuSnapshot, MemorySnapshot, MetricsSource, NetInterfaceSnapshot, NetSnapshot,
@@ -78,11 +81,11 @@ pub use metrics::{
 };
 pub use package::{
     PackageCaptureCommand, PackageCommandCapability, PackageFilter, PackageInspectCommand,
-    ResourcePackageEntry, ResourcePackageManager, ResourcePackageSnapshot, ResourcePackageStatus,
-    build_package_inspect_command, build_package_snapshot_command, build_package_uninstall_command,
-    build_package_upgrade_command, package_filter_label_key, package_filter_manager,
-    package_filter_options, package_row_signature, package_status_label_key,
-    parse_package_snapshot, visible_package_rows,
+    PackageQueryFailure, ResourcePackageEntry, ResourcePackageManager, ResourcePackageSnapshot,
+    ResourcePackageStatus, build_package_inspect_command, build_package_snapshot_command,
+    build_package_uninstall_command, build_package_upgrade_command, package_filter_label_key,
+    package_filter_manager, package_filter_options, package_row_signature,
+    package_status_label_key, parse_package_snapshot, visible_package_rows,
 };
 pub use port::{
     PortCaptureCommand, PortCommandCapability, PortFilter, ResourcePortEntry, ResourcePortSnapshot,
@@ -95,7 +98,7 @@ pub use process::{
     build_process_action_command, process_action_failure_message, process_action_succeeded,
     process_action_success_message, process_display_command, process_display_name,
     process_matches_filter, process_matches_query, process_row_signature, process_state_label_key,
-    sort_process_rows, visible_process_rows,
+    sort_process_rows, visible_process_indices, visible_process_rows,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use profiler::ProfilerRegistry;
@@ -115,12 +118,15 @@ pub use redis::{
     ResourceRedisSnapshot, ResourceRedisStatus, ResourceRedisTtl, ResourceRedisValue,
     ResourceRedisValueKind, parse_redis_key_mutation, parse_redis_keys, parse_redis_snapshot,
     parse_redis_value, redis_create_key_command, redis_discovery_command,
-    redis_key_mutation_command, redis_key_tree, redis_keys_command, redis_keys_delete_command,
+    redis_discovery_command_with_containers, redis_key_mutation_command, redis_key_tree,
+    redis_key_tree_from, redis_keys_command, redis_keys_delete_command,
     redis_replace_value_command, redis_search_pattern, redis_stdin_payload,
     redis_stdin_payload_checked, redis_stdin_payload_with_body,
     redis_stdin_payload_with_body_checked, redis_value_command, redis_value_json, redis_value_rows,
     redis_value_text,
 };
+#[cfg(not(target_family = "wasm"))]
+pub use sampling::{SamplingStatus, SamplingTarget};
 pub use scheduled_task::{
     ResourceScheduledTask, ResourceScheduledTaskSnapshot, ResourceScheduledTaskStatus,
     ScheduledTaskActionAvailability, ScheduledTaskActionCommand, ScheduledTaskActionKind,
@@ -139,8 +145,8 @@ pub use service::{
     build_service_action_command, build_service_follow_logs_command, build_service_logs_command,
     build_service_snapshot_command, parse_service_snapshot, service_action_availability,
     service_action_failure_message, service_action_succeeded, service_action_success_message,
-    service_enabled_label_key, service_row_signature, service_sample_command,
-    service_state_label_key, visible_service_rows,
+    service_enabled_label_key, service_row_signature, service_sample_command, service_search_key,
+    service_state_label_key, visible_service_indices, visible_service_rows,
 };
 pub use stats::{
     ConnectionPoolEntryState, ConnectionPoolEntrySummary, ConnectionPoolMonitorStats,
@@ -166,5 +172,5 @@ pub use tmux::{
     build_tmux_rename_window_command, build_tmux_send_pane_command, build_tmux_snapshot_command,
     parse_tmux_snapshot, tmux_action_failure_message, tmux_action_succeeded,
     tmux_action_success_message, tmux_capture_snapshot, tmux_session_row_signature,
-    visible_tmux_session_rows,
+    visible_tmux_session_indices, visible_tmux_session_rows,
 };

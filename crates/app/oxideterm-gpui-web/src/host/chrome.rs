@@ -23,11 +23,11 @@ pub(super) fn glyph(icon: LucideIcon, size: f32, color: u32) -> AnyElement {
 
 impl Workspace {
     pub(crate) fn chrome_divider(&self) -> Rgba {
-        self.divider(0x66)
+        self.divider(0x45)
     }
     pub(super) fn divider(&self, opaque: u32) -> Rgba {
         let alpha = if self.wallpaper.is_some() {
-            opaque.min(0x26)
+            opaque.min(0x20)
         } else {
             opaque
         };
@@ -37,6 +37,13 @@ impl Workspace {
         let alpha =
             (self.tokens.metrics.sidebar_vibrancy_alpha.clamp(0., 1.) * 255.).round() as u32;
         oxideterm_gpui_ui::color_for_background(color, self.window_wallpaper().is_some(), alpha)
+    }
+    pub(super) fn rail_fill(&self, side: RailSide, color: u32) -> Rgba {
+        if self.rails.rail(side).floating() {
+            rgba(0x00000000)
+        } else {
+            self.chrome_fill(color)
+        }
     }
 
     pub(crate) fn shortcut(&self, id: &str, cx: &App) -> Option<String> {
@@ -77,7 +84,13 @@ impl Workspace {
             .into_any_element()
     }
 
-    pub(super) fn titlebar(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn titlebar(
+        &self,
+        window: &Window,
+        env: &ShellEnvironment,
+        center_tabs: Option<AnyElement>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let t = &self.tokens;
         let scheme = self
             .settings
@@ -124,7 +137,14 @@ impl Workspace {
             right_controls: None,
             left_fill: status.into_any_element(),
             right_fill: div().flex_1().into_any_element(),
+            center_tabs,
             background_tasks: None,
+            floating_toggle: Some(self.rails.titlebar_floating_button(
+                TitlebarStyle::new(t),
+                env,
+                cx,
+            )),
+            sidebar_toggles: self.rails.titlebar_toggles(TitlebarStyle::new(t), env, cx),
         }
         .render(
             t,
@@ -198,9 +218,26 @@ impl Workspace {
     pub(super) fn toggle_zen(&mut self, cx: &mut Context<Self>) {
         let zen = !self.settings.read(cx).settings(cx).sidebar_ui.zen_mode;
         self.settings.update(cx, |s, cx| {
-            s.edit_preferences(cx, |p| p.sidebar_ui.zen_mode = zen)
+            s.update_sidebar_layout(cx, |ui| ui.zen_mode = zen)
         });
-        self.rails.set_zen_mode(zen, true, &self.tokens);
+        self.dismiss_sidebar_overlay(cx);
+        let settings = self.settings.read(cx).settings(cx);
+        self.rails.restore_layout(
+            &settings.sidebar_ui,
+            settings.ai.enabled || !self.demo,
+            self.demo,
+            &self.tokens,
+        );
+        if !self.demo
+            || !matches!(
+                self.rails.section,
+                SidebarSection::Sessions | SidebarSection::Connections
+            )
+        {
+            self.rails.section = SidebarSection::Sessions;
+        }
+        self.restore_host_tool(cx);
+        self.save_display(cx);
         self.zen_exit.reset();
         self.changed(cx);
     }
@@ -248,22 +285,8 @@ impl Workspace {
         )
     }
 
-    pub(crate) fn occupied_rail_width(&self, cx: &App) -> f32 {
-        if self.settings.read(cx).settings(cx).sidebar_ui.zen_mode {
-            return 0.;
-        }
-        let bar = self.tokens.metrics.activity_bar_width;
-        let left = if self.rails.left.collapsed() {
-            bar
-        } else {
-            bar + self.rails.left.panel_width(&self.tokens)
-        };
-        let right = if self.rails.right.collapsed() {
-            bar
-        } else {
-            bar + self.rails.right.panel_width(&self.tokens)
-        };
-        left + right
+    pub(crate) fn occupied_rail_width(&self, _cx: &App) -> f32 {
+        self.rails.left.occupied_width(&self.tokens) + self.rails.right.occupied_width(&self.tokens)
     }
 
     fn welcome_available_width(&self, w: &Window, cx: &App) -> f32 {

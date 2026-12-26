@@ -78,19 +78,8 @@ impl AiBackgroundTaskView {
         let active_tasks = self
             .ai_background_tasks
             .read(cx)
-            .snapshots_for_owner(&conversation_id)
-            .into_iter()
-            .filter(|task| {
-                matches!(
-                    task.state,
-                    oxideterm_ai_tasks::BackgroundTaskState::Queued
-                        | oxideterm_ai_tasks::BackgroundTaskState::Running
-                        | oxideterm_ai_tasks::BackgroundTaskState::Waiting
-                )
-            })
-            .rev()
-            .take(MAX_VISIBLE_TASKS)
-            .collect::<Vec<_>>();
+            .runtime
+            .recent_active(&conversation_id, MAX_VISIBLE_TASKS);
         if active_tasks.is_empty() {
             return None;
         }
@@ -132,7 +121,7 @@ impl AiBackgroundTaskView {
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(10.0))
+                            .text_size(px(self.tokens.metrics.ui_text_2xs))
                             .text_color(rgb(self.tokens.ui.text_muted))
                             .child(format!("{state_label} · {run_label}")),
                     )
@@ -183,7 +172,7 @@ impl AiBackgroundTaskView {
                 .bg(self.background)
                 .child(
                     div()
-                        .text_size(px(10.0))
+                        .text_size(px(self.tokens.metrics.ui_text_2xs))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(rgb(self.tokens.ui.text_muted))
                         .child(self.i18n.t("ai.background_tasks.title")),

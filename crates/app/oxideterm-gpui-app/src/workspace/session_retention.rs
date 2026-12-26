@@ -4,6 +4,7 @@ use oxideterm_workspace::session_retention::SessionRetention;
 
 #[derive(Default)]
 pub(super) struct RetentionRuntime {
+    pub(super) tree_writer: Arc<SessionTreeWriter>,
     duration: Option<Duration>,
     // Freshly materialized SSH nodes also start disconnected. Only a close or restore admits one.
     closed_nodes: HashSet<NodeId>,
@@ -73,7 +74,7 @@ impl WorkspaceApp {
                 .read(cx)
                 .tabs()
                 .iter()
-                .flat_map(|tab| self.tab_affinities(tab.id, cx))
+                .flat_map(|tab| self.tab_affinities(tab, cx))
                 .collect::<HashSet<_>>();
             let runtime = self.workspace_runtime.read(cx);
             let leases = self.dedicated_sftp_connections.lock();
@@ -187,7 +188,7 @@ impl WorkspaceApp {
                 .runtime_store()
                 .remove_disconnected_leaf(&id)
             {
-                self.remove_ssh_node_record(&id);
+                self.remove_ssh_node_record(&id, cx);
                 removed_nodes.insert(id);
             }
         }
@@ -684,6 +685,7 @@ mod tests {
                             port: 0,
                             pre_connect_command: None,
                             line_endings: Default::default(),
+                            term_type: None,
                         },
                         Default::default(),
                         Default::default(),

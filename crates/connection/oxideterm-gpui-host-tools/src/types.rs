@@ -188,17 +188,11 @@ pub const COMPACT_MONITOR_NETWORK_SUMMARY_ROW_HEIGHT: f32 = 32.0;
 pub const COMPACT_MONITOR_STACKED_ROW_HEIGHT: f32 = 46.0;
 pub const COMPACT_MONITOR_INTERFACE_ROW_HEIGHT: f32 = 28.0;
 pub const COMPACT_MONITOR_PROCESS_ROW_HEIGHT: f32 = 26.0;
-pub const COMPACT_MONITOR_RETRY_ROW_HEIGHT: f32 = 40.0;
 pub const COMPACT_MONITOR_ROW_SIDE_PADDING: f32 = 12.0;
 // Only fall back to two-line bandwidth rows when the sidebar is very narrow.
 pub const COMPACT_MONITOR_STACKED_LAYOUT_MAX_WIDTH: f32 = 240.0;
-pub const MONITOR_BORDER_ALPHA: u32 = 0x80;
+pub const MONITOR_BORDER_ALPHA: u32 = oxideterm_gpui_ui::HAIRLINE_DIVIDER_ALPHA;
 pub const MONITOR_TINT_ALPHA: u32 = 0x1a;
-pub const MONITOR_EMERALD: u32 = 0x34d399;
-pub const MONITOR_EMERALD_DARK: u32 = 0x10b981;
-pub const MONITOR_AMBER: u32 = 0xf59e0b;
-pub const MONITOR_RED: u32 = 0xef4444;
-pub const MONITOR_BLUE: u32 = 0x3b82f6;
 pub const TOPOLOGY_BG_GRID_STEP: f32 = 40.0;
 pub const TOPOLOGY_BG_GRID_ALPHA: u32 = 0x1a;
 pub const TOPOLOGY_PANEL_BG_ALPHA_20: u32 = 0x33;
@@ -207,11 +201,6 @@ pub const TOPOLOGY_MUTED_TEXT_ALPHA_70: u32 = 0xb3;
 pub const TOPOLOGY_INSTRUCTION_ALPHA_60: u32 = 0x99;
 pub const TOPOLOGY_LINE_INACTIVE_ALPHA: u32 = 0x66;
 pub const TOPOLOGY_LINE_GLOW_ALPHA: u32 = 0x26;
-pub const TOPOLOGY_CONNECTED: u32 = 0x22c55e;
-pub const TOPOLOGY_CONNECTING: u32 = 0xeab308;
-pub const TOPOLOGY_FAILED: u32 = 0xef4444;
-pub const TOPOLOGY_DISCONNECTED: u32 = 0x71717a;
-pub const TOPOLOGY_PENDING: u32 = 0xf59e0b;
 pub const TOPOLOGY_ZOOM_INITIAL: f32 = 0.9;
 pub const TOPOLOGY_ZOOM_MIN: f32 = 0.3;
 pub const TOPOLOGY_ZOOM_MAX: f32 = 3.0;
@@ -329,7 +318,7 @@ pub struct HostProcessActionRun {
 
 pub struct HostProcessActionDelivery {
     pub request: HostProcessActionRun,
-    pub result: Result<bool, ()>,
+    pub result: Result<bool, HostCaptureFailure>,
 }
 
 pub struct HostProcessActionsState {
@@ -356,7 +345,7 @@ pub struct HostDockerActionRequest {
 
 pub struct HostDockerActionDelivery {
     pub request: Arc<HostDockerActionRequest>,
-    pub result: Result<bool, ()>,
+    pub result: Result<bool, HostCaptureFailure>,
 }
 
 #[derive(PartialEq)]
@@ -398,9 +387,9 @@ pub struct HostServiceSnapshotRequest {
     pub failure_fallback: String,
 }
 
-pub struct HostServiceSnapshotDelivery {
+pub struct HostServiceSnapshotDelivery<T = HostCommandOutput> {
     pub request: HostServiceSnapshotRequest,
-    pub result: Result<HostCommandOutput, ()>,
+    pub result: Result<T, ()>,
 }
 
 pub struct HostServiceSnapshotPending {
@@ -418,11 +407,13 @@ pub struct HostServiceActionRequest {
 
 pub struct HostServiceActionDelivery {
     pub request: HostServiceActionRequest,
-    pub result: Result<bool, ()>,
+    pub result: Result<bool, HostCaptureFailure>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct HostServiceLogsRequest {
+    // Closing and reopening the same service must reject the previous capture.
+    pub generation: u64,
     pub connection_id: String,
     pub service_id: String,
     pub description: String,
@@ -430,28 +421,98 @@ pub struct HostServiceLogsRequest {
     pub empty_fallback: String,
 }
 
-pub struct HostServiceLogsDelivery {
+pub struct HostServiceLogsDelivery<T = HostCommandOutput> {
     pub request: HostServiceLogsRequest,
-    pub result: Result<HostCommandOutput, ()>,
+    pub result: Result<T, ()>,
+}
+
+#[derive(Default, Eq, PartialEq)]
+pub struct CapturedLines {
+    text: zeroize::Zeroizing<String>,
+    starts: Vec<u32>,
+    pub(crate) widest: usize,
+    pub(crate) truncated: bool,
+}
+
+impl CapturedLines {
+    pub(crate) fn new(text: String, truncated: bool) -> Self {
+        // Captures are bounded to a few MiB. Keep offsets, not a second copy
+        // of the text, and split pathological lines only at UTF-8 boundaries.
+        let mut starts = Vec::new();
+        let mut offset = 0;
+        for line in text.split_inclusive('\n') {
+            starts.push(offset as u32);
+            for (i, (byte, _)) in line
+                .trim_end_matches(['\r', '\n'])
+                .char_indices()
+                .enumerate()
+            {
+                if i != 0 && i % 512 == 0 {
+                    starts.push((offset + byte) as u32);
+                }
+            }
+            offset += line.len();
+        }
+        let widest = starts
+            .iter()
+            .enumerate()
+            .max_by_key(|(i, p)| starts.get(*i + 1).copied().unwrap_or(text.len() as u32) - **p)
+            .map_or(0, |(i, _)| i);
+        Self {
+            text: zeroize::Zeroizing::new(text),
+            starts,
+            truncated,
+            widest,
+        }
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.starts.len()
+    }
+    pub(crate) fn line(&self, i: usize) -> String {
+        let end = self
+            .starts
+            .get(i + 1)
+            .map_or(self.text.len(), |p| *p as usize);
+        let line = self.text[self.starts[i] as usize..end].trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            " ".into()
+        } else {
+            line.to_owned()
+        }
+    }
 }
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct HostServiceLogsDialog {
     pub request: HostServiceLogsRequest,
     // Service output stays in one shared zeroizing buffer while rendered.
-    pub output: Option<Arc<zeroize::Zeroizing<String>>>,
+    pub output: Option<Arc<CapturedLines>>,
     pub error: Option<String>,
     pub loading: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct ServiceRows {
+    pub snapshot: Option<std::sync::Weak<oxideterm_connection_monitor::ResourceServiceSnapshot>>,
+    pub id: String,
+    pub query: String,
+    pub keys: Vec<String>,
+    pub positions: HashMap<String, usize>,
+    pub rows: Arc<[usize]>,
+    pub expanded: Option<usize>,
+}
+
 pub struct HostServicesState {
+    pub(crate) rows: RefCell<ServiceRows>,
     pub snapshot_connection_id: Option<String>,
-    pub snapshot: Option<oxideterm_connection_monitor::ResourceServiceSnapshot>,
+    pub snapshot: Option<Arc<oxideterm_connection_monitor::ResourceServiceSnapshot>>,
     pub snapshot_running: Option<HostServiceSnapshotRequest>,
     pub snapshot_pending: Option<HostServiceSnapshotPending>,
     pub snapshot_in_flight: bool,
     pub pending_confirm: Option<HostToolConfirmState<HostServiceActionRequest>>,
     pub action_running: Option<HostServiceActionRequest>,
+    pub(crate) logs_generation: u64,
+    pub(crate) logs_task: Option<HostCaptureTask>,
     pub logs_dialog: Option<HostServiceLogsDialog>,
 }
 
@@ -465,6 +526,9 @@ impl HostServicesState {
             snapshot_in_flight: false,
             pending_confirm: None,
             action_running: None,
+            logs_generation: 0,
+            rows: Default::default(),
+            logs_task: None,
             logs_dialog: None,
         }
     }
@@ -602,7 +666,7 @@ pub struct HostRedisMutationRequest {
 
 pub struct HostRedisMutationDelivery {
     pub request: HostRedisMutationRequest,
-    pub result: Result<HostSecretCommandOutput, ()>,
+    pub result: Result<HostSecretCommandOutput, HostCaptureFailure>,
 }
 
 pub struct HostRedisValueDialog {
@@ -718,7 +782,7 @@ pub struct HostRedisCreateKeyRequest {
 
 pub struct HostRedisCreateKeyDelivery {
     pub request: HostRedisCreateKeyRequest,
-    pub result: Result<HostSecretCommandOutput, ()>,
+    pub result: Result<HostSecretCommandOutput, HostCaptureFailure>,
 }
 
 pub struct HostRedisSetValueDialog {
@@ -763,7 +827,13 @@ pub struct HostRedisSetValueRequest {
 
 pub struct HostRedisSetValueDelivery {
     pub request: HostRedisSetValueRequest,
-    pub result: Result<HostSecretCommandOutput, ()>,
+    pub result: Result<HostSecretCommandOutput, HostCaptureFailure>,
+}
+
+#[derive(Default)]
+pub(crate) struct RedisTreeCache {
+    pub query: String,
+    pub trees: HashMap<u32, (usize, Vec<ResourceRedisKeyNode>)>,
 }
 
 pub struct HostRedisState {
@@ -778,6 +848,7 @@ pub struct HostRedisState {
     /// for the endpoint it came from; anything else is a stale projection.
     pub keys_cache_endpoint: Option<oxideterm_connection_monitor::ResourceRedisEndpoint>,
     pub keys: Option<oxideterm_connection_monitor::ResourceRedisKeys>,
+    pub(crate) key_trees: RefCell<RedisTreeCache>,
     pub keys_running: Option<HostRedisKeysRequest>,
     pub keys_pending: Option<HostRedisKeysPending>,
     pub keys_in_flight: bool,
@@ -820,6 +891,7 @@ impl HostRedisState {
             keys_endpoint: None,
             keys_cache_endpoint: None,
             keys: None,
+            key_trees: RefCell::default(),
             keys_running: None,
             keys_pending: None,
             keys_in_flight: false,
@@ -930,7 +1002,7 @@ pub struct HostContainerConfirmRequest {
 
 pub struct HostContainerConfirmDelivery {
     pub request: HostContainerConfirmRequest,
-    pub result: Result<HostCommandOutput, ()>,
+    pub result: Result<HostCommandOutput, HostCaptureFailure>,
 }
 
 /// Text-input dialogs for the container tool. Free-form arguments stay raw by
@@ -988,7 +1060,7 @@ pub struct HostContainerInputDialog {
     pub run: HostContainerRunParams,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum HostContainerCaptureKind {
     /// Engine detection; also refreshes the instance switcher.
     Discovery,
@@ -999,6 +1071,8 @@ pub enum HostContainerCaptureKind {
     Registries,
     /// Read-only output rendered in the shared text dialog.
     Text {
+        // A queued reply can outlive the dialog even when the same capture is reopened.
+        generation: u64,
         capture: oxideterm_connection_monitor::container::ContainerCapture,
         title: String,
     },
@@ -1021,17 +1095,17 @@ pub struct HostContainerCaptureRequest {
     pub failure_fallback: String,
 }
 
-pub struct HostContainerCaptureDelivery {
+pub struct HostContainerCaptureDelivery<T = HostCommandOutput> {
     pub request: HostContainerCaptureRequest,
-    pub result: Result<HostCommandOutput, ()>,
+    pub result: Result<T, ()>,
 }
 
 pub struct HostContainerTextDialog {
     pub title: String,
-    pub output: Option<Arc<zeroize::Zeroizing<String>>>,
+    pub output: Option<Arc<CapturedLines>>,
     pub error: Option<String>,
     pub loading: bool,
-    pub scroll_handle: gpui::ScrollHandle,
+    pub scroll_handle: gpui::UniformListScrollHandle,
 }
 
 #[derive(Clone, Copy)]
@@ -1055,7 +1129,8 @@ pub struct HostContainerState {
     /// disappears from discovery.
     pub selected_instance_id: Option<String>,
     pub snapshot_connection_id: Option<String>,
-    pub snapshot: Option<oxideterm_connection_monitor::container::ContainerSnapshot>,
+    pub(crate) snapshot_inventory_at: Option<u64>,
+    pub snapshot: Option<Arc<oxideterm_connection_monitor::container::ContainerSnapshot>>,
     pub snapshot_running: bool,
     pub tab: HostContainerTab,
     pub confirm: Option<HostToolConfirmState<HostContainerConfirmRequest>>,
@@ -1075,8 +1150,8 @@ pub struct HostContainerState {
     /// User-chosen capture dialog size, kept across openings.
     pub text_dialog_size: (f32, f32),
     pub text_dialog_resize: Option<HostToolsDialogResizeDrag>,
-    /// In-flight image search; results land in the open input dialog.
-    pub stats: Option<Vec<oxideterm_connection_monitor::container::ContainerStat>>,
+    pub stats: Option<Arc<[oxideterm_connection_monitor::container::ContainerStat]>>,
+    pub(crate) stats_at: Option<u64>,
     pub stats_running: bool,
     /// Read failure for the stats tab, kept apart from the table so an error
     /// does not render as an empty result.
@@ -1095,6 +1170,7 @@ pub struct HostContainerState {
     /// One virtual list serves every inventory tab.
     pub list_state: ListState,
     pub list_cache: std::cell::RefCell<VirtualListSignatureCache>,
+    pub(crate) rows: RefCell<crate::health::container::rows::Cache>,
     pub(crate) capture_epoch: u64,
     pub(crate) discovery_generation: u64,
 }
@@ -1109,6 +1185,7 @@ impl HostContainerState {
             discovery_task: None,
             selected_instance_id: None,
             snapshot_connection_id: None,
+            snapshot_inventory_at: None,
             snapshot: None,
             snapshot_running: false,
             tab: HostContainerTab::Containers,
@@ -1124,6 +1201,7 @@ impl HostContainerState {
                 HOST_CONTAINER_CAPTURE_DIALOG_DEFAULT_HEIGHT,
             ),
             text_dialog_resize: None,
+            stats_at: None,
             stats: None,
             stats_running: false,
             stats_error: None,
@@ -1139,6 +1217,7 @@ impl HostContainerState {
                 ListAlignment::Top,
                 TauriVirtualListSpec::new(px(88.0), 6),
             ),
+            rows: Default::default(),
             list_cache: std::cell::RefCell::new(VirtualListSignatureCache::default()),
             capture_epoch: 0,
             discovery_generation: 0,
@@ -1152,9 +1231,8 @@ impl HostContainerState {
         self.text_dialog_generation
     }
 
-    /// Closes the capture dialog and cancels its request. The spawn itself
-    /// cannot be aborted, so the epoch bump is what makes its delivery inert.
-    /// Returns whether a dialog was open.
+    /// A reply may already be queued when the task is aborted. Retire its
+    /// generation even if the dialog has already been removed.
     pub fn invalidate_container_text_dialog(&mut self) -> bool {
         self.text_dialog_generation = self.text_dialog_generation.wrapping_add(1);
         self.text_dialog_running = None;
@@ -1246,7 +1324,7 @@ pub struct HostLogsState {
     pub expanded_index: Option<usize>,
     pub preset: LogPreset,
     pub snapshot_connection_id: Option<String>,
-    pub snapshot: Option<ResourceLogSnapshot>,
+    pub snapshot: Option<Arc<ResourceLogSnapshot>>,
     pub running: Option<HostLogSnapshotRequest>,
     pub snapshot_in_flight: bool,
     pub list_state: ListState,
@@ -1314,7 +1392,7 @@ pub struct HostTmuxActionRun {
 
 pub struct HostTmuxActionDelivery {
     pub request: HostTmuxActionRun,
-    pub result: Result<bool, ()>,
+    pub result: Result<bool, HostCaptureFailure>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1327,9 +1405,11 @@ pub struct HostPortSnapshotRequest {
 pub struct HostPortSnapshotDelivery {
     pub request: HostPortSnapshotRequest,
     pub result: Result<HostCommandOutput, ()>,
+    pub(crate) details: crate::health::snapshot::SnapshotDetails,
 }
 
 pub struct HostPortsState {
+    pub(crate) details: crate::health::snapshot::SnapshotDetails,
     pub filter: PortFilter,
     pub expanded_index: Option<usize>,
     pub snapshot_connection_id: Option<String>,
@@ -1343,6 +1423,7 @@ pub struct HostPortsState {
 impl HostPortsState {
     pub fn new() -> Self {
         Self {
+            details: Default::default(),
             filter: PortFilter::All,
             expanded_index: None,
             snapshot_connection_id: None,
@@ -1369,9 +1450,11 @@ pub struct HostScheduleSnapshotRequest {
 pub struct HostScheduleSnapshotDelivery {
     pub request: HostScheduleSnapshotRequest,
     pub result: Result<HostCommandOutput, ()>,
+    pub(crate) details: crate::health::snapshot::SnapshotDetails,
 }
 
 pub struct HostSchedulesState {
+    pub(crate) details: crate::health::snapshot::SnapshotDetails,
     pub filter: ScheduledTaskFilter,
     pub expanded_index: Option<usize>,
     pub snapshot_connection_id: Option<String>,
@@ -1382,12 +1465,14 @@ pub struct HostSchedulesState {
     pub list_cache: RefCell<VirtualListSignatureCache>,
     pub pending_confirm: Option<HostToolConfirmState<HostScheduleActionRequest>>,
     pub action_running: Option<HostScheduleActionRequest>,
+    pub(crate) logs_generation: u64,
     pub logs_dialog: Option<HostScheduleLogsDialog>,
 }
 
 impl HostSchedulesState {
     pub fn new() -> Self {
         Self {
+            details: Default::default(),
             filter: ScheduledTaskFilter::All,
             expanded_index: None,
             snapshot_connection_id: None,
@@ -1402,6 +1487,7 @@ impl HostSchedulesState {
             list_cache: RefCell::new(VirtualListSignatureCache::default()),
             pending_confirm: None,
             action_running: None,
+            logs_generation: 0,
             logs_dialog: None,
         }
     }
@@ -1435,6 +1521,7 @@ pub struct HostPackageUninstallRequest {
 }
 
 pub struct HostPackagesState {
+    pub(crate) details: crate::health::snapshot::SnapshotDetails,
     pub filter: PackageFilter,
     pub expanded_index: Option<usize>,
     pub pending_confirm: Option<HostToolConfirmState<HostPackageUninstallRequest>>,
@@ -1449,6 +1536,7 @@ pub struct HostPackagesState {
 impl HostPackagesState {
     pub fn new() -> Self {
         Self {
+            details: Default::default(),
             filter: PackageFilter::All,
             expanded_index: None,
             pending_confirm: None,
@@ -1477,11 +1565,13 @@ pub struct HostScheduleActionRequest {
 
 pub struct HostScheduleActionDelivery {
     pub request: HostScheduleActionRequest,
-    pub result: Result<bool, ()>,
+    pub result: Result<bool, HostCaptureFailure>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct HostScheduleLogsRequest {
+    // The same task can be reopened while the previous capture is in flight.
+    pub generation: u64,
     pub connection_id: String,
     // Keep sampled commands out of asynchronous deliveries; logs need only
     // the public task identity used by the dialog and follow action.
@@ -1653,7 +1743,7 @@ impl HostToolsTextInput {
 pub struct HostTmuxState {
     pub(crate) mux: super::multiplexer::MuxPanel,
     pub snapshot_connection_id: Option<String>,
-    pub snapshot: Option<ResourceTmuxSnapshot>,
+    pub snapshot: Option<Arc<ResourceTmuxSnapshot>>,
     pub snapshot_running: Option<HostTmuxSnapshotRequest>,
     pub snapshot_in_flight: bool,
     pub last_error: Option<String>,
@@ -1757,7 +1847,7 @@ pub struct MuxActionRun {
 pub struct MuxActionDelivery {
     pub request: MuxActionRun,
     // Action output is reduced to a success bit before it crosses delivery.
-    pub result: Result<bool, ()>,
+    pub result: Result<bool, HostCaptureFailure>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -1826,6 +1916,10 @@ pub enum ConnectionRuntimeSection {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostToolsVisibility {
     Hidden,
+    /// The sidebar is still mounted, but only a detached runtime tab can be visible.
+    OccludedSidebar {
+        detached_window: bool,
+    },
     VisibleMainTab,
     VisibleSidebar,
     VisibleDetachedWindow,
@@ -1858,7 +1952,15 @@ impl HostToolsVisibility {
     }
 
     pub fn is_visible(self) -> bool {
-        !matches!(self, Self::Hidden | Self::Dropped)
+        match self {
+            Self::Hidden | Self::Dropped => false,
+            Self::OccludedSidebar { detached_window } => detached_window,
+            _ => true,
+        }
+    }
+
+    pub(crate) fn canvas_is_visible(self) -> bool {
+        self.is_visible() && self != Self::VisibleSidebar
     }
 
     pub fn sidebar_is_visible(self) -> bool {
@@ -1882,17 +1984,21 @@ impl HostToolsVisibility {
 #[derive(Clone, Default)]
 pub struct HostToolsMessages {
     pub service_connection_missing: String,
-    pub service_action_failed: String,
-    pub log_unknown_error: String,
-    pub port_unknown_error: String,
-    pub filesystem_unknown_error: String,
-    pub package_unknown_error: String,
-    pub schedule_unknown_error: String,
-    pub tmux_unknown_error: String,
+    pub service_load_failed: String,
+    pub log_load_failed: String,
+    pub port_load_failed: String,
+    pub filesystem_load_failed: String,
+    pub package_load_failed: String,
+    pub schedule_load_failed: String,
+    pub tmux_load_failed: String,
     pub tmux_unavailable: String,
     pub local_connection_label: String,
     pub redis_connection_missing: String,
     pub redis_probe_failed: String,
+    pub redis_keys_failed: String,
+    pub redis_read_failed: String,
+    pub redis_permission_denied: String,
+    pub input_not_sent: String,
     pub redis_key_action_failed: String,
     pub redis_rename_invalid: String,
     pub redis_auth_required: String,
@@ -1916,21 +2022,25 @@ pub struct HostToolsMessages {
 impl HostToolsMessages {
     pub fn from_i18n(i18n: &I18n) -> Self {
         Self {
-            service_connection_missing: i18n.t("sidebar.host_services.toast.connection_missing"),
-            service_action_failed: i18n.t("sidebar.host_services.toast.action_failed"),
-            log_unknown_error: i18n.t("sidebar.host_logs.toast.unknown_error"),
-            port_unknown_error: i18n.t("sidebar.host_ports.toast.unknown_error"),
-            filesystem_unknown_error: i18n.t("sidebar.host_filesystems.toast.unknown_error"),
-            package_unknown_error: i18n.t("sidebar.host_packages.toast.unknown_error"),
-            schedule_unknown_error: i18n.t("sidebar.host_schedules.toast.unknown_error"),
-            tmux_unknown_error: i18n.t("sidebar.host_tmux.toast.unknown_error"),
+            service_connection_missing: i18n.t("sidebar.host_tools_polling.connection_missing"),
+            service_load_failed: i18n.t("sidebar.host_services.error"),
+            log_load_failed: i18n.t("sidebar.host_logs.error"),
+            port_load_failed: i18n.t("sidebar.host_ports.error"),
+            filesystem_load_failed: i18n.t("sidebar.host_filesystems.error"),
+            package_load_failed: i18n.t("sidebar.host_packages.error"),
+            schedule_load_failed: i18n.t("sidebar.host_schedules.error"),
+            tmux_load_failed: i18n.t("sidebar.host_tmux.error"),
             tmux_unavailable: i18n.t("sidebar.host_tmux.unavailable"),
             local_connection_label: i18n.t("sidebar.host_connection.local_machine"),
-            redis_connection_missing: i18n.t("sidebar.host_redis.toast.connection_missing"),
-            redis_probe_failed: i18n.t("sidebar.host_redis.toast.probe_failed"),
-            // Consumers wrap this text into their own notice, so the fallback
-            // must not carry the notice's own prefix or a placeholder.
-            redis_key_action_failed: i18n.t("sidebar.host_redis.toast.action_failed"),
+            redis_connection_missing: i18n.t("sidebar.host_tools_polling.connection_missing"),
+            redis_probe_failed: i18n.t("sidebar.host_redis.error"),
+            redis_keys_failed: i18n.t("sidebar.host_redis.keys_failed"),
+            redis_read_failed: i18n.t("sidebar.host_redis.read_failed"),
+            redis_permission_denied: i18n.t("sidebar.host_redis.permission_denied"),
+            input_not_sent: i18n.t("sidebar.host_tools_polling.input_not_sent"),
+            redis_key_action_failed: i18n
+                .t("sidebar.host_tools_polling.action_failed")
+                .replace("{{tool}}", &i18n.t(ContextSidebarTool::Redis.label_key())),
             redis_rename_invalid: i18n.t("sidebar.host_redis.rename.invalid"),
             redis_auth_required: i18n.t("sidebar.host_redis.auth_required"),
             redis_key_missing: i18n.t("sidebar.host_redis.value.ttl_missing"),
@@ -1945,7 +2055,7 @@ impl HostToolsMessages {
             redis_create_key_invalid_score: i18n.t("sidebar.host_redis.create_key.invalid_score"),
             container_capture_failed: i18n.t("sidebar.host_container.captures.failed"),
             container_terminal_opened: i18n.t("sidebar.host_container.toast.terminal_opened"),
-            container_terminal_missing: i18n.t("sidebar.host_container.toast.terminal_missing"),
+            container_terminal_missing: i18n.t("sidebar.host_tools_polling.terminal_failed"),
         }
     }
 }
@@ -1968,7 +2078,7 @@ pub struct HostGpuViewState {
     #[cfg(not(target_family = "wasm"))]
     pub sampling_task: Option<GpuSamplingTask>,
     pub snapshot_connection_id: Option<String>,
-    pub snapshot: Option<GpuSnapshot>,
+    pub snapshot: Option<Arc<GpuSnapshot>>,
     pub expanded_uuid: Option<String>,
     pub list_state: ListState,
     pub list_cache: RefCell<VirtualListSignatureCache>,

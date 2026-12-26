@@ -9,7 +9,7 @@ use oxideterm_remote_desktop::{
     RemoteDesktopSpiceUsbDevice, RemoteDesktopSpiceVideoCodec,
 };
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct RemoteDesktopSpiceRuntimeState {
     pub(super) mounted_iso_name: Option<String>,
     pub(super) usb_devices: Vec<RemoteDesktopSpiceUsbDevice>,
@@ -18,6 +18,8 @@ pub(super) struct RemoteDesktopSpiceRuntimeState {
     pub(super) video_codec: RemoteDesktopSpiceVideoCodec,
     pub(super) usb_menu_open: bool,
     pub(super) display_menu_open: bool,
+    pub(super) usb_anchor: Option<oxideterm_gpui_ui::select::OverlayAnchor>,
+    pub(super) display_anchor: Option<oxideterm_gpui_ui::select::OverlayAnchor>,
 }
 
 impl RemoteDesktopSessionEntity {
@@ -27,9 +29,7 @@ impl RemoteDesktopSessionEntity {
             && (self.provider.capabilities.spice_usb_cdrom
                 || self
                     .state
-                    .snapshot()
-                    .negotiated_capabilities
-                    .as_ref()
+                    .capabilities()
                     .is_some_and(|c| c.spice_usb_cdrom.is_supported()))
     }
 
@@ -39,9 +39,7 @@ impl RemoteDesktopSessionEntity {
             && (self.provider.capabilities.spice_usb_redirection
                 || self
                     .state
-                    .snapshot()
-                    .negotiated_capabilities
-                    .as_ref()
+                    .capabilities()
                     .is_some_and(|c| c.spice_usb_redirection.is_supported()))
     }
 
@@ -55,6 +53,7 @@ impl RemoteDesktopSessionEntity {
         self.spice.usb_menu_open = !self.spice.usb_menu_open;
         if self.spice.usb_menu_open {
             self.spice.display_menu_open = false;
+            self.keys_menu.close();
         }
         cx.notify();
     }
@@ -63,6 +62,7 @@ impl RemoteDesktopSessionEntity {
         self.spice.display_menu_open = !self.spice.display_menu_open;
         if self.spice.display_menu_open {
             self.spice.usb_menu_open = false;
+            self.keys_menu.close();
         }
         cx.notify();
     }
@@ -82,9 +82,7 @@ impl RemoteDesktopSessionEntity {
             && (self.provider.capabilities.spice_file_upload
                 || self
                     .state
-                    .snapshot()
-                    .negotiated_capabilities
-                    .as_ref()
+                    .capabilities()
                     .is_some_and(|c| c.spice_file_upload.is_supported()))
     }
 

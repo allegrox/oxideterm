@@ -47,10 +47,9 @@ impl PanelView {
 
     pub(super) fn render_terminal_cwd_entry_list(
         &self,
-        visible: Vec<terminal_cwd::TerminalCwdVisibleEntry>,
+        visible: std::sync::Arc<[terminal_cwd::TerminalCwdVisibleEntry]>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.terminal.read(cx).sync_cwd_list_state(&visible);
         let total = visible.len();
         let state = self.terminal.read(cx).cwd_list_state();
         let spec = terminal_cwd::terminal_cwd_list_spec();
@@ -270,8 +269,8 @@ impl PanelView {
             )
             .gap(px(6.0))
             .absolute()
-            // The retired command input no longer adds a second row below the toolbar.
-            .bottom(px(TERMINAL_COMMAND_TOOLBAR_HEIGHT))
+            // Anchor cleanly above the 32px command bar with the shared popover gap.
+            .bottom(px(TERMINAL_COMMAND_BAR_POPOVER_BOTTOM))
             .left(px(left))
             .occlude()
             .text_size(px(12.0))
@@ -377,49 +376,45 @@ impl PanelView {
 
     pub(super) fn render_terminal_project_task_list(
         &self,
-        tasks: Vec<ProjectTask>,
+        tasks: std::sync::Arc<[std::sync::Arc<ProjectTask>]>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut groups = Vec::<(ProjectTaskGroup, Vec<ProjectTask>)>::new();
-        for task in tasks {
-            if let Some((_, bucket)) = groups.iter_mut().find(|(group, _)| *group == task.group()) {
-                bucket.push(task);
-            } else {
-                groups.push((task.group(), vec![task]));
-            }
-        }
-
-        let mut list = div().flex().flex_col().gap(px(8.0));
-        for (group, tasks) in groups {
-            let mut section = div().flex().flex_col().gap(px(2.0)).child(
+        let state = self.terminal.read(cx).project_list_state();
+        let owner = cx.entity();
+        let spec = oxideterm_gpui_ui::virtual_list::TauriVirtualListSpec::new(px(52.), 5);
+        directory::directory_list(state, spec, tasks.len(), move |index, cx| {
+            owner.update(cx, |view, cx| {
+                let task = &tasks[index];
+                let group = task.group();
+                let row = view.render_terminal_project_task_row(task.as_ref().clone(), cx);
+                if index > 0 && tasks[index - 1].group() == group {
+                    return row;
+                }
                 div()
-                    .px(px(6.0))
-                    .pb(px(1.0))
                     .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .text_size(px(11.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(self.tokens.ui.text_muted))
-                    .child(Self::render_lucide_icon(
-                        terminal_project_group_icon(group),
-                        12.0,
-                        rgb(self.tokens.ui.text_muted),
-                    ))
-                    .child(self.i18n.t(terminal_project_group_label_key(group))),
-            );
-            for task in tasks {
-                section = section.child(self.render_terminal_project_task_row(task, cx));
-            }
-            list = list.child(section);
-        }
-
-        div()
-            .min_h(px(0.0))
-            .max_h(px(TERMINAL_PROJECT_MENU_BODY_MAX_HEIGHT))
-            .overflow_y_scrollbar()
-            .child(list)
-            .into_any_element()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .pb(px(1.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(view.tokens.ui.text_muted))
+                            .child(Self::render_lucide_icon(
+                                terminal_project_group_icon(group),
+                                12.0,
+                                rgb(view.tokens.ui.text_muted),
+                            ))
+                            .child(view.i18n.t(terminal_project_group_label_key(group))),
+                    )
+                    .child(row)
+                    .into_any_element()
+            })
+        })
     }
 
     pub(super) fn render_terminal_project_task_row(

@@ -99,8 +99,8 @@ impl WorkspaceApp {
             .terminal_triggers
             .snapshot
             .triggers
-            .iter()
-            .find(|trigger| trigger.id == matched.trigger_id())
+            .get(matched.source_index())
+            .filter(|trigger| trigger.id == matched.trigger_id())
             .filter(|trigger| trigger.enabled)
             .cloned()
         else {
@@ -444,7 +444,13 @@ impl WorkspaceApp {
                     .map(|value| (parameter.name.clone(), zeroize::Zeroizing::new(value)))
             })
             .collect::<std::collections::BTreeMap<_, _>>();
-        let Some(context) = self.quick_command_context_for_pane(target.pane_id, cx) else {
+        let Some(context) = self.quick_command_execution_context(
+            target.pane_id,
+            oxideterm_quick_commands::QuickCommandContextNeeds::for_template(
+                &quick_command.command,
+            ),
+            cx,
+        ) else {
             return;
         };
         let Ok(prepared) = prepare_quick_command(&quick_command, &[context], &parameter_values)

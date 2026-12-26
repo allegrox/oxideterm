@@ -17,8 +17,24 @@ pub(super) struct ProcessorState<T: Timeout> {
     /// Last processed character for repetition.
     pub(super) preceding_char: Option<char>,
 
+    // Only recognized queries allocate storage. Never retain opaque DCS
+    // data or include untrusted payloads in diagnostic output.
+    query: Option<Box<DeviceQuery>>,
+
     /// State for synchronized terminal updates.
     pub(super) sync_state: SyncState<T>,
+}
+
+struct DeviceQuery {
+    kind: char,
+    params: Vec<u16>,
+    data: zeroize::Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for DeviceQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeviceQuery")
+    }
 }
 
 /// Interprets byte-parser callbacks against a borrowed terminal screen.
@@ -43,10 +59,14 @@ impl<T: Timeout> Processor<T> {
         self.advance_inner(handler, bytes, None, &mut ());
     }
 
+    pub(crate) fn at_text_boundary(&self) -> bool {
+        self.parser.at_boundary() && !self.state.sync_state.timeout.pending_timeout()
+    }
+
     /// A frame captured by shell integration can bypass byte assembly only
     /// between controls. Never apply it ahead of a pending synchronized update.
     pub(crate) fn advance_osc<H: Handler>(&mut self, handler: &mut H, raw: &[u8], payload: &[u8], observer: &mut impl TextObserver) {
-        if !self.state.sync_state.timeout.pending_timeout() {
+        if !handler.vt52() && !self.state.sync_state.timeout.pending_timeout() {
             let mut performer = Performer::new(&mut self.state, handler, observer);
             if self.parser.try_dispatch_osc(&mut performer, payload, raw.ends_with(b"\x07")) {
                 return;
@@ -160,10 +180,63 @@ where
         control::execute(self.handler, byte);
     }
 
-    // Graphics ingress owns supported DCS payloads. The default EventSink
-    // hooks discard unsupported DCS without logging private terminal bytes.
+    fn hook(&mut self, params: &Params<'_>, intermediates: &[u8], ignore: bool, action: char) {
+        self.state.query = None;
+        let Some(fields) = params.plain() else { return };
+        if ignore { return; }
+        let kind = match (action, intermediates) {
+            ('q', b"$") if fields == [0] => '$',
+            ('q', b"+") if fields == [0] => '+',
+            ('{', []) if fields.len() <= 8 => '{',
+            ('|', []) if fields.len() <= 3 => '|',
+            _ => return,
+        };
+        self.state.query = Some(Box::new(DeviceQuery {
+            kind,
+            params: if action == 'q' { Vec::new() } else { fields.to_vec() },
+            data: zeroize::Zeroizing::new(Vec::new()),
+        }));
+    }
+
+    fn put(&mut self, byte: u8) {
+        let Some(query) = self.state.query.as_mut() else { return };
+        let limit = match query.kind { '{' => 8192, '|' => 4096, _ => 1024 };
+        if query.data.len() == limit || !(b' '..=b'~').contains(&byte) {
+            self.state.query = None;
+            return;
+        }
+        query.data.push(byte);
+    }
+
+    fn finish_dcs(&mut self, complete: bool) {
+        let Some(query) = self.state.query.take() else { return };
+        if !complete { return; }
+        match query.kind {
+            '$' => self.handler.request_status_string(&query.data),
+            '+' => self.handler.request_termcap(&query.data),
+            kind => self.handler.download(kind, &query.params, &query.data),
+        }
+    }
+
+
     #[inline]
     fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
+        if let [b"66", meta, raw] = params {
+            if raw.len() <= 4096
+                && let Ok(text) = std::str::from_utf8(raw)
+                && !text.chars().any(char::is_control)
+            {
+                self.handler.sized_text(meta, text, &mut |written| {
+                    if self.observer.enabled() {
+                        self.observer.text(written, written.is_ascii());
+                    }
+                    if let Some(ch) = written.chars().next_back() {
+                        self.state.preceding_char = Some(ch);
+                    }
+                });
+            }
+            return;
+        }
         osc::dispatch(self.handler, params, bell_terminated);
     }
 
@@ -180,7 +253,27 @@ where
     }
 
     #[inline]
-    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+    fn vt52(&self) -> bool {
+        self.handler.vt52()
+    }
+    fn legacy_encoding(&self) -> bool { self.handler.legacy_encoding() }
+    fn national_encoding(&self) -> bool { self.handler.national_encoding() }
+    fn c1_controls(&self) -> bool {
+        self.handler.c1_controls()
+    }
+    fn vt52_address(&mut self, row: u8, col: u8) {
+        self.handler.vt52_address(row, col);
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        if ignore { return; }
+        if self.handler.vt52() {
+            self.handler.dec_escape(&[], byte);
+            return;
+        }
+        if intermediates.is_empty() && byte == b'c' {
+            self.state.preceding_char = None;
+        }
         if intermediates.is_empty() && byte == b'\\' {
             self.observer.control(0x9c);
         }

@@ -245,12 +245,20 @@ impl WorkspaceRuntimeEntity {
                 progress: None,
                 observer_cleanup: None,
                 discovery_restore,
+                interactive_proxy_step: false,
                 id: attempt_id,
                 connection_id,
                 abort_handle: task.abort_handle(),
             },
         );
         Ok(())
+    }
+
+    /// The interactive chain queues its terminal only after the final hop is bound.
+    pub fn mark_interactive_proxy_step(&mut self, node_id: &NodeId) {
+        if let Some(attempt) = self.node_transport_attempts.get_mut(node_id) {
+            attempt.interactive_proxy_step = true;
+        }
     }
 
     /// Once a workspace action joins a pending MCP login, the runtime owns it
@@ -556,12 +564,7 @@ impl WorkspaceRuntimeEntity {
     }
 
     fn cancel_node_runtime_work(&mut self, node_ids: &[NodeId], cx: &mut Context<Self>) {
-        let cancelled_step = self
-            .reconnect_cascade_in_flight
-            .as_ref()
-            .filter(|id| node_ids.contains(id))
-            .cloned();
-        self.cancel_queued_reconnects(node_ids);
+        self.cancel_queued_reconnects(node_ids, cx);
         // A ready open can already be queued for window delivery when the user disconnects.
         self.runtime_effects.retain_mut(|effect| {
             if let WorkspaceRuntimeEffect::OpenReadySshTerminals { requests, .. } = effect {
@@ -593,9 +596,6 @@ impl WorkspaceRuntimeEntity {
             self.abort_connection_chain_for_node(node_id, cx);
             self.unlock_connecting_node(node_id);
             self.reconnect_orchestrator.cancel(&node_id.0);
-        }
-        if let Some(id) = cancelled_step {
-            self.schedule_next_reconnect_cascade(&id, Duration::ZERO, cx);
         }
     }
 

@@ -3,7 +3,6 @@ use oxideterm_workspace::{
     TerminalSessionId,
 };
 use std::{
-    cell::Cell,
     collections::{HashMap, HashSet},
     hash::Hash,
 };
@@ -33,6 +32,27 @@ pub enum TabScope<A> {
 pub enum TabContent {
     Page(TabId),
     Terminal(TerminalSessionId),
+}
+
+impl TabContent {
+    pub fn visit(tab: &Tab, mut visit: impl FnMut(Self)) {
+        fn walk(node: &PaneNode, visit: &mut impl FnMut(TabContent)) {
+            match node {
+                PaneNode::Page { tab_id, .. } => visit(TabContent::Page(*tab_id)),
+                PaneNode::Leaf { session_id, .. } => visit(TabContent::Terminal(*session_id)),
+                PaneNode::Group { children, .. } => {
+                    for child in children {
+                        walk(&child.node, visit);
+                    }
+                }
+            }
+        }
+        if let Some(root) = &tab.root_pane {
+            walk(root, &mut visit);
+        } else {
+            visit(Self::Page(tab.id));
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -93,6 +113,7 @@ pub struct TabLayout<A = (), M = ()> {
     tabs: Vec<Tab>,
     scope: TabScope<A>,
     affinities: HashMap<TabId, Vec<A>>,
+    affinities_dirty: bool,
     history: HashMap<TabScope<A>, TabHistory>,
     // Utility descriptors retain their IDs while only their container appears in the tab strip.
     embedded_pages: HashMap<TabId, TabId>,
@@ -100,7 +121,7 @@ pub struct TabLayout<A = (), M = ()> {
     right_tabs: HashSet<TabId>,
     selected: [Option<TabId>; 2],
     active_tab_id: Option<TabId>,
-    active_tab_index_cache: Cell<Option<(TabId, usize)>>,
+    tab_positions: HashMap<TabId, usize>,
     next_tab_id: u64,
     next_pane_id: u64,
     tab_mounts: HashMap<TabId, M>,
@@ -122,8 +143,9 @@ impl<A: Eq + Hash + Clone, M> Default for TabLayout<A, M> {
             active_tab_id: None,
             scope: TabScope::All,
             affinities: HashMap::new(),
+            affinities_dirty: true,
             history: HashMap::new(),
-            active_tab_index_cache: Cell::new(None),
+            tab_positions: HashMap::new(),
             next_tab_id: 1,
             next_pane_id: 1,
             tab_mounts: HashMap::new(),
@@ -250,8 +272,19 @@ impl<A: Eq + Hash + Clone, M> TabLayout<A, M> {
         }
     }
 
+    // Keep the last mapping for in-flight layout operations. Only a fresh
+    // mapping may be reused by the host for a new frame or scope picker.
+    pub fn invalidate_affinities(&mut self) {
+        self.affinities_dirty = true;
+    }
+
+    pub fn current_affinities(&self) -> Option<&HashMap<TabId, Vec<A>>> {
+        (!self.affinities_dirty).then_some(&self.affinities)
+    }
+
     pub fn update_affinities(&mut self, affinities: HashMap<TabId, Vec<A>>) {
         self.affinities = affinities;
+        self.affinities_dirty = false;
         self.history.retain(|scope, _| match scope {
             TabScope::All => true,
             TabScope::Affinity(key) => self.affinities.values().any(|keys| keys.contains(key)),
@@ -315,24 +348,21 @@ impl<A: Eq + Hash + Clone, M> TabLayout<A, M> {
     }
 
     pub fn active_tab_index(&self) -> Option<usize> {
-        let active_tab_id = self.active_tab_id?;
-        if let Some((cached_tab_id, cached_index)) = self.active_tab_index_cache.get()
-            && cached_tab_id == active_tab_id
-            && self
-                .tabs
-                .get(cached_index)
-                .is_some_and(|tab| tab.id == active_tab_id)
-        {
-            return Some(cached_index);
-        }
-        let index = self.tabs.iter().position(|tab| tab.id == active_tab_id)?;
-        self.active_tab_index_cache
-            .set(Some((active_tab_id, index)));
-        Some(index)
+        self.tab_index_by_id(self.active_tab_id?)
     }
 
     pub fn tab_index_by_id(&self, tab_id: TabId) -> Option<usize> {
-        self.tabs.iter().position(|tab| tab.id == tab_id)
+        self.tab_positions.get(&tab_id).copied()
+    }
+
+    fn reindex_tabs(&mut self) {
+        self.tab_positions.clear();
+        self.tab_positions
+            .extend(self.tabs.iter().enumerate().map(|(i, tab)| (tab.id, i)));
+    }
+
+    pub fn detached_tab_ids(&self) -> impl Iterator<Item = TabId> + '_ {
+        self.tab_mounts.keys().copied()
     }
 
     pub fn tab_by_id(&self, tab_id: TabId) -> Option<&Tab> {
@@ -394,8 +424,9 @@ impl<A: Eq + Hash + Clone, M> TabLayout<A, M> {
         if right {
             self.right_tabs.insert(tab.id);
         }
+        self.tab_positions.insert(tab.id, self.tabs.len());
         self.tabs.push(tab);
-        self.active_tab_index_cache.set(None);
+        self.invalidate_affinities();
     }
 
     pub fn insert_and_select_group_terminal(&mut self, tab: Tab, right: bool) -> Option<TabId> {
@@ -413,6 +444,7 @@ impl<A: Eq + Hash + Clone, M> TabLayout<A, M> {
     /// Removes one canonical tab and chooses the next main-window selection atomically.
     pub fn remove_tab_at(&mut self, index: usize) -> Option<RemovedTab<M>> {
         let page_id = self.tabs.get(index)?.id;
+        self.invalidate_affinities();
         if let Some(container) = self.embedded_pages.remove(&page_id) {
             if let Some(tab) = self.tab_mut_by_id(container) {
                 if tab
@@ -433,6 +465,7 @@ impl<A: Eq + Hash + Clone, M> TabLayout<A, M> {
         }
         let previous_active_tab_id = self.active_tab_id;
         let tab = self.tabs.remove(index);
+        self.reindex_tabs();
         let right = self.right_tabs.remove(&tab.id);
         self.tabs_with_unread_terminal_output.remove(&tab.id);
         self.tabs_with_bell_highlight.remove(&tab.id);
@@ -484,8 +517,9 @@ impl<A: Eq + Hash + Clone, M> TabLayout<A, M> {
             for (slot, id) in visible_slots.into_iter().zip(visible_tab_ids) {
                 let index = self.tab_index_by_id(id).unwrap();
                 self.tabs.swap(slot, index);
+                self.tab_positions.insert(self.tabs[slot].id, slot);
+                self.tab_positions.insert(self.tabs[index].id, index);
             }
-            self.active_tab_index_cache.set(None);
             return true;
         }
         visible_tab_ids.retain(|id| *id != tab_id);
@@ -496,6 +530,7 @@ impl<A: Eq + Hash + Clone, M> TabLayout<A, M> {
             .and_then(|index| visible_tab_ids.get(index).copied());
 
         let moved_tab = self.tabs.remove(source_index);
+        self.reindex_tabs();
         let insertion_index = anchor_tab_id
             .and_then(|anchor_id| self.tab_index_by_id(anchor_id))
             .or_else(|| {
@@ -507,7 +542,7 @@ impl<A: Eq + Hash + Clone, M> TabLayout<A, M> {
             .min(self.tabs.len());
         let changed = insertion_index != source_index.min(self.tabs.len());
         self.tabs.insert(insertion_index, moved_tab);
-        self.active_tab_index_cache.set(None);
+        self.reindex_tabs();
         changed
     }
 
@@ -571,6 +606,7 @@ impl<A: Eq + Hash + Clone, M> TabLayout<A, M> {
         });
         if split {
             tab.active_pane_id = Some(pane_id);
+            self.invalidate_affinities();
             self.zoomed_panes.remove(&tab_id);
         }
         split
@@ -592,27 +628,9 @@ impl<A: Eq + Hash + Clone, M> TabLayout<A, M> {
     }
 
     pub fn tab_contents(&self, tab_id: TabId) -> Vec<TabContent> {
-        fn collect(root: &PaneNode, contents: &mut Vec<TabContent>) {
-            match root {
-                PaneNode::Page { tab_id, .. } => contents.push(TabContent::Page(*tab_id)),
-                PaneNode::Leaf { session_id, .. } => {
-                    contents.push(TabContent::Terminal(*session_id))
-                }
-                PaneNode::Group { children, .. } => {
-                    for child in children {
-                        collect(&child.node, contents);
-                    }
-                }
-            }
-        }
-        let Some(tab) = self.tab_by_id(tab_id) else {
-            return Vec::new();
-        };
         let mut contents = Vec::new();
-        if let Some(root) = &tab.root_pane {
-            collect(root, &mut contents);
-        } else {
-            contents.push(TabContent::Page(tab.id));
+        if let Some(tab) = self.tab_by_id(tab_id) {
+            TabContent::visit(tab, |content| contents.push(content));
         }
         contents
     }
@@ -628,6 +646,7 @@ impl<A: Eq + Hash + Clone, M> TabLayout<A, M> {
 
     pub fn unembed_page(&mut self, page: TabId) -> Option<TabId> {
         let container = self.embedded_pages.remove(&page)?;
+        self.invalidate_affinities();
         let tab = self.tab_mut_by_id(container)?;
         let root = tab.root_pane.as_ref()?;
         let pane = root.page_pane(page)?;
@@ -747,6 +766,7 @@ impl<A: Eq + Hash + Clone, M> TabLayout<A, M> {
             .filter(|id| !pages.contains(id))
             .collect::<Vec<_>>();
         self.tabs.retain(|tab| !removed.contains(&tab.id));
+        self.reindex_tabs();
         for old in &removed {
             self.zoomed_panes.remove(old);
             self.tabs_with_unread_terminal_output.remove(old);
@@ -844,6 +864,7 @@ impl<A: Eq + Hash + Clone, M> TabLayout<A, M> {
             }
         }
         self.tabs.retain(|tab| !removed.contains(&tab.id));
+        self.reindex_tabs();
         for old in &removed {
             self.tabs_with_unread_terminal_output.remove(old);
             self.tabs_with_bell_highlight.remove(old);
@@ -900,6 +921,7 @@ impl<A: Eq + Hash + Clone, M> TabLayout<A, M> {
             }
         }
         swap(root, &a, &b);
+        self.invalidate_affinities();
         true
     }
 
@@ -964,6 +986,7 @@ impl<A: Eq + Hash + Clone, M> TabLayout<A, M> {
     }
 
     pub fn close_pane(&mut self, tab_id: TabId, pane_id: PaneId) -> Option<PaneId> {
+        self.invalidate_affinities();
         if self.zoomed_panes.get(&tab_id) == Some(&pane_id) {
             self.zoomed_panes.remove(&tab_id);
         }
@@ -1070,7 +1093,6 @@ impl<A: Eq + Hash + Clone, M> TabLayout<A, M> {
             self.tabs_with_unread_terminal_output.remove(&tab_id);
             self.tabs_with_bell_highlight.remove(&tab_id);
         }
-        self.active_tab_index_cache.set(None);
         self.observe_active_tab(active_tab_id);
         previous_active_tab_id
     }
@@ -1137,6 +1159,7 @@ impl<A: Eq + Hash + Clone, M> TabLayout<A, M> {
         let mount_id = TabMountId(self.next_tab_mount_id);
         self.next_tab_mount_id = self.next_tab_mount_id.wrapping_add(1);
         self.pending_detach_mounts.insert(tab_id, mount_id);
+        self.invalidate_affinities();
         Some(mount_id)
     }
 
@@ -1151,7 +1174,9 @@ impl<A: Eq + Hash + Clone, M> TabLayout<A, M> {
         self.tab_mounts.get(&tab)
     }
     pub fn return_mount(&mut self, tab: TabId) -> Option<M> {
-        self.tab_mounts.remove(&tab)
+        let mount = self.tab_mounts.remove(&tab)?;
+        self.invalidate_affinities();
+        Some(mount)
     }
     fn forget_mount(&mut self, tab: TabId) -> Option<M> {
         self.zoomed_panes.remove(&tab);
@@ -1167,6 +1192,7 @@ impl<A: Eq + Hash + Clone, M> TabLayout<A, M> {
             return false;
         }
         self.pending_detach_mounts.remove(&tab_id);
+        self.invalidate_affinities();
         true
     }
 

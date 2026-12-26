@@ -19,7 +19,6 @@ pub const COMMAND_PALETTE_VIRTUAL_ROW_HEIGHT: f32 = 32.0; // Tauri CommandItem p
 pub const COMMAND_PALETTE_VIRTUAL_OVERSCAN: usize = 8; // Browser CommandList keeps a small DOM buffer around the viewport.
 pub const COMMAND_PALETTE_ICON_SLOT: f32 = 16.0; // Tauri CommandInput/CommandItem h-4 w-4 icons.
 pub const COMMAND_PALETTE_ITEM_GAP: f32 = 10.0; // Tauri CommandItem gap-2.5.
-pub const COMMAND_PALETTE_SELECTED_ALPHA: u32 = 0x26; // Tauri accent/15.
 pub const COMMAND_PALETTE_MODE_BADGE_ALPHA: u32 = 0x33; // Tauri accent/20.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,14 +59,13 @@ pub struct RankedItem<A> {
     pub highlights: Vec<usize>,
 }
 
-#[derive(Clone)]
-pub enum CommandPaletteVirtualRow<A> {
+#[derive(Clone, Copy)]
+pub enum CommandPaletteVirtualRow {
     Heading {
         section: PaletteSection,
         show_separator: bool,
     },
     Item {
-        ranked: RankedItem<A>,
         item_index: usize,
     },
     Empty,
@@ -189,15 +187,15 @@ pub fn snap_command_palette_list_height(available_height: f32, max_height: f32) 
 }
 
 pub fn command_palette_virtual_rows<A>(
-    ranked_items: Vec<RankedItem<A>>,
-) -> Vec<CommandPaletteVirtualRow<A>> {
+    ranked_items: &[RankedItem<A>],
+) -> Vec<CommandPaletteVirtualRow> {
     if ranked_items.is_empty() {
         return vec![CommandPaletteVirtualRow::Empty];
     }
 
     let mut rows = Vec::new();
     let mut previous_section = None;
-    for (index, ranked) in ranked_items.into_iter().enumerate() {
+    for (index, ranked) in ranked_items.iter().enumerate() {
         if previous_section != Some(ranked.item.section) {
             let show_separator = previous_section.is_some();
             previous_section = Some(ranked.item.section);
@@ -206,10 +204,7 @@ pub fn command_palette_virtual_rows<A>(
                 show_separator,
             });
         }
-        rows.push(CommandPaletteVirtualRow::Item {
-            ranked,
-            item_index: index,
-        });
+        rows.push(CommandPaletteVirtualRow::Item { item_index: index });
     }
     rows
 }
@@ -223,6 +218,7 @@ pub fn command_palette_connection_preview<A>(
     tokens: &oxideterm_theme::ThemeTokens,
     item: &PaletteItem<A>,
 ) -> gpui::Stateful<gpui::Div> {
+    let modern = tokens.is_modern_shell();
     // Keep the list stationary while keyboard selection changes. Long names wrap
     // and scroll here instead of being truncated again in the detail view.
     div()
@@ -234,7 +230,14 @@ pub fn command_palette_connection_preview<A>(
         .h(px(COMMAND_PALETTE_CONNECTION_PREVIEW_HEIGHT))
         .overflow_y_scroll()
         .border_t_1()
-        .border_color(rgb(tokens.ui.border))
+        .border_color(if modern {
+            oxideterm_gpui_ui::hairline_divider_color(tokens, false)
+        } else {
+            rgb(tokens.ui.border)
+        })
+        .when(modern, |preview| {
+            preview.bg(oxideterm_gpui_ui::control_soft_fill_color(tokens))
+        })
         .px(px(12.0))
         .py(px(8.0))
         .text_size(px(12.0))
@@ -269,27 +272,21 @@ pub fn rank_palette_section<A>(items: Vec<PaletteItem<A>>, query: &str) -> Vec<R
 
 pub fn palette_detail_highlights(detail: &str, raw_query: &str) -> Vec<usize> {
     let (_, query) = parse_command_palette_query(raw_query);
-    let mut highlights = Vec::new();
-    for term in query.split_whitespace() {
-        if let Some(matched) = command_palette_match(detail, detail, term) {
-            if matched.score >= 1.0 {
-                highlights.extend(matched.highlights);
-            }
-        }
-    }
-    highlights.sort_unstable();
-    highlights.dedup();
-    highlights
+    oxideterm_workspace::PaletteSearchQuery::new(&query).detail_highlights(detail)
 }
 
 pub fn sort_palette_results<A>(ranked: &mut [RankedItem<A>]) {
-    ranked.sort_by(|left, right| {
-        right.score.total_cmp(&left.score).then_with(|| {
-            let left_active = left.item.section == PaletteSection::Sessions;
-            let right_active = right.item.section == PaletteSection::Sessions;
-            right_active.cmp(&left_active)
-        })
-    });
+    ranked.sort_by(|a, b| compare_rank(a.score, a.item.section, b.score, b.item.section));
+}
+
+pub(super) fn compare_rank(
+    a: f32,
+    left: PaletteSection,
+    b: f32,
+    right: PaletteSection,
+) -> std::cmp::Ordering {
+    b.total_cmp(&a)
+        .then_with(|| (right == PaletteSection::Sessions).cmp(&(left == PaletteSection::Sessions)))
 }
 
 pub fn rank_palette_item<A>(item: PaletteItem<A>, query: &str) -> Option<RankedItem<A>> {
@@ -324,88 +321,4 @@ pub fn command_palette_placeholder_key(mode: PaletteMode) -> &'static str {
         PaletteMode::Connections => "command_palette.placeholder_connections",
         PaletteMode::QuickCommands => "command_palette.placeholder_quick_commands",
     }
-}
-
-/// Combine provider sections with MRU and quick-connect results before applying the global limit.
-pub fn rank_commands<A: Clone>(
-    mode: PaletteMode,
-    query: &str,
-    quick_connect: Option<PaletteItem<A>>,
-    mru: &[String],
-    mut command_items: Vec<PaletteItem<A>>,
-    mut quick_command_items: Vec<PaletteItem<A>>,
-    mut session_items: Vec<PaletteItem<A>>,
-    mut connection_items: Vec<PaletteItem<A>>,
-    mut plugin_items: Vec<PaletteItem<A>>,
-    mut help_items: Vec<PaletteItem<A>>,
-) -> Vec<RankedItem<A>> {
-    use std::collections::{HashMap, HashSet};
-    let mut ranked = Vec::new();
-
-    if mode == PaletteMode::All {
-        if let Some(item) = quick_connect {
-            ranked.push(RankedItem {
-                item,
-                score: 4.0,
-                highlights: Vec::new(),
-            });
-        }
-    }
-
-    let mut recent_ids = HashSet::new();
-    if mode == PaletteMode::All && query.is_empty() {
-        let mut by_id = HashMap::<String, PaletteItem<A>>::new();
-        for item in command_items
-            .iter()
-            .chain(quick_command_items.iter())
-            .chain(session_items.iter())
-            .chain(connection_items.iter())
-            .chain(plugin_items.iter())
-            .chain(help_items.iter())
-        {
-            by_id.insert(item.id.clone(), item.clone());
-        }
-        for id in mru.iter().take(5) {
-            if let Some(mut item) = by_id.get(id).cloned() {
-                recent_ids.insert(item.id.clone());
-                item.section = PaletteSection::Recent;
-                ranked.push(RankedItem {
-                    item,
-                    score: 1.0,
-                    highlights: Vec::new(),
-                });
-            }
-        }
-        if !recent_ids.is_empty() {
-            command_items.retain(|item| !recent_ids.contains(&item.id));
-            quick_command_items.retain(|item| !recent_ids.contains(&item.id));
-            session_items.retain(|item| !recent_ids.contains(&item.id));
-            connection_items.retain(|item| !recent_ids.contains(&item.id));
-            plugin_items.retain(|item| !recent_ids.contains(&item.id));
-            help_items.retain(|item| !recent_ids.contains(&item.id));
-        }
-    }
-
-    if matches!(mode, PaletteMode::All | PaletteMode::Commands) {
-        ranked.extend(rank_palette_section(command_items, &query));
-    }
-    if matches!(mode, PaletteMode::All | PaletteMode::QuickCommands) {
-        ranked.extend(rank_palette_section(quick_command_items, &query));
-    }
-    if matches!(mode, PaletteMode::All | PaletteMode::Sessions) {
-        ranked.extend(rank_palette_section(session_items, &query));
-    }
-    if matches!(mode, PaletteMode::All | PaletteMode::Connections) {
-        ranked.extend(rank_palette_section(connection_items, &query));
-    }
-    if matches!(mode, PaletteMode::All | PaletteMode::Commands) {
-        ranked.extend(rank_palette_section(plugin_items, &query));
-        ranked.extend(rank_palette_section(help_items, &query));
-    }
-
-    if !query.trim().is_empty() {
-        sort_palette_results(&mut ranked);
-    }
-    ranked.truncate(80);
-    ranked
 }

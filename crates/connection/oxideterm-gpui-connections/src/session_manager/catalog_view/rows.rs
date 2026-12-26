@@ -85,17 +85,25 @@ impl CatalogView {
     }
 
     fn session_manager_card_surface(&self, radius: f32, has_background: bool) -> Div {
+        let modern = self.tokens.is_modern_shell();
+        let card_radius = if modern { radius.max(10.0) } else { radius };
         let surface = oxideterm_gpui_ui::semantic_surface(
             &self.tokens,
             oxideterm_gpui_ui::SurfaceOptions::new(oxideterm_gpui_ui::SurfaceKind::Inspector)
                 .padding(oxideterm_gpui_ui::SurfacePadding::None)
                 .has_background_image(has_background),
-        );
-        surface
-            .rounded(px(radius))
-            .shadow_none()
-            .border_color(self.workspace_chrome_divider())
-            .bg(theme_bg(self.tokens.ui.bg, has_background))
+        )
+        .rounded(px(card_radius))
+        .border_color(if modern {
+            oxideterm_gpui_ui::control_border_color(&self.tokens)
+        } else {
+            self.workspace_chrome_divider()
+        });
+        if has_background || modern {
+            surface
+        } else {
+            oxideterm_gpui_ui::theme_card_surface_shadow(surface, &self.tokens)
+        }
     }
 
     fn session_manager_grid_columns(&self, window: &Window, _cx: &App) -> (usize, usize) {
@@ -142,10 +150,10 @@ impl CatalogView {
         )
     }
 
-    fn sync_session_manager_grid_list_state(
+    pub(super) fn sync_session_manager_grid_list_state(
         &self,
         rows: &[SessionManagerGridRow],
-        items: &[CatalogRow],
+        items: &SharedRows,
         cx: &App,
     ) {
         let signatures = rows
@@ -162,7 +170,7 @@ impl CatalogView {
         );
     }
 
-    fn sync_session_manager_main_list_state(&self, items: &[CatalogRow], cx: &App) {
+    pub(super) fn sync_session_manager_main_list_state(&self, items: &SharedRows, cx: &App) {
         let signatures = items
             .iter()
             .map(session_manager_display_item_signature)
@@ -177,10 +185,10 @@ impl CatalogView {
         );
     }
 
-    fn sync_session_manager_tree_list_state(
+    pub(super) fn sync_session_manager_tree_list_state(
         &self,
         rows: &[SessionManagerTreeRow],
-        items: &[CatalogRow],
+        items: &SharedRows,
         cx: &App,
     ) {
         let signatures = rows
@@ -200,7 +208,7 @@ impl CatalogView {
     pub(super) fn sync_session_manager_sidebar_tree_list_state(
         &self,
         rows: &[SessionManagerTreeRow],
-        items: &[CatalogRow],
+        items: &SharedRows,
         cx: &App,
     ) {
         let signatures = rows
@@ -293,35 +301,20 @@ impl CatalogView {
     }
 
     pub(super) fn render_session_manager_grid_view(
-        &self,
-        items: Vec<CatalogRow>,
+        &mut self,
+        items: SharedRows,
         window: &Window,
         has_background: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.tokens.ui;
         let (card_columns, recent_columns) = self.session_manager_grid_columns(window, cx);
-        let (roots, _) = self.session_group_tree();
-        let rows = Arc::<[SessionManagerGridRow]>::from(session_manager_grid_rows(
+        self.prepare_layout(
+            layout::Mode::Grid(card_columns, recent_columns, self.i18n.locale()),
             &items,
-            &roots,
-            self.i18n.t("sessionManager.views.recent"),
-            self.i18n.t("sessionManager.views.hosts"),
-            card_columns,
-            recent_columns,
-        ));
-        self.set_session_manager_visible_selection_targets(
-            session_manager_grid_visible_targets(&rows, &items),
             cx,
         );
-        self.set_session_manager_all_selection_targets(
-            items
-                .iter()
-                .filter_map(|item| item.selection_target())
-                .collect(),
-            cx,
-        );
-        self.sync_session_manager_grid_list_state(&rows, &items, cx);
+        let rows = self.layout.as_ref().unwrap().grid.clone();
         let state = self.session_manager.read(cx).main_grid_list_state.clone();
         self.reveal_keyboard_cursor(&state, cx, |target| {
             rows.iter().position(|row| match row {
@@ -333,7 +326,6 @@ impl CatalogView {
             })
         });
         let workspace = cx.entity();
-        let items = Arc::<[CatalogRow]>::from(items);
         let list = tauri_virtual_list(
             state,
             Self::session_manager_grid_list_spec(),
@@ -369,7 +361,7 @@ impl CatalogView {
     pub(super) fn render_session_manager_grid_row(
         &self,
         row: Option<&SessionManagerGridRow>,
-        items: &[CatalogRow],
+        items: &SharedRows,
         has_background: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -537,7 +529,7 @@ impl CatalogView {
                             .text_color(rgb(if is_selected {
                                 theme.accent
                             } else {
-                                theme.text
+                                theme.text_heading
                             }))
                             .map(|label| self.catalog_name(label, item, true)),
                     )
@@ -610,11 +602,11 @@ impl CatalogView {
         let subtitle = if matches!(&item.target, SessionManagerOpenTarget::SshConfig(_)) {
             format!(
                 "{} · {}",
-                item.subtitle(),
+                item.subtitle,
                 self.i18n.t("command_palette.ssh_config_source")
             )
         } else {
-            item.subtitle()
+            item.subtitle.clone()
         };
         // Keep the selected connection name aligned with the checkbox's accent treatment.
         let manager = self.session_manager.read(cx);
@@ -682,7 +674,7 @@ impl CatalogView {
                             .text_color(rgb(if is_selected {
                                 theme.accent
                             } else {
-                                theme.text
+                                theme.text_heading
                             }))
                             .map(|label| self.catalog_name(label, item, true)),
                     )
@@ -698,19 +690,13 @@ impl CatalogView {
     }
 
     pub(super) fn render_session_manager_list_view(
-        &self,
-        items: Vec<CatalogRow>,
+        &mut self,
+        items: SharedRows,
         has_background: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.tokens.ui;
-        let all_targets = items
-            .iter()
-            .filter_map(|item| item.selection_target())
-            .collect::<Vec<_>>();
-        self.set_session_manager_visible_selection_targets(all_targets.clone(), cx);
-        self.set_session_manager_all_selection_targets(all_targets, cx);
-        self.sync_session_manager_main_list_state(&items, cx);
+        self.prepare_layout(layout::Mode::List, &items, cx);
         let (state, multi_select_active, select_all_state, has_selectable) = {
             let manager = self.session_manager.read(cx);
             (
@@ -726,7 +712,6 @@ impl CatalogView {
                 .position(|item| item.selection_target().as_ref() == Some(target))
         });
         let workspace = cx.entity();
-        let items = Arc::<[CatalogRow]>::from(items);
         let list = tauri_virtual_list(
             state,
             Self::session_manager_list_spec(),
@@ -834,37 +819,14 @@ impl CatalogView {
 
     pub(super) fn render_session_manager_tree_view(
         &mut self,
-        items: Vec<CatalogRow>,
+        items: SharedRows,
         has_background: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.tokens.ui;
-        let (roots, children) = self.session_group_tree();
-        let manager = self.session_manager.read(cx);
-        let rows = Arc::<[SessionManagerTreeRow]>::from(session_manager_tree_with_sources(
-            &items,
-            &roots,
-            &children,
-            manager.expand_groups_by_default,
-            &manager.expanded_groups,
-            &manager.collapsed_groups,
-            &manager.discovery_groups,
-            &manager.expanded_discovery,
-            manager.search_active(),
-        ));
+        self.prepare_layout(layout::Mode::Tree { sidebar: false }, &items, cx);
+        let rows = self.layout.as_ref().unwrap().tree.clone();
         let has_rows = !rows.is_empty();
-        self.set_session_manager_visible_selection_targets(
-            session_manager_tree_visible_targets(&rows, &items),
-            cx,
-        );
-        self.set_session_manager_all_selection_targets(
-            items
-                .iter()
-                .filter_map(|item| item.selection_target())
-                .collect(),
-            cx,
-        );
-        self.sync_session_manager_tree_list_state(&rows, &items, cx);
         let state = self.session_manager.read(cx).main_tree_list_state.clone();
         self.reveal_keyboard_cursor(&state, cx, |target| {
             rows.iter().position(|row| match row {
@@ -878,7 +840,6 @@ impl CatalogView {
             })
         });
         let workspace = cx.entity();
-        let items = Arc::<[CatalogRow]>::from(items);
         let list = tauri_virtual_list(
             state,
             Self::session_manager_tree_list_spec(),
@@ -976,7 +937,7 @@ impl CatalogView {
             .items_center()
             .gap(px(self.tokens.spacing.two))
             .border_b_1()
-            .border_color(theme_border(theme.border, has_background))
+            .border_color(self.workspace_chrome_divider())
             .bg(theme_bg(theme.bg, has_background))
             .px_3()
             .py_1();
@@ -1092,8 +1053,9 @@ impl CatalogView {
     pub(super) fn render_session_manager_sidebar_tree_row(
         &self,
         rows: &[SessionManagerTreeRow],
+        rails: &[(Vec<bool>, bool)],
         index: usize,
-        items: &[CatalogRow],
+        items: &SharedRows,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(row) = rows.get(index) else {
@@ -1101,12 +1063,12 @@ impl CatalogView {
         };
         let row_element =
             self.render_session_manager_tree_row(Some(row), index, items, false, true, cx);
-        let (ancestor_rails, is_last) = session_manager_tree_row_rails(rows, index);
+        let (ancestor_rails, is_last) = &rails[index];
         let depth = row.depth();
         let guided = if depth == 0 {
             row_element
         } else {
-            self.render_session_tree_child_with_rails(depth, &ancestor_rails, is_last, row_element)
+            self.render_session_tree_child_with_rails(depth, ancestor_rails, *is_last, row_element)
         };
         div().px_1().child(guided).into_any_element()
     }
@@ -1115,7 +1077,7 @@ impl CatalogView {
         &self,
         row: Option<&SessionManagerTreeRow>,
         row_index: usize,
-        items: &[CatalogRow],
+        items: &SharedRows,
         has_background: bool,
         sidebar: bool,
         cx: &mut Context<Self>,
@@ -1260,8 +1222,9 @@ impl CatalogView {
                 .map(|item| {
                     let context_target = item.row_action_target();
                     let drop_group = item.group().map(ToOwned::to_owned);
+                    let drop_target = item.selection_target();
                     let theme = self.tokens.ui;
-                    let radius = self.tokens.radii.sm;
+                    let candidates = items.clone();
                     let row = self
                         .render_session_manager_display_item_row(
                             item,
@@ -1271,30 +1234,86 @@ impl CatalogView {
                             sidebar,
                             cx,
                         )
-                        .when(item.discovery_source().is_none(), |row| {
-                            row.drag_over::<SessionManagerDrag>(move |row, _drag, _window, _cx| {
-                                // Every visible child row participates in its nearest folder's drop area.
-                                let row = if sidebar {
-                                    row.rounded(px(radius))
-                                } else {
-                                    row
-                                };
-                                row.border_1()
-                                    .border_color(rgb(theme.accent))
-                                    .bg(rgba((theme.accent << 8) | MANAGER_DRAG_GROUP_BG_ALPHA))
-                            })
-                            .can_drop(|drag, _window, _cx| drag.is::<SessionManagerDrag>())
-                            .on_drop(cx.listener(
-                                move |this, drag: &SessionManagerDrag, _window, cx| {
-                                    this.move_dragged_sessions_to_group(
-                                        &drag.targets,
-                                        drop_group.as_deref(),
-                                        cx,
-                                    );
-                                    cx.stop_propagation();
-                                },
-                            ))
-                        })
+                        .when_some(
+                            (item.discovery_source().is_none())
+                                .then_some(drop_target)
+                                .flatten(),
+                            |row, target| {
+                                let indicator_target = CatalogDropTarget::Item(target.clone());
+                                let current_placement =
+                                    self.current_drop_placement(&indicator_target);
+                                let move_target = indicator_target.clone();
+                                let over_target = target.clone();
+                                let can_drop_target = target.clone();
+                                let drop_indicator_target = indicator_target;
+                                row.on_drag_move::<SessionManagerDrag>(cx.listener(
+                                    move |this,
+                                          event: &gpui::DragMoveEvent<SessionManagerDrag>,
+                                          _window,
+                                          cx| {
+                                        if event.bounds.contains(&event.event.position) {
+                                            let placement = if event.event.position.y
+                                                < event.bounds.center().y
+                                            {
+                                                SessionManagerDropPlacement::Before
+                                            } else {
+                                                SessionManagerDropPlacement::After
+                                            };
+                                            this.set_drop_indicator(
+                                                Some((move_target.clone(), placement)),
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                ))
+                                .drag_over::<SessionManagerDrag>(move |row, drag, _window, _cx| {
+                                    if drag.targets.contains(&over_target) {
+                                        return row;
+                                    }
+                                    match current_placement
+                                        .unwrap_or(SessionManagerDropPlacement::After)
+                                    {
+                                        SessionManagerDropPlacement::Before => {
+                                            row.border_t_2().border_color(rgb(theme.accent))
+                                        }
+                                        SessionManagerDropPlacement::After => {
+                                            row.border_b_2().border_color(rgb(theme.accent))
+                                        }
+                                    }
+                                })
+                                .can_drop(move |drag, _window, _cx| {
+                                    drag.downcast_ref::<SessionManagerDrag>()
+                                        .is_some_and(|d| !d.targets.contains(&can_drop_target))
+                                })
+                                .on_drop(cx.listener(
+                                    move |this, drag: &SessionManagerDrag, _window, cx| {
+                                        let placement =
+                                            this.take_drop_placement(&drop_indicator_target, cx);
+                                        this.reorder_dragged_sessions(
+                                            &drag.targets,
+                                            target.clone(),
+                                            drop_group.clone(),
+                                            placement,
+                                            candidates
+                                                .iter()
+                                                .filter(|candidate| {
+                                                    candidate.discovery_source().is_none()
+                                                        && candidate.group()
+                                                            == drop_group.as_deref()
+                                                })
+                                                .filter_map(|candidate| {
+                                                    candidate
+                                                        .selection_target()
+                                                        .map(|target| target.order_key())
+                                                })
+                                                .collect(),
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    },
+                                ))
+                            },
+                        )
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
@@ -1459,7 +1478,7 @@ impl CatalogView {
                         MANAGER_ROW_TEXT_SIZE
                     }))
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(theme.text))
+                    .text_color(rgb(theme.text_heading))
                     .child(label),
             )
             .child(if sidebar {
@@ -1471,7 +1490,7 @@ impl CatalogView {
             } else {
                 div()
                     .rounded(px(self.tokens.radii.sm))
-                    .bg(theme_input_bg(theme.bg, has_background))
+                    .bg(rgba((theme.text_muted << 8) | 0x18))
                     .px_2()
                     .py(px(1.0))
                     .text_size(px(MANAGER_ROW_META_TEXT_SIZE))
@@ -1483,14 +1502,14 @@ impl CatalogView {
     pub(super) fn render_session_manager_tree_group_row(
         &self,
         group: &str,
-        items: &[CatalogRow],
+        items: &SharedRows,
         depth: usize,
         expanded: bool,
         has_children: bool,
         has_background: bool,
         sidebar: bool,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> gpui::Stateful<Div> {
         let theme = self.tokens.ui;
         let group_name = group.rsplit('/').next().unwrap_or(group).to_string();
         let group_id = group.to_string();
@@ -1508,7 +1527,15 @@ impl CatalogView {
         let group_checkbox = {
             let manager = self.session_manager.read(cx);
             if manager.is_multi_select_active() {
-                let targets = group_selection_targets(items, group);
+                let targets = self
+                    .layout
+                    .as_ref()
+                    .unwrap()
+                    .members
+                    .get_or_init(|| group_selection_targets(items.as_ref()))
+                    .get(group)
+                    .cloned()
+                    .unwrap_or_default();
                 let state = selection_checkbox_state(&targets, &manager.selected_items);
                 let has_targets = !targets.is_empty();
                 let mut checkbox = oxideterm_gpui_ui::checkbox_with_state(
@@ -1525,7 +1552,7 @@ impl CatalogView {
                     checkbox = checkbox.on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _event, _window, cx| {
-                            this.toggle_group_session_selection(targets.clone(), cx);
+                            this.toggle_group_session_selection(targets.to_vec(), cx);
                             cx.stop_propagation();
                         }),
                     );
@@ -1539,6 +1566,28 @@ impl CatalogView {
                 None
             }
         };
+        let group_parent = group.rsplit_once('/').map(|(parent, _)| parent.to_string());
+        let search_active = self.session_manager.read(cx).search_active();
+        let group_drag = (!search_active).then(|| SessionManagerGroupDrag {
+            path: group.to_string(),
+            parent: group_parent.clone(),
+            label: group_name.clone(),
+            position: Point::default(),
+            background: rgb(theme.bg_panel),
+            border: rgb(theme.accent),
+            text: rgb(theme.text),
+        });
+        let group_indicator_target = CatalogDropTarget::Group(group.to_string());
+        let current_group_placement = self.current_drop_placement(&group_indicator_target);
+        let group_move_target = group_indicator_target.clone();
+        let group_over_parent = group_parent.clone();
+        let group_over_path = group.to_string();
+        let group_can_drop_parent = group_parent.clone();
+        let group_can_drop_path = group.to_string();
+        let group_drop_parent = group_parent;
+        let group_drop_path = group.to_string();
+        let group_drop_indicator_target = group_indicator_target;
+
         self.tree_folder_row(
             format!("session-group-chevron-{group}"),
             group_name,
@@ -1551,6 +1600,24 @@ impl CatalogView {
             group_checkbox,
             cx,
         )
+        .id(SharedString::from(format!("session-group-row-{group}")))
+        .when_some(group_drag, |row, drag| {
+            row.on_drag(drag, |drag, position, _window, cx| {
+                cx.new(|_| drag.with_position(position))
+            })
+        })
+        .on_drag_move::<SessionManagerGroupDrag>(cx.listener(
+            move |this, event: &gpui::DragMoveEvent<SessionManagerGroupDrag>, _window, cx| {
+                if event.bounds.contains(&event.event.position) {
+                    let placement = if event.event.position.y < event.bounds.center().y {
+                        SessionManagerDropPlacement::Before
+                    } else {
+                        SessionManagerDropPlacement::After
+                    };
+                    this.set_drop_indicator(Some((group_move_target.clone(), placement)), cx);
+                }
+            },
+        ))
         .drag_over::<SessionManagerDrag>(move |row, _drag, _window, _cx| {
             let row = if sidebar {
                 row.rounded(px(radius))
@@ -1561,10 +1628,51 @@ impl CatalogView {
                 .border_color(rgb(theme.accent))
                 .bg(rgba((theme.accent << 8) | MANAGER_DRAG_GROUP_BG_ALPHA))
         })
-        .can_drop(|drag, _window, _cx| drag.is::<SessionManagerDrag>())
+        .drag_over::<SessionManagerGroupDrag>(move |row, drag, _window, _cx| {
+            if drag.parent != group_over_parent || drag.path == group_over_path {
+                return row;
+            }
+            match current_group_placement.unwrap_or(SessionManagerDropPlacement::After) {
+                SessionManagerDropPlacement::Before => {
+                    row.border_t_2().border_color(rgb(theme.accent))
+                }
+                SessionManagerDropPlacement::After => {
+                    row.border_b_2().border_color(rgb(theme.accent))
+                }
+            }
+        })
+        .can_drop(move |drag, _window, _cx| {
+            drag.is::<SessionManagerDrag>()
+                || drag
+                    .downcast_ref::<SessionManagerGroupDrag>()
+                    .is_some_and(|g| {
+                        g.parent == group_can_drop_parent && g.path != group_can_drop_path
+                    })
+        })
         .on_drop(
             cx.listener(move |this, drag: &SessionManagerDrag, _window, cx| {
                 this.move_dragged_sessions_to_group(&drag.targets, Some(&drop_group), cx);
+                cx.stop_propagation();
+            }),
+        )
+        .on_drop(
+            cx.listener(move |this, drag: &SessionManagerGroupDrag, _window, cx| {
+                if drag.parent != group_drop_parent || drag.path == group_drop_path {
+                    return;
+                }
+                let placement = this.take_drop_placement(&group_drop_indicator_target, cx);
+                let (roots, children) = this.session_group_tree();
+                let visible_siblings = match group_drop_parent.as_deref() {
+                    Some(parent) => children.get(parent).cloned().unwrap_or_default(),
+                    None => roots.clone(),
+                };
+                this.reorder_dragged_group(
+                    drag.path.clone(),
+                    group_drop_path.clone(),
+                    placement,
+                    visible_siblings,
+                    cx,
+                );
                 cx.stop_propagation();
             }),
         )
@@ -1649,11 +1757,11 @@ impl CatalogView {
         let subtitle = if matches!(&item.target, SessionManagerOpenTarget::SshConfig(_)) {
             format!(
                 "{} · {}",
-                item.subtitle(),
+                item.subtitle,
                 self.i18n.t("command_palette.ssh_config_source")
             )
         } else {
-            item.subtitle()
+            item.subtitle.clone()
         };
         // List rows mirror the card view so selection feedback is consistent.
         let (is_selected, multi_select_active) = {
@@ -1678,11 +1786,25 @@ impl CatalogView {
         let drag_payload =
             if allow_drag && self.session_manager.read(cx).search_query.trim().is_empty() {
                 selection_target.clone().map(|target| {
-                    let selected_targets = &self.session_manager.read(cx).selected_items;
+                    let manager = self.session_manager.read(cx);
                     let targets = if is_selected {
-                        selected_targets.iter().cloned().collect::<Vec<_>>()
+                        // Preserve visible order so multi-select drag reorder
+                        // keeps relative item order deterministic.
+                        self.drag_selection
+                            .get_or_init(|| {
+                                let mut seen = HashSet::new();
+                                manager
+                                    .visible_selection_targets
+                                    .iter()
+                                    .filter(|target| manager.selected_items.contains(*target))
+                                    .chain(manager.selected_items.iter())
+                                    .filter(|target| seen.insert(*target))
+                                    .cloned()
+                                    .collect()
+                            })
+                            .clone()
                     } else {
-                        vec![target]
+                        Arc::from([target])
                     };
                     let label = if targets.len() > 1 {
                         selected_count_label(&self.i18n, targets.len())
@@ -1886,7 +2008,7 @@ impl CatalogView {
                             .text_color(rgb(if is_selected && !sidebar {
                                 theme.accent
                             } else {
-                                theme.text
+                                theme.text_heading
                             }))
                             .map(|label| self.catalog_name(label, item, !sidebar)),
                     )
@@ -4014,50 +4136,27 @@ impl CatalogView {
 
     pub(super) fn render_session_manager_sidebar_tree(
         &mut self,
-        items: Vec<CatalogRow>,
+        items: SharedRows,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.tokens.ui;
-        let (roots, children) = self.session_group_tree();
-        let manager = self.session_manager.read(cx);
-        let has_search_query = manager.search_active();
-        let rows = Arc::<[SessionManagerTreeRow]>::from(session_manager_tree_with_sources(
-            &items,
-            &roots,
-            &children,
-            manager.expand_groups_by_default,
-            &manager.expanded_groups,
-            &manager.collapsed_groups,
-            &manager.discovery_groups,
-            &manager.expanded_discovery,
-            has_search_query,
-        ));
+        self.prepare_layout(layout::Mode::Tree { sidebar: true }, &items, cx);
+        let rows = self.layout.as_ref().unwrap().tree.clone();
         let has_rows = !rows.is_empty();
-        self.set_session_manager_visible_selection_targets(
-            session_manager_tree_visible_targets(&rows, &items),
-            cx,
-        );
-        self.set_session_manager_all_selection_targets(
-            items
-                .iter()
-                .filter_map(|item| item.selection_target())
-                .collect(),
-            cx,
-        );
-        self.sync_session_manager_sidebar_tree_list_state(&rows, &items, cx);
+        let rails = self.layout.as_ref().unwrap().rails.clone();
+        let has_search_query = self.session_manager.read(cx).search_active();
         let state = self
             .session_manager
             .read(cx)
             .sidebar_tree_list_state
             .clone();
         let workspace = cx.entity();
-        let items = Arc::<[CatalogRow]>::from(items);
         let list = tauri_virtual_list(
             state,
             Self::session_manager_sidebar_tree_list_spec(),
             move |index, _window, cx| {
                 workspace.update(cx, |this, cx| {
-                    this.render_session_manager_sidebar_tree_row(&rows, index, &items, cx)
+                    this.render_session_manager_sidebar_tree_row(&rows, &rails, index, &items, cx)
                 })
             },
         );

@@ -21,23 +21,21 @@ use oxideterm_remote_desktop::{
     RemoteDesktopClipboardFormat, RemoteDesktopConnectionProfile, RemoteDesktopEndpoint,
     RemoteDesktopErrorCategory, RemoteDesktopFileConflictPolicy,
     RemoteDesktopFileTransferFailureKind, RemoteDesktopFrameDeliverySlot, RemoteDesktopHelperEvent,
-    RemoteDesktopHelperRequest, RemoteDesktopKey, RemoteDesktopKeyState, RemoteDesktopLockKeys,
-    RemoteDesktopMonitor, RemoteDesktopMonitorLayout, RemoteDesktopMonitorOrientation,
-    RemoteDesktopMouseButton, RemoteDesktopMouseButtonState, RemoteDesktopPointerMode,
-    RemoteDesktopProtocol, RemoteDesktopProviderManifest, RemoteDesktopRemoteFileEntry,
-    RemoteDesktopRemoteFileKind, RemoteDesktopSecret, RemoteDesktopSessionStatus,
-    RemoteDesktopSize, RemoteDesktopWheelDelta,
+    RemoteDesktopHelperRequest, RemoteDesktopKey, RemoteDesktopKeyMappingRule,
+    RemoteDesktopKeyState, RemoteDesktopKeyboardSettings, RemoteDesktopLocalShortcut,
+    RemoteDesktopLockKeys, RemoteDesktopModifierPreset, RemoteDesktopMonitor,
+    RemoteDesktopMonitorLayout, RemoteDesktopMonitorOrientation, RemoteDesktopMouseButton,
+    RemoteDesktopMouseButtonState, RemoteDesktopPointerMode, RemoteDesktopProtocol,
+    RemoteDesktopProviderManifest, RemoteDesktopRemoteFileEntry, RemoteDesktopRemoteFileKind,
+    RemoteDesktopSecret, RemoteDesktopSessionStatus, RemoteDesktopSize, RemoteDesktopWheelDelta,
+    find_matching_key_mapping, resolve_modifier_preset, should_clear_key_text,
 };
 use oxideterm_theme::ThemeTokens;
 use oxideterm_workspace::{TabId, delivery};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-        mpsc,
-    },
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -51,6 +49,7 @@ mod interaction;
 mod lifecycle;
 mod panel;
 mod public_mcp;
+mod special_keys;
 mod spice;
 mod tunnel;
 mod vendor_files;
@@ -62,6 +61,7 @@ pub use input::{DesktopShortcutMatcher, desktop_shortcut_matches};
 pub use interaction::remote_desktop_keyboard_capture;
 pub use panel::{DesktopWindowAction, RemoteDesktopPanelAppearance, RemoteDesktopPanelView};
 pub use public_mcp::RemoteDesktopPublicClipboardSnapshot;
+use special_keys::*;
 use spice::RemoteDesktopSpiceRuntimeState;
 use vendor_files::*;
 
@@ -293,17 +293,6 @@ struct RemoteDesktopModifierState {
     meta: bool,
 }
 
-impl RemoteDesktopModifierState {
-    fn from_gpui(modifiers: gpui::Modifiers) -> Self {
-        Self {
-            shift: modifiers.shift,
-            ctrl: modifiers.control,
-            alt: modifiers.alt,
-            meta: modifiers.platform,
-        }
-    }
-}
-
 enum RemoteDesktopPublicClipboard {
     Text(Zeroizing<String>),
     Image {
@@ -402,12 +391,19 @@ pub struct RemoteDesktopSessionEntity {
     automatic_reconnect_task: Option<Task<()>>,
     window_handle: AnyWindowHandle,
     resize_anchor: Option<oxideterm_gpui_ui::select::OverlayAnchor>,
+    pub(super) keys_anchor: Option<oxideterm_gpui_ui::select::OverlayAnchor>,
+    pub(super) keys_menu: RemoteDesktopKeysMenuState,
+    keys_menu_escape_held: bool,
     last_viewport_size: Option<RemoteDesktopSize>,
     last_sent_resize: Option<RemoteDesktopResizeRequestState>,
     last_viewport_scale_factor: Option<u32>,
     last_monitor_layout: RemoteDesktopMonitorLayout,
-    resize_generation: Arc<AtomicU64>,
+    pending_viewport_resize: Option<(RemoteDesktopResizeRequestState, Task<()>)>,
     follow_window_size: bool,
+    pub(crate) keyboard_settings: RemoteDesktopKeyboardSettings,
+    pub(crate) session_modifier_preset_override: Option<RemoteDesktopModifierPreset>,
+    pub(crate) session_disabled_mapping_ids: HashSet<String>,
+    suppressed_mapped_keys: HashSet<String>,
     last_input_modifiers: RemoteDesktopModifierState,
     last_lock_keys: Option<RemoteDesktopLockKeys>,
     pressed_mouse_buttons: HashSet<RemoteDesktopMouseButton>,
@@ -422,6 +418,8 @@ pub struct RemoteDesktopSessionEntity {
     /// Last window position seen while the local pointer drives a relative
     /// server.
     local_pointer_position: Option<Point<Pixels>>,
+    last_absolute_move: Option<RemoteDesktopMappedPoint>,
+    cursor_repaint_pending: bool,
     render_diagnostics: RemoteDesktopRenderDiagnostics,
     audio_routing_lease: oxideterm_pcm_audio::HostAudioRoutingLease,
     vnc_files: RemoteDesktopVncFileBrowserState,
@@ -506,12 +504,19 @@ impl RemoteDesktopSessionEntity {
             automatic_reconnect_task: None,
             window_handle,
             resize_anchor: None,
+            keys_anchor: None,
+            keys_menu: RemoteDesktopKeysMenuState::default(),
+            keys_menu_escape_held: false,
             last_viewport_size: None,
             last_sent_resize: None,
             last_viewport_scale_factor: None,
             last_monitor_layout: RemoteDesktopMonitorLayout::default(),
-            resize_generation: Arc::new(AtomicU64::new(0)),
+            pending_viewport_resize: None,
             follow_window_size: true,
+            keyboard_settings: RemoteDesktopKeyboardSettings::default(),
+            session_modifier_preset_override: None,
+            session_disabled_mapping_ids: HashSet::new(),
+            suppressed_mapped_keys: HashSet::new(),
             last_input_modifiers: RemoteDesktopModifierState::default(),
             last_lock_keys: None,
             pressed_mouse_buttons: HashSet::new(),
@@ -520,6 +525,8 @@ impl RemoteDesktopSessionEntity {
             pointer_activation: None,
             relative_cursor_estimate: None,
             local_pointer_position: None,
+            last_absolute_move: None,
+            cursor_repaint_pending: false,
             render_diagnostics: RemoteDesktopRenderDiagnostics::default(),
             audio_routing_lease: oxideterm_pcm_audio::HostAudioRoutingArbiter::shared().lease(),
             vnc_files: RemoteDesktopVncFileBrowserState::default(),
@@ -665,6 +672,15 @@ impl RemoteDesktopWorkspaceEntity {
             .collect();
         for panel in panels {
             panel.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    pub fn sync_keyboard_settings(&self, settings: &RemoteDesktopKeyboardSettings, cx: &mut App) {
+        let sessions: Vec<_> = self.sessions.values().cloned().collect();
+        for session in sessions {
+            session.update(cx, |session, cx| {
+                session.set_keyboard_settings(settings.clone(), cx);
+            });
         }
     }
 
@@ -1177,10 +1193,31 @@ mod tests {
             session
         });
 
-        session.update(cx, |session, _cx| {
+        let surface = session.update(cx, |session, cx| {
+            session.state.apply_event(RemoteDesktopHelperEvent::Frame {
+                frame: oxideterm_remote_desktop::RemoteDesktopFrame::new(
+                    RemoteDesktopSize {
+                        width: 1,
+                        height: 1,
+                    },
+                    oxideterm_remote_desktop::RemoteDesktopFrameFormat::Bgra8,
+                    vec![1, 2, 3, 255],
+                ),
+            });
+            let surface = session.state.frame_surface().unwrap();
+            surface.bind_renderer(first_window.into(), cx);
+            let first = surface.pending_texture_uploads(0);
+            surface.acknowledge_texture_uploads(&first);
+            assert!(surface.pending_texture_uploads(0).is_empty());
             session.bind_window(second_window.into());
+            surface.bind_renderer(second_window.into(), cx);
+            surface
         });
 
+        let refreshed = surface.pending_texture_uploads(0);
+        assert_eq!(refreshed[0].bytes.as_slice(), [1, 2, 3, 255]);
+        surface.acknowledge_texture_uploads(&refreshed);
+        assert!(surface.pending_texture_uploads(0).is_empty());
         assert!(observed_wake.take());
         assert!(!observed_wake.is_stopped());
     }

@@ -209,6 +209,8 @@ mod tests {
             );
             s.apply_local_listing(root.to_string_lossy().into_owned(), Vec::new());
             s.apply_remote_path("/srv".into());
+            s.local_filter = "src".into();
+            s.remote_filter = "logs".into();
             s.sync_browsing = true;
             s.set_path(
                 SftpPane::Local,
@@ -216,10 +218,13 @@ mod tests {
                 cx,
             );
             assert_eq!(s.remote_path, "/srv");
+            assert_eq!(s.local_filter, "");
+            assert_eq!(s.remote_filter, "logs");
         });
         cx.run_until_parked();
         view.update(cx, |s, cx| {
             assert_eq!(s.remote_path, "/srv/src");
+            assert_eq!(s.remote_filter, "");
             s.set_path(
                 SftpPane::Local,
                 root.join("src/lib.rs").to_string_lossy().into_owned(),
@@ -243,6 +248,8 @@ mod tests {
             let left = SftpRemoteId::Standalone("primary".into());
             let right = SftpRemoteId::Standalone("secondary".into());
             s.activate_pair_view(surface, left.clone(), right.clone(), Some("/".into()));
+            s.local_filter = "logs".into();
+            s.remote_filter = "archive".into();
             s.start_path_edit(SftpPane::Local, cx);
             s.local_path_input = "/logs/今日".into();
             let load = s.refresh_path_completion(SftpInput::LocalPath, cx).unwrap();
@@ -279,13 +286,15 @@ mod tests {
                 path: "/logs".into(),
                 result: Ok(RemoteSftpListing {
                     cwd: "/logs".into(),
-                    files: vec![file.clone()],
+                    files: Arc::new(vec![file.clone()]),
                 }),
             };
             s.reduce_worker_result(listing(right, s.view_generation), &mut effects, cx);
             assert!(s.local_selected.is_empty());
             s.reduce_worker_result(listing(left, s.view_generation), &mut effects, cx);
             assert_eq!(s.local_path, "/logs");
+            assert_eq!(s.local_filter, "");
+            assert_eq!(s.remote_filter, "archive");
             assert_eq!(s.selected_names(SftpPane::Local), ["今日.txt"]);
             assert!(s.remote_selected.is_empty());
         });
@@ -484,8 +493,11 @@ impl SftpWorkspaceEntity {
                     let entries = self
                         .remote_files
                         .iter()
-                        .cloned()
-                        .map(sftp_path_completion_candidate)
+                        .map(|entry| PathCompletionCandidate {
+                            name: entry.name.clone(),
+                            path: entry.path.clone(),
+                            is_directory: entry.file_type == SftpFileType::Directory,
+                        })
                         .collect();
                     completion.apply_entries(generation, &parent_path, entries);
                     return None;
@@ -636,7 +648,7 @@ impl SftpWorkspaceEntity {
         let deferred_remote = mirrored.clone();
         self.local_listing_task = listing.deliver(self, cx, move |state, result, cx| {
             finish(&result);
-            state.local_listing_task = None;
+            state.finish_local_listing();
             if result.is_err() {
                 state.sync_browsing = false;
             } else if pending
@@ -647,7 +659,7 @@ impl SftpWorkspaceEntity {
                 state.set_remote_browse_path(remote);
                 state.load_mirrored_remote(cx);
             }
-            state.local_files = local_files_or_error(&path, result);
+            state.replace_pane_files(SftpPane::Local, local_files_or_error(&path, result));
             state.select_completed_path(SftpPane::Local);
             cx.notify();
         });
@@ -688,7 +700,7 @@ impl SftpWorkspaceEntity {
                     self.local_listing_task =
                         listing.deliver(self, cx, move |state, result, cx| {
                             finish(&result);
-                            state.local_listing_task = None;
+                            state.finish_local_listing();
                             if !state.sync_browsing || state.remote_path != remote {
                                 return;
                             }
@@ -696,7 +708,10 @@ impl SftpWorkspaceEntity {
                                 if let Some(id) = &state.current_remote_id {
                                     state.local_path_by_remote.insert(id.clone(), local.clone());
                                 }
+                                // A transfer may have finished after this mirrored read began.
+                                let refresh = state.local_load_pending;
                                 state.apply_local_listing(local, files);
+                                state.local_load_pending = refresh;
                             } else {
                                 state.sync_browsing = false;
                             }

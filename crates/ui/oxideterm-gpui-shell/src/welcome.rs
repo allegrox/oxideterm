@@ -177,7 +177,11 @@ impl<H: WelcomeHost> WelcomePage<'_, H> {
             .w_full()
             .pb(px(18.0))
             .border_b_1()
-            .border_color(rgba((theme.border << 8) | 0x66))
+            .border_color(if self.tokens.is_modern_shell() {
+                oxideterm_gpui_ui::hairline_divider_color(self.tokens, false)
+            } else {
+                rgba((theme.border << 8) | 0x66)
+            })
             .flex()
             .flex_col()
             .items_start()
@@ -296,17 +300,33 @@ impl<H: WelcomeHost> WelcomePage<'_, H> {
         );
 
         let card_alpha = oxideterm_gpui_ui::theme_glass_card_background_alpha(self.tokens);
+        let modern = self.tokens.is_modern_shell();
+        let card_radius = if modern {
+            self.tokens.radii.lg.max(10.0)
+        } else {
+            self.tokens.radii.lg
+        };
+        let seam = oxideterm_gpui_ui::chrome_seam_color(&self.tokens, has_background);
         let container = div()
             .w_full()
-            .rounded(px(self.tokens.radii.lg))
+            .rounded(px(card_radius))
             .border_1()
-            .border_color(rgba((theme.border << 8) | 0x80))
+            .border_color(if modern {
+                oxideterm_gpui_ui::control_border_color(self.tokens)
+            } else {
+                seam
+            })
             .bg(oxideterm_gpui_ui::color_for_background(
                 welcome_card_background(theme),
                 has_background,
                 card_alpha,
             ))
             .overflow_hidden();
+        let container = if has_background || modern {
+            container
+        } else {
+            oxideterm_gpui_ui::theme_card_surface_shadow(container, &self.tokens)
+        };
 
         if recent.len() == 0 {
             surface = surface.child(container.child(self.render_welcome_recent_empty(cx)));
@@ -352,15 +372,33 @@ impl<H: WelcomeHost> WelcomePage<'_, H> {
                 })
             });
         let theme = self.tokens.ui;
+        let soft_fill = oxideterm_gpui_ui::control_soft_fill_color(&self.tokens);
+        let soft_hover = oxideterm_gpui_ui::control_soft_hover_color(&self.tokens);
         div()
             .w_full()
-            .px(px(16.0))
-            .py(px(18.0))
+            .min_h(px(196.0))
+            .px(px(20.0))
+            .py(px(24.0))
             .flex()
             .flex_col()
-            .items_start()
+            .items_center()
             .justify_center()
+            .text_center()
             .gap(px(10.0))
+            .child(
+                div()
+                    .size(px(36.0))
+                    .rounded(px(self.tokens.radii.md))
+                    .bg(soft_fill)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(render_lucide_icon(
+                        LucideIcon::Terminal,
+                        16.0,
+                        rgb(theme.text_muted),
+                    )),
+            )
             .child(
                 div()
                     .text_size(px(self.tokens.metrics.ui_text_xs))
@@ -371,6 +409,11 @@ impl<H: WelcomeHost> WelcomePage<'_, H> {
                 col.child(
                     div()
                         .id("welcome-recent-open-manager")
+                        .mt(px(2.0))
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(self.tokens.radii.md))
+                        .bg(soft_fill)
                         .flex()
                         .items_center()
                         .gap(px(6.0))
@@ -378,8 +421,8 @@ impl<H: WelcomeHost> WelcomePage<'_, H> {
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(rgb(theme.accent))
                         .cursor_pointer()
-                        .hover(move |row| row.text_color(rgb(theme.accent_hover)))
-                        .child(render_lucide_icon(icon, 14.0, rgb(theme.accent)))
+                        .hover(move |row| row.bg(soft_hover).text_color(rgb(theme.accent_hover)))
+                        .child(render_lucide_icon(icon, 13.0, rgb(theme.accent)))
                         .child(self.i18n.t(title))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -404,8 +447,12 @@ impl<H: WelcomeHost> WelcomePage<'_, H> {
         let theme = self.tokens.ui;
         let metrics = welcome_workbench_metrics(self.tokens);
         let card_alpha = oxideterm_gpui_ui::theme_glass_card_background_alpha(self.tokens);
-        let inner_radius =
-            oxideterm_gpui_ui::modal::rounded_shell_child_radius(self.tokens.radii.lg);
+        let card_radius = if self.tokens.is_modern_shell() {
+            self.tokens.radii.lg.max(10.0)
+        } else {
+            self.tokens.radii.lg
+        };
+        let inner_radius = oxideterm_gpui_ui::modal::rounded_shell_child_radius(card_radius);
         let target = connection.target;
         let row = div()
             .w_full()
@@ -586,11 +633,22 @@ impl<H: WelcomeHost> WelcomePage<'_, H> {
         if primary_count == 0 && utility_count == 0 {
             return None;
         }
+        let modern = self.tokens.is_modern_shell();
+        let card_radius = if modern {
+            self.tokens.radii.lg.max(10.0)
+        } else {
+            self.tokens.radii.lg
+        };
+        let seam = oxideterm_gpui_ui::chrome_seam_color(&self.tokens, has_background);
         let mut utility_list = div()
             .w_full()
-            .rounded(px(self.tokens.radii.lg))
+            .rounded(px(card_radius))
             .border_1()
-            .border_color(rgba((theme.border << 8) | 0x80))
+            .border_color(if modern {
+                oxideterm_gpui_ui::control_border_color(self.tokens)
+            } else {
+                seam
+            })
             .bg(oxideterm_gpui_ui::color_for_background(
                 welcome_card_background(theme),
                 has_background,
@@ -599,6 +657,9 @@ impl<H: WelcomeHost> WelcomePage<'_, H> {
             .overflow_hidden()
             .flex()
             .flex_col();
+        if !has_background && !modern {
+            utility_list = oxideterm_gpui_ui::theme_card_surface_shadow(utility_list, &self.tokens);
+        }
         for (index, (icon, title_key, desc_key, action)) in
             utility_actions.into_iter().flatten().enumerate()
         {
@@ -679,74 +740,92 @@ impl<H: WelcomeHost> WelcomePage<'_, H> {
         let theme = self.tokens.ui;
         let metrics = welcome_workbench_metrics(self.tokens);
         let card_alpha = oxideterm_gpui_ui::theme_glass_card_background_alpha(self.tokens);
-        let card = div()
+        let modern = self.tokens.is_modern_shell();
+        let card_radius = if modern {
+            self.tokens.radii.lg.max(10.0)
+        } else {
+            self.tokens.radii.lg
+        };
+        let seam = oxideterm_gpui_ui::chrome_seam_color(&self.tokens, has_background);
+        let base_card = div()
             .w_full()
             .min_w_0()
             .h(px(metrics.primary_tile_height))
-            .rounded(px(self.tokens.radii.lg))
+            .rounded(px(card_radius))
             .border_1()
             .border_color(if primary {
-                rgba((theme.accent << 8) | 0x80)
+                rgba((theme.accent << 8) | 0x66)
+            } else if modern {
+                oxideterm_gpui_ui::control_border_color(self.tokens)
             } else {
-                rgba((theme.border << 8) | 0x80)
+                seam
             })
-            .bg(oxideterm_gpui_ui::color_for_background(
-                welcome_card_background(theme),
-                has_background,
-                card_alpha,
-            ))
+            .bg(if primary {
+                rgba((theme.accent << 8) | 0x1a)
+            } else {
+                oxideterm_gpui_ui::color_for_background(
+                    welcome_card_background(theme),
+                    has_background,
+                    card_alpha,
+                )
+            })
             .px(px(12.0))
             .flex()
             .items_center()
             .gap(px(10.0))
             .hover(move |tile| {
-                tile.bg(oxideterm_gpui_ui::color_for_background(
-                    theme.bg_hover,
-                    has_background,
-                    0x80,
-                ))
-            })
-            .cursor_pointer()
-            .child(
-                div()
-                    .size(px(28.0))
-                    .flex_none()
-                    .rounded(px(self.tokens.radii.sm))
-                    .when(!primary, |badge| {
-                        badge
-                            .border_1()
-                            .border_color(rgba((theme.border << 8) | 0x66))
-                            .bg(oxideterm_gpui_ui::color_for_background(
-                                theme.bg_sunken,
-                                has_background,
-                                card_alpha,
-                            ))
-                    })
-                    .when(primary, |badge| badge.bg(rgb(theme.accent)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(render_lucide_icon(
-                        icon,
-                        15.0,
-                        rgb(if primary {
-                            theme.accent_text
-                        } else {
-                            theme.text
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_size(px(self.tokens.metrics.ui_text_sm))
-                    .line_height(px(metrics.sm_line_height))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(theme.text))
-                    .child(self.i18n.t(title_key)),
-            );
+                tile.bg(if primary {
+                    rgba((theme.accent << 8) | 0x2b)
+                } else {
+                    oxideterm_gpui_ui::color_for_background(theme.bg_hover, has_background, 0x80)
+                })
+            });
+        let card = if has_background || primary || modern {
+            base_card
+        } else {
+            oxideterm_gpui_ui::theme_card_surface_shadow(base_card, &self.tokens)
+        }
+        .cursor_pointer()
+        .child(
+            div()
+                .size(px(28.0))
+                .flex_none()
+                .rounded(px(self.tokens.radii.sm))
+                .when(!primary, |badge| {
+                    badge
+                        .border_1()
+                        .border_color(rgba((theme.border << 8) | 0x66))
+                        .bg(oxideterm_gpui_ui::color_for_background(
+                            theme.bg_sunken,
+                            has_background,
+                            card_alpha,
+                        ))
+                })
+                .when(primary, |badge| badge.bg(rgb(theme.accent)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(render_lucide_icon(
+                    icon,
+                    15.0,
+                    rgb(if primary {
+                        theme.accent_text
+                    } else {
+                        theme.text
+                    }),
+                )),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .text_size(px(self.tokens.metrics.ui_text_sm))
+                .line_height(px(metrics.sm_line_height))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(rgb(theme.text))
+                .child(self.i18n.t(title_key)),
+        );
 
         self.host
             .bind_welcome_action(card, title_key, self.i18n.t(description_key), action, cx)
@@ -766,8 +845,12 @@ impl<H: WelcomeHost> WelcomePage<'_, H> {
     ) -> AnyElement {
         let theme = self.tokens.ui;
         let metrics = welcome_workbench_metrics(self.tokens);
-        let inner_radius =
-            oxideterm_gpui_ui::modal::rounded_shell_child_radius(self.tokens.radii.lg);
+        let card_radius = if self.tokens.is_modern_shell() {
+            self.tokens.radii.lg.max(10.0)
+        } else {
+            self.tokens.radii.lg
+        };
+        let inner_radius = oxideterm_gpui_ui::modal::rounded_shell_child_radius(card_radius);
         let row = div()
             .w_full()
             .min_w_0()

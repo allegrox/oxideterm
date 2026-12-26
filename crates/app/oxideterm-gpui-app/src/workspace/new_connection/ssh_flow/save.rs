@@ -104,6 +104,8 @@ impl WorkspaceApp {
             return;
         };
         if result.persisted {
+            self.sync_saved_ssh_tools(cx);
+            self.apply_host_tool_monitoring_settings(cx);
             self.queue_cloud_sync_dirty_refresh(cx);
         }
         match result.effect {
@@ -358,6 +360,21 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) {
         use oxideterm_gpui_connections::preflight::{RoutePreflight, SshPreflightPlan};
+        let mut intent = intent;
+        let origin = match &mut intent {
+            SshConnectionIntent::Connect(options)
+            | SshConnectionIntent::DrillDown {
+                terminal_options: options,
+                ..
+            } => Some(&mut options.origin),
+            SshConnectionIntent::ConnectSaved { origin, .. } => Some(origin),
+            _ => None,
+        };
+        if let Some(origin) = origin
+            && *origin == TerminalLaunchOrigin::Manual
+        {
+            *origin = self.manual_sidebar_origin();
+        }
         let discovery = config.discovery_origin.is_some();
 
         let Some((event, plan)) = self.connections.plan_terminal_open(
@@ -861,7 +878,7 @@ impl WorkspaceApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_saved_transport(Transport::Mosh, id, attempt, window, cx);
+        self.open_saved_transport(Transport::Mosh, id, attempt, None, window, cx);
     }
     pub(in crate::workspace) fn open_saved_et_profile(
         &mut self,
@@ -879,7 +896,18 @@ impl WorkspaceApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_saved_transport(Transport::Et, id, attempt, window, cx);
+        self.open_saved_transport(Transport::Et, id, attempt, None, window, cx);
+    }
+
+    pub(in crate::workspace) fn open_saved_et_profile_for_connection_with_term(
+        &mut self,
+        id: &str,
+        attempt: Option<String>,
+        term_override: Option<Option<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_saved_transport(Transport::Et, id, attempt, term_override, window, cx);
     }
 
     fn open_saved_transport(
@@ -887,6 +915,7 @@ impl WorkspaceApp {
         transport: Transport,
         id: &str,
         attempt: Option<String>,
+        term_override: Option<Option<String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -898,7 +927,12 @@ impl WorkspaceApp {
             attempt,
             &self.i18n,
         ) {
-            ProfileOpen::Connect((config, title, intent)) => {
+            ProfileOpen::Connect((config, title, mut intent)) => {
+                if let (Some(override_term), SshConnectionIntent::Et(options)) =
+                    (term_override, &mut intent)
+                {
+                    options.terminal.term_type = override_term;
+                }
                 self.set_connection_status(Some(self.i18n.t("ssh.form.checking_host_key")), cx);
                 self.start_ssh_preflight(config, title, intent, cx);
                 cx.notify();
@@ -939,6 +973,7 @@ impl WorkspaceApp {
             .missing_terminal_transport_plugin(&intent, cx)
             .map(|(id, name)| self.plugin_requirement_message(id, name, cx));
         self.connections.send_preflight(
+            self.forwarding_runtime.handle().clone(),
             config,
             title,
             intent,

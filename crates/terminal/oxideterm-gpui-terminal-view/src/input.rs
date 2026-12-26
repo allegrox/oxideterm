@@ -155,9 +155,21 @@ pub fn should_blink_cursor_for_mode(
         }
 }
 
+/// Pixel reports are relative to the text area, never the window or a snapped cell.
+pub fn pixel_mouse_point(x: f32, y: f32, scale: f32, width: f32, height: f32) -> TerminalPoint {
+    let coordinate = |v: f32, extent: f32| {
+        ((v * scale).floor().max(0.) as usize)
+            .min(((extent * scale).ceil() as usize).saturating_sub(1))
+    };
+    TerminalPoint {
+        col: coordinate(x, width),
+        row: coordinate(y, height),
+    }
+}
+
 impl MouseFormat {
     fn from_mode(mode: TermMode) -> Self {
-        if mode.contains(TermMode::SGR_MOUSE) {
+        if mode.intersects(TermMode::SGR_MOUSE | TermMode::PIXEL_MOUSE) {
             MouseFormat::Sgr
         } else {
             MouseFormat::Normal {
@@ -205,7 +217,7 @@ impl TerminalMouseButtonCode {
     fn from_scroll(event: &ScrollEvent) -> Self {
         let is_positive = match event.delta {
             ScrollDelta::Pixels(pixels) => pixels.y > px(0.0),
-            ScrollDelta::Lines(lines) => lines.y > 0.0,
+            ScrollDelta::Lines(lines) | ScrollDelta::Pages(lines) => lines.y > 0.0,
         };
 
         if is_positive {
@@ -230,6 +242,19 @@ pub fn mouse_button_report(
     if let Some(button) = TerminalMouseButtonCode::from_button(button)
         && mode.intersects(TermMode::MOUSE_MODE)
     {
+        if mode.contains(TermMode::X10_MOUSE) {
+            return pressed
+                .then(|| {
+                    mouse_report(
+                        point,
+                        button,
+                        true,
+                        Default::default(),
+                        MouseFormat::from_mode(mode),
+                    )
+                })
+                .flatten();
+        }
         return mouse_report(
             point,
             button,
@@ -265,6 +290,9 @@ pub fn mouse_scroll_report(
     event: &ScrollEvent,
     mode: TermMode,
 ) -> Option<Vec<u8>> {
+    if mode.contains(TermMode::X10_MOUSE) {
+        return None;
+    }
     if mode.intersects(TermMode::MOUSE_MODE) {
         mouse_report(
             point,
@@ -412,6 +440,103 @@ pub fn configurable_key_escape_sequence(
     )
 }
 
+// Ordinary digits must remain ordinary when the host has erased keypad identity.
+pub fn application_keypad(key: &gpui::Keystroke, mode: TermMode) -> Option<&'static str> {
+    let m = key.modifiers;
+    if !mode.contains(TermMode::APP_KEYPAD)
+        || mode.intersects(TermMode::WIN32_INPUT | TermMode::KITTY_KEYBOARD_PROTOCOL)
+        || m.platform
+        || m.control
+        || m.alt
+        || m.shift
+    {
+        return None;
+    }
+    let name = key.key.as_str();
+    let explicit = name
+        .strip_prefix("kp_")
+        .or_else(|| name.strip_prefix("numpad"))
+        .or_else(|| name.strip_prefix("kp"));
+    let pad = match explicit {
+        Some(name) => name,
+        None if matches!(
+            name,
+            "decimal" | "separator" | "add" | "subtract" | "multiply" | "divide"
+        ) =>
+        {
+            name
+        }
+        #[cfg(target_os = "macos")]
+        None => {
+            use objc2_app_kit::{NSApplication, NSEventType};
+            let app = NSApplication::sharedApplication(objc2::MainThreadMarker::new()?);
+            let event = app.currentEvent()?;
+            if event.r#type() != NSEventType::KeyDown {
+                return None;
+            }
+            match (event.keyCode(), name) {
+                (82..=89, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7")
+                | (91, "8")
+                | (92, "9") => name,
+                (65, "." | ",") => "decimal",
+                (67, "*") => "multiply",
+                (69, "+") => "add",
+                (75, "/") => "divide",
+                (76, "enter" | "\u{3}") => "enter",
+                (78, "-") => "subtract",
+                (81, "=") => "equal",
+                _ => return None,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        None => return None,
+    };
+    if mode.contains(TermMode::VT52) {
+        return Some(match pad {
+            "0" => "\x1b?p",
+            "1" => "\x1b?q",
+            "2" => "\x1b?r",
+            "3" => "\x1b?s",
+            "4" => "\x1b?t",
+            "5" => "\x1b?u",
+            "6" => "\x1b?v",
+            "7" => "\x1b?w",
+            "8" => "\x1b?x",
+            "9" => "\x1b?y",
+            "enter" => "\x1b?M",
+            "equal" => "\x1b?X",
+            "multiply" => "\x1b?j",
+            "add" => "\x1b?k",
+            "separator" => "\x1b?l",
+            "subtract" => "\x1b?m",
+            "decimal" => "\x1b?n",
+            "divide" => "\x1b?o",
+            _ => return None,
+        });
+    }
+    Some(match pad {
+        "0" => "\x1bOp",
+        "1" => "\x1bOq",
+        "2" => "\x1bOr",
+        "3" => "\x1bOs",
+        "4" => "\x1bOt",
+        "5" => "\x1bOu",
+        "6" => "\x1bOv",
+        "7" => "\x1bOw",
+        "8" => "\x1bOx",
+        "9" => "\x1bOy",
+        "enter" => "\x1bOM",
+        "equal" => "\x1bOX",
+        "multiply" => "\x1bOj",
+        "add" => "\x1bOk",
+        "separator" => "\x1bOl",
+        "subtract" => "\x1bOm",
+        "decimal" => "\x1bOn",
+        "divide" => "\x1bOo",
+        _ => return None,
+    })
+}
+
 // The browser's host OS is known at runtime, not from the WASM target triple.
 pub(crate) fn key_escape_sequence(
     keystroke: &gpui::Keystroke,
@@ -447,6 +572,42 @@ pub(crate) fn key_escape_sequence(
         return None;
     }
 
+    if modifiers.is_none() {
+        if mode.contains(TermMode::LINE_FEED_NEW_LINE)
+            && (keystroke.key == "enter"
+                || (!mode.contains(TermMode::APP_KEYPAD)
+                    && matches!(
+                        keystroke.key.as_str(),
+                        "kp_enter" | "numpadenter" | "kpenter"
+                    )))
+        {
+            return Some(Cow::Borrowed("\r\n"));
+        }
+        if mode.contains(TermMode::BACKARROW)
+            && matches!(keystroke.key.as_str(), "backspace" | "back")
+        {
+            return Some(Cow::Borrowed("\x08"));
+        }
+        if mode.contains(TermMode::VT52) {
+            let code = match keystroke.key.as_str() {
+                "up" => Some("\x1bA"),
+                "down" => Some("\x1bB"),
+                "right" => Some("\x1bC"),
+                "left" => Some("\x1bD"),
+                "f1" => Some("\x1bP"),
+                "f2" => Some("\x1bQ"),
+                "f3" => Some("\x1bR"),
+                "f4" => Some("\x1bS"),
+                _ => application_keypad(keystroke, *mode),
+            };
+            if let Some(code) = code {
+                return Some(Cow::Borrowed(code));
+            }
+        }
+    }
+    if let Some(sequence) = application_keypad(keystroke, *mode) {
+        return Some(Cow::Borrowed(sequence));
+    }
     if mode.intersects(TermMode::MODIFY_OTHER_KEYS | TermMode::MODIFY_OTHER_KEYS_ALL)
         && !mode.intersects(TermMode::KITTY_KEYBOARD_PROTOCOL | TermMode::WIN32_INPUT)
         && let Some(sequence) = modify_other_keys_sequence(
@@ -626,15 +787,37 @@ fn modify_other_keys_sequence(
     Some(Cow::Owned(format!("\x1b[27;{modifier};{code}~")))
 }
 
+pub fn legacy_keys(
+    backspace: TerminalBackspaceSequence,
+    delete: TerminalDeleteSequence,
+) -> oxideterm_terminal_emulator::LegacyKeys {
+    oxideterm_terminal_emulator::LegacyKeys {
+        backspace: backspace_code(backspace),
+        delete: delete_code(delete),
+    }
+}
+
+fn backspace_code(key: TerminalBackspaceSequence) -> &'static str {
+    match key {
+        TerminalBackspaceSequence::Delete => "\x7f",
+        TerminalBackspaceSequence::ControlH => "\x08",
+    }
+}
+
+fn delete_code(key: TerminalDeleteSequence) -> &'static str {
+    match key {
+        TerminalDeleteSequence::Csi3Tilde => "\x1b[3~",
+        TerminalDeleteSequence::Delete => "\x7f",
+        TerminalDeleteSequence::ControlH => "\x08",
+    }
+}
+
 fn basic_key_sequence(
     key: &str,
     modifiers: TerminalKeyModifiers,
     backspace_sequence: TerminalBackspaceSequence,
 ) -> Option<Cow<'static, str>> {
-    let configured_backspace = match backspace_sequence {
-        TerminalBackspaceSequence::Delete => "\x7f",
-        TerminalBackspaceSequence::ControlH => "\x08",
-    };
+    let configured_backspace = backspace_code(backspace_sequence);
     match key {
         "tab" if modifiers.is_none() => Some(Cow::Borrowed("\x09")),
         "tab" if modifiers.is_shift_only() => Some(Cow::Borrowed("\x1b[Z")),
@@ -690,11 +873,7 @@ fn editing_key_sequence(
     }
 
     if key == "delete" {
-        return Some(Cow::Borrowed(match delete_sequence {
-            TerminalDeleteSequence::Csi3Tilde => "\x1b[3~",
-            TerminalDeleteSequence::Delete => "\x7f",
-            TerminalDeleteSequence::ControlH => "\x08",
-        }));
+        return Some(Cow::Borrowed(delete_code(delete_sequence)));
     }
 
     csi_tilde_number(key).map(|number| Cow::Owned(format!("\x1b[{}~", number)))

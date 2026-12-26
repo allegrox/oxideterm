@@ -124,25 +124,21 @@ async fn open_text_file(
 }
 
 #[cfg(not(target_family = "wasm"))]
-async fn await_ide_backend<T>(
-    handle: tokio::task::JoinHandle<Result<T, oxideterm_ide_core::IdeFileError>>,
-) -> Result<T, oxideterm_ide_core::IdeFileError> {
+async fn await_ide_backend<T, E: From<oxideterm_ide_core::IdeFileError>>(
+    handle: tokio::task::JoinHandle<Result<T, E>>,
+) -> Result<T, E> {
     handle.await.unwrap_or_else(|error| {
         Err(oxideterm_ide_core::IdeFileError::new(
             oxideterm_ide_core::IdeFileErrorKind::Other,
             format!("IDE backend task failed: {error}"),
-        ))
+        )
+        .into())
     })
 }
 
 fn sort_tree_entries(mut entries: Vec<FileTreeEntry>) -> Vec<FileTreeEntry> {
-    entries.sort_by(|left, right| {
-        let left_dir = matches!(left.kind, FileKind::Directory);
-        let right_dir = matches!(right.kind, FileKind::Directory);
-        right_dir
-            .cmp(&left_dir)
-            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
-    });
+    entries
+        .sort_by_cached_key(|entry| (entry.kind != FileKind::Directory, entry.name.to_lowercase()));
     entries
 }
 
@@ -193,7 +189,7 @@ fn folder_picker_dirs(entries: Vec<FileTreeEntry>) -> Vec<FileTreeEntry> {
         .into_iter()
         .filter(|entry| matches!(entry.kind, FileKind::Directory))
         .collect::<Vec<_>>();
-    folders.sort_by_key(|folder| folder.name.to_lowercase());
+    folders.sort_by_cached_key(|folder| folder.name.to_lowercase());
     folders
 }
 
@@ -233,7 +229,10 @@ fn join_remote_child(parent: &str, child: &str) -> String {
 }
 
 fn parent_remote_path(path: &str) -> String {
-    let path = normalize_remote_path(path);
+    normalized_parent(&normalize_remote_path(path))
+}
+
+fn normalized_parent(path: &str) -> String {
     if path == "/" {
         return "/".to_string();
     }
@@ -299,12 +298,11 @@ fn validate_file_name(name: &str) -> Option<String> {
 
 #[cfg(not(target_family = "wasm"))]
 fn watch_refresh_path(root_path: &str, event_path: &str) -> String {
-    let root_path = normalize_remote_path(root_path);
     let event_path = normalize_remote_path(event_path);
     if event_path == root_path {
-        root_path
+        event_path
     } else {
-        parent_remote_path(&event_path)
+        normalized_parent(&event_path)
     }
 }
 

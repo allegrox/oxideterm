@@ -51,6 +51,12 @@ through the production ANSI processor and screen. Each case keeps the original
 expected grids from the implementation being checked. The integration test
 requires the default `serde` feature.
 
+The upstream `selective_erasure` grid preserves ABC because the original
+emulator ignored DECSED/DECSEL. The test first checks the original A/B/C
+cells in both rows, then expects blanks on either side of a protected B.
+The recordings and reference grids remain unchanged; the full-grid
+comparison still covers every other cell.
+
 [history](core/benches/history.rs) is OxideTerm's benchmark driver. Its inputs,
 sample loops, allocation counters and output are unchanged. In the workspace
 bench profile, moving the **driver** from the old package to Engine Core
@@ -103,6 +109,12 @@ Paths below are relative to [Engine Core](core/).
   the interpreter owns defaults and grouped parameter semantics. Styled
   records write one row at a time. Damage tracks the touched row interval;
   snapshot reuse across scroll checks the original row and its revision.
+- T5–T9: the screen exposes a display stamp distinct from transport activity.
+  Partial damage preserves inclusive column bounds through snapshot planning.
+  Grid history tracks direct edits and reflow separately from append-only
+  growth, allowing the emulator to reuse a wrapped prefix without walking
+  the archived cells. Cursor-only updates retain the row revision table.
+  The session and GPUI layers own scheduling and replay, not the grid.
 - `src/screen/handler.rs` reports saved-history clears at semantic dispatch,
   not via an independent raw CSI search. Indexed CRLF batches feed one scroll
   writer for ASCII and Unicode. E17 shares the measured prefix with fresh
@@ -160,6 +172,73 @@ Paths below are relative to [Engine Core](core/).
   restores writable rows and compacts completed history rows during reflow.
 - Terminal snapshot, text extraction, search, and line-length readers use logical
   row iteration instead of assuming that history is a contiguous cell slice.
+- Plain ASCII and UTF-8 history can supply display characters and wide-cell
+  markers directly. Styled, clipped, and repeated nonblank rows retain general
+  cell decoding. The line measurement retains the final glyph width for
+  grapheme anchoring. Two-byte spacing letters share a mask lookup across
+  the byte and scalar paths; marks and prepend characters stay on the
+  grapheme-aware path. The append writer consumes even short uniform ASCII
+  and wide runs once, and accepts adjacent two-byte spacing letters without
+  a separate width pass. Grapheme and right-margin fallbacks remain in place.
+- Default ASCII and UTF-8 rows append directly into shared history segments
+  published once per scroll. Edits detach only their row; eviction recycles
+  only unshared storage. Width and placeholder summaries accumulate as rows
+  enter history. Sealing checks row identities, revisions and width before
+  reuse; reflow or edits can require a fresh measurement. UTF-8 summaries
+  locate wide spacers and possible Kitty markers by byte, counting columns
+  only between hits. Styled cells retain the general packing path. The ring
+  moves only retiring rows. On 64-bit targets parser threads reserve blocks of
+  globally unique row identities instead of updating a shared counter per row.
+- Local PTY and SSH consumers reuse the transport's UTF-8 and escape
+  classification for the original slice only. Private or partial CSI, pending
+  graphics state, and transformed input still go through normal ingress.
+  Plain ASCII records need only the ASCII prompt delimiter check.
+- A complete SGR record reaches observers as borrowed spans. Empty graphics
+  event queues skip locking while preserving the order of committed changes.
+- Cursor addressing and reports share origin-relative coordinates. LF, VT
+  and FF respect LNM, SUB emits a replacement, and DECST8C resets stops.
+  DEC 47/1047/1048/1049 distinguish buffer selection, erasure and cursor
+  state. Graphics consumers receive the clear decision with the screen change.
+- DA, DSR, DECRQM and XTVERSION use the peer reply channel. DCS status and
+  capability requests commit only on ST; raw unhook timing is unchanged.
+  Only recognized queries allocate a bounded payload, outside the text path.
+- OxideTerm implements DECSTR, DECLRMM and DECSLRM in the screen handler.
+  A partial-width scroll moves cells and graphics inside the margins without
+  pushing unrelated columns into history. Full-width output keeps the batch path.
+- OSC 22 keeps a bounded pointer stack per screen. DECNKM shares the
+  application keypad flag with DECKPAM. The terminal view maps host keys.
+- SGR 5/6/25, 51/54 and 53/55 use shared cell extras. The view owns
+  blink clocks, not the parser. OSC 9/99/777 requests carry no remote text
+  to the desktop; permission is checked by the owning workspace.
+  See [CONTROL_SEQUENCES.md](CONTROL_SEQUENCES.md) for the supported subsets.
+- OxideTerm owns the program/context state, in-band resize reports, pixel
+  mouse mode, sized text and MIME clipboard framing. Host permissions, local
+  resume verification, and native clipboard operations stay outside the grid.
+  New sensitive OSC frames bypass recording; the text-size payload remains
+  display content. The byte parser waits for a complete terminator before
+  applying these controls.
+- OSC 66 reports only committed text to observers and REP. Partial edits repair
+  multiline spans across the erase boundary. Clipboard uploads decode complete
+  Base64 quartets incrementally and share the engine's deadline scheduling, not
+  its synchronized frame buffer. SSH replies use ordered write receipts and
+  the originating session lifetime, without becoming user input.
+- VT52 addressing, DEC protection, row geometry, rectangular editing and
+  selected xterm private modes are implemented in OxideTerm. The optional
+  [terminfo entry](terminfo/oxideterm.terminfo) is independently authored.
+  [vttest](https://invisible-island.net/vttest/) was used as an external
+  interoperability probe; its source and binary are not redistributed.
+- The byte parser distinguishes standalone C1 controls from UTF-8 continuations.
+  The screen owns volatile [soft glyphs](https://vt100.net/docs/vt510-rm/DECDLD.html),
+  [function keys](https://vt100.net/docs/vt510-rm/DECUDK.html), [status display](https://vt100.net/docs/vt510-rm/DECSSDT.html)
+  and [page addressing](https://vt100.net/docs/vt510-rm/PPA.html). The desktop
+  host alone can authorize a key definition for one input. The renderer
+  uses the existing text and clipping APIs, with no system font installation.
+  National sets and locking shifts follow the [xterm control sequence reference](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html).
+  See [the support matrix](CONTROL_SEQUENCES.md) for limits and observed behavior.
+- Damage reset establishes the cursor baseline even after a full capture
+  without a preceding damage query, so the next edit includes its first cell.
+- Kitty keyboard mode pushes evict the oldest keyboard mode at the depth limit,
+  independently of the title stack. Both stacks keep their original limits.
 - `src/history/mod.rs` adds eight-byte history cells (character, all flags,
   and a row-local attribute index). Exact colors and `CellExtra` values are shared
   without quantization. Repeated-tail compression remains available in both

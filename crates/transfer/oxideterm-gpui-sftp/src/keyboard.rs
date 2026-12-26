@@ -80,20 +80,20 @@ mod tests {
         cx.update(|window, cx| {
             view.update(cx, |s, cx| {
                 let name = "README.md";
-                s.remote_files = vec![sftp_file_entry(
+                s.remote_files = std::sync::Arc::new(vec![sftp_file_entry(
                     name.into(),
                     "/right/README.md".into(),
                     SftpFileType::File,
                     3,
                     None,
-                )];
-                s.local_files = vec![sftp_file_entry(
+                )]);
+                s.local_files = std::sync::Arc::new(vec![sftp_file_entry(
                     name.into(),
                     "/left/README.md".into(),
                     SftpFileType::File,
                     5,
                     None,
-                )];
+                )]);
                 s.remote_selected.insert(name.into());
                 s.local_selected.insert(name.into());
                 let chord = Keystroke::parse("f6").unwrap();
@@ -326,23 +326,21 @@ impl SftpWorkspaceEntity {
                 self.clear_input_focus(cx);
                 Handled
             }
-            "up" | "arrowup" | "down" | "arrowdown" => {
-                let delta = if matches!(key, "up" | "arrowup") {
-                    -1
-                } else {
-                    1
+            _ => {
+                // Preserve Shift+arrow navigation; page keys require no modifiers.
+                let nav = match key {
+                    "up" | "arrowup" => ScrollKey::Up,
+                    "down" | "arrowdown" => ScrollKey::Down,
+                    _ => match ScrollKey::from_keystroke(keystroke) {
+                        Some(nav) => nav,
+                        None => return Ignored,
+                    },
                 };
-                let changed = if tree {
-                    self.move_tree_selection(delta)
-                } else {
-                    self.move_selection(pane, delta)
-                };
-                if changed {
+                if self.navigate_files(pane, nav, tree) {
                     cx.notify();
                 }
                 Handled
             }
-            _ => Ignored,
         }
     }
 

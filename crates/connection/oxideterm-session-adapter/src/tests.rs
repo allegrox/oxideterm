@@ -268,6 +268,7 @@ fn legacy_jump_host_becomes_runtime_proxy_chain() {
 
     let mut target = saved_connection(SavedAuth::Agent);
     target.options.jump_host = Some("jump-1".to_string());
+    target.options.disable_remote_env_detection = true;
     let config = ssh_config_from_saved_connection(&store, &PersistedSettings::default(), &target)
         .expect("legacy jump host should resolve");
 
@@ -281,9 +282,11 @@ fn legacy_jump_host_becomes_runtime_proxy_chain() {
         .expect("restore the referenced jump");
     assert_eq!(restored_jump.host, "jump.example.com");
     assert_eq!(restored_jump.port, 2200);
+    assert!(restored_jump.disable_remote_env_detection);
     let restored_target = ssh_config_for_saved_connection_hop(&store, &settings, &target, 1)
         .expect("restore the destination after the referenced jump");
     assert_eq!(restored_target.host, "target.example.com");
+    assert!(restored_target.disable_remote_env_detection);
     assert!(restored_target.proxy_chain.is_none());
     assert!(ssh_config_for_saved_connection_hop(&store, &settings, &target, 2).is_none());
     let _ = std::fs::remove_file(path);
@@ -295,6 +298,16 @@ fn saved_proxy_chain_maps_to_shared_and_independent_runtime_configs() {
     let mut connection = saved_connection(SavedAuth::Agent);
     connection.options.connect_timeout_seconds = Some(180);
     connection.options.totp_credential_id = Some("target-mfa".into());
+    connection.options.login_actions = Some(oxideterm_connections::LoginActions {
+        enabled: true,
+        timeout_secs: 5,
+        steps: vec![oxideterm_connections::LoginStep {
+            expect: "Choose target>".into(),
+            text: "private-menu-choice".into(),
+            enter: true,
+            ..Default::default()
+        }],
+    });
     connection.proxy_chain = vec![SavedProxyHop {
         saved_connection_id: None,
         totp_credential_id: Some("jump-mfa".into()),
@@ -335,6 +348,7 @@ fn saved_proxy_chain_maps_to_shared_and_independent_runtime_configs() {
         .expect("target should follow the materialized jumps");
 
     assert_eq!(jump.host, "jump.example.com");
+    assert!(jump.shell_login.is_none());
     assert_eq!(
         jump.totp.as_ref().map(|p| p.credential_id.as_str()),
         Some("jump-mfa")
@@ -352,6 +366,26 @@ fn saved_proxy_chain_maps_to_shared_and_independent_runtime_configs() {
         Some("target-mfa")
     );
     let bound_key = target.connection_key();
+    assert!(!bound_key.contains("private-menu-choice"));
+    connection.options.login_actions.as_mut().unwrap().steps[0].text = "other-host".into();
+    let other = ssh_config_for_saved_connection_hop(&store, &settings, &connection, 1).unwrap();
+    assert_ne!(
+        bound_key,
+        other.connection_key(),
+        "selected hosts must not share environment results"
+    );
+    connection.options.login_actions.as_mut().unwrap().enabled = false;
+    let disabled = ssh_config_for_saved_connection_hop(&store, &settings, &connection, 1).unwrap();
+    let mut plain = target.clone();
+    plain.shell_login = None;
+    assert_eq!(disabled.connection_key(), plain.connection_key());
+    connection.options.terminal.encoding = Some(ConnectionTerminalEncoding::Gbk);
+    let gbk = ssh_config_for_saved_connection_hop(&store, &settings, &connection, 1).unwrap();
+    assert_eq!(
+        gbk.shell_encoding,
+        oxideterm_terminal::TerminalEncoding::Gbk
+    );
+    assert_ne!(gbk.connection_key(), disabled.connection_key());
     let mut unbound = target.clone();
     unbound.totp = None;
     assert_ne!(

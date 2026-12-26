@@ -12,6 +12,7 @@ pub(super) enum SshSessionConnection {
 }
 
 pub struct SshSessionConfig {
+    term_type: Option<String>,
     connection: Option<SshSessionConnection>,
     route_lease: Option<oxideterm_ssh::TerminalRouteAdmission>,
     pending_route: Option<String>,
@@ -26,12 +27,18 @@ pub struct SshSessionConfig {
     runtime: Option<Arc<tokio::runtime::Runtime>>,
     defer_pty_until_resize: bool,
     post_connect_command: Option<String>,
+    login_actions: Option<Box<crate::login::Plan>>,
     default_project_directory: Option<String>,
 }
 
 const POST_CONNECT_COMMAND_MAX_BYTES: usize = 8192;
 
 impl SshSessionConfig {
+    pub fn with_terminal_type(mut self, term_type: Option<String>) -> Self {
+        self.term_type = term_type;
+        self
+    }
+
     pub(super) fn audit_context(&self) -> Option<oxideterm_audit::AuditContext> {
         if let (Some(registry), Some(SshSessionConnection::Existing { connection_id, .. })) =
             (&self.registry, &self.connection)
@@ -85,6 +92,8 @@ impl SshSessionConfig {
             runtime: None,
             defer_pty_until_resize: false,
             post_connect_command: None,
+            term_type: None,
+            login_actions: None,
             default_project_directory: None,
         }
     }
@@ -116,6 +125,8 @@ impl SshSessionConfig {
             runtime: None,
             defer_pty_until_resize: false,
             post_connect_command: None,
+            term_type: None,
+            login_actions: None,
             default_project_directory: None,
         }
     }
@@ -200,6 +211,11 @@ impl SshSessionConfig {
         self
     }
 
+    pub fn with_login_actions(mut self, plan: crate::login::Plan) -> Self {
+        self.login_actions = Some(Box::new(plan));
+        self
+    }
+
     pub fn with_default_project_directory(mut self, directory: Option<String>) -> Self {
         self.default_project_directory = directory;
         self
@@ -244,6 +260,8 @@ impl From<oxideterm_ssh::SshConfig> for SshSessionConfig {
             runtime: None,
             defer_pty_until_resize: false,
             post_connect_command,
+            term_type: None,
+            login_actions: None,
             default_project_directory,
         }
     }

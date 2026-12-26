@@ -10,6 +10,8 @@ use oxideterm_workspace::*;
 use zeroize::Zeroizing;
 
 pub struct Session {
+    sidebar_generation: Option<u64>,
+    open_files_after_connect: bool,
     pub view: Entity<TerminalView>,
     pub node: String,
     pub title: String,
@@ -311,6 +313,7 @@ impl Workspace {
                     h.changed(cx);
                 }
             }
+            TerminalViewEvent::ProgramActivity => h.changed(cx),
             TerminalViewEvent::Bell => {
                 if let Some(id) = h.session_tab(session) {
                     h.layout.mark_bell(id);
@@ -328,19 +331,7 @@ impl Workspace {
             _ => {}
         });
         w.focus(&view.read(cx).focus_handle(cx), cx);
-        self.sessions.insert(
-            session,
-            Session {
-                view,
-                node: node.clone(),
-                title,
-                _events: events,
-                transport: SessionTransport::Gateway(GatewaySessionState::Opening),
-                unused_demo_preview: false,
-            },
-        );
-        self.sync_active_scope(cx);
-        let sftp_node = (self.demo
+        let open_files_after_connect = self.demo
             && self.node_allows_sftp(&node)
             && open_sftp.unwrap_or_else(|| {
                 self.profile_details
@@ -354,8 +345,21 @@ impl Workspace {
                             .sftp
                             .auto_open_on_connect,
                     )
-            }))
-        .then(|| node.clone());
+            });
+        self.sessions.insert(
+            session,
+            Session {
+                view,
+                node: node.clone(),
+                title,
+                _events: events,
+                sidebar_generation: self.rails.left.overlay_generation(),
+                open_files_after_connect,
+                transport: SessionTransport::Gateway(GatewaySessionState::Opening),
+                unused_demo_preview: false,
+            },
+        );
+        self.sync_active_scope(cx);
         self.send(
             GatewayRequest::Open {
                 node,
@@ -366,12 +370,6 @@ impl Workspace {
         );
         if !self.ready {
             self.reject_open(session, cx);
-        } else if let Some(node) = sftp_node
-            && let Some(tab) = self.session_tab(session)
-        {
-            self.open_node_sftp(&node, cx);
-            self.activate_page(tab, cx);
-            w.focus(&self.sessions[&session].view.read(cx).focus_handle(cx), cx);
         }
         self.changed(cx);
     }
@@ -426,6 +424,7 @@ impl Workspace {
                     h.changed(cx);
                 }
             }
+            TerminalViewEvent::ProgramActivity => h.changed(cx),
             TerminalViewEvent::Bell => {
                 if let Some(tab_id) = h.session_tab(session) {
                     h.layout.mark_bell(tab_id);
@@ -589,6 +588,8 @@ impl Workspace {
         self.sessions.insert(
             session,
             Session {
+                sidebar_generation: None,
+                open_files_after_connect: false,
                 view,
                 node,
                 title,
@@ -791,9 +792,25 @@ impl Workspace {
                 if first_output {
                     let node = s.node.clone();
                     let preview = s.unused_demo_preview;
+                    let origin = s.sidebar_generation.take();
+                    let open_files = s.open_files_after_connect;
                     self.sync_node_presence(&node, cx);
                     if !preview {
                         self.record_connection_use(&node, cx);
+                        if self.rails.left.overlay_generation() == origin
+                            && !self.rails.right.overlay_open()
+                        {
+                            if open_files
+                                && let Some(tab) = self.session_tab(id)
+                                && self.layout.active_tab_id() == Some(tab)
+                            {
+                                self.open_node_sftp(&node, cx);
+                                self.activate_page(tab, cx);
+                                w.focus(&self.sessions[&id].view.read(cx).focus_handle(cx), cx);
+                            } else if origin.is_some() {
+                                self.dismiss_sidebar_overlay(cx);
+                            }
+                        }
                     }
                 }
                 if let Some(tab) = self.session_tab(id)

@@ -28,8 +28,8 @@ pub async fn execute_ai_tool(
     if let Some(agent) = execution.as_mut() {
         if !agent
             .runtime
-            .snapshot(&agent.run)
-            .is_ok_and(|snapshot| snapshot.scope.tools.contains(&tool_name))
+            .tool_allowed(&agent.run, &tool_name)
+            .unwrap_or(false)
         {
             return rejected_ai_tool_result(
                 tool_call_id,
@@ -62,12 +62,20 @@ pub async fn execute_ai_tool(
         }
         let keys = match receiver.await {
             Ok(Ok(keys)) => keys,
-            _ => {
+            Ok(Err(error)) => {
                 return rejected_ai_tool_result(
                     tool_call_id,
                     tool_name,
-                    "agent_scope_denied",
-                    "The target is unavailable or outside this run's scope.",
+                    ai_runtime_validation_public_code(&error, post_user_approval),
+                    ai_runtime_validation_recovery_message(post_user_approval),
+                );
+            }
+            Err(_) => {
+                return rejected_ai_tool_result(
+                    tool_call_id,
+                    tool_name,
+                    "operation_cancelled",
+                    "Tool host is unavailable.",
                 );
             }
         };
@@ -481,9 +489,9 @@ pub async fn preflight_ai_tool(
     assistant_id: &str,
     tool_call_id: String,
     tool_name: String,
-    args: serde_json::Value,
+    args: &serde_json::Value,
 ) -> Option<AiExecutedToolResult> {
-    if ai_rejects_legacy_live_target_argument(&tool_name, &args) {
+    if ai_rejects_legacy_live_target_argument(&tool_name, args) {
         return Some(rejected_ai_tool_result(
             tool_call_id,
             tool_name,
@@ -491,7 +499,7 @@ pub async fn preflight_ai_tool(
             "This live resource must be rediscovered through the current v2 runtime context.",
         ));
     }
-    if !ai_tool_requires_ui_thread(&tool_name, &args) {
+    if !ai_tool_requires_ui_thread(&tool_name, args) {
         return None;
     }
     let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -504,7 +512,7 @@ pub async fn preflight_ai_tool(
             tool_session_id: tool_session_id.clone(),
             tool_call_id: tool_call_id.clone(),
             name: tool_name.clone(),
-            args,
+            args: args.clone(),
             sender,
         },
     )

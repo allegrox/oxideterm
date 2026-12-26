@@ -1,5 +1,6 @@
 use super::*;
 use oxideterm_gpui_settings_view::desktop_edits::Destination;
+use oxideterm_gpui_settings_view::surface::SettingsLayoutData;
 
 impl WorkspaceApp {
     pub(in crate::workspace) fn open_settings_destination(
@@ -8,6 +9,7 @@ impl WorkspaceApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.finish_settings_slider_drag(cx);
         self.settings_workspace.update(cx, |state, cx| {
             state.navigate_to_destination(destination, cx)
         });
@@ -82,8 +84,7 @@ impl WorkspaceApp {
             settings.close_settings_search(true, cx);
         });
         self.focused_settings_input = None;
-        self.settings_workspace
-            .update(cx, |settings, _| settings.set_slider_drag(None));
+        self.finish_settings_slider_drag(cx);
         if close_active_settings_tab {
             if let Some(tab_id) = self.active_content_tab_id(cx) {
                 self.close_tab_by_id(tab_id, window, cx);
@@ -116,39 +117,44 @@ impl WorkspaceApp {
 
     pub(in crate::workspace) fn sync_settings_section_list_state(&self, cx: &App) {
         let state = self.settings_workspace.read(cx);
+        let mut data = SettingsLayoutData::default();
+        let counts = self.settings_counts_for_layout(&mut data, cx);
         state.section_list.sync(
             state.route_snapshot().active_tab,
-            self.settings_dynamic_section_counts(cx),
-            &self.settings_section_list_signatures(cx),
+            counts,
+            &self.settings_section_list_signatures(counts, &mut data, cx),
         );
     }
 
-    pub(in crate::workspace) fn settings_section_list_signatures(&self, cx: &App) -> Vec<u64> {
+    pub(in crate::workspace) fn settings_section_list_signatures(
+        &self,
+        counts: SettingsDynamicSectionCounts,
+        data: &mut SettingsLayoutData,
+        cx: &App,
+    ) -> Vec<u64> {
         let state = self.settings_workspace.read(cx);
         let settings = self.settings_store.settings();
-        let tab = state.route_snapshot().active_tab;
-        let (clients, approvals) = if tab == SettingsTab::Ai {
-            (self.public_mcp.clients(), self.public_mcp.approvals())
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        let route = state.route_snapshot();
+        if route.active_tab == SettingsTab::Ai
+            && route.ai_page == oxideterm_settings_model::AiSettingsPage::Mcp
+        {
+            data.clients = self.public_mcp.clients().into();
+            data.approvals = self.public_mcp.approvals().into();
+        }
         oxideterm_gpui_settings_view::surface::SettingsSectionLayout {
             state,
             settings,
             connections: &self.connection_store,
             app_lock_configured: self.app_lock.configured,
             shell_count: self.local_shells.len(),
-            mcp_clients: &clients,
-            mcp_approvals: &approvals,
+            mcp_clients: &data.clients,
+            mcp_approvals: &data.approvals,
             mcp_credential_ready: self.public_mcp.revealed_credential().is_some(),
             mcp_startup_error: self.public_mcp.startup_error().is_some(),
         }
-        .signatures(
-            self.settings_dynamic_section_counts(cx),
-            |tab, section, hasher| {
-                self.hash_runtime_settings_layout(tab, section, hasher, cx);
-            },
-        )
+        .signatures(counts, |tab, section, hasher| {
+            self.hash_runtime_settings_layout(tab, section, hasher, cx);
+        })
     }
 
     fn hash_runtime_settings_layout(
@@ -176,9 +182,16 @@ impl WorkspaceApp {
                 ai.knowledge_stats_cache_key().hash(hasher);
                 ai.knowledge_embedding_config_expanded().hash(hasher);
                 ai.knowledge_error().is_some().hash(hasher);
-                ai.knowledge_import_progress().hash(hasher);
-                ai.knowledge_embedding_progress().hash(hasher);
-                ai.knowledge_reindex_progress().hash(hasher);
+                // Counters repaint in place. Only a change in label width can reflow the toolbar.
+                for progress in [
+                    ai.knowledge_import_progress(),
+                    ai.knowledge_embedding_progress(),
+                    ai.knowledge_reindex_progress(),
+                ] {
+                    progress
+                        .map(|(current, total)| (current.max(1).ilog10(), total))
+                        .hash(hasher);
+                }
             }
             SettingsTab::Keybindings => {
                 for entry in &self
@@ -201,39 +214,45 @@ impl WorkspaceApp {
         &self,
         cx: &App,
     ) -> SettingsDynamicSectionCounts {
+        self.settings_counts_for_layout(&mut SettingsLayoutData::default(), cx)
+    }
+
+    pub(super) fn settings_counts_for_layout(
+        &self,
+        data: &mut SettingsLayoutData,
+        cx: &App,
+    ) -> SettingsDynamicSectionCounts {
         let route = self.settings_workspace.read(cx).route_snapshot();
-        let knowledge_has_selected_collection = if route.active_tab == SettingsTab::Knowledge {
-            self.knowledge_has_selected_collection(cx)
-        } else {
-            false
-        };
+        if route.active_tab == SettingsTab::Knowledge {
+            data.collections = self.settings_collections(cx);
+        }
         SettingsDynamicSectionCounts {
             connections_page: route.connections_page,
             terminal_page: route.terminal_page,
             ai_page: route.ai_page,
             visible_keybinding_scope_count: self.visible_keybinding_scope_count(cx),
             knowledge_has_error: self.knowledge_page(cx).read(cx).knowledge_error().is_some(),
-            knowledge_has_selected_collection,
+            knowledge_has_selected_collection: !data.collections.is_empty(),
         }
     }
 
     pub(in crate::workspace) fn visible_keybinding_scope_count(&self, cx: &App) -> usize {
         oxideterm_gpui_settings_view::keybinding_page::visible_scope_count(
-            &self.keybinding_definitions(cx),
+            || self.keybinding_definitions(cx),
             self.settings_workspace.read(cx),
             |definition| self.keybinding_label(definition),
         )
     }
 
     pub(in crate::workspace) fn knowledge_has_selected_collection(&self, cx: &App) -> bool {
-        let rag_store = self.ai.state.read(cx).rag_store();
-        let collections = oxideterm_ai::rag_list_collections(&rag_store, None).unwrap_or_default();
+        !self.settings_collections(cx).is_empty()
+    }
+
+    fn settings_collections(&self, cx: &App) -> std::rc::Rc<[oxideterm_ai::RagCollectionResponse]> {
         self.knowledge_page(cx)
             .read(cx)
-            .knowledge_selected_collection_id()
-            .filter(|id| collections.iter().any(|collection| collection.id == *id))
-            .or_else(|| collections.first().map(|collection| collection.id.as_str()))
-            .is_some()
+            .settings_collections()
+            .unwrap_or_default()
     }
 
     pub(in crate::workspace) fn clear_settings_select_anchors(&mut self) {
@@ -262,24 +281,50 @@ impl WorkspaceApp {
         edit: impl FnOnce(&mut PersistedSettings),
         cx: &mut Context<Self>,
     ) {
-        let previous_settings = self.settings_store.settings().clone();
+        if self.settings_workspace.read(cx).slider_baseline.is_some() {
+            self.finish_settings_slider_drag(cx);
+        }
+        let previous = self.settings_store.snapshot();
         edit(self.settings_store.settings_mut());
-        let settings = self.settings_store.settings().clone();
-        let providers_changed = previous_settings.ai.providers != settings.ai.providers;
-        if providers_changed {
-            let Ok(saved) = self.settings_store.save() else {
-                *self.settings_store.settings_mut() = previous_settings;
-                self.push_ai_settings_toast(
-                    self.i18n.t("settings_view.ai.provider_save_failed"),
-                    TerminalNoticeVariant::Error,
-                    cx,
-                );
-                return;
+        self.commit_settings_edit(previous, false, cx);
+    }
+
+    pub(super) fn commit_settings_edit(
+        &mut self,
+        previous_settings: std::sync::Arc<PersistedSettings>,
+        previewed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let providers_changed =
+            previous_settings.ai.providers != self.settings_store.settings().ai.providers;
+        if self.settings_store.save_current().is_err() {
+            if previewed {
+                let preview = self.settings_store.snapshot();
+                // A window geometry save may have occurred independently during a drag.
+                let previous = std::sync::Arc::unwrap_or_clone(previous_settings);
+                let current = self.settings_store.settings_mut();
+                current.terminal = previous.terminal;
+                current.appearance = previous.appearance;
+                let restored = self.settings_store.snapshot();
+                self.apply_loaded_settings_to_runtime(&preview, &restored, cx);
+                cx.refresh_windows();
+            } else {
+                *self.settings_store.settings_mut() =
+                    std::sync::Arc::unwrap_or_clone(previous_settings);
+            }
+            let message = if providers_changed {
+                self.i18n.t("settings_view.ai.provider_save_failed")
+            } else {
+                self.i18n.t("settings_view.save_failed")
             };
-            let retired = oxideterm_ai::provider_proxy::retired_passwords(
-                &previous_settings,
-                &saved.settings,
-            );
+            self.send_settings_notice(message, TerminalNoticeVariant::Error, cx);
+            cx.notify();
+            return;
+        }
+        let settings = self.settings_store.snapshot();
+        if providers_changed {
+            let retired =
+                oxideterm_ai::provider_proxy::retired_passwords(&previous_settings, &settings);
             if !retired.is_empty() {
                 cx.background_executor()
                     .spawn(async move {
@@ -294,14 +339,13 @@ impl WorkspaceApp {
             }
         }
         self.apply_loaded_settings_to_runtime(&previous_settings, &settings, cx);
-        if !providers_changed {
-            let _ = self.settings_store.save();
-        }
         self.settings_workspace
             .update(cx, |state, _| state.acknowledge_external_store_state());
         self.refresh_ai_settings_views(&previous_settings, &settings, cx);
         self.emit_native_plugin_settings_events(&previous_settings, &settings, cx);
-        self.sync_tab_titles(cx);
+        if previous_settings.general.language != settings.general.language {
+            self.sync_tab_titles(cx);
+        }
         self.notify_onboarding_view(cx);
         cx.notify();
     }
@@ -328,7 +372,7 @@ impl WorkspaceApp {
         change: oxideterm_gpui_settings_view::entity::ExternalStoreChange,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let previous_settings = self.settings_store.settings().clone();
+        let previous_settings = self.settings_store.snapshot();
         let next_settings = change
             .settings
             .then(|| {
@@ -348,13 +392,20 @@ impl WorkspaceApp {
             })
             .transpose()?;
         if let Some(next_settings) = next_settings {
+            // An external replacement owns the new preferences. Never write a stale
+            // preview over it when the pointer is released.
+            self.settings_workspace.update(cx, |state, _| {
+                if state.slider_baseline.take().is_some() || state.slider_drag().is_some() {
+                    state.set_slider_drag(None);
+                }
+            });
             self.settings_store = next_settings;
         }
         if let Some(next_connections) = next_connections {
             self.connection_store = next_connections;
             self.sync_saved_ssh_tools(cx);
         }
-        let settings = self.settings_store.settings().clone();
+        let settings = self.settings_store.snapshot();
         if !change.connections && settings == previous_settings {
             return Ok(());
         }
@@ -371,7 +422,7 @@ impl WorkspaceApp {
             );
             oxideterm_ai::provider_proxy::configure(&settings, &self.connection_store);
         }
-        self.apply_loaded_settings_to_runtime(&previous_settings, &settings, cx);
+        self.apply_settings_changes(&previous_settings, &settings, change.connections, cx);
         self.refresh_ai_settings_views(&previous_settings, &settings, cx);
         self.refresh_ai_skill_registry(cx);
         self.emit_native_plugin_settings_events(&previous_settings, &settings, cx);

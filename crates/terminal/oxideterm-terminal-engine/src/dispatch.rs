@@ -48,6 +48,8 @@ pub enum Dispatch<'a, T: EventListener> {
 pub struct TerminalEngine {
     parser: TerminalParser,
     ingress: GraphicsIngress,
+    display_revision: u64,
+    clipboard_deadline: Option<Instant>,
 }
 
 impl TerminalEngine {
@@ -55,6 +57,8 @@ impl TerminalEngine {
         Self {
             parser: TerminalParser::new(),
             ingress: GraphicsIngress::new(options),
+            display_revision: 0,
+            clipboard_deadline: None,
         }
     }
 
@@ -93,11 +97,27 @@ impl TerminalEngine {
         self.ingress.options()
     }
 
+    pub fn set_graphics_limits(
+        &mut self,
+        limits: oxideterm_terminal_graphics::GraphicsLimits,
+        mut target: GraphicsTarget<'_>,
+    ) -> bool {
+        let events = self.ingress.set_limits(limits);
+        if events.is_empty() {
+            return false;
+        }
+        self.display_revision = self.display_revision.wrapping_add(1);
+        // Eviction cannot generate a reply or advance a synchronized frame.
+        target.apply(TerminalGraphicsEvent::Batch(events));
+        true
+    }
+
     pub fn sync_deadline(&self) -> Option<Instant> {
         self.ingress
             .sync_deadline()
             .into_iter()
             .chain(self.parser.deadline())
+            .chain(self.clipboard_deadline)
             .min()
     }
 
@@ -116,10 +136,12 @@ impl TerminalEngine {
     }
 
     pub fn end_stream(&mut self) {
+        self.clipboard_deadline = None;
         self.ingress.end_stream();
     }
 
     pub fn restart(&mut self) {
+        self.clipboard_deadline = None;
         self.ingress.reset_stream();
         self.parser = TerminalParser::new();
     }
@@ -135,10 +157,9 @@ impl TerminalEngine {
     /// Defer any protocol replies until after the grid lock is released.
     #[must_use]
     pub fn sync_graphics(&mut self, state: &mut TerminalGraphicsState) -> Vec<Vec<u8>> {
-        self.ingress
-            .synchronize_grid()
+        self.grid_changes()
+            .and_then(|event| state.handle_event(event))
             .into_iter()
-            .filter_map(|event| state.handle_event(event))
             .collect()
     }
 
@@ -155,22 +176,89 @@ impl TerminalEngine {
         }
     }
 
+    pub fn prepare_prescanned<'a>(&mut self, proof: Verbatim<'a>) -> Input<'a> {
+        if !proof.bytes().is_empty() && self.ingress.accepts_prescanned_text() {
+            Input::Prepared(PreparedText(proof))
+        } else {
+            self.prepare_input(proof.bytes())
+        }
+    }
+
+    pub fn display_revision(&self) -> u64 {
+        self.display_revision
+    }
+
     /// The cursor is sampled again after each segment, including when text
     /// switches screens. Never queue borrowed slices past this call.
-    pub fn dispatch<T: EventListener>(
+    pub fn dispatch<'g, T: EventListener>(
         &mut self,
-        term: &mut Term<T>,
+        term: &'g mut Term<T>,
+        size: TerminalSize,
+        input: Input<'_>,
+        graphics: GraphicsTarget<'_>,
+        emit: impl FnMut(Dispatch<'_, T>),
+    ) {
+        self.dispatch_inner(
+            term,
+            None::<fn() -> &'g mut Term<T>>,
+            size,
+            input,
+            graphics,
+            emit,
+        );
+    }
+
+    /// The parser remains the sole stream owner. Only the grid guard is
+    /// released during image decoding; synchronized frames remain atomic.
+    pub fn dispatch_locked<T: EventListener, G: std::ops::DerefMut<Target = Term<T>>>(
+        &mut self,
+        mut lock: impl FnMut() -> G,
+        size: TerminalSize,
+        input: Input<'_>,
+        graphics: GraphicsTarget<'_>,
+        emit: impl FnMut(Dispatch<'_, T>),
+    ) -> G {
+        let guard = lock();
+        self.dispatch_inner(guard, Some(lock), size, input, graphics, emit)
+    }
+    fn dispatch_inner<T: EventListener, G: std::ops::DerefMut<Target = Term<T>>>(
+        &mut self,
+        mut initial: G,
+        mut lock: Option<impl FnMut() -> G>,
         size: TerminalSize,
         input: Input<'_>,
         mut graphics: GraphicsTarget<'_>,
         mut emit: impl FnMut(Dispatch<'_, T>),
-    ) {
+    ) -> G {
+        let term = &mut *initial;
+        if matches!(input, Input::Flush)
+            && self.clipboard_deadline.is_some_and(|d| d <= Instant::now())
+        {
+            term.expire_clipboard();
+            self.clipboard_deadline = term.clipboard_deadline();
+            // An upload timeout must not publish an unrelated DEC 2026 frame.
+            if !self.sync_due(false) {
+                return initial;
+            }
+        }
         let input = match input {
             Input::Bytes(bytes) => self.prepare_input(bytes),
             other => other,
         };
         self.attach_grid(term);
+        let before = term.display_stamp();
+        let mut graphics_changed = false;
         let cursor = Cell::new(graphics_cursor_from_term(term, size));
+        let release = lock.is_some()
+            && self.parser.deadline().is_none()
+            && matches!(&input, Input::Ordered(bytes) if self.ingress.can_release_grid(bytes));
+        let mut held = if release {
+            drop(initial);
+            None
+        } else {
+            Some(initial)
+        };
+        let mut pending = Vec::new();
         let finish_frame = matches!(input, Input::Local(_) | Input::Flush);
         let mut local;
         let parser = if matches!(input, Input::Local(_)) {
@@ -180,6 +268,7 @@ impl TerminalEngine {
             &mut self.parser
         };
         let mut advance = |segment: TerminalGraphicsSegment<'_>, framing: Option<Verbatim<'_>>| {
+            let term = &mut **held.get_or_insert_with(|| lock.as_mut().unwrap()());
             match segment {
                 TerminalGraphicsSegment::Terminal(bytes) => {
                     emit(Dispatch::Text {
@@ -190,13 +279,21 @@ impl TerminalEngine {
                     });
                 }
                 TerminalGraphicsSegment::Event(event) => {
+                    graphics_changed |= !matches!(event, TerminalGraphicsEvent::Respond(_));
                     apply_graphics_terminal_event(term, &event);
-                    if let Some(reply) = graphics.apply(event) {
-                        emit(Dispatch::Reply(reply));
+                    match event {
+                        TerminalGraphicsEvent::Respond(bytes) => emit(Dispatch::Reply(bytes)),
+                        event => match &mut graphics {
+                            GraphicsTarget::Direct(_) => pending.push(event),
+                            GraphicsTarget::Deferred(events) => events.push(event),
+                        },
                     }
                 }
             }
             cursor.set(graphics_cursor_from_term(term, size));
+            if release {
+                held.take();
+            }
         };
         match input {
             Input::Bytes(_) => unreachable!("input was preflighted"),
@@ -224,17 +321,28 @@ impl TerminalEngine {
                     .commit_synchronized(&mut advance, &mut || cursor.get());
             }
         }
+        let mut guard = held.unwrap_or_else(|| lock.as_mut().unwrap()());
+        let term = &mut *guard;
+        if !pending.is_empty() {
+            graphics.apply(TerminalGraphicsEvent::Batch(pending));
+        }
         if finish_frame && parser.deadline().is_some() {
             // ANSI replay bypasses the segment callback. Publish its grid
             // changes now: EOF may leave no next packet to collect them.
             emit(Dispatch::Flush { parser, term });
             term.capture_graphics_placeholders();
             for event in self.ingress.synchronize_grid() {
+                graphics_changed = true;
                 apply_graphics_terminal_event(term, &event);
                 if let Some(reply) = graphics.apply(event) {
                     emit(Dispatch::Reply(reply));
                 }
             }
         }
+        self.clipboard_deadline = term.clipboard_deadline();
+        if graphics_changed || before != term.display_stamp() {
+            self.display_revision = self.display_revision.wrapping_add(1);
+        }
+        guard
     }
 }

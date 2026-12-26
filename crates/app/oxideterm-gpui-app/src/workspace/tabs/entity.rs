@@ -10,9 +10,17 @@ const RECORDING_ELAPSED_TICK_INTERVAL: Duration = Duration::from_millis(530);
 /// Owns workspace-wide tab identity, terminal mounts, navigation, and close lifecycle.
 pub(in crate::workspace) struct WorkspaceTabHostEntity {
     layout: TabLayout<TabAffinity, TabMount>,
+    pub(super) standalone_surface_revision: u64,
+    pub(super) closing_batch: bool,
     pub(super) synced_main_tabs: [Option<TabId>; 2],
+    pub(in crate::workspace) local_starts: Vec<gpui::Task<()>>,
+    pub(in crate::workspace) ssh_usage: Vec<(NodeId, String)>,
+    pub(in crate::workspace) ssh_tree_dirty: bool,
+    pub(in crate::workspace) ssh_flush_task: Option<gpui::Task<()>>,
     next_session_id: u64,
     panes: HashMap<PaneId, Entity<TerminalPane>>,
+    presented_panes: HashSet<PaneId>,
+    warm_pane: Option<PaneId>,
     pane_subscriptions: HashMap<PaneId, Subscription>,
     pane_window_affinities: HashMap<PaneId, TerminalPaneWindowAffinity>,
     terminal_locations: HashMap<TerminalSessionId, TerminalLocation>,
@@ -89,6 +97,8 @@ pub(in crate::workspace) struct TabReturnTransition {
 
 #[derive(Clone, Copy)]
 struct TerminalPaneWindowAffinity {
+    session_id: TerminalSessionId,
+    missed_output: bool,
     home: AnyWindowHandle,
     current: AnyWindowHandle,
 }
@@ -152,9 +162,17 @@ impl WorkspaceTabHostEntity {
     pub(in crate::workspace) fn new() -> Self {
         Self {
             layout: TabLayout::default(),
+            standalone_surface_revision: 0,
+            closing_batch: false,
             synced_main_tabs: [None; 2],
+            local_starts: Vec::new(),
+            ssh_usage: Vec::new(),
+            ssh_tree_dirty: false,
+            ssh_flush_task: None,
             next_session_id: 1,
             panes: HashMap::new(),
+            presented_panes: HashSet::new(),
+            warm_pane: None,
             pane_subscriptions: HashMap::new(),
             pane_window_affinities: HashMap::new(),
             terminal_locations: HashMap::new(),
@@ -359,6 +377,7 @@ impl WorkspaceTabHostEntity {
         // A session may be registered repeatedly at the same mount boundary,
         // but moving it requires the previous pane lifecycle to unbind first.
         let previous = self.terminal_locations.insert(session_id, location);
+        self.invalidate_affinities();
         debug_assert!(
             previous.is_none_or(|previous| previous == location),
             "terminal session was rebound without removing its previous location"
@@ -386,6 +405,8 @@ impl WorkspaceTabHostEntity {
         self.pane_window_affinities.insert(
             pane_id,
             TerminalPaneWindowAffinity {
+                session_id,
+                missed_output: false,
                 home: window_handle,
                 current: window_handle,
             },
@@ -397,7 +418,12 @@ impl WorkspaceTabHostEntity {
                 }
                 // Direct pane observers still see output. Only visible panes need
                 // the additional workspace delivery for active prompt tracking.
-                if !pane.read(cx).render_cache_visible() {
+                if !pane.read(cx).is_presented() {
+                    if pane.read(cx).render_cache_visible()
+                        && let Some(binding) = tab_host.pane_window_affinities.get_mut(&pane_id)
+                    {
+                        binding.missed_output = true;
+                    }
                     return;
                 }
             } else if *event == TerminalPaneEvent::BellActivity
@@ -420,7 +446,31 @@ impl WorkspaceTabHostEntity {
             });
         });
         self.pane_subscriptions.insert(pane_id, subscription);
+        if pane.read(cx).render_cache_visible() {
+            self.presented_panes.insert(pane_id);
+        } else {
+            self.presented_panes.remove(&pane_id);
+        }
         self.panes.insert(pane_id, pane);
+    }
+
+    pub(in crate::workspace) fn presented_terminals(
+        &self,
+        cx: &App,
+    ) -> Vec<(PaneId, Entity<TerminalPane>)> {
+        self.presented_panes
+            .iter()
+            .filter_map(|id| {
+                let pane = self.panes.get(id)?;
+                pane.read(cx).is_presented().then(|| (*id, pane.clone()))
+            })
+            .collect()
+    }
+
+    pub(in crate::workspace) fn take_missed_output(&mut self, pane: PaneId) -> bool {
+        self.pane_window_affinities
+            .get_mut(&pane)
+            .is_some_and(|binding| std::mem::take(&mut binding.missed_output))
     }
 
     pub(in crate::workspace) fn remove_terminal_pane(
@@ -428,9 +478,13 @@ impl WorkspaceTabHostEntity {
         pane_id: PaneId,
     ) -> Option<Entity<TerminalPane>> {
         self.pane_subscriptions.remove(&pane_id);
-        self.pane_window_affinities.remove(&pane_id);
         if let Some(session_id) = self.unbind_terminal_location_for_pane(pane_id) {
             self.local_sessions.remove(&session_id);
+        }
+        self.pane_window_affinities.remove(&pane_id);
+        self.presented_panes.remove(&pane_id);
+        if self.warm_pane == Some(pane_id) {
+            self.warm_pane = None;
         }
         self.panes.remove(&pane_id)
     }
@@ -466,37 +520,78 @@ impl WorkspaceTabHostEntity {
             })
     }
 
-    pub(in crate::workspace) fn sync_terminal_render_caches(&self, unlocked: bool, cx: &mut App) {
-        let mut visible = Vec::new();
+    pub(in crate::workspace) fn sync_terminal_render_caches(
+        &mut self,
+        unlocked: bool,
+        cx: &mut App,
+    ) {
+        let mut next = HashSet::new();
         if unlocked {
-            let other = self.group_selection(!self.right_focused());
-            for tab in self.tabs() {
-                if (Some(tab.id) == self.active_tab_id()
-                    || Some(tab.id) == other
-                    || self.is_detached(tab.id))
-                    && let Some(root) = &tab.root_pane
-                {
-                    if let Some(pane) = self.zoomed_pane(tab.id) {
-                        visible.push(pane);
-                    } else {
-                        root.collect_pane_ids(&mut visible);
-                    }
+            let ids = [
+                self.active_tab_id(),
+                self.group_selection(!self.right_focused()),
+            ];
+            let mut panes = Vec::new();
+            for id in ids.into_iter().flatten().chain(self.detached_tab_ids()) {
+                if let Some(zoomed) = self.zoomed_pane(id) {
+                    next.insert(zoomed);
+                } else if let Some(root) = self.tab_by_id(id).and_then(|t| t.root_pane.as_ref()) {
+                    root.collect_pane_ids(&mut panes);
                 }
             }
+            next.extend(panes);
         }
-        // Zoom hides sibling rendering without releasing their terminal sessions.
-        for (id, pane) in &self.panes {
-            let active = visible.contains(id);
-            if pane.read(cx).render_cache_visible() != active {
-                pane.update(cx, |pane, cx| pane.set_render_cache_visible(active, cx));
+        // Retain at most one recently hidden layout. Paint and image resources
+        // always belong to the active window; locking evicts the last layout too.
+        if let Some(id) = self.warm_pane
+            && next.contains(&id)
+        {
+            self.warm_pane = None;
+        }
+        let warm = if unlocked {
+            self.presented_panes
+                .difference(&next)
+                .copied()
+                .next()
+                .or(self.warm_pane)
+        } else {
+            None
+        };
+        if let Some(id) = self.warm_pane
+            && Some(id) != warm
+            && let Some(pane) = self.panes.get(&id)
+        {
+            pane.update(cx, |pane, _| pane.discard_hidden_layout());
+        }
+        self.warm_pane = warm;
+        for id in self.presented_panes.difference(&next) {
+            if let Some(pane) = self.panes.get(id) {
+                pane.update(cx, |pane, cx| pane.hide_render_cache(Some(*id) == warm, cx));
             }
         }
+        for id in &next {
+            if let Some(pane) = self.panes.get(id)
+                && !pane.read(cx).render_cache_visible()
+            {
+                pane.update(cx, |pane, cx| pane.set_render_cache_visible(true, cx));
+            }
+        }
+        self.presented_panes = next;
     }
 
     pub(in crate::workspace) fn terminal_session_id_for_pane(
         &self,
         pane_id: PaneId,
     ) -> Option<TerminalSessionId> {
+        if let Some(binding) = self.pane_window_affinities.get(&pane_id)
+            && self
+                .terminal_locations
+                .get(&binding.session_id)
+                .is_some_and(|location| location.pane_id == pane_id)
+        {
+            return Some(binding.session_id);
+        }
+        // Layouts can bind a location before its pane is mounted.
         self.terminal_locations
             .iter()
             .find_map(|(session_id, location)| (location.pane_id == pane_id).then_some(*session_id))
@@ -506,13 +601,9 @@ impl WorkspaceTabHostEntity {
         &mut self,
         pane_id: PaneId,
     ) -> Option<TerminalSessionId> {
-        let session_id = self
-            .terminal_locations
-            .iter()
-            .find_map(|(session_id, location)| {
-                (location.pane_id == pane_id).then_some(*session_id)
-            })?;
+        let session_id = self.terminal_session_id_for_pane(pane_id)?;
         self.terminal_locations.remove(&session_id);
+        self.invalidate_affinities();
         Some(session_id)
     }
 

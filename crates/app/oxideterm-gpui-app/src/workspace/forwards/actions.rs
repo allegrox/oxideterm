@@ -1,6 +1,6 @@
 use super::*;
 use crate::workspace::ConfirmKeyboardAction;
-use oxideterm_gpui_forwards::ForwardsInputKey;
+use oxideterm_gpui_forwards::{ForwardsInputKey, PortScanBlock};
 use oxideterm_gpui_ui::motion::{self, MotionDuration};
 
 impl WorkspaceApp {
@@ -254,73 +254,60 @@ impl WorkspaceApp {
         });
     }
 
-    pub(in crate::workspace) fn maybe_start_forwards_port_scan(&mut self, cx: &mut Context<Self>) {
-        let nodes = self.forwarding.read(cx).tracked_port_profiler_nodes();
-        for node_id in nodes {
-            if !self.forwards_node_has_visible_tab(&node_id, cx) {
-                if let Some(connection_id) = self.forwarding_connection_id_for_node(&node_id) {
-                    self.stop_hidden_port_profiler(&connection_id, cx);
-                }
-                self.forwarding.update(cx, |forwarding, _cx| {
-                    forwarding.reset_hidden_port_scan_schedule(&node_id);
-                });
-                continue;
-            }
-            let due = self
-                .forwarding
-                .read(cx)
-                .port_scan_due(&node_id, FORWARDS_PORT_SCAN_INTERVAL);
-            if due {
-                self.start_port_scan(node_id, false, cx);
-            }
-        }
-    }
-
-    pub(in crate::workspace) fn maybe_refresh_forwards_stats(&mut self, cx: &mut Context<Self>) {
-        if !self
-            .forwarding
-            .read(cx)
-            .tab_node_mappings()
-            .keys()
-            .any(|tab_id| self.forwards_tab_is_visible(*tab_id, cx))
-        {
+    fn forwards_sampling_tick(&mut self, cx: &mut Context<Self>) {
+        let visible = self.sync_forwarding_sampling_visibility(cx);
+        if visible.is_empty() {
             return;
         }
-        let visible_nodes = self
+        for node in self.forwarding.read(cx).tracked_port_profiler_nodes() {
+            if !visible.contains(&node) {
+                self.forwarding
+                    .update(cx, |state, _| state.reset_hidden_port_scan_schedule(&node));
+            } else if self
+                .forwarding
+                .read(cx)
+                .port_scan_due(&node, FORWARDS_PORT_SCAN_INTERVAL)
+            {
+                self.start_port_scan(node, false, cx);
+            }
+        }
+        self.forwarding.update(cx, |state, cx| {
+            if state.stats_due(cx) {
+                for node in &visible {
+                    state.refresh_stats(node, cx);
+                }
+            }
+        });
+    }
+
+    pub(in crate::workspace) fn sync_forwarding_sampling_visibility(
+        &mut self,
+        cx: &mut App,
+    ) -> std::collections::HashSet<NodeId> {
+        let visible = self
             .forwarding
             .read(cx)
             .tab_node_mappings()
             .iter()
-            .filter(|(tab_id, _)| self.forwards_tab_is_visible(**tab_id, cx))
-            .map(|(_, node_id)| node_id.clone())
-            .collect::<Vec<_>>();
-        self.forwarding.update(cx, |forwarding, cx| {
-            if forwarding.stats_due(cx) {
-                for node_id in &visible_nodes {
-                    forwarding.refresh_runtime_snapshot(node_id, cx);
-                }
-            }
+            .filter(|(tab, _)| self.forwards_tab_is_visible(**tab, cx))
+            .map(|(_, node)| node.clone())
+            .collect::<std::collections::HashSet<_>>();
+        self.forwarding.update(cx, |state, cx| {
+            state.set_sampling_visible(!visible.is_empty(), cx)
         });
-    }
-
-    pub(in crate::workspace) fn sync_forwarding_sampling_visibility(&mut self, cx: &mut App) {
-        let sampling_visible = self
-            .forwarding
-            .read(cx)
-            .tab_node_mappings()
-            .keys()
-            .any(|tab_id| self.forwards_tab_is_visible(*tab_id, cx));
-        self.forwarding.update(cx, |forwarding, cx| {
-            forwarding.set_sampling_visible(sampling_visible, cx)
-        });
-
-        // Hiding the view stops only sampling profilers. Tunnel managers,
-        // listeners, and SSH consumers retain their independent runtime owner.
-        for node_id in self.forwarding.read(cx).tracked_port_profiler_nodes() {
-            if let Some(connection_id) = self.forwarding_connection_id_for_node(&node_id) {
-                self.stop_hidden_port_profiler(&connection_id, cx);
+        // A visible sibling can still own sampling on the same physical connection.
+        let connections = visible
+            .iter()
+            .filter_map(|node| self.node_router.connection_id_for_node(node))
+            .collect::<std::collections::HashSet<_>>();
+        for node in self.forwarding.read(cx).tracked_port_profiler_nodes() {
+            if let Some(id) = self.forwarding_connection_id_for_node(&node)
+                && !connections.contains(&id)
+            {
+                self.forwarding_service.registry().stop_port_profiler(&id);
             }
         }
+        visible
     }
 
     pub(in crate::workspace) fn stop_hidden_port_profiler(&self, connection_id: &str, cx: &App) {
@@ -342,13 +329,49 @@ impl WorkspaceApp {
         }
     }
 
+    pub(super) fn port_scan_unavailable(&self, node_id: &NodeId) -> Option<PortScanBlock> {
+        let handle = self
+            .node_router
+            .resolve_connection_now(node_id)
+            .ok()?
+            .handle;
+        PortScanBlock::for_connection(&handle)
+    }
+
+    pub(in crate::workspace) fn refresh_port_scan_availability(
+        &mut self,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        for node in self.forwarding.read(cx).tracked_port_profiler_nodes() {
+            if self.node_router.connection_id_for_node(&node).as_deref() != Some(id) {
+                continue;
+            }
+            if self.port_scan_unavailable(&node).is_some() {
+                self.forwarding_service.registry().stop_port_profiler(id);
+            } else if self.forwards_node_has_visible_tab(&node, cx)
+                && self
+                    .forwarding
+                    .read(cx)
+                    .port_scan_due(&node, FORWARDS_PORT_SCAN_INTERVAL)
+            {
+                self.start_port_scan(node, false, cx);
+                continue;
+            }
+            self.forwarding
+                .update(cx, |view, cx| view.notify_node(&node, cx));
+        }
+    }
+
     pub(in crate::workspace) fn start_port_scan(
         &mut self,
         node_id: NodeId,
         restart_degraded_profiler: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.forwarding.read(cx).port_scan_pending(&node_id) {
+        if self.forwarding.read(cx).port_scan_pending(&node_id)
+            || self.port_scan_unavailable(&node_id).is_some()
+        {
             return;
         }
         // Port detection follows the same nodeReady gate as Tauri's
@@ -399,14 +422,7 @@ impl WorkspaceApp {
         match event {
             ForwardingWorkspaceEvent::DeliveryReady => {}
             ForwardingWorkspaceEvent::SamplingDue => {
-                self.sync_forwarding_sampling_visibility(cx);
-                if !self.forwarding.read(cx).sampling_visible(cx) {
-                    return;
-                }
-                // The Entity owns cadence; the root only supplies the current
-                // cross-window visibility and runtime adapters.
-                self.maybe_start_forwards_port_scan(cx);
-                self.maybe_refresh_forwards_stats(cx);
+                self.forwards_sampling_tick(cx);
                 return;
             }
         }

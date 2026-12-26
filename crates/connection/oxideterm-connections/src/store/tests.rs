@@ -182,6 +182,7 @@ mod tests {
             ssh_channel_strategy: SshChannelStrategy::default(),
             post_connect_command: None,
             default_project_directory: None,
+            disable_remote_env_detection: false,
             terminal: ConnectionTerminalOptions::default(),
         }
     }
@@ -328,6 +329,41 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn stale_ssh_edit_cannot_reenable_remote_env_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.json");
+        let mut editor = ConnectionStore::load(&path).unwrap();
+        let mut edit = request("target", SavedAuth::Agent);
+        editor.upsert(edit.clone()).unwrap();
+        let revision = editor.get("target").unwrap().profile_revision();
+
+        // CLI and MCP build a full request before the other window saves.
+        let mut other = ConnectionStore::load(&path).unwrap();
+        let mut settings = edit.clone();
+        settings.disable_remote_env_detection = true;
+        other.upsert(settings).unwrap();
+        edit.name = "Renamed".into();
+        assert!(
+            editor
+                .update_ssh_at_revision(edit.clone(), revision)
+                .is_err()
+        );
+        let saved = ConnectionStore::load_read_only(&path).unwrap();
+        let current = saved.get("target").unwrap();
+        assert_eq!(current.name, "Home");
+        assert!(current.options.disable_remote_env_detection);
+
+        edit.disable_remote_env_detection = true;
+        editor
+            .update_ssh_at_revision(edit, current.profile_revision())
+            .unwrap();
+        let saved = ConnectionStore::load_read_only(&path).unwrap();
+        let current = saved.get("target").unwrap();
+        assert_eq!(current.name, "Renamed");
+        assert!(current.options.disable_remote_env_detection);
     }
 
     #[test]
@@ -1221,9 +1257,15 @@ mod tests {
                 .is_none()
         );
         assert!(default_options.get("ssh_channel_strategy").is_none());
+        assert!(
+            default_options
+                .get("disable_remote_env_detection")
+                .is_none()
+        );
 
         let options = ConnectionOptions {
             dedicated_new_terminal_connection: true,
+            disable_remote_env_detection: true,
             ssh_channel_strategy: SshChannelStrategy::DedicatedPerConsumer,
             terminal: ConnectionTerminalOptions {
                 encoding: Some(ConnectionTerminalEncoding::Utf8),
@@ -1247,6 +1289,7 @@ mod tests {
         );
         assert_eq!(serialized["terminal"]["sessionLogPolicy"], "automatic");
         assert_eq!(serialized["dedicated_new_terminal_connection"], true);
+        assert_eq!(serialized["disable_remote_env_detection"], true);
         assert_eq!(serialized["ssh_channel_strategy"], "dedicated_per_consumer");
         assert_eq!(
             serde_json::to_value(ConnectionTerminalEncoding::EucJp).unwrap(),
@@ -1260,6 +1303,7 @@ mod tests {
         let decoded: ConnectionOptions = serde_json::from_value(serialized).unwrap();
         assert_eq!(decoded.terminal, options.terminal);
         assert!(decoded.dedicated_new_terminal_connection);
+        assert!(decoded.disable_remote_env_detection);
         assert_eq!(
             decoded.ssh_channel_strategy,
             SshChannelStrategy::DedicatedPerConsumer
@@ -1272,6 +1316,7 @@ mod tests {
         );
         assert!(legacy.terminal.inherits_application_defaults());
         assert!(!legacy.dedicated_new_terminal_connection);
+        assert!(!legacy.disable_remote_env_detection);
         assert_eq!(legacy.ssh_channel_strategy, SshChannelStrategy::Multiplexed);
         assert_eq!(
             legacy.x11_forwarding,
@@ -1360,6 +1405,105 @@ mod tests {
 
         let decoded: ConnectionOptions = serde_json::from_value(serialized).unwrap();
         assert_eq!(decoded.x11_forwarding, options.x11_forwarding);
+    }
+
+    #[test]
+    fn host_tool_writes_rebase_on_renames_and_never_publish_failed_or_deleted_edits() {
+        use oxideterm_settings::{HostToolChange::IntervalSecs, HostToolId::Monitor};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("connections.json");
+        let mut first = ConnectionStore::load(&path).unwrap();
+        first.upsert(request("profile", SavedAuth::Agent)).unwrap();
+        let mut second = ConnectionStore::load(&path).unwrap();
+        first
+            .rename_connection("profile", "Renamed".into())
+            .unwrap();
+        second
+            .set_host_tool_override("profile", Monitor, IntervalSecs(Some(30)))
+            .unwrap();
+        let saved_at = second.get("profile").unwrap().updated_at;
+        assert!(
+            !second
+                .set_host_tool_override("profile", Monitor, IntervalSecs(Some(30)))
+                .unwrap()
+        );
+
+        // Force the atomic file replacement to fail even when running with elevated privileges.
+        second.path = directory.path().to_owned();
+        assert!(
+            second
+                .set_host_tool_override("profile", Monitor, IntervalSecs(Some(15)))
+                .is_err()
+        );
+        second.path = path.clone();
+        let profile = second.get("profile").unwrap();
+        assert_eq!(profile.updated_at, saved_at);
+        assert_eq!(
+            profile
+                .options
+                .host_tool_overrides
+                .get(Monitor)
+                .interval_secs,
+            Some(30)
+        );
+        second.create_group("Other".into()).unwrap();
+        let persisted = ConnectionStore::load_read_only(&path).unwrap();
+        let profile = persisted.get("profile").unwrap();
+        assert_eq!(profile.name, "Renamed");
+        assert_eq!(
+            profile
+                .options
+                .host_tool_overrides
+                .get(Monitor)
+                .interval_secs,
+            Some(30)
+        );
+
+        second
+            .set_host_tool_override("profile", Monitor, IntervalSecs(None))
+            .unwrap();
+        let inherited = ConnectionStore::load_read_only(&path).unwrap();
+        let options = &inherited.get("profile").unwrap().options;
+        assert!(
+            serde_json::to_value(options)
+                .unwrap()
+                .get("host_tool_overrides")
+                .is_none()
+        );
+        first.refresh_if_changed().unwrap();
+        first.delete("profile").unwrap();
+        assert!(
+            second
+                .set_host_tool_override("profile", Monitor, IntervalSecs(Some(10)))
+                .is_err()
+        );
+        assert!(
+            ConnectionStore::load_read_only(&path)
+                .unwrap()
+                .get("profile")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn recent_batch_preserves_open_order_and_rolls_back_failed_repeated_touches() {
+        let mut store = load_empty_store("recent-batch");
+        for id in ["a", "b"] {
+            store.upsert(request(id, SavedAuth::Agent)).unwrap();
+        }
+        store.mark_used_batch(["b", "missing", "a", "b"]).unwrap();
+        let saved = ConnectionStore::load_read_only(store.path()).unwrap();
+        assert_eq!(saved.data.recent, ["b", "a"]);
+        inject_atomic_replace_failure();
+        assert!(store.mark_used_batch(["b", "a", "a"]).is_err());
+        assert_eq!(store.data.recent, ["b", "a"]);
+        for id in ["a", "b"] {
+            let profile = store.get(id).unwrap();
+            let original = saved.get(id).unwrap();
+            assert_eq!(profile.last_used_at, original.last_used_at);
+            assert_eq!(profile.updated_at, original.updated_at);
+        }
     }
 
     #[test]
@@ -3865,6 +4009,10 @@ mod tests {
             },
         };
         source_connection.options = ConnectionOptions {
+            host_tool_overrides: serde_json::from_str(
+                r#"{"gpu":{"enabled":false},"logs":{"interval_secs":0}}"#,
+            )
+            .unwrap(),
             ssh_tools: crate::ConnectionSshTools {
                 ide: false,
                 drill_down: false,
@@ -3891,9 +4039,11 @@ mod tests {
             open_sftp_on_connect: false,
             disable_sftp_on_connect: true,
             ssh_channel_strategy: SshChannelStrategy::DedicatedPerConsumer,
+            login_actions: Default::default(),
             post_connect_command: Some("uname -a".to_string()),
             default_project_directory: Some("/srv/application".into()),
             pre_connect_command: None,
+            disable_remote_env_detection: true,
             terminal: ConnectionTerminalOptions::default(),
         };
         source.save().unwrap();
@@ -3916,6 +4066,7 @@ mod tests {
         assert_eq!(imported.color.as_deref(), Some("#123456"));
         assert_eq!(imported.icon.as_deref(), Some("server"));
         assert_eq!(imported.tags, vec!["prod", "critical"]);
+        assert!(imported.options.disable_remote_env_detection);
         assert_eq!(
             imported.options.ssh_tools,
             crate::ConnectionSshTools {
@@ -3923,6 +4074,10 @@ mod tests {
                 drill_down: false,
                 ..Default::default()
             }
+        );
+        assert_eq!(
+            serde_json::to_value(&imported.options.host_tool_overrides).unwrap(),
+            serde_json::json!({"gpu":{"enabled":false},"logs":{"interval_secs":0}})
         );
         assert_eq!(imported.options.connect_timeout_seconds, Some(180));
         assert_eq!(imported.options.keep_alive_interval, 37);
@@ -4202,7 +4357,27 @@ mod tests {
         let mut store = ConnectionStore::load(path.clone()).expect("store should load");
         let mut ssh = request("pre-connect-ssh", SavedAuth::Agent);
         ssh.pre_connect_command = Some("  ~/.config/vpn/up.sh  ".to_string());
-        store.upsert(ssh).unwrap();
+        let login = LoginActions {
+            enabled: true,
+            timeout_secs: 30,
+            steps: vec![
+                LoginStep {
+                    expect: "Select>".into(),
+                    text: "2".into(),
+                    enter: true,
+                    ..Default::default()
+                },
+                LoginStep {
+                    expect: "Password:".into(),
+                    credential_id: Some("portal".into()),
+                    enter: true,
+                    ..Default::default()
+                },
+            ],
+        };
+        store
+            .upsert_profile_with_login_actions(ssh, None, Some(login.clone()))
+            .unwrap();
         let serial = store
             .upsert_serial_profile(SaveSerialProfileRequest {
                 pre_connect_command: Some("   ".to_string()),
@@ -4222,10 +4397,38 @@ mod tests {
             .unwrap();
         let options = record.options.as_mut().unwrap();
         assert_eq!(options.pre_connect_command, None);
+        assert_eq!(
+            reloaded
+                .get("pre-connect-ssh")
+                .unwrap()
+                .options
+                .login_actions
+                .as_ref(),
+            Some(&login)
+        );
+        assert_eq!(options.login_actions, None);
+        options.login_actions = Some(LoginActions {
+            enabled: true,
+            timeout_secs: 10,
+            steps: vec![LoginStep {
+                expect: "$".into(),
+                text: "remote-supplied text".into(),
+                ..Default::default()
+            }],
+        });
         options.pre_connect_command = Some("remote-supplied text".to_owned());
         reloaded
             .apply_saved_connections_snapshot(snapshot, SavedConnectionsConflictStrategy::Replace)
             .unwrap();
+        assert_eq!(
+            reloaded
+                .get("pre-connect-ssh")
+                .unwrap()
+                .options
+                .login_actions
+                .as_ref(),
+            Some(&login)
+        );
         assert_eq!(
             reloaded
                 .get("pre-connect-ssh")
@@ -4854,6 +5057,21 @@ mod tests {
             .resolve_managed_ssh_key_private_key(&info.id)
             .expect("fallback secret file should restore the managed key");
         assert_eq!(restored, private_key.as_str());
+
+        store.storage_format = ConnectionStoreStorageFormat::Encrypted;
+        store.save().unwrap();
+        let (resolved, _) =
+            ConnectionStore::resolve_current_managed_key(store.path(), &info.id).unwrap();
+        assert_eq!(resolved, private_key.as_str());
+        // Replacing the catalog must revoke authorization even while the encrypted
+        // secret file and the original window are still present.
+        fs::write(store.path(), b"{}").unwrap();
+        assert_eq!(
+            ConnectionStore::resolve_current_managed_key(store.path(), &info.id)
+                .unwrap_err()
+                .to_string(),
+            "Managed SSH key not found"
+        );
     }
 
     #[test]
@@ -5062,6 +5280,7 @@ mod tests {
             display: oxideterm_remote_desktop::RemoteDesktopDisplayOptions {
                 use_all_monitors: true,
             },
+            keyboard: Default::default(),
             rdp: oxideterm_remote_desktop::RemoteDesktopRdpOptions {
                 network_profile:
                     oxideterm_remote_desktop::RemoteDesktopRdpNetworkProfile::Broadband,
@@ -5999,5 +6218,79 @@ mod tests {
             .apply_saved_connections_snapshot(legacy, SavedConnectionsConflictStrategy::Replace)
             .unwrap();
         assert_eq!(store.local_terminal_profiles()[0].id, "project");
+    }
+
+    #[test]
+    fn terminal_term_type_and_emulation_persist_across_profiles_and_normalize_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.json");
+        let mut store = ConnectionStore::load(&path).unwrap();
+
+        let local = store
+            .upsert_local_terminal_profile(SaveLocalTerminalProfileRequest {
+                name: "Legacy Local".into(),
+                terminal: ConnectionTerminalOptions {
+                    term_type: Some(" vt220 ".into()),
+                    emulation_mode: Some(ConnectionTerminalEmulationMode::Vt220),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(local.terminal.term_type.as_deref(), Some("vt220"));
+        assert_eq!(
+            local.terminal.emulation_mode,
+            Some(ConnectionTerminalEmulationMode::Vt220)
+        );
+
+        let telnet = store
+            .upsert_telnet_profile(SaveTelnetProfileRequest {
+                name: "Switch".into(),
+                host: "192.0.2.10".into(),
+                port: 23,
+                terminal: ConnectionTerminalOptions {
+                    term_type: Some("bad term\n".into()),
+                    emulation_mode: Some(ConnectionTerminalEmulationMode::Vt52),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(telnet.terminal.term_type, None);
+        assert_eq!(
+            telnet.terminal.emulation_mode,
+            Some(ConnectionTerminalEmulationMode::Vt52)
+        );
+
+        let reloaded = ConnectionStore::load(&path).unwrap();
+        assert_eq!(
+            reloaded.local_terminal_profiles()[0]
+                .terminal
+                .term_type
+                .as_deref(),
+            Some("vt220")
+        );
+        assert_eq!(
+            reloaded.local_terminal_profiles()[0].terminal.emulation_mode,
+            Some(ConnectionTerminalEmulationMode::Vt220)
+        );
+        assert_eq!(
+            reloaded.telnet_profiles()[0].terminal.emulation_mode,
+            Some(ConnectionTerminalEmulationMode::Vt52)
+        );
+        assert_eq!(reloaded.telnet_profiles()[0].terminal.term_type, None);
+
+        // Saving an SSH profile with an explicit empty term_type clears legacy options.term_type.
+        let mut ssh_req = request("ssh-term-host", SavedAuth::Agent);
+        ssh_req.terminal.term_type = Some("xterm-direct".into());
+        let ssh = store.upsert(ssh_req).unwrap();
+        assert_eq!(
+            store.get(&ssh.id).unwrap().options.term_type.as_deref(),
+            Some("xterm-direct")
+        );
+        let mut clear_req = request(&ssh.id, SavedAuth::Agent);
+        clear_req.terminal.term_type = Some(String::new());
+        store.upsert(clear_req).unwrap();
+        assert_eq!(store.get(&ssh.id).unwrap().options.term_type, None);
     }
 }

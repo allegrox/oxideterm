@@ -13,6 +13,7 @@ pub(super) struct DetachedTabWindow {
     _background_observation: Subscription,
     _close_subscription: Subscription,
     _visibility_subscription: Subscription,
+    _activation_subscription: Subscription,
 }
 
 impl DetachedTabWindow {
@@ -64,6 +65,7 @@ impl DetachedTabWindow {
         let close_subscription =
             window_shell::observe_window_close(window, cx, move |window_id, cx| {
                 session_on_close.update(cx, |session, cx| {
+                    session.finish_settings_slider_drag(cx);
                     session.release_detached_tab_window(
                         tab_id,
                         mount_id,
@@ -74,6 +76,12 @@ impl DetachedTabWindow {
                 });
             });
 
+        let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.session
+                    .update(cx, |session, cx| session.finish_settings_slider_drag(cx));
+            }
+        });
         let session_on_visibility = session.clone();
         let visibility_subscription =
             window.observe_window_visibility(move |visibility, window, cx| {
@@ -96,6 +104,7 @@ impl DetachedTabWindow {
             _background_observation: background_observation,
             _close_subscription: close_subscription,
             _visibility_subscription: visibility_subscription,
+            _activation_subscription: activation_subscription,
         }
     }
 }
@@ -134,7 +143,7 @@ impl Render for DetachedTabWindow {
             // Native style reads and updates the shared session, so it must
             // remain behind the same next-frame gate as detached content.
             self.native_style.apply(&self.session, window, cx);
-            self.session.update(cx, |session, cx| {
+            let content = self.session.update(cx, |session, cx| {
                 session.render_detached_tab_window(
                     tab_id,
                     entry_handoff_origin,
@@ -142,7 +151,8 @@ impl Render for DetachedTabWindow {
                     window,
                     cx,
                 )
-            })
+            });
+            window_shell::render_resizable_window_content(content, &self.session, window, cx)
         } else {
             // GPUI draws before the open task returns a handle. Wait for the
             // workspace to commit the mount before reading detached content.
@@ -157,7 +167,7 @@ impl Render for DetachedTabWindow {
             .on_mouse_move(cx.listener(|detached, event: &MouseMoveEvent, window, cx| {
                 detached.session.update(cx, |session, cx| {
                     session.update_file_manager_bookmarks_resize(event, window, cx);
-                    session.update_settings_slider_drag(event, cx);
+                    session.update_settings_slider_drag(event, window, cx);
                     session.update_ime_selection_drag_from_mouse_move(event, window, cx);
                     session.update_detached_tab_return_drag(detached.tab_id, event, window, cx);
                     if session.split_drag_belongs_to_tab(detached.tab_id) {
@@ -392,6 +402,15 @@ impl Render for DetachedTabWindow {
                             }
                             return session.handle_settings_input_key(event, cx);
                         }
+                        if kind == Some(TabKind::Settings)
+                            && detached.focus_handle.is_focused(window)
+                            && session.open_settings_select.is_none()
+                            && session.settings_views.surface.update(cx, |surface, cx| {
+                                surface.handle_scroll_key(&event.keystroke, window, cx)
+                            })
+                        {
+                            return true;
+                        }
                         if kind == Some(TabKind::CloudSync)
                             && session.handle_cloud_sync_select_key(event, cx)
                         {
@@ -400,7 +419,12 @@ impl Render for DetachedTabWindow {
                     }
                     if kind == Some(TabKind::FileManager)
                         && (session.file_manager.read(cx).focused_input.is_some()
-                            || session.file_manager.read(cx).dialog.is_some())
+                            || session.file_manager.read(cx).dialog.is_some()
+                            || (detached.focus_handle.is_focused(window)
+                                && oxideterm_gpui_ui::scroll::ScrollKey::from_keystroke(
+                                    &event.keystroke,
+                                )
+                                .is_some()))
                     {
                         if let Some(handled) =
                             handle_detached_ime_text_keys(session, event, window, cx)
@@ -471,9 +495,7 @@ impl Render for DetachedTabWindow {
                         .clone(),
                 )
             })
-            .child(window_shell::render_resizable_window_content(
-                content, window,
-            ))
+            .child(content)
             .when(
                 self.ready
                     && self.session.read(cx).file_manager_bookmarks_resize_active(

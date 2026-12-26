@@ -1199,7 +1199,7 @@ fn render_code_block(
     render_code_block_shell(
         &scroll_key,
         language,
-        code,
+        std::sync::Arc::from(code),
         tokens,
         opts,
         code_actions,
@@ -1226,6 +1226,52 @@ fn render_selectable_code_block(
         return render_mermaid_block(code, tokens, opts, code_actions);
     }
 
+    if let Some(cache) = &opts.code_windows {
+        let slice = cache.render(path, language, code, tokens, opts);
+        let runs = slice
+            .runs
+            .unwrap_or_else(|| vec![plain_code_run(&slice.text, tokens, opts)]);
+        let text = render_text(format!("{path}:code").into(), slice.text, runs, Vec::new());
+        let mut body = div()
+            .relative()
+            .w_full()
+            .flex()
+            .flex_col()
+            .when(slice.before > 0., |d| {
+                d.child(div().h(px(slice.before)).flex_none())
+            })
+            .child(text)
+            .when(slice.after > 0., |d| {
+                d.child(div().h(px(slice.after)).flex_none())
+            });
+        if let Some((origin, _)) = cache.viewport {
+            let top = slice.top;
+            body = body.child(
+                gpui::canvas(
+                    move |bounds, window, _| {
+                        let local = (origin - f32::from(bounds.origin.y)).max(0.);
+                        if (top.replace(local) - local).abs() > 1. {
+                            window.refresh();
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+        let key = format!("{}:{path}", cache.owner);
+        return render_code_block_shell(
+            &key,
+            language,
+            slice.source,
+            tokens,
+            opts,
+            code_actions,
+            body.into_any_element(),
+        )
+        .into_any_element();
+    }
     let display_code = code_display_text(code);
     let code_element: AnyElement = if let Some(lang) = language {
         if let Some((text, text_runs)) =
@@ -1253,7 +1299,7 @@ fn render_selectable_code_block(
     render_code_block_shell(
         &scroll_key,
         language,
-        code,
+        std::sync::Arc::from(code),
         tokens,
         opts,
         code_actions,
@@ -1420,20 +1466,31 @@ pub(crate) fn render_mermaid_body(
 fn render_code_block_shell(
     scroll_key: &str,
     language: Option<&str>,
-    code: &str,
+    code: std::sync::Arc<str>,
     tokens: &ThemeTokens,
     opts: &MarkdownOptions,
     code_actions: Option<&MarkdownCodeBlockActions>,
     code_element: AnyElement,
 ) -> gpui::Div {
+    let modern = tokens.is_modern_shell();
+    let block_radius = if modern {
+        tokens.radii.lg.max(10.0)
+    } else {
+        tokens.radii.md
+    };
     div()
         .w_full()
         .min_w_0()
         .overflow_hidden()
         .border_1()
-        .border_color(style::code_block_border_color(tokens))
+        .border_color(if modern {
+            oxideterm_gpui_ui::control_border_color(tokens).into()
+        } else {
+            style::code_block_border_color(tokens)
+        })
         .bg(style::code_block_bg_color(tokens, opts))
-        .rounded(px(tokens.radii.md))
+        .rounded(px(block_radius))
+        .when(modern, |block| block.clip_rounded())
         .child(render_code_block_header(
             scroll_key,
             language,
@@ -1470,11 +1527,17 @@ fn render_code_block_shell(
 fn render_code_block_header(
     scroll_key: &str,
     language: Option<&str>,
-    code: &str,
+    code: std::sync::Arc<str>,
     tokens: &ThemeTokens,
     opts: &MarkdownOptions,
     code_actions: Option<&MarkdownCodeBlockActions>,
 ) -> AnyElement {
+    let modern = tokens.is_modern_shell();
+    let block_radius = if modern {
+        tokens.radii.lg.max(10.0)
+    } else {
+        tokens.radii.md
+    };
     div()
         .line_height(relative(1.3))
         .w_full()
@@ -1486,12 +1549,17 @@ fn render_code_block_header(
         .px(px(opts.code_block_padding))
         .py(px(6.0))
         .border_b_1()
-        .border_color(style::code_block_header_border_color(tokens))
+        .border_color(if modern {
+            oxideterm_gpui_ui::hairline_divider_color(tokens, false).into()
+        } else {
+            style::code_block_header_border_color(tokens)
+        })
         .bg(style::code_block_header_bg_color(tokens, opts))
         // GPUI does not always clip child backgrounds to the parent radius;
-        // Tauri relies on md-code-block overflow-hidden, so mirror that by
-        // rounding the painted header corners explicitly.
-        .rounded_t(px(tokens.radii.md))
+        // inset by border width so the header fill stays inside the 1px frame.
+        .rounded_t(px(oxideterm_gpui_ui::modal::rounded_shell_child_radius(
+            block_radius,
+        )))
         .child(
             div()
                 .text_size(style::code_label_font_size(opts))
@@ -1516,7 +1584,7 @@ fn render_code_block_header(
 fn render_code_actions(
     scroll_key: &str,
     language: Option<&str>,
-    code: &str,
+    code: std::sync::Arc<str>,
     tokens: &ThemeTokens,
     opts: &MarkdownOptions,
     code_actions: Option<&MarkdownCodeBlockActions>,
@@ -1526,14 +1594,14 @@ fn render_code_actions(
     if is_shell_language(language)
         && let Some(on_run) = code_actions.and_then(|actions| actions.on_run.clone())
     {
-        actions = actions.child(render_code_run_action(code, tokens, opts, on_run));
+        actions = actions.child(render_code_run_action(code.clone(), tokens, opts, on_run));
     }
 
     actions
         .child(
             CodeCopyAction {
                 key: scroll_key.to_string(),
-                code: code.to_string(),
+                code,
                 tokens: *tokens,
                 opts: opts.clone(),
             }
@@ -1543,12 +1611,11 @@ fn render_code_actions(
 }
 
 fn render_code_run_action(
-    code: &str,
+    code: std::sync::Arc<str>,
     tokens: &ThemeTokens,
     opts: &MarkdownOptions,
     on_run: MarkdownCodeRunHandler,
 ) -> AnyElement {
-    let code = code.to_string();
     let hover_color = style::accent_color(tokens);
 
     render_code_action_button(
@@ -1561,7 +1628,7 @@ fn render_code_run_action(
     )
     .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
         // Tauri emits ai-insert-command; the caller maps that to the active terminal surface.
-        on_run(code.clone(), window, cx);
+        on_run(code.to_string(), window, cx);
         cx.stop_propagation();
     })
     .into_any_element()
@@ -1594,7 +1661,7 @@ impl CodeCopyState {
 #[derive(IntoElement)]
 struct CodeCopyAction {
     key: String,
-    code: String,
+    code: std::sync::Arc<str>,
     tokens: ThemeTokens,
     opts: MarkdownOptions,
 }
@@ -1609,11 +1676,16 @@ impl RenderOnce for CodeCopyAction {
         let copied = state.read(cx).copied;
         let (icon, label, base_color, hover_color) = if copied {
             let success = style::hex_to_hsla(self.tokens.ui.success);
-            ("lucide/check.svg", "COPIED", success, success)
+            (
+                "lucide/check.svg",
+                self.opts.code_copied_label.clone(),
+                success,
+                success,
+            )
         } else {
             (
                 "lucide/copy.svg",
-                "COPY",
+                self.opts.code_copy_label.clone(),
                 style::code_action_color(&self.tokens),
                 style::text_color(&self.tokens),
             )
@@ -1629,7 +1701,7 @@ impl RenderOnce for CodeCopyAction {
         )
         .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
             // Keep COPY local to the markdown renderer; command insertion belongs to the AI workspace.
-            cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+            cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
             state.update(cx, |state, cx| state.mark_copied(cx));
             cx.stop_propagation();
         })
@@ -1729,6 +1801,7 @@ fn render_blockquote_shell(
     opts: &MarkdownOptions,
     body: AnyElement,
 ) -> AnyElement {
+    let modern = tokens.is_modern_shell();
     let is_callout = kind.is_some();
     let accent = callout_color(kind, tokens);
     let bg = style::blockquote_bg_color(is_callout, accent, tokens, opts);
@@ -1737,7 +1810,12 @@ fn render_blockquote_shell(
         .min_w_0()
         .overflow_hidden()
         .bg(bg)
-        .rounded(px(tokens.radii.md))
+        .rounded(px(if modern {
+            tokens.radii.md.max(10.0)
+        } else {
+            tokens.radii.md
+        }))
+        .when(modern, |el| el.clip_rounded())
         .when(is_callout, |el| {
             el.border_1()
                 .border_color(style::callout_outer_border_color(accent))
@@ -1823,17 +1901,17 @@ fn render_callout_label(kind: CalloutKind, accent: Hsla, opts: &MarkdownOptions)
                 .size(px(13.0))
                 .text_color(accent),
         )
-        .child(SharedString::from(callout_label(kind)))
+        .child(SharedString::from(callout_label(kind, opts).to_string()))
         .into_any_element()
 }
 
-fn callout_label(kind: CalloutKind) -> &'static str {
+fn callout_label<'a>(kind: CalloutKind, opts: &'a MarkdownOptions) -> &'a str {
     match kind {
-        CalloutKind::Note => "NOTE",
-        CalloutKind::Tip => "TIP",
-        CalloutKind::Important => "IMPORTANT",
-        CalloutKind::Warning => "WARNING",
-        CalloutKind::Caution => "CAUTION",
+        CalloutKind::Note => opts.callout_labels[0].as_str(),
+        CalloutKind::Tip => opts.callout_labels[1].as_str(),
+        CalloutKind::Important => opts.callout_labels[2].as_str(),
+        CalloutKind::Warning => opts.callout_labels[3].as_str(),
+        CalloutKind::Caution => opts.callout_labels[4].as_str(),
     }
 }
 
@@ -1851,7 +1929,7 @@ fn callout_color(kind: Option<CalloutKind>, tokens: &ThemeTokens) -> Hsla {
     match kind {
         Some(CalloutKind::Note) => style::hex_to_hsla(tokens.ui.info),
         Some(CalloutKind::Tip) => style::hex_to_hsla(tokens.ui.success),
-        Some(CalloutKind::Important) => style::hex_to_hsla(tokens.ui.accent_secondary),
+        Some(CalloutKind::Important) => style::hex_to_hsla(tokens.ui.accent),
         Some(CalloutKind::Warning) => style::hex_to_hsla(tokens.ui.warning),
         Some(CalloutKind::Caution) => style::hex_to_hsla(tokens.ui.error),
         None => style::blockquote_border_color(tokens),
@@ -1957,8 +2035,15 @@ fn render_selectable_table(
     let min_width = table_min_width(headers, rows, &column_widths, tokens, opts);
 
     // Both rendering paths share minimum widths so selection does not alter table layout.
+    let modern = tokens.is_modern_shell();
     let has_body_rows = !rows.is_empty();
-    let table_radius = px(tokens.radii.md);
+    let table_radius = px(oxideterm_gpui_ui::modal::rounded_shell_child_radius(
+        if modern {
+            tokens.radii.lg.max(10.0)
+        } else {
+            tokens.radii.md
+        },
+    ));
     let cell_divider = style::table_cell_divider_color(tokens);
     let zebra_bg = style::table_zebra_bg(tokens, opts);
     let hover_bg = style::table_row_hover_bg(tokens);
@@ -2082,8 +2167,13 @@ fn render_selectable_table(
                 .w_full()
                 .min_w(px(min_width))
                 .border_1()
-                .border_color(style::table_border_color(tokens))
+                .border_color(if modern {
+                    oxideterm_gpui_ui::control_border_color(tokens).into()
+                } else {
+                    style::table_border_color(tokens)
+                })
                 .rounded(table_radius)
+                .when(modern, |table| table.clip_rounded())
                 .overflow_hidden()
                 .child(header_row)
                 .children(body_rows),

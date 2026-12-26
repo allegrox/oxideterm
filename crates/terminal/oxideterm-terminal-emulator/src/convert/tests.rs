@@ -131,8 +131,87 @@ fn predecessor_wrap_changes_invalidate_an_unchanged_logical_line() {
         &after.logical_context[0].text
     ));
     assert_eq!(
-        before.logical_context[0].members[0].revision,
-        after.logical_context[0].members[1].revision
+        before.logical_context[0].text.member(0).revision,
+        after.logical_context[0].text.member(1).revision
+    );
+}
+
+#[test]
+fn incremental_snapshot_keeps_wrapped_history_and_repairs_local_wide_edits() {
+    let size = TerminalSize {
+        cols: 32,
+        rows: 3,
+        cell_width: 8,
+        cell_height: 16,
+    };
+    let mut term = Term::new(Config::default(), &size, VoidListener);
+    let mut parser = TerminalParser::new();
+    let graphics = TerminalGraphicsState::default();
+    let palette = TerminalPalette::default();
+    let mut prefix = "a".repeat(32 * 80);
+    prefix.replace_range(32 * 64 - 3..32 * 64 + 5, "https://");
+    parser.advance(&mut term, prefix.as_bytes());
+    let before = snapshot_consuming_damage(&mut term, size, &graphics, &palette);
+    parser.advance(&mut term, "xyz界last".as_bytes());
+    let appended = incremental_snapshot_from_term(&mut term, size, &graphics, &palette, &before);
+    assert!(appended.logical_context[0].text.may_have_url());
+    assert!(std::ptr::eq(
+        before.logical_context[0].text.member(0),
+        appended.logical_context[0].text.member(0),
+    ));
+    assert_eq!(
+        appended.logical_context[0].text.trim_end(),
+        format!("{prefix}xyz界last")
+    );
+    parser.advance(&mut term, b"\x1b[3;5H");
+    let moved = incremental_snapshot_from_term(&mut term, size, &graphics, &palette, &appended);
+    // CUP addresses the spacer, but the visible cursor covers the wide glyph.
+    assert_eq!(term.grid().cursor.point.column, Column(4));
+    assert_eq!((moved.cursor_row, moved.cursor_col), (2, 3));
+    assert_eq!(appended.lines.as_ptr(), moved.lines.as_ptr());
+    parser.advance(&mut term, b"!");
+    let edited = incremental_snapshot_from_term(&mut term, size, &graphics, &palette, &moved);
+    assert_eq!(edited.lines[2].cells[3].ch, ' ');
+    assert_eq!(edited.lines[2].cells[4].ch, '!');
+    assert_eq!(appended.lines[2].cells[3].ch, '界');
+    assert_snapshot_content_eq(
+        &edited,
+        &snapshot_from_term(&term, size, &graphics, &palette),
+    );
+    term.grid_mut()[Line(-2)].cell_mut(Column(0)).c = 'X';
+    parser.advance(&mut term, b"?");
+    let changed = incremental_snapshot_from_term(&mut term, size, &graphics, &palette, &edited);
+    assert_eq!(changed.logical_context[0].text.as_bytes()[32 * 76], b'X');
+
+    // The live pane can retire an unshared row, but a concurrent reader
+    // must retain the old glyphs. Cross a signature block boundary.
+    let mut current = changed;
+    let cells = current.lines[2].cells.as_ptr();
+    parser.advance(&mut term, b"\x1b[3;16HAB");
+    let mut next = render_snapshot_from_term(
+        &mut term,
+        size,
+        &graphics,
+        &palette,
+        SnapshotSource::Retiring(&mut current),
+    );
+    assert_eq!(next.lines[2].cells.as_ptr(), cells);
+    assert_eq!(next.lines[2].cells[15].ch, 'A');
+    assert_snapshot_content_eq(&next, &snapshot_from_term(&term, size, &graphics, &palette));
+    let reader = next.clone();
+    parser.advance(&mut term, b"\x1b[3;16HCD");
+    let after = render_snapshot_from_term(
+        &mut term,
+        size,
+        &graphics,
+        &palette,
+        SnapshotSource::Retiring(&mut next),
+    );
+    assert_eq!(reader.lines[2].cells[15].ch, 'A');
+    assert_eq!(after.lines[2].cells[15].ch, 'C');
+    assert_snapshot_content_eq(
+        &after,
+        &snapshot_from_term(&term, size, &graphics, &palette),
     );
 }
 
@@ -422,6 +501,31 @@ fn incremental_snapshot_reuses_undamaged_rows() {
     for (old, new) in next.lines.iter().zip(&erased.lines) {
         assert!(Arc::ptr_eq(&old.cells, &new.cells));
     }
+    // Splitting one wrapped line must not reclassify a separate wrapped
+    // URL, and the incremental digest must match a newly captured viewport.
+    let wide_size = TerminalSize { rows: 10, ..size };
+    let mut wrapped = Term::new(Config::default(), &wide_size, VoidListener);
+    parser.advance(&mut wrapped, b"12345678A\x1b[6;1Hhttps://a\x1b[1;1H");
+    let base = snapshot_consuming_damage(&mut wrapped, wide_size, &graphics, &palette);
+    let _ = base.lines.layout_signature(0..10);
+    parser.advance(&mut wrapped, b"\x1b[2KZ");
+    let split = incremental_snapshot_from_term(&mut wrapped, wide_size, &graphics, &palette, &base);
+    let fresh = snapshot_from_term(&wrapped, wide_size, &graphics, &palette);
+    assert_snapshot_content_eq(&split, &fresh);
+    assert_eq!(
+        split.lines.layout_signature(0..10),
+        fresh.lines.layout_signature(0..10)
+    );
+    assert_eq!(
+        split.lines.layout_edit(&(0..10)).unwrap().ranges.as_ref(),
+        &[0..2]
+    );
+    assert_eq!(split.logical_context[0].text.trim_end(), "https://a");
+    assert!(Arc::ptr_eq(
+        &base.logical_context[1],
+        &split.logical_context[0]
+    ));
+
     let mut changed = palette;
     changed.background.r ^= 0xff;
     let recolored = incremental_snapshot_from_term(&mut term, size, &graphics, &changed, &erased);
@@ -429,6 +533,16 @@ fn incremental_snapshot_reuses_undamaged_rows() {
         &recolored,
         &snapshot_from_term(&term, size, &graphics, &changed),
     );
+    parser.advance(&mut term, b"\x1b[?5h");
+    let reversed = incremental_snapshot_from_term(&mut term, size, &graphics, &changed, &recolored);
+    for (before, after) in recolored.lines.iter().zip(&reversed.lines) {
+        for (old, new) in before.cells.iter().zip(after.cells.iter()) {
+            assert_eq!((new.fg, new.bg), (old.bg, old.fg));
+        }
+    }
+    parser.advance(&mut term, b"\x1b[?5l");
+    let reset = incremental_snapshot_from_term(&mut term, size, &graphics, &changed, &reversed);
+    assert_snapshot_content_eq(&reset, &recolored);
 }
 
 #[test]
@@ -583,6 +697,21 @@ fn scroll_snapshot_reuses_overlapping_viewport_rows() {
 
     assert!(Arc::ptr_eq(&previous.lines[0].cells, &next.lines[1].cells));
     assert_snapshot_content_eq(&next, &full);
+
+    // Compare the archived display against the original screen, not a
+    // second call through the same packed-history conversion.
+    let mut term = Term::new(Config::default(), &size, VoidListener);
+    let mut parser = TerminalParser::new();
+    parser.advance(&mut term, "a界b\r\nplain".as_bytes());
+    let palette = TerminalPalette::default();
+    let screen = snapshot_consuming_damage(&mut term, size, &graphics, &palette);
+    parser.advance(&mut term, b"\r\nrow3\r\nrow4\r\nrow5");
+    let history =
+        snapshot_from_term_with_display_offset(&term, size, &graphics, &palette, 2, 3, None);
+    assert_eq!(history.lines[0].cells, screen.lines[0].cells);
+    assert_eq!(history.lines[1].cells, screen.lines[1].cells);
+    assert!(history.lines[0].cells[1].wide);
+    assert_eq!(history.lines[0].cells[3].ch, 'b');
 }
 
 #[test]

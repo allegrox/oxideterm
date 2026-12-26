@@ -109,6 +109,7 @@ impl SessionManagerViewMode {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionSortField {
+    Custom,
     Name,
     Host,
     Port,
@@ -121,6 +122,7 @@ pub enum SessionSortField {
 impl SessionSortField {
     pub fn label_key(self) -> &'static str {
         match self {
+            Self::Custom => "sessionManager.sort.custom",
             Self::Name => "sessionManager.table.name",
             Self::Host => "sessionManager.table.host",
             Self::Port => "sessionManager.table.port",
@@ -258,10 +260,56 @@ pub enum SessionManagerSelectionTarget {
     RemoteDesktop(String),
 }
 
+impl SessionManagerSelectionTarget {
+    /// Stable persisted key used by Session Manager custom ordering across all saved asset types.
+    pub fn order_key(&self) -> String {
+        match self {
+            Self::Tunnel(id) => format!("tunnel:{id}"),
+            Self::Plugin(id) => format!("plugin:{id}"),
+            Self::Connection(id) => format!("connection:{id}"),
+            Self::Serial(id) => format!("serial:{id}"),
+            Self::Container(id) => format!("container:{id}"),
+            Self::Ble(id) => format!("ble:{id}"),
+            Self::LocalTerminal(id) => format!("local_terminal:{id}"),
+            Self::Telnet(id) => format!("telnet:{id}"),
+            Self::Ftp(id) => format!("ftp:{id}"),
+            Self::Mosh(id) => format!("mosh:{id}"),
+            Self::Et(id) => format!("et:{id}"),
+            Self::StandaloneSftp(id) => format!("standalone_sftp:{id}"),
+            Self::RemoteDesktop(id) => format!("remote_desktop:{id}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionManagerDropPlacement {
+    Before,
+    After,
+}
+
+#[derive(Clone)]
+pub struct SessionManagerGroupDrag {
+    pub path: String,
+    pub parent: Option<String>,
+    pub label: String,
+    pub position: Point<Pixels>,
+    pub background: Rgba,
+    pub border: Rgba,
+    pub text: Rgba,
+}
+
+impl SessionManagerGroupDrag {
+    pub fn with_position(&self, position: Point<Pixels>) -> Self {
+        let mut preview = self.clone();
+        preview.position = position;
+        preview
+    }
+}
+
 #[derive(Clone)]
 pub struct SessionManagerDrag {
     // The payload owns stable saved-asset identities so virtual rows may be recycled mid-drag.
-    pub targets: Vec<SessionManagerSelectionTarget>,
+    pub targets: std::sync::Arc<[SessionManagerSelectionTarget]>,
     pub label: String,
     pub position: Point<Pixels>,
     pub background: Rgba,
@@ -344,7 +392,15 @@ pub struct SessionManagerState {
     pub view_mode: SessionManagerViewMode,
     pub sort_field: SessionSortField,
     pub sort_direction: SortDirection,
+    // Remembered non-custom sort used as the deterministic tie-breaker for
+    // unordered items when custom order is active.
+    pub fallback_sort_field: SessionSortField,
+    pub fallback_sort_direction: SortDirection,
+    pub manual_order: Vec<String>,
+    pub group_manual_order: Vec<String>,
     pub search_query: String,
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) directory: RefCell<Option<super::catalog_view::NativeDirectory>>,
     #[cfg(not(target_family = "wasm"))]
     pub(super) catalog_pinyin: RefCell<super::catalog_native::CatalogPinyin>,
     pub sidebar_search_open: bool,
@@ -358,10 +414,10 @@ pub struct SessionManagerState {
     pub(super) reveal_keyboard_cursor: bool,
     // Selectable rows in current render order. Range selection needs visual
     // adjacency, which `selected_items` (a HashSet) cannot provide.
-    pub visible_selection_targets: Vec<SessionManagerSelectionTarget>,
+    pub visible_selection_targets: std::sync::Arc<[SessionManagerSelectionTarget]>,
     // Deduplicated selectable items matching the active search filter regardless of
     // collapsed tree folders, used by Select All and total selection counts.
-    pub all_selection_targets: Vec<SessionManagerSelectionTarget>,
+    pub all_selection_targets: std::sync::Arc<[SessionManagerSelectionTarget]>,
     pub view_mode_menu_open: bool,
     pub sort_menu_open: bool,
     pub row_action_menu: Option<SessionManagerRowActionMenu>,
@@ -387,7 +443,19 @@ pub struct SessionManagerState {
     #[cfg(not(target_family = "wasm"))]
     pub ssh_config_hosts: Vec<SshConfigHost>,
     #[cfg(not(target_family = "wasm"))]
-    pub discovery_entries: Vec<oxideterm_discovery::CatalogEntry>,
+    pub discovery_entries: std::sync::Arc<[std::sync::Arc<oxideterm_discovery::CatalogEntry>]>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) discovery_rows: RefCell<
+        std::collections::HashMap<
+            usize,
+            (
+                std::sync::Weak<oxideterm_discovery::CatalogEntry>,
+                std::sync::Arc<super::catalog::CatalogRow>,
+            ),
+        >,
+    >,
+    #[cfg(not(target_family = "wasm"))]
+    pub discovery_revision: u64,
     pub discovery_groups: Vec<DiscoveryCatalogGroup>,
     pub expanded_discovery: HashSet<Vec<String>>,
     pub main_grid_list_state: ListState,
@@ -463,6 +531,10 @@ impl Default for SessionManagerState {
             view_mode: SessionManagerViewMode::Tree,
             sort_field: SessionSortField::LastUsed,
             sort_direction: SortDirection::Desc,
+            fallback_sort_field: SessionSortField::LastUsed,
+            fallback_sort_direction: SortDirection::Desc,
+            manual_order: Vec::new(),
+            group_manual_order: Vec::new(),
             search_query: String::new(),
             sidebar_search_open: false,
             sidebar_sort_open: false,
@@ -472,8 +544,8 @@ impl Default for SessionManagerState {
             selection_anchor: None,
             keyboard_cursor: None,
             reveal_keyboard_cursor: false,
-            visible_selection_targets: Vec::new(),
-            all_selection_targets: Vec::new(),
+            visible_selection_targets: Default::default(),
+            all_selection_targets: Default::default(),
             view_mode_menu_open: false,
             sort_menu_open: false,
             row_action_menu: None,
@@ -499,7 +571,11 @@ impl Default for SessionManagerState {
             #[cfg(not(target_family = "wasm"))]
             ssh_config_hosts: Vec::new(),
             #[cfg(not(target_family = "wasm"))]
-            discovery_entries: Vec::new(),
+            discovery_entries: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            discovery_rows: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            discovery_revision: 0,
             discovery_groups: Vec::new(),
             expanded_discovery: HashSet::new(),
             #[cfg(not(target_family = "wasm"))]
@@ -515,6 +591,8 @@ impl Default for SessionManagerState {
                 ),
             ),
             main_grid_list_cache: RefCell::new(VirtualListSignatureCache::default()),
+            #[cfg(not(target_family = "wasm"))]
+            directory: RefCell::default(),
             #[cfg(not(target_family = "wasm"))]
             catalog_pinyin: RefCell::default(),
             main_list_state: tauri_virtual_list_state(
@@ -811,7 +889,26 @@ impl SessionManagerState {
         groups: Vec<DiscoveryCatalogGroup>,
         cx: &mut Context<Self>,
     ) {
-        if self.discovery_entries != entries || self.discovery_groups != groups {
+        self.update_shared_discovery(
+            entries.into_iter().map(std::sync::Arc::new).collect(),
+            groups,
+            cx,
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn update_shared_discovery(
+        &mut self,
+        entries: std::sync::Arc<[std::sync::Arc<oxideterm_discovery::CatalogEntry>]>,
+        groups: Vec<DiscoveryCatalogGroup>,
+        cx: &mut Context<Self>,
+    ) {
+        if std::sync::Arc::ptr_eq(&self.discovery_entries, &entries) {
+            if self.discovery_groups != groups {
+                self.discovery_groups = groups;
+                cx.notify();
+            }
+        } else {
             if self
                 .focused_discovery
                 .as_ref()
@@ -823,6 +920,8 @@ impl SessionManagerState {
             {
                 self.focused_discovery = None;
             }
+            self.directory.get_mut().take();
+            self.discovery_revision = self.discovery_revision.wrapping_add(1);
             self.discovery_entries = entries;
             self.discovery_groups = groups;
             cx.notify();
@@ -839,6 +938,61 @@ impl SessionManagerState {
         });
         cx.notify();
     }
+
+    pub fn set_sort_preferences(
+        &mut self,
+        field: SessionSortField,
+        direction: SortDirection,
+        manual_order: &[String],
+        group_manual_order: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        if self.sort_field != field {
+            self.sort_field = field;
+            changed = true;
+        }
+        if self.sort_direction != direction {
+            self.sort_direction = direction;
+            changed = true;
+        }
+        if field != SessionSortField::Custom {
+            self.fallback_sort_field = field;
+            self.fallback_sort_direction = direction;
+        }
+        if self.manual_order != manual_order {
+            manual_order.clone_into(&mut self.manual_order);
+            changed = true;
+        }
+        if self.group_manual_order != group_manual_order {
+            group_manual_order.clone_into(&mut self.group_manual_order);
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub fn apply_sort_field(
+        &mut self,
+        field: SessionSortField,
+        cx: &mut Context<Self>,
+    ) -> (SessionSortField, SortDirection) {
+        if field == SessionSortField::Custom {
+            self.sort_field = SessionSortField::Custom;
+        } else if self.sort_field == field {
+            self.sort_direction = self.sort_direction.toggled();
+            self.fallback_sort_field = field;
+            self.fallback_sort_direction = self.sort_direction;
+        } else {
+            self.sort_field = field;
+            self.sort_direction = field.default_direction();
+            self.fallback_sort_field = field;
+            self.fallback_sort_direction = self.sort_direction;
+        }
+        cx.notify();
+        (self.sort_field, self.sort_direction)
+    }
 }
 impl Render for SessionManagerDrag {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
@@ -854,7 +1008,29 @@ impl Render for SessionManagerDrag {
                 .bg(self.background)
                 .text_color(self.text)
                 .text_size(px(MANAGER_ROW_TEXT_SIZE))
-                .shadow_lg()
+                .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow_for_rgba(
+                    self.background,
+                ))
+                .child(self.label.clone()),
+        )
+    }
+}
+impl Render for SessionManagerGroupDrag {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().pl(self.position.x).pt(self.position.y).child(
+            div()
+                .max_w(px(MANAGER_DRAG_PREVIEW_MAX_WIDTH))
+                .px_3()
+                .py_2()
+                .rounded(px(MANAGER_DRAG_PREVIEW_RADIUS))
+                .border_1()
+                .border_color(self.border)
+                .bg(self.background)
+                .text_color(self.text)
+                .text_size(px(MANAGER_ROW_TEXT_SIZE))
+                .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow_for_rgba(
+                    self.background,
+                ))
                 .child(self.label.clone()),
         )
     }

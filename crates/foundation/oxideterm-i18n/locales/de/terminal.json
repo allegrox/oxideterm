@@ -1,5 +1,17 @@
 {
   "terminal": {
+    "toolbar_customize": {
+      "restore_defaults": "Standard wiederherstellen",
+      "sender_toggle": "Befehlszeilen-Schalter",
+      "sender_expand": "Befehlssender-Panel",
+      "directory": "Arbeitsverzeichnis",
+      "git": "Git-Status",
+      "project": "Projektaufgaben",
+      "latency": "SSH-Latenz",
+      "search": "Suche"
+    },
+    "function_key_confirm": "Die vom Programm für diese Funktionstaste festgelegte Eingabe senden? Befehle können sofort ausgeführt werden.",
+    "function_key_send": "Einmal senden",
     "demo_shell_welcome": "Demo-Shell im Browser. Mit help werden die Befehle angezeigt.",
     "ssh_latency": {
       "measured": "SSH-Rundlaufzeit: {{millis}} ms, einschließlich Netzwerk und Serverantwort. Vor {{seconds}} s aktualisiert.",
@@ -146,7 +158,8 @@
       "clear_screen": "Bildschirm leeren",
       "copy_edit_submenu": "Kopieren & Bearbeiten",
       "commands_submenu": "Befehlsblöcke",
-      "session_view_submenu": "Sitzung & Ansicht"
+      "session_view_submenu": "Sitzung & Ansicht",
+      "encoding_submenu": "Kodierung"
     },
     "modem": {
       "timeout": "Die Gegenstelle hat nicht rechtzeitig geantwortet. Starten Sie dort das Übertragungsprogramm und versuchen Sie es erneut.",
@@ -197,6 +210,11 @@
       "line_ending_none": "Roh"
     },
     "recording": {
+      "interrupted": "Aufnahme unterbrochen oder nicht verfügbar",
+      "pending": "Die Aufnahme bleibt bis zum Beenden verfügbar. Speichere sie im Aufnahmemenü.",
+      "retry_save": "Ausstehende Aufnahme speichern",
+      "discard_pending": "Ausstehende Aufnahme verwerfen",
+      "read_failed": "Aufnahme kann nicht gelesen werden",
       "started": "Terminal recording started",
       "discarded": "Terminal recording discarded",
       "saved": "Terminal recording saved",
@@ -235,7 +253,10 @@
       "stop": "Sitzungsprotokoll beenden",
       "open_file": "Aktuelles Protokoll öffnen",
       "open_directory": "Protokollordner öffnen",
-      "open_failed": "Sitzungsprotokoll konnte nicht geöffnet werden"
+      "open_failed": "Sitzungsprotokoll konnte nicht geöffnet werden",
+      "save_output_to_file": "Sitzungsausgabe in Datei speichern...",
+      "output_saved": "Terminalausgabe gespeichert",
+      "output_save_failed": "Terminalausgabe konnte nicht gespeichert werden"
     },
     "highlight_override": {
       "title": "Hervorhebung",
@@ -533,6 +554,8 @@
       "group_staged": "Gestaged",
       "group_modified": "Nicht gestaged",
       "group_untracked": "Unversioniert",
+      "loading_status": "Git-Status wird geprüft…",
+      "status_failed": "Der Git-Status konnte nicht vollständig gelesen werden.",
       "clean_title": "Arbeitsbaum sauber",
       "clean_description": "Dieses Repository hat keine lokalen Änderungen.",
       "path_action_stage": "Stagen",
@@ -668,7 +691,9 @@
       "ssh": "SSH",
       "agent_choice_hint": "Reine Shell installiert keinen Agenten. Der Agent wird unter ~/.oxideterm/oxideterm-agent in der gewählten Umgebung installiert oder wiederverwendet.",
       "sftp_unavailable": "SFTP ist nicht verfügbar. Wählen Sie SSH.",
-      "ssh_unavailable": "SSH-Dateizugriff fehlgeschlagen. Prüfen Sie die Umgebung. Falls eine interaktive Anmeldung nötig ist, schließen Sie diese im Terminal ab und wählen Sie dort per Rechtsklick „In IDE umwandeln“.",
+      "ssh_unavailable": "SSH-Dateizugriff fehlgeschlagen",
+      "ssh_probe_failed": "Der SSH-Befehlskanal ist nicht verfügbar. Verbinden Sie sich erneut mit dem Server.",
+      "ssh_login_hint": "Falls eine interaktive Anmeldung nötig ist, melden Sie sich im Terminal an und wählen Sie dort per Rechtsklick „In IDE umwandeln“.",
       "ssh_shell": "SSH (Shell-Kanal)",
       "agent_installing": "Agent wird installiert: {{percent}}% ({{transferred}} / {{total}} KiB)",
       "agent_starting": "Agent wird gestartet…"
@@ -745,7 +770,14 @@
       "section_rules": "Regeln",
       "timestamps": "Zeilenzeitstempel",
       "long_line": "Langzeilenansicht",
-      "back": "Zurück"
+      "back": "Zurück",
+      "emulation_submenu": "Terminalmodus",
+      "emulation_live_section": "Lokale Emulation (sofort)",
+      "term_reconnect_section": "TERM (beim nächsten Verbinden)",
+      "term_reconnect_apply": "Neu verbinden, um TERM anzuwenden"
+    },
+    "encoding_hint": {
+      "detected": "Nicht-UTF-8-Ausgabe erkannt"
     }
   },
   "search": {

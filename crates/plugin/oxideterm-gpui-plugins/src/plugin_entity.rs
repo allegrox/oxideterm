@@ -3,7 +3,7 @@
 
 use super::{delivery, plugin_host, plugin_manager, plugin_runtime, plugin_ui};
 use gpui::AppContext;
-use gpui::{Context, Timer};
+use gpui::Context;
 use oxideterm_gpui_terminal::SharedTerminalSession;
 use oxideterm_i18n::I18n;
 use std::{
@@ -81,6 +81,7 @@ fn plugin_management_audit(
     )
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PluginWorkspaceEvent {
     ManagerDeliveryReady,
     RuntimeRequestsReady,
@@ -174,6 +175,8 @@ enum RuntimeStop {
 
 /// Owns plugin workers and reliable delivery independently from plugin page visibility.
 pub struct PluginWorkspaceEntity {
+    pub activity_cache:
+        std::cell::RefCell<oxideterm_plugin_host_api::bridge::snapshots::workspace::ActivityCache>,
     discovery_instances: discovery::DiscoveryInstances,
     discovery_lifetimes: HashMap<String, tokio_util::sync::CancellationToken>,
     discovery_catalog_changed: bool,
@@ -181,11 +184,13 @@ pub struct PluginWorkspaceEntity {
     task_runtime: Arc<tokio::runtime::Runtime>,
     registry: Arc<plugin_host::NativePluginRegistry>,
     security_key_provider: Option<Arc<oxideterm_ssh::SecurityKeyProvider>>,
+    security_key_registry: std::sync::Weak<plugin_host::NativePluginRegistry>,
     #[cfg(windows)]
     x11_runtime: oxideterm_ssh::WindowsX11Runtime,
     #[cfg(windows)]
     x11_reapers: Vec<std::thread::JoinHandle<()>>,
     runtime_hosts: plugin_runtime::NativePluginRuntimeHosts,
+    wasm_queues: HashMap<String, activation::WasmQueue>,
     runtime_delivery_tx: delivery::ActiveDeliverySender<NativePluginRuntimeDelivery>,
     runtime_delivery_rx: std::sync::mpsc::Receiver<NativePluginRuntimeDelivery>,
     runtime_intents: VecDeque<PluginRuntimeIntent>,
@@ -233,6 +238,8 @@ pub struct PluginWorkspaceEntity {
     next_oxide_import_id: u64,
     runtime_services_started: bool,
     subscription_samples: Vec<PluginSubscriptionSample>,
+    pending_samples: std::cell::Cell<u16>,
+    sample_timers: HashMap<PluginSubscriptionSample, Task<()>>,
     subscription_snapshots: HashMap<PluginSubscriptionSample, serde_json::Value>,
     subscription_wake: delivery::ActiveDeliveryWake,
     subscription_sampler_generation: u64,
@@ -265,6 +272,7 @@ impl PluginWorkspaceEntity {
         let (oxide_import_delivery_tx, oxide_import_delivery_rx) =
             delivery::ActiveDeliverySender::channel();
         let entity = Self {
+            activity_cache: Default::default(),
             discovery_instances: Default::default(),
             discovery_lifetimes: HashMap::new(),
             discovery_catalog_changed: false,
@@ -272,11 +280,13 @@ impl PluginWorkspaceEntity {
             task_runtime,
             registry: Arc::new(registry),
             security_key_provider: None,
+            security_key_registry: std::sync::Weak::new(),
             #[cfg(windows)]
             x11_runtime: Default::default(),
             #[cfg(windows)]
             x11_reapers: Vec::new(),
             runtime_hosts: Default::default(),
+            wasm_queues: Default::default(),
             runtime_delivery_tx,
             runtime_delivery_rx,
             runtime_intents: VecDeque::new(),
@@ -319,6 +329,8 @@ impl PluginWorkspaceEntity {
             next_oxide_import_id: 1,
             runtime_services_started: false,
             subscription_samples: Vec::new(),
+            pending_samples: std::cell::Cell::new(0),
+            sample_timers: HashMap::new(),
             subscription_snapshots: HashMap::new(),
             subscription_wake: delivery::ActiveDeliveryWake::default(),
             subscription_sampler_generation: 0,
@@ -593,10 +605,27 @@ impl PluginWorkspaceEntity {
         {
             return None;
         }
-        let executable = self.registry.security_key_executable()?;
-        let provider = self
-            .security_key_provider
-            .get_or_insert_with(|| oxideterm_ssh::SecurityKeyProvider::new(executable));
+        // Arc::make_mut also invalidates weak references on in-place registry edits.
+        if let Some(provider) = &self.security_key_provider
+            && self
+                .security_key_registry
+                .ptr_eq(&Arc::downgrade(&self.registry))
+        {
+            return Some(Arc::clone(provider));
+        }
+        let paths = self.registry.security_key_paths();
+        if self.security_key_provider.as_ref().is_some_and(|provider| {
+            !paths.as_ref().is_some_and(|(source, executable)| {
+                provider.source() == Some(source.as_path()) && provider.executable() == executable
+            })
+        }) {
+            self.retire_security_key(None);
+        }
+        let (source, executable) = paths?;
+        self.security_key_registry = Arc::downgrade(&self.registry);
+        let provider = self.security_key_provider.get_or_insert_with(|| {
+            oxideterm_ssh::SecurityKeyProvider::from_plugin(source, executable)
+        });
         Some(Arc::clone(provider))
     }
 
@@ -609,7 +638,7 @@ impl PluginWorkspaceEntity {
         }
         self.security_key_provider
             .take()
-            .map(|provider| provider.retire())
+            .and_then(|provider| provider.retire())
     }
 
     pub fn remote_desktop_providers(
@@ -710,7 +739,13 @@ impl PluginWorkspaceEntity {
         {
             self.retire_security_key(None);
         }
-        let enabled_runtime_plugin_ids = registry
+        self.registry = Arc::new(registry);
+        self.reconcile_registry(cx);
+    }
+
+    fn reconcile_registry(&mut self, cx: &mut Context<Self>) {
+        let enabled_runtime_plugin_ids = self
+            .registry
             .plugins()
             .iter()
             .filter(|plugin| {
@@ -727,10 +762,14 @@ impl PluginWorkspaceEntity {
         let stale_runtime_plugin_ids = self
             .active_runtime_plugin_ids
             .iter()
+            .chain(
+                self.wasm_queues
+                    .keys()
+                    .filter(|id| !self.active_runtime_plugin_ids.contains(*id)),
+            )
             .filter(|plugin_id| !enabled_runtime_plugin_ids.contains(plugin_id.as_str()))
             .cloned()
             .collect::<Vec<_>>();
-        self.registry = Arc::new(registry);
         self.invalidate_toolbar(cx);
         #[cfg(windows)]
         self.sync_x11_runtime();

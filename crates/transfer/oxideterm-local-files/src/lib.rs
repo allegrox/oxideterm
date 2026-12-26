@@ -14,7 +14,7 @@ pub use bookmarks::{
     reordered_bookmarks,
 };
 pub use checksum::FileChecksums;
-pub use listing::{local_file_default_cmp, sorted_local_files};
+pub use listing::{LocalDirectory, LocalFileOrder, local_file_default_cmp, sorted_local_files};
 pub use model::{
     LocalArchiveEntry, LocalArchiveInfo, LocalBatchProgress, LocalBookmark, LocalChecksumResult,
     LocalClipboard, LocalClipboardMode, LocalDrive, LocalFileEntry, LocalFileProperties,
@@ -22,17 +22,19 @@ pub use model::{
     LocalSidebarLocation, LocalSidebarLocationKind, LocalSortDirection, LocalSortField,
 };
 pub use path_completion::{
-    PathCompletionCandidate, PathCompletionRequest, local_path_completion_request,
-    split_path_completion_request,
+    PathCompletionCandidate, PathCompletionIndex, PathCompletionRequest,
+    local_path_completion_request, split_path_completion_request,
 };
 pub use paths::{
-    join_local_path, local_parent_path, local_path_segments, normalize_local_path,
+    CopyNames, join_local_path, local_parent_path, local_path_segments, normalize_local_path,
     unique_copy_path_with, validate_local_name,
 };
 pub use preview_format::{
     MAX_PREVIEW_SIZE, STREAM_PREVIEW_THRESHOLD, local_file_extension, mime_type_for_extension,
 };
-pub use preview_stream::{append_local_preview_chunk, append_local_preview_text};
+pub use preview_stream::{
+    PreviewPages, VisualRows, append_local_preview_chunk, append_local_preview_text,
+};
 
 #[cfg(not(target_family = "wasm"))]
 mod batch;
@@ -81,7 +83,8 @@ pub use paths::{
 };
 #[cfg(not(target_family = "wasm"))]
 pub use preview::{
-    local_inspection_preview, local_preview_metadata, read_local_preview, read_local_preview_range,
+    LocalPreviewReader, local_inspection_preview, local_preview_metadata, open_local_preview,
+    read_local_preview, read_local_preview_range,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use properties::local_file_properties;

@@ -14,6 +14,18 @@ use super::{
 /// Screen operations emitted by the ANSI interpreter. A handler can ignore
 /// unsupported controls without changing how the byte stream is consumed.
 pub trait Handler {
+    fn vt52(&self) -> bool {
+        false
+    }
+    fn legacy_encoding(&self) -> bool { false }
+    fn national_encoding(&self) -> bool { false }
+    fn download(&mut self, _kind: char, _params: &[u16], _data: &[u8]) {}
+    fn c1_controls(&self) -> bool {
+        false
+    }
+    fn vt52_address(&mut self, _row: u8, _col: u8) {}
+    fn dec_escape(&mut self, _intermediates: &[u8], _byte: u8) {}
+    fn dec_control(&mut self, _params: &[u16], _intermediates: &[u8], _action: char) {}
     /// Do not reinterpret opaque APC bytes as terminal text or Kitty images.
     fn apc(&mut self, _event: crate::parser::Apc<'_>) {}
 
@@ -125,11 +137,17 @@ pub trait Handler {
     /// Identify the terminal (should write back to the pty stream).
     fn identify_terminal(&mut self, _intermediate: Option<char>) {}
 
+    fn report_version(&mut self) {}
+    fn request_status_string(&mut self, _selector: &[u8]) {}
+    fn request_termcap(&mut self, _names: &[u8]) {}
+
     /// Report device status.
     fn device_status(&mut self, _: usize) {}
 
     /// Report DEC private device status.
     fn private_device_status(&mut self, _: usize) {}
+
+    fn report_macro_checksum(&mut self, _request: u16) {}
 
     /// Move cursor forward `cols`.
     fn move_forward(&mut self, _col: usize) {}
@@ -160,11 +178,18 @@ pub trait Handler {
     /// Hopefully this is never implemented.
     fn bell(&mut self) {}
 
+    fn sized_text(&mut self, _metadata: &[u8], _text: &str, _accepted: &mut dyn FnMut(&str)) {}
+    fn program_activity(&mut self, _fields: &[&[u8]]) {}
+    fn mime_clipboard(&mut self, _fields: &[&[u8]]) {}
+    fn resume_program(&mut self, _body: &[u8]) {}
+
+    fn request_notification(&mut self, _id: &[u8], _when: crate::event::NotificationWhen, _done: bool, _content: bool) {}
+
     /// Substitute char under cursor.
     fn substitute(&mut self) {}
 
     /// Newline.
-    fn newline(&mut self) {}
+    fn newline(&mut self) { self.linefeed(); }
 
     /// Set current position as a tabstop.
     fn set_horizontal_tabstop(&mut self) {}
@@ -220,6 +245,12 @@ pub trait Handler {
     /// Reset terminal state.
     fn reset_state(&mut self) {}
 
+    fn soft_reset(&mut self) {}
+
+    fn save_or_set_margins(&mut self, left: usize, _right: Option<usize>) {
+        if left == 0 { self.save_cursor_position(); }
+    }
+
     /// Reverse Index.
     ///
     /// Move the active position to the same horizontal position on the
@@ -272,6 +303,23 @@ pub trait Handler {
     /// later be 'invoked' by `set_active_charset`.
     fn configure_charset(&mut self, _: CharsetIndex, _: StandardCharset) {}
 
+    fn designate_charset(&mut self, inter: &[u8], byte: u8) {
+        let index = match inter {
+            [b'('] => CharsetIndex::G0,
+            [b')'] => CharsetIndex::G1,
+            [b'*'] => CharsetIndex::G2,
+            [b'+'] => CharsetIndex::G3,
+            _ => return,
+        };
+        let set = match byte {
+            b'A' => StandardCharset::British,
+            b'B' | b'1' => StandardCharset::Ascii,
+            b'0' | b'2' => StandardCharset::SpecialCharacterAndLineDrawing,
+            _ => return,
+        };
+        self.configure_charset(index, set);
+    }
+
     /// Set an indexed color value.
     fn set_color(&mut self, _: usize, _: Rgb) {}
 
@@ -299,6 +347,8 @@ pub trait Handler {
     /// Report text area size in pixels.
     fn text_area_size_pixels(&mut self) {}
 
+    fn cell_size_pixels(&mut self) {}
+
     /// Report text area size in characters.
     fn text_area_size_chars(&mut self) {}
 
@@ -307,6 +357,12 @@ pub trait Handler {
 
     /// Set mouse cursor icon.
     fn set_mouse_cursor_icon(&mut self, _: CursorIcon) {}
+
+    fn mouse_pointer(&mut self, value: &str) {
+        if let Ok(icon) = value.parse() {
+            self.set_mouse_cursor_icon(icon);
+        }
+    }
 
     /// Report current keyboard mode.
     fn report_keyboard_mode(&mut self) {}

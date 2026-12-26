@@ -4,6 +4,7 @@
 use zeroize::{Zeroize, Zeroizing};
 
 use super::scan::osc_prefix;
+use crate::stream::{raw_st, utf8_tail_pending};
 use super::{Apc, ArrayVec, ByteParser, EventSink, State};
 
 const FIELD_LIMIT: usize = 16;
@@ -11,9 +12,9 @@ const RETAIN_LIMIT: usize = 64 * 1024;
 // Metadata is not a file transport. OSC 52 may carry large Base64 payloads;
 // preserve the existing 128 MiB encoded envelope of graphics ingress.
 const METADATA_LIMIT: usize = 1024 * 1024;
-const CLIPBOARD_LIMIT: usize = 128 * 1024 * 1024;
+pub(in crate::parser) const CLIPBOARD_LIMIT: usize = 128 * 1024 * 1024;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Osc {
     raw: Zeroizing<Vec<u8>>,
     ends: ArrayVec<usize, FIELD_LIMIT>,
@@ -72,7 +73,12 @@ impl Osc {
         };
         let mut start = 0;
         let mut fields = ArrayVec::<&[u8], FIELD_LIMIT>::new();
-        for &end in &self.ends {
+        let ends = if payload.starts_with(b"66;") {
+            &self.ends[..self.ends.len().min(2)]
+        } else {
+            &self.ends[..]
+        };
+        for &end in ends {
             fields.push(&payload[start..end]);
             start = end + 1;
         }
@@ -113,11 +119,26 @@ impl ByteParser {
         }
     }
 
+    pub(super) fn finish_osc_escape(&mut self, sink: &mut impl EventSink, bytes: &[u8]) -> usize {
+        if bytes[0] == b'\\' {
+            self.osc.dispatch(sink, &[], false);
+            self.state = State::Ground;
+            1
+        } else {
+            self.osc.reset();
+            self.start_escape();
+            self.escape(sink, bytes)
+        }
+    }
+
     pub(super) fn osc_bytes(&mut self, sink: &mut impl EventSink, bytes: &[u8]) -> usize {
         let mut start = 0;
         let mut i = 0;
         loop {
-            i += osc_prefix(&bytes[i..]);
+            let end = i + osc_prefix(&bytes[i..]);
+            i = if sink.c1_controls() {
+                raw_st(&bytes[i..end], utf8_tail_pending(&self.osc.raw, 0)).map_or(end, |n| n + i)
+            } else { end };
             if !self.osc.accepts(&bytes[start..i]) {
                 // Never deliver a truncated title, hyperlink or clipboard
                 // operation. Keep the terminator for the recovery transition.
@@ -133,7 +154,35 @@ impl ByteParser {
                 Some(b';') => {
                     let _ = self.osc.ends.try_push(self.osc.raw.len() + (i - start));
                 },
+                Some(0x9c) => {
+                    self.osc.dispatch(sink, &bytes[start..i], false);
+                    self.state = State::Ground;
+                    return i + 1;
+                },
                 Some(&byte @ (0x07 | 0x18 | 0x1a | 0x1b)) => {
+                    // Do not apply a pending write, program report or multicell until ST.
+                    if byte != 7 {
+                        let mut prefix = [0u8; 5];
+                        for (to, from) in prefix
+                            .iter_mut()
+                            .zip(self.osc.raw.iter().chain(&bytes[start..i]))
+                        {
+                            *to = *from;
+                        }
+                        if matches!(&prefix, b"5522;" | b"7577;" | b"7501;" | b"3008;")
+                            || prefix.starts_with(b"66;")
+                            || prefix.starts_with(b"9;4;")
+                        {
+                            if byte == 0x1b {
+                                self.osc.append(&bytes[start..i]);
+                                self.state = State::OscEscape;
+                            } else {
+                                self.osc.reset();
+                                self.cancel_or_escape(sink, byte);
+                            }
+                            return i + 1;
+                        }
+                    }
                     self.osc.dispatch(sink, &bytes[start..i], byte == 0x07);
                     if byte == 0x07 {
                         self.state = State::Ground;
@@ -155,9 +204,11 @@ impl ByteParser {
     pub(super) fn discard_osc(&mut self, sink: &mut impl EventSink, bytes: &[u8]) -> usize {
         let end = memchr::memchr3(0x07, 0x18, 0x1b, bytes).unwrap_or(bytes.len());
         let i = memchr::memchr(0x1a, &bytes[..end]).unwrap_or(end);
+        let i = if sink.c1_controls() {raw_st(&bytes[..i],self.string_pending).unwrap_or(i)} else {i};
+        self.string_pending=if i == bytes.len(){utf8_tail_pending(bytes,self.string_pending)} else {0};
         match bytes.get(i) {
             None => return i,
-            Some(0x07) => self.state = State::Ground,
+            Some(0x07 | 0x9c) => self.state = State::Ground,
             Some(&byte) => self.cancel_or_escape(sink, byte),
         }
         i + 1
@@ -168,6 +219,12 @@ impl ByteParser {
             match byte {
                 0x18 | 0x1a | 0x1b | 0x9c => {
                     sink.unhook();
+                    if byte == 0x1b {
+                        self.start_escape();
+                        self.state = State::DcsEscape;
+                        return i + 1;
+                    }
+                    sink.finish_dcs(byte == 0x9c);
                     if byte == 0x9c {
                         self.state = State::Ground;
                     } else {
@@ -176,7 +233,9 @@ impl ByteParser {
                     return i + 1;
                 },
                 0..=0x7e => sink.put(byte),
-                _ => (),
+                // A non-ASCII byte must not turn a malformed query into
+                // a recognized name by silently joining its two halves.
+                _ => sink.finish_dcs(false),
             }
         }
         bytes.len()
@@ -185,12 +244,19 @@ impl ByteParser {
     /// APC borrows each run directly. SOS/PM and malformed DCS only need
     /// boundary tracking, never an application command callback.
     pub(super) fn string_bytes<const APC: bool>(&mut self, sink: &mut impl EventSink, bytes: &[u8]) -> usize {
-        let i = memchr::memchr3(0x18, 0x1a, 0x1b, bytes).unwrap_or(bytes.len());
+        let end = memchr::memchr3(0x18, 0x1a, 0x1b, bytes).unwrap_or(bytes.len());
+        let i = if sink.c1_controls() {
+            raw_st(&bytes[..end], self.string_pending).unwrap_or(end)
+        } else { end };
+        self.string_pending = if i == bytes.len() { utf8_tail_pending(bytes, self.string_pending) } else { 0 };
         if APC && i != 0 {
             sink.apc(Apc::Data(&bytes[..i]));
         }
         let Some(&byte) = bytes.get(i) else { return i };
-        if APC && byte == 0x1b {
+        if byte == 0x9c {
+            if APC { sink.apc(Apc::End); }
+            self.state = State::Ground;
+        } else if APC && byte == 0x1b {
             self.start_escape();
             self.state = State::ApcEscape;
         } else {

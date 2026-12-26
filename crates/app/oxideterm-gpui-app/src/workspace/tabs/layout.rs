@@ -1,7 +1,34 @@
 use super::*;
 use oxideterm_gpui_shell::tabs::geometry::{TabStripLayout, TabStripState};
 
+pub(super) struct MeasuredTab<'a> {
+    pub tab: &'a Tab,
+    pub returning: bool,
+    pub title: String,
+    pub badge_len: usize,
+    pub activity: Option<&'a oxideterm_terminal::signals::Activity>,
+    pub reconnect: Option<(NodeId, ReconnectProgress)>,
+}
+
 impl WorkspaceApp {
+    pub(super) fn tab_program<'a>(
+        &'a self,
+        tab: &Tab,
+        cx: &'a App,
+    ) -> Option<&'a oxideterm_terminal::signals::Activity> {
+        if self.privacy_mode || self.app_lock.locked {
+            return None;
+        }
+        let pane = self
+            .tab_host
+            .read(cx)
+            .panes()
+            .get(&tab.active_pane_id?)?
+            .read(cx);
+        let activity = &pane.program_activity;
+        (!activity.records.is_empty() || !activity.contexts.is_empty()).then_some(activity)
+    }
+
     pub(super) fn tab_strip_layout(&self, window: &Window, cx: &App) -> TabStripLayout {
         let right = self.tab_host.read(cx).right_focused();
         self.measure_tab_strip(right, &self.group_strip(right).read(cx).state, window, cx)
@@ -54,36 +81,58 @@ impl WorkspaceApp {
         window: &Window,
         cx: &App,
     ) -> TabStripLayout {
-        let width = |tab: &Tab| {
-            let metrics = self.tokens.metrics;
-            let font =
-                settings_ui_font_family(&self.settings_store.settings().appearance.ui_font_family);
-            let controls = self
-                .reconnect_node_id_for_tab(tab, cx)
-                .and_then(|node| {
-                    self.workspace_runtime
-                        .read(cx)
-                        .reconnect_active_progress(&node)
-                })
-                .map_or(metrics.tab_close_button_size, |job| {
-                    self.tab_reconnect_controls_width(state, &job, window)
+        self.measure_strip_with(right, state, window, cx, |_| {})
+    }
+
+    pub(super) fn measure_strip_with(
+        &self,
+        right: bool,
+        state: &TabStripState,
+        window: &Window,
+        cx: &App,
+        mut visit: impl FnMut(MeasuredTab<'_>),
+    ) -> TabStripLayout {
+        let font =
+            settings_ui_font_family(&self.settings_store.settings().appearance.ui_font_family);
+        let mut measure = |tab: &Tab, returning: bool| {
+            let reconnect = self.reconnect_node_id_for_tab(tab, cx).and_then(|node| {
+                self.workspace_runtime
+                    .read(cx)
+                    .reconnect_active_progress(&node)
+                    .map(|job| (node, job))
+            });
+            let controls = reconnect
+                .as_ref()
+                .map_or(self.tokens.metrics.tab_close_button_size, |(_, job)| {
+                    self.tab_reconnect_controls_width(state, job, window)
                 });
-            state.natural_width(
-                &self.tab_display_title(tab),
-                controls,
-                font,
-                &self.tokens,
-                window,
-            )
+            let mut title = self.tab_display_title(tab);
+            let activity = self.tab_program(tab, cx);
+            let mut badge_len = 0;
+            if let Some(activity) = activity {
+                let badge = oxideterm_gpui_terminal::activity::badge(activity);
+                badge_len = badge.len();
+                title.insert_str(0, &badge);
+            }
+            let width = state.natural_width(&title, controls, font.clone(), &self.tokens, window);
+            visit(MeasuredTab {
+                tab,
+                returning,
+                title,
+                badge_len,
+                activity,
+                reconnect,
+            });
+            width
         };
         let returning = self
             .return_pointer_x(right, state, cx)
-            .and_then(|(id, x)| Some((id, width(self.tab_by_id(id, cx)?), x)));
+            .and_then(|(id, x)| Some((id, measure(self.tab_by_id(id, cx)?, true), x)));
         state.layout(
             self.tab_host
                 .read(cx)
                 .group_tabs(right)
-                .map(|(_, tab)| (tab.id, width(tab))),
+                .map(|(_, tab)| (tab.id, measure(tab, false))),
             returning,
             &self.tokens,
             cx.background_executor().now(),

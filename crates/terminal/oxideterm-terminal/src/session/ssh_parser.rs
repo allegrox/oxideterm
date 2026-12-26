@@ -1,4 +1,5 @@
 use super::*;
+use zeroize::Zeroizing;
 
 // This state sequences in-band protocols and display parsing. It holds only
 // the terminal channel writer; the session retains the SSH consumer lease.
@@ -15,7 +16,7 @@ pub(super) struct SshParser {
     pub(super) pending_events: Vec<TerminalEvent>,
     pub(super) resize: TerminalResize,
     pub(super) title: Option<String>,
-    engine: TerminalEngine,
+    pub(super) engine: TerminalEngine,
     pub(super) graphics: TerminalGraphicsState,
     pub(super) palette: TerminalPalette,
     magic_scan: MagicScanWindow,
@@ -24,12 +25,15 @@ pub(super) struct SshParser {
     output_decoder: TerminalOutputDecoder,
     output_processor: Option<TerminalOutputProcessor>,
     shell_channel: Option<crate::shell_channel::ShellChannelSink>,
+    manual: crate::output::ManualCapture,
     output_capture: crate::OutputCapture,
     recording_sink: Option<oxideterm_audit::RecordingSink>,
     recording_pending: Option<Arc<std::sync::Mutex<crate::recording_output::RecordingOutput>>>,
-    trigger_stream: Option<oxideterm_terminal_triggers::TerminalTriggerStream>,
+    pub(super) trigger_stream: Option<oxideterm_terminal_triggers::TerminalTriggerStream>,
+    pub(super) deferred_scans: Option<crate::output::PendingScans>,
+    pub(super) login: Option<Box<crate::login::Run>>,
     privilege_prompt: TerminalPrivilegePromptStream,
-    input_encoder: TerminalInputEncoder,
+    pub(super) input_encoder: TerminalInputEncoder,
     encoding_detector: EncodingMismatchDetector,
     trzsz_consumer: Option<TrzszConsumer>,
     pub(super) modem_consumer: ModemConsumer,
@@ -130,10 +134,13 @@ impl SshParser {
                 output_decoder: TerminalOutputDecoder::new(encoding),
                 output_processor: None,
                 shell_channel: None,
+                manual: Default::default(),
                 output_capture: crate::OutputCapture::default(),
                 recording_sink: None,
                 recording_pending: None,
                 trigger_stream: None,
+                deferred_scans: None,
+                login: None,
                 privilege_prompt: TerminalPrivilegePromptStream::default(),
                 input_encoder: TerminalInputEncoder::new(encoding),
                 encoding_detector: EncodingMismatchDetector::new(encoding),
@@ -299,6 +306,7 @@ impl SshParser {
 
     pub(super) fn finish_transport(&mut self) {
         self.engine.end_stream();
+        self.term.lock().finish_peer();
         self.transport_running = false;
         self.shell_channel.take();
         self.tmux_display.reset();
@@ -367,8 +375,27 @@ impl SshParser {
     }
 
     fn feed_transport_output_to_terminal(&mut self, bytes: &[u8]) {
-        let events = self.modem_consumer.process_server_output(bytes);
-        self.handle_modem_consumer_events(events);
+        let (events, csi_only, checked) = self.modem_consumer.filter_with_scan(bytes);
+        if let Some(events) = events {
+            self.handle_modem_consumer_events(events);
+        } else if csi_only
+            && self
+                .tmux_controller
+                .as_ref()
+                .is_some_and(|tmux| tmux.at_terminal_boundary())
+        {
+            // A residual UTF-8 scalar cannot introduce ESC P. Never carry the
+            // hint past plugin transforms or into the graphics parser.
+            if self.encoding.is_utf8() {
+                for chunk in self.utf8_guard.push(bytes).chunks() {
+                    self.feed_normal_transport_output_to_terminal(chunk, checked);
+                }
+            } else {
+                self.feed_normal_transport_output_to_terminal(bytes, checked);
+            }
+        } else {
+            self.feed_plain_transport_output_to_terminal(bytes);
+        }
     }
 
     pub(super) fn feed_plain_transport_output_to_terminal(&mut self, bytes: &[u8]) {
@@ -395,7 +422,9 @@ impl SshParser {
             .tmux_controller
             .take()
             .expect("SSH tmux controller must remain owned by its terminal session");
-        let record_output = self.output_capture.raw
+        let manual = self.manual.clone();
+        let record_output = manual.enabled()
+            || self.output_capture.raw
             || self
                 .recording_sink
                 .as_ref()
@@ -409,13 +438,14 @@ impl SshParser {
         };
         let result = controller.advance(
             bytes,
-            |terminal_bytes| self.feed_normal_transport_output_to_terminal(terminal_bytes),
+            |terminal_bytes| self.feed_normal_transport_output_to_terminal(terminal_bytes, None),
             capture,
             |event| {
                 if let TerminalEvent::Output(bytes) = &event {
                     if let Some(pending) = &recording_pending {
                         pending.lock().expect("SSH recording output").output(bytes);
                     }
+                    manual.output(bytes);
                     if !output_events_enabled {
                         return;
                     }
@@ -442,15 +472,19 @@ impl SshParser {
         }
     }
 
-    fn feed_normal_transport_output_to_terminal(&mut self, bytes: &[u8]) {
+    fn feed_normal_transport_output_to_terminal(
+        &mut self,
+        bytes: &[u8],
+        checked: Option<crate::output::ScannedText<'_>>,
+    ) {
         // In-band protocols own raw transport bytes. Plugin output transforms
         // are applied only after modem/trzsz consumers release display data.
         let processed_output = self.process_terminal_output(bytes);
         let bytes = processed_output.as_ref();
-        for kind in self.magic_scan.scan(bytes) {
+        for kind in self.magic_scan.subscribed(self.output_capture.magic, bytes) {
             self.pending_events.push(TerminalEvent::MagicDetected(kind));
         }
-        self.advance_display(Input::Bytes(bytes));
+        self.advance_display(Input::Bytes(bytes), checked);
     }
 
     pub(super) fn sync_deadline(&self) -> Option<Instant> {
@@ -466,16 +500,24 @@ impl SshParser {
     }
 
     pub(super) fn flush_synchronized(&mut self, eof: bool) -> bool {
-        let mut changed = self.engine.sync_due(eof);
-        if changed {
-            self.advance_display(Input::Flush);
+        let mut changed = false;
+        if eof && let Some(mut controller) = self.tmux_controller.take() {
+            changed = controller.finish_terminal(|bytes| {
+                self.feed_normal_transport_output_to_terminal(bytes, None)
+            });
+            self.tmux_controller = Some(controller);
+        }
+        if self.engine.sync_due(eof) {
+            changed = true;
+            self.advance_display(Input::Flush, None);
         }
         if let Some(controller) = &mut self.tmux_controller
             && controller
                 .sync_deadline()
                 .is_some_and(|at| eof || at <= Instant::now())
         {
-            let record = self.output_capture.raw
+            let record = self.manual.enabled()
+                || self.output_capture.raw
                 || self
                     .recording_sink
                     .as_ref()
@@ -491,6 +533,7 @@ impl SshParser {
                         if let Some(pending) = &self.recording_pending {
                             pending.lock().expect("SSH recording output").output(bytes);
                         }
+                        self.manual.output(bytes);
                         if !self.output_capture.raw {
                             return;
                         }
@@ -504,35 +547,58 @@ impl SshParser {
         changed
     }
 
-    fn advance_display(&mut self, input: Input<'_>) {
+    fn advance_display(
+        &mut self,
+        input: Input<'_>,
+        checked: Option<crate::output::ScannedText<'_>>,
+    ) {
         let protocol_responses = SessionDisplay {
             shell: &mut self.shell_integration,
             graphics: &mut self.graphics,
             events: &mut self.pending_events,
-            triggers: self.trigger_stream.as_mut(),
+            triggers: if self.login.is_some() {
+                None
+            } else {
+                self.trigger_stream.as_mut()
+            },
             decoder: Some((&mut self.encoding_detector, &mut self.output_decoder)),
             line_endings: None,
             prompts: Some(&mut self.privilege_prompt),
             recording: self.recording_sink.as_ref(),
+            manual: &self.manual,
             capture: self.output_capture,
         }
-        .dispatch(&mut self.engine, &self.term, self.resize, input, |output| {
-            if let Some(pending) = &self.recording_pending {
-                pending.lock().expect("SSH recording output").output(output);
-            }
-        });
+        .dispatch_with_login(
+            &mut self.engine,
+            &self.term,
+            self.resize,
+            input,
+            checked,
+            self.login.as_deref_mut(),
+            self.deferred_scans.as_mut(),
+            |output| {
+                if let Some(pending) = &self.recording_pending {
+                    pending.lock().expect("SSH recording output").output(output);
+                }
+            },
+        );
         for response in protocol_responses {
             let _ = self.write_protocol_bytes(&response);
         }
     }
 
     fn feed_trzsz_transport_output(&mut self, bytes: &[u8]) {
-        let mut events = Vec::new();
-        if let Some(consumer) = self.trzsz_consumer.as_mut() {
-            events.extend(consumer.process_server_output(bytes));
-            events.extend(consumer.drain_detected_handshakes());
+        let Some(consumer) = self.trzsz_consumer.as_mut() else {
+            return;
+        };
+        let events = consumer.filter_output(bytes);
+        let handshakes = consumer.drain_detected_handshakes();
+        if let Some(events) = events {
+            self.handle_trzsz_consumer_events(events);
+        } else {
+            self.feed_transport_output_to_terminal(bytes);
         }
-        self.handle_trzsz_consumer_events(events);
+        self.handle_trzsz_consumer_events(handshakes);
     }
 
     fn handle_trzsz_consumer_events(&mut self, events: Vec<TrzszConsumerEvent>) {
@@ -567,6 +633,11 @@ impl SshParser {
         let Some(consumer) = self.trzsz_consumer.as_mut() else {
             return false;
         };
+        // An idle transfer filter forwards UTF-8 verbatim. Let the terminal
+        // encoder handle ordinary text; only a live transfer owns cancellation.
+        if !consumer.is_transferring() {
+            return false;
+        }
         let events = consumer.process_terminal_input(text);
         self.handle_trzsz_consumer_events(events);
         true
@@ -681,6 +752,7 @@ impl SshParser {
             &mut self.pending_events,
             bytes,
             self.output_capture,
+            &self.manual,
         );
     }
 
@@ -695,6 +767,20 @@ impl SshParser {
                 self.title = Some(self.default_title.clone());
                 self.pending_events
                     .push(TerminalEvent::TitleChanged(self.default_title.clone()));
+                false
+            }
+            AlacEvent::MimeClipboard(request) => {
+                self.pending_events
+                    .push(TerminalEvent::MimeClipboard(request));
+                false
+            }
+            AlacEvent::ProgramResume(_) => false,
+            AlacEvent::Activity(signals) => {
+                self.pending_events.push(TerminalEvent::Activity(signals));
+                false
+            }
+            AlacEvent::Notification(when) => {
+                self.pending_events.push(TerminalEvent::Notification(when));
                 false
             }
             AlacEvent::Bell => {
@@ -715,6 +801,10 @@ impl SshParser {
                 self.pending_events
                     .push(TerminalEvent::BlinkChanged(blinking));
                 true
+            }
+            AlacEvent::PtyWriteC1(bytes) => {
+                let _ = self.write_protocol_bytes(&bytes);
+                false
             }
             AlacEvent::PtyWrite(text) => {
                 let _ = self.write_protocol_bytes(text.as_bytes());
@@ -819,6 +909,46 @@ impl SshParser {
             && self.modem_consumer.active_transfer_input().is_none()
     }
 
+    pub(super) fn device_reply(
+        &mut self,
+        bytes: zeroize::Zeroizing<Vec<u8>>,
+        cancel: tokio_util::sync::CancellationToken,
+        done: tokio::sync::oneshot::Sender<bool>,
+    ) {
+        if cancel.is_cancelled()
+            || !self.transport_running
+            || self.shell_channel_active()
+            || self.tmux_display.is_active()
+            || self.modem_consumer.active_transfer_input().is_some()
+            || self
+                .trzsz_consumer
+                .as_ref()
+                .is_some_and(TrzszConsumer::is_transferring)
+        {
+            let _ = done.send(false);
+            return;
+        }
+        // Reuse the ordered transport backlog. Only one MIME packet is outstanding.
+        let _ = self.send_command(SshTransportCommand::TrackedData {
+            bytes,
+            // The guard reports permission, not write progress. A pending
+            // first poll must remain cancellable and retry when writable.
+            guard: Some((
+                cancel,
+                Box::new(|send| {
+                    send();
+                    true
+                }),
+            )),
+            completed: Box::new(move |outcome| {
+                let _ = done.send(matches!(
+                    outcome,
+                    oxideterm_ssh::SshTrackedWriteOutcome::Completed
+                ));
+            }),
+        });
+    }
+
     pub(super) fn write_observed_input(
         &mut self,
         bytes: &[u8],
@@ -879,6 +1009,43 @@ impl SshParser {
             }),
         });
         Ok(receipt)
+    }
+
+    // Transfer the queued allocation into the transport on the ordinary path.
+    // In-band protocols still own their transformations and cancellation checks.
+    pub(super) fn write_queued_bytes(
+        &mut self,
+        mut bytes: Zeroizing<Vec<u8>>,
+        protocol: bool,
+    ) -> Result<()> {
+        if self.shell_channel_active() {
+            return Ok(());
+        }
+        if self.tmux_display.is_active() {
+            return if protocol {
+                self.write_protocol_bytes(&bytes)
+            } else {
+                self.write_input(&bytes)
+            };
+        }
+        if self.transport_running && !bytes.is_empty() {
+            self.send_command(SshTransportCommand::Data(std::mem::take(&mut *bytes)))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn write_queued_text(&mut self, mut text: Zeroizing<String>) -> Result<()> {
+        if self.shell_channel_active() {
+            return Ok(());
+        }
+        if !self.tmux_display.is_active() && self.route_trzsz_text_input(&text) {
+            return Ok(());
+        }
+        let bytes = match self.input_encoder.encode_text(&text) {
+            std::borrow::Cow::Owned(encoded) => encoded,
+            std::borrow::Cow::Borrowed(_) => std::mem::take(&mut *text).into_bytes(),
+        };
+        self.write_queued_bytes(Zeroizing::new(bytes), false)
     }
 
     pub(super) fn write_input(&mut self, bytes: &[u8]) -> Result<()> {
@@ -948,6 +1115,18 @@ impl SshParser {
         self.write_input(&bytes)
     }
 
+    pub(super) fn set_graphics_limits(&mut self, limits: crate::GraphicsLimits) {
+        let mut changed = self
+            .engine
+            .set_graphics_limits(limits, GraphicsTarget::Direct(&mut self.graphics));
+        if let Some(controller) = &mut self.tmux_controller {
+            changed |= controller.set_graphics_limits(limits);
+        }
+        if changed {
+            self.pending_events.push(TerminalEvent::Wakeup);
+        }
+    }
+
     pub(super) fn set_palette(&mut self, palette: TerminalPalette) {
         if self.palette == palette {
             return;
@@ -961,6 +1140,18 @@ impl SshParser {
         if !commands.is_empty() {
             self.queue_tmux_commands(commands);
         }
+    }
+
+    pub(super) fn set_legacy_keys(
+        &mut self,
+        keys: oxideterm_terminal_engine::attributes::LegacyKeys,
+    ) {
+        self.term.lock().set_legacy_keys(keys);
+        self.tmux_display.set_legacy_keys(keys);
+    }
+
+    pub(super) fn set_emulation_mode(&mut self, mode: crate::TerminalEmulationMode) {
+        self.term.lock().set_emulation_mode(mode);
     }
 
     pub(super) fn set_unicode_width_policy(&mut self, policy: crate::UnicodeWidthPolicy) {
@@ -989,6 +1180,14 @@ impl SshParser {
         self.output_decoder.reset();
         self.privilege_prompt = TerminalPrivilegePromptStream::default();
         self.encoding_detector.set_encoding(self.encoding);
+    }
+
+    pub(super) fn set_manual_recording(
+        &mut self,
+        feed: Option<oxideterm_terminal_recording::RecordingFeed>,
+    ) -> Result<()> {
+        self.manual.set(feed, self.resize.cols, self.resize.rows);
+        Ok(())
     }
 
     pub(super) fn set_output_capture(&mut self, capture: crate::OutputCapture) {
@@ -1081,7 +1280,7 @@ impl SshParser {
         self.tmux_display.local_point(col, row)
     }
 
-    pub(super) fn tmux_state(&self) -> Option<crate::TmuxUiState> {
+    pub(super) fn tmux_state(&self) -> Option<std::sync::Arc<crate::TmuxUiState>> {
         self.tmux_display.ui_state()
     }
 
@@ -1164,6 +1363,7 @@ impl SshParser {
 
     pub(super) fn resize_with_cell_size(&mut self, resize: TerminalResize) -> Result<()> {
         let grid_changed = self.resize.cols != resize.cols || self.resize.rows != resize.rows;
+        self.manual.resize(resize.cols, resize.rows);
         self.resize = resize;
         let size = TerminalSize {
             cols: resize.cols,
@@ -1173,7 +1373,7 @@ impl SshParser {
         };
         let replies = {
             let mut term = self.term.lock();
-            term.resize(size);
+            term.resize_with_area(size, resize.area());
             self.shell_integration
                 .reflow_command_marks(&term, |event| self.pending_events.push(event));
             self.engine.sync_graphics(&mut self.graphics)
@@ -1190,7 +1390,8 @@ impl SshParser {
             }
         }
         if let Some(controller) = self.tmux_controller.as_mut() {
-            controller.resize(size);
+            let outcome = controller.resize(size, Some(resize));
+            self.queue_internal_tmux_commands(outcome.commands, outcome.replies);
         }
         let _ = self.send_command(SshTransportCommand::Resize {
             cols: resize.cols as u16,

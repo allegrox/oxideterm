@@ -13,51 +13,46 @@ enum SessionManagerMoveInteraction {
     BatchMenu,
     DragDrop,
 }
-pub(super) fn connection_counts_by_group(
-    store: &ConnectionStore,
-    tunnels: &[PersistedForward],
-) -> HashMap<String, usize> {
-    let paths = saved_member_group_paths(store).chain(tunnels.iter().filter_map(|forward| {
-        forward
-            .tunnel
-            .as_ref()
-            .and_then(|profile| profile.group.as_deref())
-    }));
 
-    // Count each saved entry toward its group and every ancestor, not just the
-    // rows that are currently visible in the catalog.
-    let mut counts = HashMap::new();
-    for mut path in paths {
-        while !path.is_empty() {
-            *counts.entry(path).or_insert(0) += 1;
-            let Some((parent, _)) = path.rsplit_once('/') else {
-                break;
-            };
-            path = parent;
-        }
-    }
-    counts
-        .into_iter()
-        .map(|(path, count)| (path.to_owned(), count))
-        .collect()
+fn tunnel_group_paths(tunnels: &[PersistedForward]) -> impl Iterator<Item = &str> {
+    tunnels
+        .iter()
+        .filter_map(|forward| forward.tunnel.as_ref()?.group.as_deref())
 }
 
-/// Group paths of every saved family a Connect Group can open, including each
-/// path's ancestors: a folder whose only members sit in subgroups still
-/// counts as connectable. Tunnels are excluded on purpose — they keep their
-/// own StartTunnels batch.
-pub(super) fn openable_group_paths(store: &ConnectionStore) -> HashSet<String> {
-    let mut paths = HashSet::new();
-    for mut path in saved_member_group_paths(store) {
+pub(super) fn group_membership(
+    store: &ConnectionStore,
+    tunnels: &[PersistedForward],
+    include_counts: bool,
+) -> (HashMap<String, usize>, HashSet<String>) {
+    // The dialog still needs Connect Group eligibility without loading rows.
+    // Tunnels count toward folder totals but use their own StartTunnels batch.
+    let mut counts = HashMap::new();
+    let mut openable = HashSet::new();
+    let members = saved_member_group_paths(store).map(|path| (path, true));
+    let tunnels =
+        tunnel_group_paths(if include_counts { tunnels } else { &[] }).map(|path| (path, false));
+    for (mut path, can_open) in members.chain(tunnels) {
         while !path.is_empty() {
-            paths.insert(path.to_owned());
+            if include_counts {
+                *counts.entry(path).or_insert(0) += 1;
+            }
+            if can_open {
+                openable.insert(path);
+            }
             let Some((parent, _)) = path.rsplit_once('/') else {
                 break;
             };
             path = parent;
         }
     }
-    paths
+    (
+        counts
+            .into_iter()
+            .map(|(path, count)| (path.to_owned(), count))
+            .collect(),
+        openable.into_iter().map(str::to_owned).collect(),
+    )
 }
 
 fn saved_member_group_paths<'a>(store: &'a ConnectionStore) -> impl Iterator<Item = &'a str> {
@@ -137,71 +132,47 @@ pub fn session_group_tree(
     store: &ConnectionStore,
     tunnels: &[PersistedForward],
 ) -> (Vec<String>, HashMap<String, Vec<String>>) {
+    session_group_tree_with_order(store, tunnels, &[])
+}
+
+pub fn session_group_tree_with_order(
+    store: &ConnectionStore,
+    tunnels: &[PersistedForward],
+    group_manual_order: &[String],
+) -> (Vec<String>, HashMap<String, Vec<String>>) {
+    group_tree_with_members(
+        store,
+        tunnels,
+        group_manual_order,
+        saved_member_group_paths(store),
+    )
+}
+
+pub(super) fn group_tree_with_members<'a>(
+    store: &ConnectionStore,
+    tunnels: &'a [PersistedForward],
+    group_manual_order: &[String],
+    members: impl Iterator<Item = &'a str>,
+) -> (Vec<String>, HashMap<String, Vec<String>>) {
     let mut paths = HashSet::new();
     for group in store.groups() {
         add_group_path_segments(group, &mut paths);
     }
-    for saved in tunnels.iter() {
-        if let Some(group) = saved
-            .tunnel
-            .as_ref()
-            .and_then(|profile| profile.group.as_deref())
-        {
-            add_group_path_segments(group, &mut paths);
-        }
-    }
-    for conn in store.connections() {
-        if let Some(group) = conn.group.as_deref() {
-            add_group_path_segments(group, &mut paths);
-        }
-    }
-    for profile in store.serial_profiles() {
-        if let Some(group) = profile.group.as_deref() {
-            add_group_path_segments(group, &mut paths);
-        }
-    }
-    for profile in store.local_terminal_profiles() {
-        if let Some(group) = profile.group.as_deref() {
-            add_group_path_segments(group, &mut paths);
-        }
-    }
-    for profile in store.telnet_profiles() {
-        if let Some(group) = profile.group.as_deref() {
-            add_group_path_segments(group, &mut paths);
-        }
-    }
-    for profile in store.ftp_profiles() {
-        if let Some(group) = profile.group.as_deref() {
-            add_group_path_segments(group, &mut paths);
-        }
-    }
-    for profile in store.mosh_profiles() {
-        if let Some(group) = profile.group.as_deref() {
-            add_group_path_segments(group, &mut paths);
-        }
-    }
-    for profile in store.et_profiles() {
-        if let Some(group) = profile.group.as_deref() {
-            add_group_path_segments(group, &mut paths);
-        }
-    }
-    for profile in store.standalone_sftp_profiles() {
-        if let Some(group) = profile.group.as_deref() {
-            add_group_path_segments(group, &mut paths);
-        }
-    }
-    for profile in store.remote_desktop_profiles() {
-        if let Some(group) = profile.group.as_deref() {
-            add_group_path_segments(group, &mut paths);
-        }
-    }
-    for profile in store.container_profiles() {
-        if let Some(group) = profile.group.as_deref() {
-            add_group_path_segments(group, &mut paths);
-        }
+    for group in members.chain(tunnel_group_paths(tunnels)) {
+        add_group_path_segments(group, &mut paths);
     }
 
-    super::catalog::group_tree_from_paths(paths)
+    super::catalog::group_tree_from_paths_with_order(paths, group_manual_order)
+}
+
+pub(super) enum GroupMember<'a> {
+    Connection(&'a oxideterm_connections::SavedConnection),
+    Mosh(&'a oxideterm_connections::MoshProfile),
+    Et(&'a oxideterm_connections::SavedEtProfile),
+    StandaloneSftp(&'a oxideterm_connections::StandaloneSftpProfile),
+    RemoteDesktop(&'a oxideterm_connections::RemoteDesktopProfile),
+    Ftp(&'a oxideterm_connections::FtpProfile),
+    Plain(SessionManagerOpenTarget),
 }
 
 /// Openable targets displayed under `group`, covering the group itself plus
@@ -211,34 +182,67 @@ pub fn session_targets_in_group(
     store: &ConnectionStore,
     group: &str,
 ) -> Vec<SessionManagerOpenTarget> {
-    // A group connect must open exactly the rows the catalog shows beneath the
-    // group, using the same nested-path rule as delete_group.
-    let mut targets = Vec::new();
-    macro_rules! push_members {
-        ($profiles:expr, $variant:ident) => {
-            for profile in $profiles {
-                if profile
-                    .group
-                    .as_deref()
-                    .is_some_and(|path| session_group_path_is_within(path, group))
-                {
-                    targets.push(SessionManagerOpenTarget::$variant(profile.id.clone()));
-                }
+    group_members(store, group)
+        .into_iter()
+        .map(|member| match member {
+            GroupMember::Connection(c) => SessionManagerOpenTarget::Connection(c.id.clone()),
+            GroupMember::Mosh(p) => SessionManagerOpenTarget::Mosh(p.id.clone()),
+            GroupMember::Et(p) => SessionManagerOpenTarget::Et(p.id.clone()),
+            GroupMember::StandaloneSftp(p) => {
+                SessionManagerOpenTarget::StandaloneSftp(p.id.clone())
             }
+            GroupMember::RemoteDesktop(p) => SessionManagerOpenTarget::RemoteDesktop(p.id.clone()),
+            GroupMember::Ftp(p) => SessionManagerOpenTarget::Ftp(p.id.clone()),
+            GroupMember::Plain(target) => target,
+        })
+        .collect()
+}
+
+pub(super) fn group_members<'a>(store: &'a ConnectionStore, group: &str) -> Vec<GroupMember<'a>> {
+    let mut targets = Vec::new();
+    macro_rules! members {
+        ($profiles:expr, $make:expr) => {
+            targets.extend(
+                $profiles
+                    .iter()
+                    .filter(|profile| {
+                        profile
+                            .group
+                            .as_deref()
+                            .is_some_and(|path| session_group_path_is_within(path, group))
+                    })
+                    .map($make),
+            );
         };
     }
-    push_members!(store.connections(), Connection);
-    push_members!(store.serial_profiles(), Serial);
-    push_members!(store.ble_profiles(), Ble);
-    push_members!(store.local_terminal_profiles(), LocalTerminal);
-    push_members!(store.telnet_profiles(), Telnet);
-    push_members!(store.ftp_profiles(), Ftp);
-    push_members!(store.mosh_profiles(), Mosh);
-    push_members!(store.et_profiles(), Et);
-    push_members!(store.standalone_sftp_profiles(), StandaloneSftp);
-    push_members!(store.remote_desktop_profiles(), RemoteDesktop);
-    push_members!(store.plugin_profiles(), Plugin);
-    push_members!(store.container_profiles(), Container);
+    use SessionManagerOpenTarget as Open;
+    members!(store.connections(), GroupMember::Connection);
+    members!(store.serial_profiles(), |p| GroupMember::Plain(
+        Open::Serial(p.id.clone())
+    ));
+    members!(store.ble_profiles(), |p| GroupMember::Plain(Open::Ble(
+        p.id.clone()
+    )));
+    members!(store.local_terminal_profiles(), |p| GroupMember::Plain(
+        Open::LocalTerminal(p.id.clone())
+    ));
+    members!(store.telnet_profiles(), |p| GroupMember::Plain(
+        Open::Telnet(p.id.clone())
+    ));
+    members!(store.ftp_profiles(), GroupMember::Ftp);
+    members!(store.mosh_profiles(), GroupMember::Mosh);
+    members!(store.et_profiles(), GroupMember::Et);
+    members!(
+        store.standalone_sftp_profiles(),
+        GroupMember::StandaloneSftp
+    );
+    members!(store.remote_desktop_profiles(), GroupMember::RemoteDesktop);
+    members!(store.plugin_profiles(), |p| GroupMember::Plain(
+        Open::Plugin(p.id.clone())
+    ));
+    members!(store.container_profiles(), |p| GroupMember::Plain(
+        Open::Container(p.id.clone())
+    ));
     targets
 }
 
@@ -356,6 +360,11 @@ impl CatalogGroups<'_> {
                                 .unwrap_or_else(|| group.clone())
                         })
                         .collect();
+                    super::rename_group_in_manual_order(
+                        &mut session_manager.group_manual_order,
+                        old_name,
+                        &new_name,
+                    );
                     session_manager.expand_group_path_in_state(&new_name);
                     session_manager.group_editor = None;
                     session_manager.group_name_draft.clear();
@@ -409,6 +418,10 @@ impl CatalogGroups<'_> {
                     session_manager
                         .collapsed_groups
                         .retain(|collapsed| !session_group_path_is_within(collapsed, group));
+                    super::remove_group_from_manual_order(
+                        &mut session_manager.group_manual_order,
+                        group,
+                    );
                     session_manager.show_group_manager =
                         session_manager.reopen_group_manager_after_delete;
                     session_manager.reopen_group_manager_after_delete = false;
@@ -492,33 +505,71 @@ impl CatalogGroups<'_> {
         let mut plugin_ids = Vec::new();
         let mut tunnel_ids = Vec::new();
         let mut container_profile_ids = Vec::new();
-        for target in targets.iter().filter(|target| {
-            // Drop evaluation never writes metadata; only assets whose group changes reach storage.
-            self.session_target_group(target)
-                .is_some_and(|current_group| current_group.as_deref() != group)
-        }) {
-            match target {
-                SessionManagerSelectionTarget::Tunnel(id) => tunnel_ids.push(id.clone()),
-                SessionManagerSelectionTarget::Plugin(id) => plugin_ids.push(id.clone()),
-                SessionManagerSelectionTarget::Connection(id) => connection_ids.push(id.clone()),
-                SessionManagerSelectionTarget::Serial(id) => serial_profile_ids.push(id.clone()),
-                SessionManagerSelectionTarget::Container(id) => {
-                    container_profile_ids.push(id.clone())
+        // Match by family and ID once. Missing targets and same-group drops are no-ops.
+        macro_rules! selected_ids {
+            ($kind:ident) => {
+                targets
+                    .iter()
+                    .filter_map(|target| match target {
+                        SessionManagerSelectionTarget::$kind(id) => Some(id.as_str()),
+                        _ => None,
+                    })
+                    .collect::<HashSet<_>>()
+            };
+        }
+        macro_rules! collect_moves {
+            ($profiles:expr, $kind:ident, $ids:ident) => {
+                let selected = selected_ids!($kind);
+                if !selected.is_empty() {
+                    $ids.extend(
+                        $profiles
+                            .iter()
+                            .filter(|profile| {
+                                profile.group.as_deref() != group
+                                    && selected.contains(profile.id.as_str())
+                            })
+                            .map(|profile| profile.id.clone()),
+                    );
                 }
-                SessionManagerSelectionTarget::Ble(id) => ble_profile_ids.push(id.clone()),
-                SessionManagerSelectionTarget::LocalTerminal(id) => {
-                    local_terminal_profile_ids.push(id.clone())
-                }
-                SessionManagerSelectionTarget::Telnet(id) => telnet_profile_ids.push(id.clone()),
-                SessionManagerSelectionTarget::Ftp(id) => ftp_profile_ids.push(id.clone()),
-                SessionManagerSelectionTarget::Mosh(id) => mosh_profile_ids.push(id.clone()),
-                SessionManagerSelectionTarget::Et(id) => et_profile_ids.push(id.clone()),
-                SessionManagerSelectionTarget::StandaloneSftp(id) => {
-                    standalone_sftp_profile_ids.push(id.clone())
-                }
-                SessionManagerSelectionTarget::RemoteDesktop(id) => {
-                    remote_desktop_ids.push(id.clone())
-                }
+            };
+        }
+        collect_moves!(self.store.connections(), Connection, connection_ids);
+        collect_moves!(self.store.serial_profiles(), Serial, serial_profile_ids);
+        collect_moves!(self.store.ble_profiles(), Ble, ble_profile_ids);
+        collect_moves!(
+            self.store.local_terminal_profiles(),
+            LocalTerminal,
+            local_terminal_profile_ids
+        );
+        collect_moves!(self.store.telnet_profiles(), Telnet, telnet_profile_ids);
+        collect_moves!(self.store.ftp_profiles(), Ftp, ftp_profile_ids);
+        collect_moves!(self.store.mosh_profiles(), Mosh, mosh_profile_ids);
+        collect_moves!(self.store.et_profiles(), Et, et_profile_ids);
+        collect_moves!(
+            self.store.standalone_sftp_profiles(),
+            StandaloneSftp,
+            standalone_sftp_profile_ids
+        );
+        collect_moves!(
+            self.store.remote_desktop_profiles(),
+            RemoteDesktop,
+            remote_desktop_ids
+        );
+        collect_moves!(self.store.plugin_profiles(), Plugin, plugin_ids);
+        collect_moves!(
+            self.store.container_profiles(),
+            Container,
+            container_profile_ids
+        );
+        let selected = selected_ids!(Tunnel);
+        for saved in &self.tunnels {
+            if saved
+                .tunnel
+                .as_ref()
+                .is_some_and(|profile| profile.group.as_deref() != group)
+                && selected.contains(saved.id.as_str())
+            {
+                tunnel_ids.push(saved.id.clone());
             }
         }
         let has_group_changes = !connection_ids.is_empty()
@@ -620,86 +671,6 @@ impl CatalogGroups<'_> {
         }
     }
 
-    fn session_target_group(
-        &self,
-        target: &SessionManagerSelectionTarget,
-    ) -> Option<Option<String>> {
-        // Returning an outer Option distinguishes missing assets from the ungrouped root.
-        match target {
-            SessionManagerSelectionTarget::Tunnel(id) => {
-                return self
-                    .tunnels
-                    .iter()
-                    .cloned()
-                    .into_iter()
-                    .find(|saved| &saved.id == id)
-                    .and_then(|saved| saved.tunnel)
-                    .map(|profile| profile.group);
-            }
-            SessionManagerSelectionTarget::Plugin(id) => self
-                .store
-                .plugin_profiles()
-                .iter()
-                .find(|p| &p.id == id)
-                .map(|p| p.group.as_deref()),
-            SessionManagerSelectionTarget::Ftp(id) => self
-                .store
-                .get_ftp_profile(id)
-                .map(|profile| profile.group.as_deref()),
-            SessionManagerSelectionTarget::Connection(id) => self
-                .store
-                .get(id)
-                .map(|connection| connection.group.as_deref()),
-            SessionManagerSelectionTarget::Serial(id) => self
-                .store
-                .serial_profiles()
-                .iter()
-                .find(|profile| profile.id == id.as_str())
-                .map(|profile| profile.group.as_deref()),
-            SessionManagerSelectionTarget::Container(id) => self
-                .store
-                .container_profiles()
-                .iter()
-                .find(|profile| profile.id == id.as_str())
-                .map(|profile| profile.group.as_deref()),
-            SessionManagerSelectionTarget::Ble(id) => self
-                .store
-                .ble_profiles()
-                .iter()
-                .find(|profile| profile.id == id.as_str())
-                .map(|profile| profile.group.as_deref()),
-            SessionManagerSelectionTarget::LocalTerminal(id) => self
-                .store
-                .local_terminal_profiles()
-                .iter()
-                .find(|profile| profile.id == id.as_str())
-                .map(|profile| profile.group.as_deref()),
-            SessionManagerSelectionTarget::Telnet(id) => self
-                .store
-                .telnet_profiles()
-                .iter()
-                .find(|profile| profile.id == id.as_str())
-                .map(|profile| profile.group.as_deref()),
-            SessionManagerSelectionTarget::Mosh(id) => self
-                .store
-                .get_mosh_profile(id)
-                .map(|profile| profile.group.as_deref()),
-            SessionManagerSelectionTarget::Et(id) => self
-                .store
-                .get_et_profile(id)
-                .map(|profile| profile.group.as_deref()),
-            SessionManagerSelectionTarget::StandaloneSftp(id) => self
-                .store
-                .get_standalone_sftp_profile(id)
-                .map(|profile| profile.group.as_deref()),
-            SessionManagerSelectionTarget::RemoteDesktop(id) => self
-                .store
-                .get_remote_desktop_profile(id)
-                .map(|profile| profile.group.as_deref()),
-        }
-        .map(|group| group.map(str::to_string))
-    }
-
     pub fn cancel_session_group_editor(&self, cx: &mut App) {
         self.manager
             .update(cx, SessionManagerState::cancel_group_editor);
@@ -710,12 +681,9 @@ impl CatalogGroups<'_> {
         ids: &[String],
         group: Option<&str>,
     ) -> Result<Vec<(String, Option<String>)>, String> {
-        let groups = self
-            .tunnels
-            .clone()
-            .into_iter()
-            .filter(|saved| ids.contains(&saved.id))
-            .map(|saved| (saved.id, group.map(str::to_string)))
+        let groups = ids
+            .iter()
+            .map(|id| (id.clone(), group.map(str::to_string)))
             .collect::<Vec<_>>();
         self.apply_tunnel_groups(&groups)
     }
@@ -727,15 +695,14 @@ impl CatalogGroups<'_> {
     ) -> Result<Vec<(String, Option<String>)>, String> {
         let groups = self
             .tunnels
-            .clone()
-            .into_iter()
+            .iter()
             .filter_map(|saved| {
-                let group = saved.tunnel?.group?;
+                let group = saved.tunnel.as_ref()?.group.as_deref()?;
                 let suffix = group.strip_prefix(old)?;
                 if !suffix.is_empty() && !suffix.starts_with('/') {
                     return None;
                 }
-                Some((saved.id, new.map(|new| format!("{new}{suffix}"))))
+                Some((saved.id.clone(), new.map(|new| format!("{new}{suffix}"))))
             })
             .collect::<Vec<_>>();
         self.apply_tunnel_groups(&groups)
@@ -752,12 +719,23 @@ impl CatalogGroups<'_> {
             .forward_store
             .as_ref()
             .ok_or_else(|| self.i18n.t("ssh_tunnel.save_failed"))?;
+        let changed = groups
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<HashSet<_>>();
         let before = self
             .tunnels
-            .clone()
-            .into_iter()
-            .filter(|saved| groups.iter().any(|(id, _)| id == &saved.id))
-            .map(|saved| (saved.id, saved.tunnel.and_then(|profile| profile.group)))
+            .iter()
+            .filter(|saved| changed.contains(saved.id.as_str()))
+            .map(|saved| {
+                (
+                    saved.id.clone(),
+                    saved
+                        .tunnel
+                        .as_ref()
+                        .and_then(|profile| profile.group.clone()),
+                )
+            })
             .collect();
         store
             .update_tunnel_groups(groups)

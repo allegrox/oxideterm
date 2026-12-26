@@ -61,10 +61,19 @@ pub struct SettingsSurfaceFrame {
     pub groups: Vec<Vec<SettingsTab>>,
 }
 
+/// A snapshot lives only for the section callbacks of one desktop layout.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Default)]
+pub struct SettingsLayoutData {
+    pub collections: Rc<[oxideterm_ai::RagCollectionResponse]>,
+    pub clients: Rc<[oxideterm_public_mcp::ClientProjection]>,
+    pub approvals: Rc<[oxideterm_public_mcp::ApprovalProjection]>,
+}
+
 /// The application supplies data and window operations; the surface owns page layout.
 #[cfg(not(target_family = "wasm"))]
 pub struct SettingsSurfaceBindings {
-    pub frame: Rc<dyn Fn(&App) -> Option<SettingsSurfaceFrame>>,
+    pub frame: Rc<dyn Fn(&mut SettingsLayoutData, &App) -> Option<SettingsSurfaceFrame>>,
     pub page: Rc<
         dyn for<'a> Fn(
             SettingsSectionId,
@@ -72,7 +81,9 @@ pub struct SettingsSurfaceBindings {
             &'a App,
         ) -> Option<SettingsPageFrame<'a>>,
     >,
-    pub prepare_page: Rc<dyn Fn(SettingsSectionId, &mut App) -> Option<PreparedSettingsPage>>,
+    pub prepare_page: Rc<
+        dyn Fn(SettingsSectionId, &SettingsLayoutData, &mut App) -> Option<PreparedSettingsPage>,
+    >,
     pub scrolled: Rc<dyn Fn(&mut App)>,
     pub keybinding_note: Rc<dyn Fn(String, u32, &mut App) -> Option<AnyElement>>,
     pub dispatch: Rc<dyn Fn(SettingsSurfaceRequest, &mut Window, &mut App)>,
@@ -100,6 +111,25 @@ pub struct SettingsSurfaceView {
 
 #[cfg(not(target_family = "wasm"))]
 impl SettingsSurfaceView {
+    pub fn handle_scroll_key(
+        &self,
+        key: &gpui::Keystroke,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let settings = self.settings.read(cx);
+        if !self.navigation.scroll_key(
+            key,
+            settings.settings_search_open(),
+            settings.section_list.state(),
+            window,
+        ) {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
     pub fn follow_knowledge_progress<T: 'static>(
         &self,
         source: &Entity<T>,
@@ -142,10 +172,35 @@ impl SettingsSurfaceView {
 
 #[derive(Default)]
 struct NavigationState {
+    sidebar_active: Rc<std::cell::Cell<bool>>,
     nav_scroll: ScrollHandle,
     search_scroll: ScrollHandle,
     motion: UserSegmentedControlMotionState,
     tasks: HashMap<&'static str, Task<()>>,
+}
+
+impl NavigationState {
+    fn scroll_key(
+        &self,
+        key: &gpui::Keystroke,
+        search: bool,
+        list: &gpui::ListState,
+        window: &Window,
+    ) -> bool {
+        let Some(key) = oxideterm_gpui_ui::scroll::ScrollKey::from_keystroke(key) else {
+            return false;
+        };
+        let sidebar = if search {
+            &self.search_scroll
+        } else {
+            &self.nav_scroll
+        };
+        if self.sidebar_active.get() && sidebar.max_offset().y > px(0.) {
+            key.scroll_handle(sidebar, window.line_height())
+        } else {
+            key.scroll_list(list, window.line_height())
+        }
+    }
 }
 
 trait SettingsRouteOwner: Sized + 'static {
@@ -369,7 +424,8 @@ fn page_switcher<T: SettingsRouteOwner, Page: Copy + Eq + 'static>(
 #[cfg(not(target_family = "wasm"))]
 impl Render for SettingsSurfaceView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(frame) = (self.bindings.frame)(cx) else {
+        let mut data = SettingsLayoutData::default();
+        let Some(frame) = (self.bindings.frame)(&mut data, cx) else {
             return div().into_any_element();
         };
         let settings = self.settings.read(cx);
@@ -394,7 +450,11 @@ impl Render for SettingsSurfaceView {
                     .iter()
                     .filter(|result| {
                         result.section != SettingsSectionId::KnowledgeDocuments
-                            || (self.bindings.knowledge_available)(cx)
+                            || if tab == SettingsTab::Knowledge {
+                                !data.collections.is_empty()
+                            } else {
+                                (self.bindings.knowledge_available)(cx)
+                            }
                     })
                     .collect(),
             })
@@ -442,7 +502,7 @@ impl Render for SettingsSurfaceView {
                     return switcher;
                 }
 
-                let prepared = prepare_page(id, cx);
+                let prepared = prepare_page(id, &data, cx);
                 if let Some(page) = page(id, prepared, cx) {
                     page.render(&settings_owner, id, cx)
                 } else {
@@ -450,7 +510,14 @@ impl Render for SettingsSurfaceView {
                 }
             },
         );
-        settings_layout(&tokens, has_background, navigation, content).into_any_element()
+        settings_layout(
+            &tokens,
+            has_background,
+            &self.navigation,
+            navigation,
+            content,
+        )
+        .into_any_element()
     }
 }
 
@@ -545,10 +612,13 @@ fn settings_content(
 fn settings_layout(
     tokens: &ThemeTokens,
     has_background: bool,
+    state: &NavigationState,
     navigation: AnyElement,
     content: AnyElement,
 ) -> gpui::Div {
+    let sidebar_active = state.sidebar_active.clone();
     div()
+        .capture_any_mouse_down(move |_, _, _| sidebar_active.set(false))
         .size_full()
         .relative()
         .flex()
@@ -585,7 +655,7 @@ fn page_header(
                 .w_full()
                 .min_w(px(0.0))
                 .text_size(px(size))
-                .font_weight(gpui::FontWeight::MEDIUM)
+                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(rgb(tokens.ui.text_heading))
                 .line_height(px(size + 6.0))
                 .child(frame.i18n.t(tab.title_key())),
@@ -628,7 +698,7 @@ fn page_header(
                 div()
                     .h(px(1.0))
                     .w_full()
-                    .bg(rgba((tokens.ui.border << 8) | 0x66)),
+                    .bg(rgba((tokens.ui.border << 8) | 0x3d)),
             )
         })
         .into_any_element()
@@ -650,9 +720,9 @@ mod tests {
             SettingsSurfaceView::new(
                 settings.clone(),
                 SettingsSurfaceBindings {
-                    frame: Rc::new(|_| None),
+                    frame: Rc::new(|_, _| None),
                     page: Rc::new(|_, _, _| None),
-                    prepare_page: Rc::new(|_, _| None),
+                    prepare_page: Rc::new(|_, _, _| None),
                     scrolled: Rc::new(|_| {}),
                     keybinding_note: Rc::new(|_, _, _| None),
                     dispatch: Rc::new(|_, _, _| {}),
@@ -714,7 +784,7 @@ mod tests {
             SettingsSurfaceView::new(
                 settings.clone(),
                 SettingsSurfaceBindings {
-                    frame: Rc::new(move |cx| {
+                    frame: Rc::new(move |_, cx| {
                         let route = state.read(cx).route_snapshot();
                         let counts = SettingsDynamicSectionCounts {
                             connections_page: route.connections_page,
@@ -741,7 +811,7 @@ mod tests {
                         })
                     }),
                     page: Rc::new(|_, _, _| None),
-                    prepare_page: Rc::new(|_, _| None),
+                    prepare_page: Rc::new(|_, _, _| None),
                     scrolled: Rc::new(|_| {}),
                     keybinding_note: Rc::new(|_, _, _| None),
                     dispatch: Rc::new(|request, _, _| {

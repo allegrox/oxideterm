@@ -17,9 +17,9 @@ pub fn title(tokens: &ThemeTokens, icon: AnyElement, label: AnyElement) -> AnyEl
                 .flex_1()
                 .min_w(px(0.0))
                 .truncate()
-                .text_size(px(tokens.metrics.titlebar_label_font_size))
+                .text_size(px(tokens.metrics.sidebar_title_font_size))
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(rgb(theme.text))
+                .text_color(rgb(theme.text_secondary))
                 .child(label),
         )
         .into_any_element()
@@ -28,12 +28,25 @@ pub fn panel(
     tokens: &ThemeTokens,
     header: Div,
     title: AnyElement,
-    toggle: Option<AnyElement>,
+    toolbar: Option<AnyElement>,
     content: AnyElement,
     chrome: Rgba,
     divider: Rgba,
     background: Rgba,
 ) -> AnyElement {
+    // Keep the draggable caption at its intrinsic width. The host selector
+    // must be a sibling of the drag region for native title-bar hit testing.
+    let title = if toolbar.is_some() {
+        div()
+            .h_full()
+            .flex()
+            .min_w_0()
+            .max_w(relative(0.45))
+            .child(title)
+            .into_any_element()
+    } else {
+        title
+    };
     div()
         .relative()
         .flex_1()
@@ -49,7 +62,9 @@ pub fn panel(
                 .flex_col()
                 .overflow_hidden()
                 .when_some(
-                    oxideterm_gpui_ui::in_app_frosted_glass_blur(16.0),
+                    (background.a > 0.0)
+                        .then(|| oxideterm_gpui_ui::in_app_frosted_glass_blur(16.0))
+                        .flatten(),
                     |region, radius| region.backdrop_blur(radius),
                 )
                 .child(
@@ -71,9 +86,13 @@ pub fn panel(
                         // cannot fall through to a scrollable tool body.
                         .occlude()
                         .border_b_1()
-                        .border_color(divider)
+                        .border_color(if tokens.is_modern_shell() {
+                            oxideterm_gpui_ui::hairline_divider_color(tokens, background.a < 0.99)
+                        } else {
+                            divider
+                        })
                         .child(title)
-                        .children(toggle),
+                        .children(toolbar),
                 )
                 .child(
                     div()

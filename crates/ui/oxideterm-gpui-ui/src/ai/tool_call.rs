@@ -19,7 +19,7 @@ pub fn ai_tool_block(tokens: &ThemeTokens) -> Div {
 pub fn ai_tool_heading(tokens: &ThemeTokens, label: impl Into<String>) -> Div {
     div()
         .px(px(tokens.spacing.one / 2.0))
-        .text_size(px(AI_TEXT_10))
+        .text_size(px(ai_text_2xs(tokens)))
         .font_weight(FontWeight::MEDIUM)
         .text_color(muted_text(tokens, AI_MUTED_TEXT_40_ALPHA))
         .child(label.into())
@@ -31,37 +31,46 @@ pub fn ai_tool_condensed_toggle(
     icon: impl IntoElement,
     expanded: bool,
 ) -> Div {
+    let modern = tokens.is_modern_shell();
+    let hover_bg = if modern {
+        crate::surface::control_soft_hover_color(tokens)
+    } else {
+        bg_alpha(tokens, tokens.ui.bg_hover, AI_CHAT_INPUT_BORDER_ALPHA)
+    };
     div()
         .w_full()
         .flex()
         .items_center()
         .gap(px(tokens.spacing.one + tokens.spacing.one / 2.0))
-        .rounded(px(tokens.radii.md))
-        .px(px(tokens.spacing.two))
-        .py(px(tokens.spacing.one))
-        .bg(bg_alpha(tokens, tokens.ui.bg_hover, 0x33))
-        .text_size(px(AI_TEXT_10))
+        .rounded(px(if modern {
+            tokens.radii.md.max(8.0)
+        } else {
+            tokens.radii.md
+        }))
+        .px(px(if modern { 10.0 } else { tokens.spacing.two }))
+        .py(px(if modern { 5.0 } else { tokens.spacing.one }))
+        .bg(if modern {
+            crate::surface::control_soft_fill_color(tokens)
+        } else {
+            bg_alpha(tokens, tokens.ui.bg_hover, 0x33)
+        })
+        .text_size(px(ai_text_2xs(tokens)))
         .text_color(muted_text(tokens, AI_MUTED_TEXT_40_ALPHA))
         .cursor_pointer()
-        .hover(|style| {
-            style.bg(bg_alpha(
-                tokens,
-                tokens.ui.bg_hover,
-                AI_CHAT_INPUT_BORDER_ALPHA,
-            ))
-        })
+        .hover(move |style| style.bg(hover_bg))
         .child(icon)
         .child(label.into())
         .when(expanded, |toggle| {
-            toggle.border_b_1().border_color(bg_alpha(
-                tokens,
-                tokens.ui.border,
-                AI_CHAT_INPUT_FOOTER_BORDER_ALPHA,
-            ))
+            toggle.border_b_1().border_color(if modern {
+                crate::surface::hairline_divider_color(tokens, false)
+            } else {
+                bg_alpha(tokens, tokens.ui.border, AI_CHAT_INPUT_FOOTER_BORDER_ALPHA)
+            })
         })
 }
 
 pub fn ai_tool_item(tokens: &ThemeTokens, call: &AiToolCallView) -> Div {
+    let modern = tokens.is_modern_shell();
     let pending = call.status == AiToolStatus::PendingApproval;
     let pending_tone = if call.pending_denied_command {
         AiTone::Red
@@ -71,7 +80,12 @@ pub fn ai_tool_item(tokens: &ThemeTokens, call: &AiToolCallView) -> Div {
     div()
         .min_w_0()
         .overflow_hidden()
-        .rounded(px(tokens.radii.sm))
+        .rounded(px(if modern {
+            tokens.radii.lg.max(10.0)
+        } else {
+            tokens.radii.sm
+        }))
+        .when(modern && pending, |item| item.clip_rounded())
         // Approval remains distinct; ordinary calls share the message surface.
         .when(pending, |item| {
             item.border_1()
@@ -87,20 +101,34 @@ pub fn ai_tool_item_header(
     status_icon: impl IntoElement,
     chevron_icon: impl IntoElement,
 ) -> Div {
+    let modern = tokens.is_modern_shell();
+    let hover_bg = if modern {
+        crate::surface::control_soft_hover_color(tokens)
+    } else {
+        bg_alpha(tokens, tokens.ui.bg_hover, AI_HOVER_BG_ALPHA)
+    };
     div()
         .w_full()
         .flex()
         .items_center()
         .gap(px(tokens.spacing.one + tokens.spacing.one / 2.0))
-        .px(px(tokens.spacing.one))
-        .py(px(tokens.spacing.one))
-        .rounded(px(tokens.radii.sm))
+        .px(px(if modern { 8.0 } else { tokens.spacing.one }))
+        .py(px(if modern { 5.0 } else { tokens.spacing.one }))
+        .rounded(px(if modern {
+            tokens.radii.md.max(8.0)
+        } else {
+            tokens.radii.sm
+        }))
         .when(expanded, |header| {
-            header.bg(bg_alpha(tokens, tokens.ui.bg_hover, AI_CHIP_BG_ALPHA))
+            header.bg(if modern {
+                crate::surface::control_soft_fill_color(tokens)
+            } else {
+                bg_alpha(tokens, tokens.ui.bg_hover, AI_CHIP_BG_ALPHA)
+            })
         })
-        .text_size(px(AI_TEXT_12))
+        .text_size(px(ai_text_xs(tokens)))
         .cursor_pointer()
-        .hover(|style| style.bg(bg_alpha(tokens, tokens.ui.bg_hover, AI_HOVER_BG_ALPHA)))
+        .hover(move |style| style.bg(hover_bg))
         .child(chevron_icon)
         .when(call.status != AiToolStatus::Completed, |header| {
             header.child(status_icon)
@@ -139,7 +167,7 @@ pub fn ai_tool_item_header(
                 header.child(
                     div()
                         .flex_none()
-                        .text_size(px(AI_TEXT_10))
+                        .text_size(px(ai_text_2xs(tokens)))
                         .text_color(rgb(tokens.ui.text_muted))
                         .child(duration),
                 )
@@ -154,7 +182,7 @@ pub fn ai_tool_badge(tokens: &ThemeTokens, tone: AiTone, label: impl Into<String
         .flex_none()
         .min_w_0()
         .max_w_full()
-        .text_size(px(AI_TEXT_10))
+        .text_size(px(ai_text_2xs(tokens)))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(tone_color(tokens, tone)))
         .child(label.into())
@@ -173,7 +201,11 @@ pub fn ai_tool_approval_bar(
         .px(px(tokens.spacing.two))
         .py(px(tokens.spacing.one + tokens.spacing.one / 2.0))
         .border_t_1()
-        .border_color(bg_alpha(tokens, tokens.ui.border, 0x26))
+        .border_color(if tokens.is_modern_shell() {
+            crate::surface::hairline_divider_color(tokens, false)
+        } else {
+            bg_alpha(tokens, tokens.ui.border, 0x26)
+        })
         .child(warning)
         .child(approve)
         .child(reject)
@@ -185,17 +217,29 @@ pub fn ai_tool_approval_button(
     approve: bool,
     icon: impl IntoElement,
 ) -> Div {
+    let modern = tokens.is_modern_shell();
     let tone = if approve { AiTone::Green } else { AiTone::Red };
     div()
         .flex()
         .items_center()
         .gap(px(tokens.spacing.one))
-        .rounded(px(tokens.radii.md))
-        .px(px(tokens.spacing.two))
-        .py(px(tokens.spacing.one / 2.0))
+        .rounded(px(if modern {
+            tokens.radii.md.max(8.0)
+        } else {
+            tokens.radii.md
+        }))
+        .when(modern, |btn| {
+            btn.border_1().border_color(tone_border(tokens, tone, 0x4d))
+        })
+        .px(px(if modern { 10.0 } else { tokens.spacing.two }))
+        .py(px(if modern {
+            4.0
+        } else {
+            tokens.spacing.one / 2.0
+        }))
         .bg(tone_bg(tokens, tone, AI_TOOL_APPROVAL_BG_ALPHA))
         .text_color(rgb(tone_color(tokens, tone)))
-        .text_size(px(AI_TEXT_10))
+        .text_size(px(ai_text_2xs(tokens)))
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
         .hover(|style| style.bg(tone_bg(tokens, tone, AI_TOOL_APPROVAL_HOVER_ALPHA)))
@@ -206,7 +250,11 @@ pub fn ai_tool_approval_button(
 pub fn ai_tool_details(tokens: &ThemeTokens) -> Div {
     div()
         .border_t_1()
-        .border_color(bg_alpha(tokens, tokens.ui.border, 0x26))
+        .border_color(if tokens.is_modern_shell() {
+            crate::surface::hairline_divider_color(tokens, false)
+        } else {
+            bg_alpha(tokens, tokens.ui.border, 0x26)
+        })
         .px(px(tokens.spacing.two))
         .py(px(tokens.spacing.one + tokens.spacing.one / 2.0))
         .flex()
@@ -221,7 +269,7 @@ pub fn ai_tool_section_label(
 ) -> Div {
     div()
         .mb(px(tokens.spacing.one / 2.0))
-        .text_size(px(AI_TEXT_9))
+        .text_size(px(ai_text_2xs(tokens)))
         .font_weight(FontWeight::MEDIUM)
         .text_color(if let Some(tone) = tone {
             bg_alpha(tokens, tone_color(tokens, tone), 0xb3)
@@ -239,15 +287,29 @@ pub fn ai_tool_pre(
     mono_font_family: SharedString,
     scroll_handle: &ScrollHandle,
 ) -> Stateful<Div> {
+    let modern = tokens.is_modern_shell();
     div()
         .id(id)
         .max_h(px(max_height))
         .overflow_hidden()
         .track_scroll(scroll_handle)
-        .bg(bg_alpha(tokens, tokens.ui.bg, 0x80))
-        .px(px(tokens.spacing.one + tokens.spacing.one / 2.0))
-        .py(px(tokens.spacing.one))
-        .text_size(px(AI_TEXT_10))
+        .when(modern, |pre| {
+            pre.rounded(px(tokens.radii.md.max(8.0)))
+                .border_1()
+                .border_color(crate::surface::control_border_color(tokens))
+        })
+        .bg(if modern {
+            crate::surface::control_field_fill_color(tokens)
+        } else {
+            bg_alpha(tokens, tokens.ui.bg, 0x80)
+        })
+        .px(px(if modern {
+            10.0
+        } else {
+            tokens.spacing.one + tokens.spacing.one / 2.0
+        }))
+        .py(px(if modern { 8.0 } else { tokens.spacing.one }))
+        .text_size(px(ai_text_2xs(tokens)))
         // Tauri maps tool argument/output <pre> blocks to var(--terminal-font-family).
         .font_family(mono_font_family)
         .text_color(muted_text(tokens, AI_MUTED_TEXT_60_ALPHA))
@@ -257,7 +319,9 @@ pub fn ai_tool_pre(
             move |event: &ScrollEvent, window, cx| {
                 let old_offset = scroll_handle.offset();
                 let max_offset = scroll_handle.max_offset();
-                let delta = event.delta.pixel_delta(window.line_height());
+                let delta = event
+                    .delta
+                    .pixel_delta_for_viewport(window.line_height(), scroll_handle.bounds().size);
                 let mut next_offset = old_offset;
 
                 if max_offset.x > px(0.0) {

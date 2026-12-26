@@ -7,12 +7,32 @@ use std::sync::Arc;
 use crate::screen::ClipboardType;
 use crate::attributes::Rgb;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NotificationWhen {
+    Always,
+    Unfocused,
+    Invisible,
+}
+
+impl NotificationWhen {
+    pub fn allows(self, visible: bool, focused: bool) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Unfocused => !focused,
+            Self::Invisible => !visible && !focused,
+        }
+    }
+}
+
 /// Terminal event.
 ///
 /// These events instruct the UI over changes that can't be handled by the terminal emulation layer
 /// itself.
 #[derive(Clone)]
 pub enum Event {
+    MimeClipboard(Arc<crate::clipboard::Request>),
+    ProgramResume(Arc<zeroize::Zeroizing<Vec<u8>>>),
+    Activity(crate::signals::Signals),
     /// Grid has changed possibly requiring a mouse cursor shape change.
     MouseCursorDirty,
 
@@ -42,6 +62,7 @@ pub enum Event {
 
     /// Write some text to the PTY.
     PtyWrite(String),
+    PtyWriteC1(Vec<u8>),
 
     /// Request to write the text area size.
     TextAreaSizeRequest(Arc<dyn Fn(WindowSize) -> String + Sync + Send + 'static>),
@@ -54,6 +75,9 @@ pub enum Event {
 
     /// Terminal bell ring.
     Bell,
+
+    /// Untrusted requests carry no text and grant no permission.
+    Notification(NotificationWhen),
 
     /// Shutdown request.
     Exit,
@@ -71,12 +95,17 @@ impl Debug for Event {
             Event::ColorRequest(index, _) => write!(f, "ColorRequest({index})"),
             Event::ColorSchemeRequest => write!(f, "ColorSchemeRequest"),
             Event::PtyWrite(text) => write!(f, "PtyWrite({text})"),
+            Event::PtyWriteC1(_) => write!(f, "PtyWriteC1"),
             Event::Title(title) => write!(f, "Title({title})"),
             Event::CursorBlinkingChange => write!(f, "CursorBlinkingChange"),
             Event::MouseCursorDirty => write!(f, "MouseCursorDirty"),
             Event::ResetTitle => write!(f, "ResetTitle"),
             Event::Wakeup => write!(f, "Wakeup"),
             Event::Bell => write!(f, "Bell"),
+            Event::Notification(_) => write!(f, "Notification"),
+            Event::Activity(_) => write!(f, "Activity"),
+            Event::MimeClipboard(_) => write!(f, "MimeClipboard"),
+            Event::ProgramResume(_) => write!(f, "ProgramResume"),
             Event::Exit => write!(f, "Exit"),
             Event::ChildExit(status) => write!(f, "ChildExit({status:?})"),
         }

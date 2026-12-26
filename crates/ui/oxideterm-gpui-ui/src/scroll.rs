@@ -8,10 +8,132 @@ use gpui::{
 
 const SCROLLBAR_LAYER_WIDTH: f32 = 10.0;
 const SCROLLBAR_THUMB_WIDTH: f32 = 5.0;
+const SCROLLBAR_THUMB_HOVER_WIDTH: f32 = 7.0;
 const SCROLLBAR_THUMB_RADIUS: f32 = 3.0;
+const SCROLLBAR_THUMB_HOVER_RADIUS: f32 = 3.5;
 const SCROLLBAR_THUMB_RIGHT_INSET: f32 = 2.0;
 const SCROLLBAR_MIN_THUMB_LENGTH: f32 = 32.0;
-const SCROLLBAR_THUMB_ALPHA: f32 = 0.28;
+const SCROLLBAR_THUMB_ALPHA: f32 = 0.32;
+const SCROLLBAR_THUMB_TRACK_HOVER_ALPHA: f32 = 0.56;
+const SCROLLBAR_THUMB_HOVER_ALPHA: f32 = 0.72;
+const SCROLLBAR_TRACK_HOVER_ALPHA: f32 = 0.06;
+
+/// Navigation is opt-in: only the focused list or page may interpret these keys.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ScrollKey {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
+impl ScrollKey {
+    pub fn from_keystroke(key: &gpui::Keystroke) -> Option<Self> {
+        let m = key.modifiers;
+        if m.control || m.platform || m.alt || m.shift {
+            return None;
+        }
+        Some(match key.key.as_str() {
+            "up" | "arrowup" => Self::Up,
+            "down" | "arrowdown" => Self::Down,
+            "pageup" | "page_up" => Self::PageUp,
+            "pagedown" | "page_down" => Self::PageDown,
+            "home" => Self::Home,
+            "end" => Self::End,
+            _ => return None,
+        })
+    }
+
+    pub fn scroll_handle(self, handle: &ScrollHandle, line: gpui::Pixels) -> bool {
+        self.scroll(&ScrollbarHandle::Scroll(handle.clone()), line)
+    }
+
+    pub fn scroll_list(self, state: &gpui::ListState, line: gpui::Pixels) -> bool {
+        if self == Self::End {
+            // Variable-height items may not have been measured yet.
+            state.scroll_to_end();
+            return true;
+        }
+        self.scroll(&ScrollbarHandle::List(state.clone()), line)
+    }
+
+    fn scroll(self, handle: &ScrollbarHandle, line: gpui::Pixels) -> bool {
+        let offset = handle.offset();
+        let limit = handle.max_offset().y.max(px(0.));
+        let page = gpui::ScrollDelta::page_step(handle.bounds().size.height, line);
+        let y = match self {
+            Self::Up => offset.y + line,
+            Self::Down => offset.y - line,
+            Self::PageUp => offset.y + page,
+            Self::PageDown => offset.y - page,
+            Self::Home => px(0.),
+            Self::End => -limit,
+        }
+        .clamp(-limit, px(0.));
+        if y == offset.y {
+            return false;
+        }
+        handle.set_offset(Point::new(offset.x, y));
+        true
+    }
+
+    /// Move by complete rows in the measured viewport. Page keys move the
+    /// viewport even if the next selected row was already visible.
+    pub fn navigate_rows(
+        self,
+        handle: &gpui::UniformListScrollHandle,
+        spec: crate::virtual_list::TauriVirtualListSpec,
+        current: Option<usize>,
+        count: usize,
+        wrap_arrows: bool,
+    ) -> Option<usize> {
+        use crate::virtual_list::{TauriVirtualScrollAlign, scroll_tauri_virtual_list_to_index};
+        let last = count.checked_sub(1)?;
+        let base = handle.0.borrow().base_handle.clone();
+        let height = base.bounds().size.height;
+        if spec.row_height <= px(0.) {
+            return None;
+        }
+        let top = ((-base.offset().y / spec.row_height) as usize).min(last);
+        let step = ((height / spec.row_height) as usize)
+            .saturating_sub(1)
+            .max(1);
+        let next = match self {
+            Self::Home => 0,
+            Self::End => last,
+            Self::Up => match current {
+                None | Some(0) if wrap_arrows => last,
+                _ => current.map_or(top, |i| i.saturating_sub(1)),
+            },
+            Self::Down => match current {
+                Some(i) if i == last && wrap_arrows => 0,
+                _ => current.map_or(if wrap_arrows { 0 } else { top }, |i| (i + 1).min(last)),
+            },
+            Self::PageUp | Self::PageDown => {
+                let from = current
+                    .filter(|i| (top..=top.saturating_add(step)).contains(i))
+                    .unwrap_or(top);
+                let advance = |i: usize| {
+                    if self == Self::PageUp {
+                        i.saturating_sub(step)
+                    } else {
+                        i.saturating_add(step).min(last)
+                    }
+                };
+                let max = (spec.row_height * count as f32 - height).max(px(0.));
+                base.set_offset(Point::new(
+                    base.offset().x,
+                    -(spec.row_height * advance(top) as f32).min(max),
+                ));
+                advance(from)
+            }
+        };
+        scroll_tauri_virtual_list_to_index(handle, next, spec, TauriVirtualScrollAlign::Nearest);
+        Some(next)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ScrollbarGeometry {
@@ -109,6 +231,25 @@ fn scroll_position_for_thumb_start(thumb_start: f32, geometry: ScrollbarGeometry
     thumb_start.clamp(0.0, thumb_travel) / thumb_travel * geometry.max_offset
 }
 
+fn scroll_position_for_track_click(
+    pointer_position: f32,
+    track_start: f32,
+    geometry: ScrollbarGeometry,
+) -> Option<f32> {
+    let relative_position = pointer_position - track_start;
+    if relative_position >= geometry.thumb_start
+        && relative_position <= geometry.thumb_start + geometry.thumb_length
+    {
+        // Click landed on the thumb itself: preserve drag initiation without jumping.
+        return None;
+    }
+    let centered_thumb_start = relative_position - geometry.thumb_length * 0.5;
+    Some(scroll_position_for_thumb_start(
+        centered_thumb_start,
+        geometry,
+    ))
+}
+
 impl ScrollbarDragState {
     fn update(&self, pointer: Point<gpui::Pixels>, window: &mut Window) {
         let bounds = self.scroll_handle.bounds();
@@ -174,6 +315,10 @@ pub trait ScrollableElement: InteractiveElement + Styled + ParentElement + Eleme
     {
         let scroll_handle = scroll_handle.clone();
         self.on_scroll(move |event, window, cx| {
+            if matches!(event.delta, gpui::ScrollDelta::Pages(_)) {
+                // Div already clamps page units and consumes them only on movement.
+                return;
+            }
             // Div's built-in scroll listener updates the offset first in bubble
             // phase without clamping; clamp immediately so boundary ticks do not
             // overshoot and only consume the event when movement stayed inside bounds.
@@ -228,6 +373,8 @@ pub struct Scrollable<E: InteractiveElement + Styled + ParentElement + Element> 
     element: E,
     axis: ScrollbarAxis,
     vertical_right_inset: f32,
+    external_scroll_handle: Option<ScrollHandle>,
+    stop_scroll_propagation: bool,
 }
 
 impl<E> Scrollable<E>
@@ -241,7 +388,24 @@ where
             element,
             axis,
             vertical_right_inset: 0.0,
+            external_scroll_handle: None,
+            stop_scroll_propagation: false,
         }
+    }
+
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = id.into();
+        self
+    }
+
+    pub fn track_scroll(mut self, handle: &ScrollHandle) -> Self {
+        self.external_scroll_handle = Some(handle.clone());
+        self
+    }
+
+    pub fn stop_scroll_propagation(mut self) -> Self {
+        self.stop_scroll_propagation = true;
+        self
     }
 
     /// Offsets the vertical scrollbar inward from the right edge so it stays
@@ -287,15 +451,44 @@ where
     E: InteractiveElement + Styled + ParentElement + Element + 'static,
 {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let scroll_handle = window
-            .use_keyed_state(self.id.clone(), cx, |_, _| ScrollHandle::new())
-            .read(cx)
-            .clone();
-        let style = self.element.style().clone();
+        // Hoist both style and interactivity (`.occlude()`, `.on_mouse_down()`,
+        // `.on_scroll()` from `overlay_content_boundary`, etc.) onto the outer
+        // wrapper so inner scroll-area wheel handling is never occluded or
+        // preempted by a child's bubble listener.
+        let mut outer_interactivity = std::mem::take(self.element.interactivity());
+        let scroll_handle = match self.external_scroll_handle {
+            Some(handle) => handle,
+            None => window
+                .use_keyed_state(self.id.clone(), cx, |_, _| ScrollHandle::new())
+                .read(cx)
+                .clone(),
+        };
+        let mut style = std::mem::take(&mut outer_interactivity.base_style);
         let restrict_scroll_to_axis = style.restrict_scroll_to_axis == Some(true);
-        *self.element.style() = StyleRefinement::default();
+        let auto_height_popup = self.axis == ScrollbarAxis::Vertical
+            && style.size.height.is_none()
+            && style.max_size.height.is_some();
 
-        let mut root = div().id(self.id).size_full().relative();
+        let mut root = div();
+        outer_interactivity.element_id = Some(self.id);
+        *root.interactivity() = outer_interactivity;
+        if !auto_height_popup {
+            root = root.size_full();
+        }
+        let popup_max_h = if auto_height_popup {
+            // Keep inner padding and child flex layout on the scrolling content so
+            // short popups size naturally while the scrollbar stays pinned to the frame.
+            self.element.style().padding = std::mem::take(&mut style.padding);
+            self.element.style().gap = std::mem::take(&mut style.gap);
+            self.element.style().display = style.display;
+            self.element.style().flex_direction = style.flex_direction;
+            self.element.style().flex_wrap = style.flex_wrap;
+            self.element.style().align_items = style.align_items;
+            self.element.style().justify_content = style.justify_content;
+            style.max_size.height
+        } else {
+            None
+        };
         *root.style() = style;
         root.style()
             .position
@@ -307,31 +500,43 @@ where
                 .get_or_insert(gpui::FlexDirection::Column);
         }
 
-        root.child(
-            div()
-                .id("scroll-area")
-                .flex()
-                .size_full()
-                .when(self.axis != ScrollbarAxis::Horizontal, |area| {
-                    area.flex_1().min_h_0().min_w_0()
-                })
-                .map(|this| match self.axis {
-                    ScrollbarAxis::Vertical => this.flex_col().overflow_y_scroll(),
-                    ScrollbarAxis::Horizontal => this.flex_row().overflow_x_scroll(),
-                    ScrollbarAxis::Both => this.flex_col().items_start().overflow_scroll(),
-                })
-                .track_scroll(&scroll_handle)
-                .when(restrict_scroll_to_axis, |area| {
-                    area.restrict_scroll_to_axis()
-                })
-                .child(match self.axis {
+        let mut area = div()
+            .id("scroll-area")
+            .flex()
+            .when(auto_height_popup, |area| area.w_full().min_h_0().min_w_0())
+            .when(!auto_height_popup, |area| {
+                area.size_full()
+                    .when(self.axis != ScrollbarAxis::Horizontal, |area| {
+                        area.flex_1().min_h_0().min_w_0()
+                    })
+            })
+            .map(|this| match self.axis {
+                ScrollbarAxis::Vertical => this.flex_col().overflow_y_scroll(),
+                ScrollbarAxis::Horizontal => this.flex_row().overflow_x_scroll(),
+                ScrollbarAxis::Both => this.flex_col().items_start().overflow_scroll(),
+            })
+            .track_scroll(&scroll_handle)
+            .when(restrict_scroll_to_axis, |area| {
+                area.restrict_scroll_to_axis()
+            })
+            .when(self.stop_scroll_propagation, |area| {
+                area.on_scroll(|_, _, cx| cx.stop_propagation())
+            })
+            .child(if auto_height_popup {
+                self.element.flex_none().w_full()
+            } else {
+                match self.axis {
                     // Preserve intrinsic width and height for two-axis scrolling so wide
                     // nowrap lines overflow horizontally instead of being clamped to the viewport.
                     ScrollbarAxis::Both => self.element.flex_none().min_w_full(),
                     ScrollbarAxis::Vertical | ScrollbarAxis::Horizontal => self.element.flex_1(),
-                }),
-        )
-        .child(
+                }
+            });
+        if let Some(max_h) = popup_max_h {
+            area.style().max_size.height = Some(max_h);
+        }
+
+        root.child(area).child(
             Scrollbar::new(&scroll_handle)
                 .id("scrollbar")
                 .axis(self.axis)
@@ -452,23 +657,60 @@ fn render_vertical_scrollbar(
     let Some(geometry) = scrollbar_geometry(viewport_height, max_offset_y, scroll_position) else {
         return div().id(id).into_any_element();
     };
-    let thumb_color = window.text_style().color.alpha(SCROLLBAR_THUMB_ALPHA);
+    let base_color = window.text_style().color;
+    let thumb_color = base_color.alpha(SCROLLBAR_THUMB_ALPHA);
+    let thumb_track_hover_color = base_color.alpha(SCROLLBAR_THUMB_TRACK_HOVER_ALPHA);
+    let thumb_hover_color = base_color.alpha(SCROLLBAR_THUMB_HOVER_ALPHA);
+    let track_hover_color = base_color.alpha(SCROLLBAR_TRACK_HOVER_ALPHA);
     let drag_state = ScrollbarDragState {
-        on_scroll,
+        on_scroll: on_scroll.clone(),
         scroll_handle: scroll_handle.clone(),
         axis: ScrollbarAxis::Vertical,
         grab_offset: Rc::new(Cell::new(0.0)),
     };
 
+    let track_handle = scroll_handle.clone();
+    let track_on_scroll = on_scroll;
     let release = scroll_handle.clone();
     let release_outside = scroll_handle.clone();
     div()
         .id(id)
+        .group("vertical-scrollbar-track")
         .absolute()
         .top_0()
         .right(px(right_inset))
         .bottom_0()
         .w(px(SCROLLBAR_LAYER_WIDTH))
+        .cursor_pointer()
+        .hover(move |track| track.bg(track_hover_color))
+        .on_mouse_down(gpui::MouseButton::Left, move |event, window, cx| {
+            let bounds = track_handle.bounds();
+            let max_offset = f32::from(track_handle.max_offset().y);
+            let current = track_handle.offset();
+            let scroll_position =
+                scroll_position_from_handle_offset(f32::from(current.y), max_offset);
+            let Some(current_geometry) =
+                scrollbar_geometry(f32::from(bounds.size.height), max_offset, scroll_position)
+            else {
+                return;
+            };
+            let Some(target) = scroll_position_for_track_click(
+                f32::from(event.position.y),
+                f32::from(bounds.top()),
+                current_geometry,
+            ) else {
+                return;
+            };
+            let next = Point::new(current.x, px(-target));
+            if current != next {
+                if let Some(callback) = &track_on_scroll {
+                    callback();
+                }
+                track_handle.set_offset(next);
+                window.refresh();
+            }
+            cx.stop_propagation();
+        })
         .child(
             div()
                 .id("vertical-scrollbar-thumb")
@@ -479,6 +721,13 @@ fn render_vertical_scrollbar(
                 .h(px(geometry.thumb_length))
                 .rounded(px(SCROLLBAR_THUMB_RADIUS))
                 .bg(thumb_color)
+                .group_hover("vertical-scrollbar-track", move |thumb| {
+                    thumb
+                        .w(px(SCROLLBAR_THUMB_HOVER_WIDTH))
+                        .rounded(px(SCROLLBAR_THUMB_HOVER_RADIUS))
+                        .bg(thumb_track_hover_color)
+                })
+                .hover(move |thumb| thumb.bg(thumb_hover_color))
                 .cursor(CursorStyle::OpenHand)
                 .on_mouse_up(gpui::MouseButton::Left, move |_, _, _| release.end_drag())
                 .on_mouse_up_out(gpui::MouseButton::Left, move |_, _, _| {
@@ -510,7 +759,11 @@ fn render_horizontal_scrollbar(
     let Some(geometry) = scrollbar_geometry(viewport_width, max_offset_x, scroll_position) else {
         return div().id(id).into_any_element();
     };
-    let thumb_color = window.text_style().color.alpha(SCROLLBAR_THUMB_ALPHA);
+    let base_color = window.text_style().color;
+    let thumb_color = base_color.alpha(SCROLLBAR_THUMB_ALPHA);
+    let thumb_track_hover_color = base_color.alpha(SCROLLBAR_THUMB_TRACK_HOVER_ALPHA);
+    let thumb_hover_color = base_color.alpha(SCROLLBAR_THUMB_HOVER_ALPHA);
+    let track_hover_color = base_color.alpha(SCROLLBAR_TRACK_HOVER_ALPHA);
     let drag_state = ScrollbarDragState {
         on_scroll: None,
         scroll_handle: scroll_handle.clone(),
@@ -518,13 +771,42 @@ fn render_horizontal_scrollbar(
         grab_offset: Rc::new(Cell::new(0.0)),
     };
 
+    let track_handle = scroll_handle.clone();
     div()
         .id(id)
+        .group("horizontal-scrollbar-track")
         .absolute()
         .left_0()
         .right_0()
         .bottom_0()
         .h(px(SCROLLBAR_LAYER_WIDTH))
+        .cursor_pointer()
+        .hover(move |track| track.bg(track_hover_color))
+        .on_mouse_down(gpui::MouseButton::Left, move |event, window, cx| {
+            let bounds = track_handle.bounds();
+            let max_offset = f32::from(track_handle.max_offset().x);
+            let current = track_handle.offset();
+            let scroll_position =
+                scroll_position_from_handle_offset(f32::from(current.x), max_offset);
+            let Some(current_geometry) =
+                scrollbar_geometry(f32::from(bounds.size.width), max_offset, scroll_position)
+            else {
+                return;
+            };
+            let Some(target) = scroll_position_for_track_click(
+                f32::from(event.position.x),
+                f32::from(bounds.left()),
+                current_geometry,
+            ) else {
+                return;
+            };
+            let next = Point::new(px(-target), current.y);
+            if current != next {
+                track_handle.set_offset(next);
+                window.refresh();
+            }
+            cx.stop_propagation();
+        })
         .child(
             div()
                 .id("horizontal-scrollbar-thumb")
@@ -535,6 +817,13 @@ fn render_horizontal_scrollbar(
                 .h(px(SCROLLBAR_THUMB_WIDTH))
                 .rounded(px(SCROLLBAR_THUMB_RADIUS))
                 .bg(thumb_color)
+                .group_hover("horizontal-scrollbar-track", move |thumb| {
+                    thumb
+                        .h(px(SCROLLBAR_THUMB_HOVER_WIDTH))
+                        .rounded(px(SCROLLBAR_THUMB_HOVER_RADIUS))
+                        .bg(thumb_track_hover_color)
+                })
+                .hover(move |thumb| thumb.bg(thumb_hover_color))
                 .cursor(CursorStyle::OpenHand)
                 .on_drag(drag_state, |drag, position, _window, cx| {
                     drag.grab_offset.set(f32::from(position.x));
@@ -761,6 +1050,30 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(inner.offset().y, px(-35.0));
         assert_eq!(outer.scroll_px_offset_for_scrollbar().y, outer_after_chain);
+
+        // A page can reach the edge, but only the following detent may
+        // scroll the outer list. Its 160px viewport has seven 20px steps.
+        view.update(cx, |this, cx| {
+            // Leave more than one page of outer content beyond the viewport.
+            this.outer.reset(3);
+            this.inner_content_height = px(460.);
+            this.inner.set_offset(point(px(0.), px(-399.)));
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let center = cx.debug_bounds("nested-scroll-viewport").unwrap().center();
+        for expected in [0., -140.] {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: center,
+                delta: gpui::ScrollDelta::Pages(point(0., -1.)),
+                modifiers: Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(inner.offset().y, px(-400.));
+            assert_eq!(outer.scroll_px_offset_for_scrollbar().y, px(expected));
+        }
     }
 
     struct BidirectionalLogModal;
@@ -958,5 +1271,166 @@ mod tests {
         );
         assert_eq!(resize_hits.get(), 2);
         assert_eq!(scroll.offset().y, px(0.0));
+    }
+
+    #[gpui::test]
+    fn vertical_scrollbar_track_click_jumps_without_interfering_with_thumb(
+        cx: &mut TestAppContext,
+    ) {
+        let scroll = ScrollHandle::new();
+        let resize_hits = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| LeftSidebarWithHotzone {
+            scroll: scroll.clone(),
+            right_inset: crate::separator::SIDEBAR_RESIZE_HOTZONE_WIDTH,
+            resize_hits: resize_hits.clone(),
+        });
+        cx.simulate_resize(size(px(240.0), px(200.0)));
+        for _ in 0..2 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+
+        // Thumb starts at y in [0, 50]; clicking directly on the thumb must not jump.
+        cx.simulate_mouse_down(
+            point(px(226.0), px(18.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            point(px(226.0), px(18.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        assert_eq!(scroll.offset().y, px(0.0));
+
+        // Clicking lower on the track (y = 170) centers the thumb around 170 and scrolls down.
+        cx.simulate_mouse_down(
+            point(px(226.0), px(170.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            point(px(226.0), px(170.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            scroll.offset().y < px(-500.0),
+            "clicking near bottom of track must jump downward, got {:?}",
+            scroll.offset().y
+        );
+        assert_eq!(resize_hits.get(), 0);
+
+        // Clicking back near the top of the track (y = 15) jumps back to the top.
+        cx.simulate_mouse_down(
+            point(px(226.0), px(15.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            point(px(226.0), px(15.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(scroll.offset().y, px(0.0));
+    }
+
+    struct MaxHeightPopupHarness {
+        scroll: ScrollHandle,
+        item_count: usize,
+        parent_wheel_hits: Rc<Cell<usize>>,
+    }
+
+    impl Render for MaxHeightPopupHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mut popup = div()
+                .w(px(180.0))
+                .max_h(px(120.0))
+                .p(px(4.0))
+                .debug_selector(|| "max-height-popup-inner".into())
+                .overflow_y_scrollbar()
+                .id("max-height-popup")
+                .track_scroll(&self.scroll)
+                .stop_scroll_propagation();
+            for index in 0..self.item_count {
+                popup = popup.child(div().h(px(24.0)).w_full().child(format!("Item {index}")));
+            }
+            let parent_wheel_hits = self.parent_wheel_hits.clone();
+            div()
+                .size_full()
+                .flex()
+                .items_start()
+                .on_scroll(move |_, _, _| {
+                    parent_wheel_hits.set(parent_wheel_hits.get() + 1);
+                })
+                .child(crate::modal::overlay_content_boundary(popup))
+        }
+    }
+
+    #[gpui::test]
+    fn max_height_popup_scrollable_fits_short_content_and_caps_tall_content(
+        cx: &mut TestAppContext,
+    ) {
+        let scroll = ScrollHandle::new();
+        let parent_wheel_hits = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_, _| MaxHeightPopupHarness {
+            scroll: scroll.clone(),
+            item_count: 2,
+            parent_wheel_hits: parent_wheel_hits.clone(),
+        });
+        cx.simulate_resize(size(px(240.0), px(240.0)));
+        for _ in 0..2 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        // Two 24px rows + 8px vertical padding must keep natural height (56px) without overflow.
+        let short_bounds = scroll.bounds();
+        assert_eq!(short_bounds.size.height, px(56.0));
+        assert_eq!(scroll.max_offset().y, px(0.0));
+
+        // Expanding to 20 rows must cap viewport height at max_h (120px) and scroll via mouse wheel
+        // even when wrapped in `overlay_content_boundary`, without leaking wheel events to parent.
+        view.update(cx, |this, cx| {
+            this.item_count = 20;
+            cx.notify();
+        });
+        for _ in 0..2 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        assert_eq!(scroll.bounds().size.height, px(120.0));
+        assert!(scroll.max_offset().y > px(300.0));
+
+        cx.simulate_event(gpui::ScrollEvent {
+            position: point(px(60.0), px(60.0)),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-72.0))),
+            ..Default::default()
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            scroll.offset().y < px(-40.0),
+            "mouse wheel over an overlay-bounded dropdown must scroll its list, got {:?}",
+            scroll.offset().y
+        );
+        assert_eq!(
+            parent_wheel_hits.get(),
+            0,
+            "dropdown wheel events must not leak to the underlying container"
+        );
+
+        cx.simulate_mouse_down(
+            point(px(176.0), px(105.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            point(px(176.0), px(105.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            scroll.offset().y < px(-200.0),
+            "clicking the max-height popup scrollbar track must scroll its list"
+        );
     }
 }

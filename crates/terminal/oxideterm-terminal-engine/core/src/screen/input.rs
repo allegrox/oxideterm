@@ -62,16 +62,21 @@ impl<T: EventListener> Term<T> {
             self.wrapline();
         }
 
-        let columns = self.columns();
+        if self.has_sizing() && !self.place_sized(width, 1) {
+            return;
+        }
+        let mut columns = self.write_limit();
         self.insert_evicted_tail = None;
         if self.mode.contains(TermMode::INSERT) && self.grid.cursor.point.column + width < columns {
+            if self.has_sizing() { self.edit_sizing(width, true); }
             let line = self.grid.cursor.point.line;
             let col = self.grid.cursor.point.column;
             self.split_wide_at(line, col.0);
+            self.split_wide_at(line, columns);
             self.shift_sixel_columns(line.0, col.0, width, true);
             let row = self.grid[line].as_mut_slice();
             if width == 2 {
-                self.insert_evicted_tail = Self::capture_insert_wide_evicted_tail(row, col.0);
+                self.insert_evicted_tail = Self::capture_insert_wide_evicted_tail(&row[..columns], col.0);
             }
             for c_idx in (col.0..(columns - width)).rev() {
                 row[c_idx + width] = mem::take(&mut row[c_idx]);
@@ -107,17 +112,25 @@ impl<T: EventListener> Term<T> {
                     self.write_at_cursor(' ');
                     self.grid.cursor.template = saved_template;
                     wrapped_source_line = self.wrapline();
-                    written_col = Column(0);
-                    if self.mode.contains(TermMode::INSERT) && 2 < columns {
+                    columns = self.write_limit();
+                    if columns < 2 {
+                        return;
+                    }
+                    written_col = self.grid.cursor.point.column;
+                    let left = written_col.0;
+                    if self.mode.contains(TermMode::INSERT) && left + 2 < columns {
+                        if self.has_sizing() { self.edit_sizing(2, true); }
                         let new_line = self.grid.cursor.point.line;
-                        self.shift_sixel_columns(new_line.0, 0, 2, true);
+                        self.split_wide_at(new_line, left);
+                        self.split_wide_at(new_line, columns);
+                        self.shift_sixel_columns(new_line.0, left, 2, true);
                         let row = self.grid[new_line].as_mut_slice();
-                        self.insert_evicted_tail = Self::capture_insert_wide_evicted_tail(row, 0);
-                        for c_idx in (0..(columns - 2)).rev() {
+                        self.insert_evicted_tail = Self::capture_insert_wide_evicted_tail(&row[..columns], left);
+                        for c_idx in (left..(columns - 2)).rev() {
                             row[c_idx + 2] = mem::take(&mut row[c_idx]);
                         }
-                        row[0] = Cell::default();
-                        row[1] = Cell::default();
+                        row[left] = Cell::default();
+                        row[left + 1] = Cell::default();
                         if row[columns - 1].flags.contains(Flags::WIDE_CHAR) {
                             let tail_bg = row[columns - 1].bg;
                             row[columns - 1] = Cell { bg: tail_bg, ..Cell::default() };
@@ -141,7 +154,7 @@ impl<T: EventListener> Term<T> {
             self.grid.cursor.template.flags.remove(Flags::WIDE_CHAR_SPACER);
 
             if let Some(source_line) = wrapped_source_line {
-                let last_col = self.last_column();
+                let last_col = Column(self.line_columns(source_line) - 1);
                 self.grid[source_line]
                     .cell_mut(last_col)
                     .flags
@@ -190,7 +203,7 @@ impl<T: EventListener> Term<T> {
             return false;
         };
         let old_width = if prev_cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
-        let cols = self.columns();
+        let cols = self.write_limit();
 
         self.grid[anchor.line].cell_mut(anchor.cell_col).push_zerowidth(c);
 
@@ -265,15 +278,16 @@ impl<T: EventListener> Term<T> {
                 let wrapped_source_line = self.wrapline();
                 let new_line = self.grid.cursor.point.line;
                 self.insert_evicted_tail = None;
-                if self.mode.contains(TermMode::INSERT) && 2 < cols {
-                    self.shift_sixel_columns(new_line.0, 0, 2, true);
+                let left = self.grid.cursor.point.column.0;
+                if self.mode.contains(TermMode::INSERT) && left + 2 < cols {
+                    self.shift_sixel_columns(new_line.0, left, 2, true);
                     let row = self.grid[new_line].as_mut_slice();
-                    self.insert_evicted_tail = Self::capture_insert_wide_evicted_tail(row, 0);
-                    for col in (0..(cols - 2)).rev() {
+                    self.insert_evicted_tail = Self::capture_insert_wide_evicted_tail(&row[..cols], left);
+                    for col in (left..(cols - 2)).rev() {
                         row[col + 2] = mem::take(&mut row[col]);
                     }
-                    row[0] = Cell::default();
-                    row[1] = Cell::default();
+                    row[left] = Cell::default();
+                    row[left + 1] = Cell::default();
                     if row[cols - 1].flags.contains(Flags::WIDE_CHAR) {
                         let tail_bg = row[cols - 1].bg;
                         row[cols - 1] = Cell { bg: tail_bg, ..Cell::default() };
@@ -291,7 +305,7 @@ impl<T: EventListener> Term<T> {
                 );
                 self.write_at_cursor(moved_c);
 
-                self.grid.cursor.point.column = Column(1);
+                self.grid.cursor.point.column = Column(left + 1);
                 self.grid.cursor.template = Cell {
                     c: ' ',
                     fg: moved_fg,
@@ -313,16 +327,16 @@ impl<T: EventListener> Term<T> {
                         .insert(Flags::LEADING_WIDE_CHAR_SPACER);
                 }
 
-                if 2 < cols {
-                    self.grid.cursor.point.column = Column(2);
+                if left + 2 < cols {
+                    self.grid.cursor.point.column = Column(left + 2);
                     self.grid.cursor.input_needs_wrap = false;
                 } else {
                     self.grid.cursor.point.column = Column(cols - 1);
                     self.grid.cursor.input_needs_wrap = true;
                 }
-                let damage_right = if self.mode.contains(TermMode::INSERT) { cols - 1 } else { 1 };
-                self.damage.damage_line(new_line.0 as usize, 0, damage_right);
-                self.record_grapheme_anchor(new_line, Column(0));
+                let damage_right = if self.mode.contains(TermMode::INSERT) { cols - 1 } else { left + 1 };
+                self.damage.damage_line(new_line.0 as usize, left, damage_right);
+                self.record_grapheme_anchor(new_line, Column(left));
             },
             (2, 1) if anchor.cell_col.0 + 1 < cols => {
                 self.grid[anchor.line].cell_mut(anchor.cell_col).flags.remove(Flags::WIDE_CHAR);
@@ -380,7 +394,23 @@ impl<T: EventListener> Term<T> {
     /// A character to be displayed.
     #[inline(never)]
     pub(super) fn input_character(&mut self, c: char) {
-        let mapped = self.grid.cursor.charsets[self.active_charset].map(c);
+        let shift = self.dec.shift.take();
+        let (charset, code) = if self.dec.legacy && ('\u{a0}'..='ÿ').contains(&c) {
+            let set = shift.or(self.dec.gr).map_or(StandardCharset::Latin1, |i| self.grid.cursor.charsets[i]);
+            (set, char::from(c as u8 - 128))
+        } else {
+            (self.grid.cursor.charsets[shift.unwrap_or(self.active_charset)], c)
+        };
+        if let StandardCharset::Soft(slot) = charset {
+            if let Some(glyph) = self.soft_glyph(slot, code) {
+                let old = self.grid.cursor.template.extra.clone();
+                Arc::make_mut(self.grid.cursor.template.extra.get_or_insert_default()).raster = Some(glyph);
+                self.write_grapheme_sequence(&[code], 1);
+                self.grid.cursor.template.extra = old;
+                return;
+            }
+        }
+        let mapped = charset.map(code);
         let grapheme_mode = self.mode.contains(TermMode::GRAPHEME_CLUSTER);
         if grapheme_mode && mapped != '\u{10eeee}' {
             if self.pending_grapheme_prepend.is_empty() {
@@ -431,11 +461,12 @@ impl<T: EventListener> Term<T> {
             // Get previous column.
             let mut column = self.grid.cursor.point.column;
             if !self.grid.cursor.input_needs_wrap {
-                column.0 = column.saturating_sub(1);
+                column.0 = column.saturating_sub(1).max(self.left_limit());
             }
 
             // Put zerowidth characters over first fullwidth character cell.
             let line = self.grid.cursor.point.line;
+            if self.has_sizing() && self.combine_sized(line,column,mapped) {return;}
             if self.grid[line].cell(column).flags.contains(Flags::WIDE_CHAR_SPACER) {
                 column.0 = column.saturating_sub(1);
             }
@@ -708,9 +739,7 @@ impl<T: EventListener> Term<T> {
         self.grid.cursor.input_needs_wrap = end == columns;
         self.grid.cursor.point.column = Column(end.min(columns - 1));
         if self.mode.contains(TermMode::GRAPHEME_CLUSTER) {
-            let last = Column(end - 1);
-            let spacer = self.grid[point.line].cell(last).flags.contains(Flags::WIDE_CHAR_SPACER);
-            self.record_grapheme_anchor(point.line, last - usize::from(spacer));
+            self.record_grapheme_anchor(point.line, Column(end - line.final_width()));
         }
     }
 
@@ -775,11 +804,7 @@ impl<T: EventListener> Term<T> {
         // belong to this batch; ordinary CSI will revisit the remainder.
         if let Some(observer) = observer {
             for (range, _) in &records {
-                for (text, _) in &spans[range.clone()] {
-                    observer.text(text, true);
-                }
-                observer.control(b'\r');
-                observer.control(b'\n');
+                observer.styled_line(&spans[range.clone()]);
             }
         }
         let first = at(0);

@@ -72,17 +72,22 @@ pub enum HostToolsWindowIntent {
     /// Resets the shared confirmation focus before showing an Entity-owned
     /// multiplexer action, so a stale keyboard focus cannot confirm it.
     PrepareMuxConfirm,
-    /// Persists a Host Tools monitoring toggle while the Entity owns its UI.
-    SetMonitoringEnabled {
+    /// A delayed menu action must never be applied to a different connection or owner.
+    UpdatePreference {
+        connection_id: String,
+        config_id: Option<String>,
         tool: ContextSidebarTool,
-        enabled: bool,
+        change: oxideterm_settings::HostToolChange,
     },
-    /// Persists a Host Tools polling interval; the settings observer restarts
-    /// or cancels the corresponding sampler/timer.
-    SetSamplingInterval {
-        tool: ContextSidebarTool,
-        secs: u64,
-    },
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HostToolRefreshState {
+    pub busy: bool,
+    pub failures: u32,
+    pub retry_after_secs: u64,
+    pub stopped: bool,
+    pub partial_stop: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -94,6 +99,8 @@ pub enum ScheduleActionNoticeKind {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HostToolsNotice {
+    ActionOutcomeUnknown,
+    SnapshotAlreadyRunning,
     RedisKeyCopied {
         key: String,
     },
@@ -133,9 +140,6 @@ pub enum HostToolsNotice {
     ProcessActionAlreadyRunning,
     ProcessInvalidNice,
     ProcessConnectionMissing,
-    ProcessPartialSupport {
-        os_type: String,
-    },
     ProcessActionFailed,
     ProcessActionFinished {
         pid: String,
@@ -162,22 +166,16 @@ pub enum HostToolsNotice {
     ServiceActionAlreadyRunning,
     ServiceLogsAlreadyRunning,
     ServiceConnectionMissing,
-    ServicePartialSupport {
-        os_type: String,
-    },
     ServiceActionFailed,
     ServiceLogsFailed,
     ServiceActionFinished {
         description: String,
         succeeded: bool,
     },
-    TmuxSnapshotAlreadyRunning,
     TmuxConnectionMissing,
     TmuxSnapshotLoaded {
         count: usize,
     },
-    TmuxUnavailable,
-    TmuxSnapshotFailed,
     TmuxActionAlreadyRunning,
     TmuxInputRequired,
     TmuxActionFailed,
@@ -185,7 +183,6 @@ pub enum HostToolsNotice {
         target_label: String,
         succeeded: bool,
     },
-    MuxSnapshotAlreadyRunning,
     MuxConnectionMissing,
     MuxActionAlreadyRunning,
     MuxActionFailed,
@@ -194,26 +191,15 @@ pub enum HostToolsNotice {
     },
     MuxReadAlreadyRunning,
     MuxReadFailed,
-    LogSnapshotAlreadyRunning,
     LogConnectionMissing,
-    LogPartialSupport {
-        os_type: String,
-    },
     LogSnapshotLoaded {
         count: usize,
     },
     LogUnavailable,
-    LogSnapshotFailed,
-    PortSnapshotAlreadyRunning,
     PortConnectionMissing,
-    PortPartialSupport {
-        os_type: String,
-    },
     PortSnapshotLoaded {
         count: usize,
     },
-    PortUnavailable,
-    PortSnapshotFailed,
     /// Reports the force-stop command the user copied for one port owner.
     PortKillCommandCopied {
         command: String,
@@ -222,27 +208,18 @@ pub enum HostToolsNotice {
     PortEndpointCopied {
         endpoint: String,
     },
-    FilesystemSnapshotAlreadyRunning,
     FilesystemConnectionMissing,
-    FilesystemPartialSupport {
-        os_type: String,
-    },
     FilesystemSnapshotLoaded {
         count: usize,
     },
-    FilesystemUnavailable,
-    FilesystemSnapshotFailed,
     /// Reports the path that the user explicitly copied from the filesystem table.
     FilesystemPathCopied {
         path: String,
     },
-    PackageSnapshotAlreadyRunning,
     PackageConnectionMissing,
     PackageSnapshotLoaded {
         count: usize,
     },
-    PackageUnavailable,
-    PackageSnapshotFailed,
     /// Reports the package manager whose inspect command is not supported.
     PackageInspectUnsupported {
         manager: String,
@@ -262,16 +239,10 @@ pub enum HostToolsNotice {
     PackageUpgradeUnsupported {
         manager: String,
     },
-    ScheduleSnapshotAlreadyRunning,
     ScheduleConnectionMissing,
-    SchedulePartialSupport {
-        os_type: String,
-    },
     ScheduleSnapshotLoaded {
         count: usize,
     },
-    ScheduleUnavailable,
-    ScheduleSnapshotFailed,
     ScheduleLogsAlreadyRunning,
     ScheduleLogsFailed,
     ScheduleActionAlreadyRunning,
@@ -283,7 +254,40 @@ pub enum HostToolsNotice {
     },
 }
 
+impl HostSnapshotFeedback {
+    // Rejected refreshes have no page result. A manual request still needs feedback.
+    pub(crate) fn rejected(self, notice: HostToolsNotice) -> Vec<HostToolsNotice> {
+        if self.should_toast() {
+            vec![notice]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 impl EventEmitter<HostToolsEvent> for HostToolsEntity {}
+
+impl HostToolsEntity {
+    // Match the request and release its slot first. A rejected request can
+    // report ordinary failure; a lost reply cannot tell us if the action ran.
+    pub(crate) fn confirmed_action_outcome<T>(
+        result: Result<T, HostCaptureFailure>,
+        failed: HostToolsNotice,
+        cx: &mut Context<Self>,
+    ) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                cx.emit(HostToolsEvent::ShowNotice(match error {
+                    HostCaptureFailure::NotSubmitted => failed,
+                    HostCaptureFailure::OutcomeUnknown => HostToolsNotice::ActionOutcomeUnknown,
+                }));
+                cx.notify();
+                None
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

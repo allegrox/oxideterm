@@ -18,7 +18,23 @@ impl WorkspaceApp {
             wrote: false,
         };
         update(&mut groups, cx);
-        if groups.wrote {
+        let wrote = groups.wrote;
+        let group_manual_order = &self.connections.session_manager.read(cx).group_manual_order;
+        if self
+            .settings_store
+            .settings()
+            .sidebar_ui
+            .catalog_group_manual_order
+            != *group_manual_order
+        {
+            self.settings_store
+                .settings_mut()
+                .sidebar_ui
+                .catalog_group_manual_order
+                .clone_from(group_manual_order);
+            self.persist_sidebar_settings_store(cx);
+        }
+        if wrote {
             self.queue_cloud_sync_dirty_refresh(cx);
         }
     }
@@ -38,9 +54,13 @@ impl WorkspaceApp {
         &mut self,
         cx: &mut Context<Self>,
     ) {
-        let visible = self.session_manager_display_items(cx);
+        let state = self.connections.session_manager.read(cx);
+        if state.selected_items.is_empty() && state.selection_anchor.is_none() {
+            return;
+        }
+        let visible = self.session_manager_catalog_environment(true, cx);
         self.connections.session_manager.update(cx, |manager, cx| {
-            manager.retain_visible_selection(visible, cx);
+            visible.retain_selection(manager, cx);
         });
     }
 
@@ -104,6 +124,7 @@ impl WorkspaceApp {
                     .delete_owned_forwards(id)
                     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
                 self.release_ide_runtime_for_saved_connection(id, cx);
+                self.sync_saved_ssh_tools(cx);
                 Ok(true)
             }
         }

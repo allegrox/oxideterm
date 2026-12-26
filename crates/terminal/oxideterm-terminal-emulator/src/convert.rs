@@ -7,7 +7,7 @@ use oxideterm_terminal_engine::screen::color::Colors;
 use oxideterm_terminal_engine::{
     event::EventListener,
     grid::Dimensions,
-    index::Line,
+    index::{Column, Line},
     screen::{Term, cell::Flags},
 };
 
@@ -53,7 +53,40 @@ pub fn incremental_snapshot_from_term<T: EventListener>(
     palette: &TerminalPalette,
     previous: &TerminalSnapshot,
 ) -> TerminalSnapshot {
-    update_snapshot(term, size, graphics, palette, previous, Request::Output)
+    update_snapshot(
+        term,
+        size,
+        graphics,
+        palette,
+        SnapshotSource::Shared(previous),
+        Request::Output,
+    )
+}
+
+/// A redraw may retire its old viewport after selection and damage validation.
+/// Read-only captures (including history and tmux panes) always keep their rows.
+pub enum SnapshotSource<'a> {
+    Shared(&'a TerminalSnapshot),
+    Retiring(&'a mut TerminalSnapshot),
+}
+
+impl SnapshotSource<'_> {
+    pub fn previous(&self) -> &TerminalSnapshot {
+        match self {
+            Self::Shared(snapshot) => snapshot,
+            Self::Retiring(snapshot) => snapshot,
+        }
+    }
+}
+
+pub fn render_snapshot_from_term<T: EventListener>(
+    term: &mut Term<T>,
+    size: TerminalSize,
+    graphics: &TerminalGraphicsState,
+    palette: &TerminalPalette,
+    source: SnapshotSource<'_>,
+) -> TerminalSnapshot {
+    update_snapshot(term, size, graphics, palette, source, Request::Output)
 }
 
 pub fn scroll_snapshot_from_term<T: EventListener>(
@@ -69,7 +102,7 @@ pub fn scroll_snapshot_from_term<T: EventListener>(
         size,
         graphics,
         palette,
-        previous,
+        SnapshotSource::Shared(previous),
         Request::Scroll(delta),
     )
 }
@@ -79,9 +112,10 @@ fn update_snapshot<T: EventListener>(
     size: TerminalSize,
     graphics: &TerminalGraphicsState,
     palette: &TerminalPalette,
-    previous: &TerminalSnapshot,
+    source: SnapshotSource<'_>,
     request: Request,
 ) -> TerminalSnapshot {
+    let previous = source.previous();
     let basis = FrameBasis {
         cols: previous.cols,
         rows: previous.rows,
@@ -90,7 +124,11 @@ fn update_snapshot<T: EventListener>(
         scrollback_lines: previous.scrollback_lines,
     };
     let reuse = previous.row_reuse.as_deref().filter(|source| {
-        source.palette == *palette
+        source.reverse_video
+            == term
+                .mode()
+                .contains(oxideterm_terminal_engine::screen::TermMode::REVERSE_VIDEO)
+            && source.palette == *palette
             && source
                 .overrides
                 .iter()
@@ -161,27 +199,225 @@ fn update_snapshot<T: EventListener>(
         }
         FrameUpdate::Rows(rows) => rows,
     };
-    let mut snapshot = previous.clone();
-    if !dirty_rows.is_empty() {
-        snapshot.row_reuse = None;
-    }
-    let mut blank_cells = None;
-    for &row in &dirty_rows {
-        let line_id = snapshot.lines[row].line_id;
-        let mut next_row =
-            snapshot_row_from_term(term, size, palette, display_offset, row, &mut blank_cells);
-        next_row.line_id = line_id;
-        snapshot.lines[row] = next_row;
-    }
-    refresh_snapshot_metadata(
-        &mut snapshot,
-        term,
-        size,
-        graphics,
-        palette,
+    // Move the viewport only for in-place output edits. Deferred renders,
+    // scrolling and resets must leave the published source intact.
+    let mut revisions = None;
+    let (lines, previous): (_, &TerminalSnapshot) = match source {
+        SnapshotSource::Retiring(previous) if !dirty_rows.is_empty() => {
+            if let Some(metadata) = previous.row_reuse.as_mut().and_then(Arc::get_mut) {
+                revisions = Some(std::mem::take(&mut metadata.revisions));
+            }
+            (std::mem::take(&mut previous.lines), previous)
+        }
+        SnapshotSource::Shared(old) => (old.lines.clone(), old),
+        SnapshotSource::Retiring(old) => (old.lines.clone(), old),
+    };
+    let reuse = previous.row_reuse.as_deref();
+    let mut snapshot = TerminalSnapshot {
+        generation: previous.generation,
+        cols: size.cols,
+        rows: size.rows,
+        cursor_row: previous.cursor_row,
+        cursor_col: previous.cursor_col,
+        mouse_cursor: term.mouse_cursor(),
+        cursor_shape: previous.cursor_shape,
+        lines,
         display_offset,
-        dirty_rows,
-    );
+        scrollback_lines,
+        row_reuse: None,
+        logical_context: Vec::new(),
+        images: Vec::new(),
+    };
+    if dirty_rows.is_empty() && reuse.is_some_and(|source| source.history == history_stamp(term)) {
+        snapshot.row_reuse = previous.row_reuse.clone();
+        snapshot.logical_context = previous.logical_context.clone();
+        let cursor = term.renderable_content().cursor;
+        let next_row = (cursor.point.line.0 + display_offset as i32).max(0) as usize;
+        let next_col = cursor.point.column.0;
+        let old_active = snapshot.cursor_row < size.rows && snapshot.cursor_col < size.cols;
+        let new_active = next_row < size.rows && next_col < size.cols;
+        if next_row != snapshot.cursor_row || old_active != new_active {
+            let old = if old_active {
+                active_input_row_range(&snapshot.lines, snapshot.cursor_row)
+            } else {
+                0..0
+            };
+            let new = if new_active {
+                active_input_row_range(&snapshot.lines, next_row)
+            } else {
+                0..0
+            };
+            if old != new {
+                for row in old {
+                    snapshot.lines[row].set_active_input(false);
+                }
+                for row in new {
+                    snapshot.lines[row].set_active_input(true);
+                }
+            }
+            let absolute = (scrollback_lines as i64 + i64::from(cursor.point.line.0)) as usize;
+            for context in &mut snapshot.logical_context {
+                let active = (context.start_line..=context.end_line).contains(&absolute);
+                if active != context.active_input {
+                    Arc::make_mut(context).active_input = active;
+                }
+            }
+        }
+        snapshot.cursor_row = next_row;
+        snapshot.cursor_col = next_col;
+        snapshot.cursor_shape = cursor.shape.into();
+        // Graphics can change independently of text, even if only an image
+        // deletion was received.
+        snapshot.images = graphics.view().visible_images(display_offset, size.rows);
+        resolve_sixel_backgrounds(&mut snapshot.images, palette, term.colors());
+        return snapshot;
+    }
+    let cursor = term.renderable_content().cursor;
+    let next_row = (cursor.point.line.0 + display_offset as i32).max(0) as usize;
+    let next_col = cursor.point.column.0;
+    let history = history_stamp(term);
+    let old = reuse.expect("row updates require a compatible frame");
+    let local = display_offset == 0
+        && old.history.0 == history.0
+        && old.history.1 == history.1
+        && old.prefix == term.grid().history_prefix_stamp()
+        && !dirty_rows.is_empty();
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    if local {
+        // A cursor transition also changes prompt/path styling. Include both
+        // active lines even when neither contains a modified cell.
+        let mut include = |row: usize| {
+            if row < size.rows {
+                ranges.push(row..row + 1);
+            }
+        };
+        for damage in &dirty_rows {
+            include(damage.line);
+        }
+        if next_row != snapshot.cursor_row
+            || (next_col < size.cols) != (snapshot.cursor_col < size.cols)
+        {
+            include(snapshot.cursor_row);
+            include(next_row);
+        }
+        ranges.sort_unstable_by_key(|r| r.start);
+        let joined = |i: usize| {
+            snapshot.lines[i].wrapped
+                || term.grid()[Line(i as i32)]
+                    .last()
+                    .is_some_and(|c| c.flags.contains(Flags::WRAPLINE))
+        };
+        let mut count = 0;
+        for index in 0..ranges.len() {
+            let mut span = ranges[index].clone();
+            if count > 0 && span.start < ranges[count - 1].end {
+                continue;
+            }
+            while span.start > 0 && joined(span.start - 1) {
+                span.start -= 1;
+            }
+            while span.end < size.rows && joined(span.end - 1) {
+                span.end += 1;
+            }
+            if count > 0 && span.start <= ranges[count - 1].end {
+                ranges[count - 1].end = span.end;
+            } else {
+                ranges[count] = span;
+                count += 1;
+            }
+        }
+        ranges.truncate(count);
+    }
+    let edit = snapshot.lines.begin_edit(&ranges);
+    let mut blank_cells = None;
+    for damage in dirty_rows {
+        let row = damage.line;
+        let source = &term.grid()[Line(row as i32 - display_offset as i32)];
+        let target = &mut snapshot.lines[row];
+        // Cover the partner cells of wide glyphs at both cuts. The row's
+        // width and wrap bit are part of the signature's fixed header.
+        let left = damage.left.saturating_sub(2);
+        let end = damage.right.saturating_add(3).min(size.cols);
+        if target.source_id != 0
+            && source.rendition() == 0
+            && target.hints.rendition() == 0
+            && !term
+                .mode()
+                .contains(oxideterm_terminal_engine::screen::TermMode::REVERSE_VIDEO)
+            && target.source_id == source.identity()
+            && target.absolute_line == row as i64 - display_offset as i64
+            && left < end
+            && (end - left < size.cols / 2 || Arc::get_mut(&mut target.cells).is_some())
+            && target.cells.len() == size.cols
+            && source.len() == size.cols
+            && target.wrapped
+                == source
+                    .last()
+                    .is_some_and(|c| c.flags.contains(Flags::WRAPLINE))
+        {
+            target.replace_columns(left..end, |cells| {
+                let mut destinations = cells.iter_mut();
+                visit_styled_cells(
+                    (left..end).map(|i| source.cell(Column(i))),
+                    palette,
+                    term.colors(),
+                    |cell| *destinations.next().unwrap() = cell,
+                );
+            });
+        } else {
+            let mut next =
+                snapshot_row_from_term(term, size, palette, display_offset, row, &mut blank_cells);
+            next.line_id = target.line_id;
+            *target = next;
+        }
+    }
+    if local {
+        snapshot.cursor_row = next_row;
+        snapshot.cursor_col = next_col;
+        snapshot.cursor_shape = cursor.shape.into();
+        let active = if next_row < size.rows && next_col < size.cols {
+            active_input_row_range(&snapshot.lines, next_row)
+        } else {
+            0..0
+        };
+        let mut revisions = revisions.unwrap_or_else(|| old.revisions.clone());
+        for index in ranges.iter().cloned().flatten() {
+            let row = &mut snapshot.lines[index];
+            row.set_active_input(active.contains(&index));
+            revisions[index] = if row.source_id == 0 {
+                0
+            } else {
+                term.grid()[Line(index as i32)].revision()
+            };
+        }
+        snapshot.row_reuse = Some(Arc::new(crate::snapshot::TerminalSnapshotRowReuse {
+            reverse_video: old.reverse_video,
+            history,
+            revisions,
+            prefix: old.prefix,
+            history_len: old.history_len,
+            palette: old.palette,
+            overrides: old.overrides,
+        }));
+        crate::logical_context::capture_edits(term, &mut snapshot, previous, &ranges);
+        snapshot.images = graphics.view().visible_images(display_offset, size.rows);
+        resolve_sixel_backgrounds(&mut snapshot.images, palette, term.colors());
+        if let Some(edit) = edit {
+            snapshot
+                .lines
+                .finish_edit(edit, previous.context_signature(), ranges);
+        }
+    } else {
+        refresh_snapshot_metadata(
+            &mut snapshot,
+            term,
+            size,
+            graphics,
+            palette,
+            display_offset,
+            Some(previous),
+        );
+    }
     snapshot
 }
 
@@ -195,28 +431,47 @@ fn snapshot_from_term_after_scroll_up<T: EventListener>(
     rebuild_rows: Vec<bool>,
     previous: &TerminalSnapshot,
 ) -> TerminalSnapshot {
-    let mut snapshot = previous.clone();
-    snapshot.row_reuse = None;
-    snapshot.display_offset = 0;
-    snapshot.scrollback_lines = scrollback_lines;
-    let mut dirty_rows = Vec::new();
+    let mut lines = Vec::with_capacity(size.rows);
     let mut blank_cells = None;
     for (row, rebuild) in rebuild_rows.into_iter().enumerate() {
         let previous_row = row + scroll_up;
         if !rebuild {
-            snapshot.lines[row] = previous.lines[previous_row].clone();
-            snapshot.lines[row].absolute_line = row as i64;
+            let mut retained = previous.lines[previous_row].clone();
+            retained.absolute_line = row as i64;
+            lines.push(retained);
             continue;
         }
 
-        dirty_rows.push(row);
         let mut next_row = snapshot_row_from_term(term, size, palette, 0, row, &mut blank_cells);
         if previous_row < previous.lines.len() {
             next_row.line_id = previous.lines[previous_row].line_id;
         }
-        snapshot.lines[row] = next_row;
+        lines.push(next_row);
     }
-    refresh_snapshot_metadata(&mut snapshot, term, size, graphics, palette, 0, dirty_rows);
+    let mut snapshot = TerminalSnapshot {
+        generation: previous.generation,
+        cols: size.cols,
+        rows: size.rows,
+        display_offset: 0,
+        scrollback_lines,
+        lines: lines.into(),
+        cursor_row: previous.cursor_row,
+        cursor_col: previous.cursor_col,
+        mouse_cursor: term.mouse_cursor(),
+        cursor_shape: previous.cursor_shape,
+        images: Vec::new(),
+        logical_context: Vec::new(),
+        row_reuse: None,
+    };
+    refresh_snapshot_metadata(
+        &mut snapshot,
+        term,
+        size,
+        graphics,
+        palette,
+        0,
+        Some(previous),
+    );
     snapshot
 }
 
@@ -230,7 +485,6 @@ fn viewport_snapshot<T: EventListener>(
 ) -> TerminalSnapshot {
     let scrollback_lines = term.grid().history_size();
     let display_offset = term.grid().display_offset().min(scrollback_lines);
-    let mut rebuilt_rows = Vec::new();
     let mut blank_cells = None;
     let lines = (0..size.rows)
         .map(|row| {
@@ -239,7 +493,6 @@ fn viewport_snapshot<T: EventListener>(
                 .and_then(|previous_row| previous.lines.get(previous_row))
                 .cloned()
                 .unwrap_or_else(|| {
-                    rebuilt_rows.push(row);
                     snapshot_row_from_term(
                         term,
                         size,
@@ -254,16 +507,17 @@ fn viewport_snapshot<T: EventListener>(
 
     let mut snapshot = TerminalSnapshot {
         row_reuse: None,
-        logical_context: previous.logical_context.clone(),
+        logical_context: Vec::new(),
         generation: 0,
         cols: size.cols,
         rows: size.rows,
         cursor_col: previous.cursor_col,
         cursor_row: previous.cursor_row,
+        mouse_cursor: term.mouse_cursor(),
         cursor_shape: previous.cursor_shape,
         display_offset,
         scrollback_lines,
-        lines,
+        lines: lines.into(),
         images: Vec::new(),
     };
     refresh_snapshot_metadata(
@@ -273,7 +527,7 @@ fn viewport_snapshot<T: EventListener>(
         graphics,
         palette,
         display_offset,
-        rebuilt_rows,
+        Some(previous),
     );
     snapshot
 }
@@ -294,14 +548,17 @@ pub fn snapshot_from_term_with_display_offset<T: EventListener>(
         .filter(|previous| previous.cols == size.cols)
         .and_then(|previous| Some((previous, previous.row_reuse.as_ref()?)))
         .filter(|(_, source)| {
-            source.palette == *palette
+            source.reverse_video
+                == term
+                    .mode()
+                    .contains(oxideterm_terminal_engine::screen::TermMode::REVERSE_VIDEO)
+                && source.palette == *palette
                 && source
                     .overrides
                     .iter()
                     .enumerate()
                     .all(|(index, color)| *color == term.colors()[index])
         });
-    let mut rebuilt_rows = Vec::new();
     let mut blank_cells = None;
     let lines = (0..requested_rows)
         .map(|index| {
@@ -324,20 +581,19 @@ pub fn snapshot_from_term_with_display_offset<T: EventListener>(
                     return row.clone();
                 }
             }
-            rebuilt_rows.push(index);
             snapshot_row_from_term(term, size, palette, display_offset, index, &mut blank_cells)
         })
         .collect();
 
     let mut snapshot = TerminalSnapshot {
         row_reuse: None,
-        logical_context: previous
-            .map_or_else(Vec::new, |snapshot| snapshot.logical_context.clone()),
+        logical_context: Vec::new(),
         generation: 0,
         cols: size.cols,
         rows: size.rows,
         cursor_col: 0,
         cursor_row: usize::MAX,
+        mouse_cursor: term.mouse_cursor(),
         cursor_shape: TerminalCursorShape::Hidden,
         display_offset,
         scrollback_lines,
@@ -351,12 +607,12 @@ pub fn snapshot_from_term_with_display_offset<T: EventListener>(
         graphics,
         palette,
         display_offset,
-        rebuilt_rows,
+        previous,
     );
     snapshot
 }
 
-/// Builds cells whose signature is finalized after input metadata is applied.
+/// Hash while the newly produced cells are hot. Active input is a separate toggle.
 fn snapshot_row_from_term<T: EventListener>(
     term: &Term<T>,
     size: TerminalSize,
@@ -371,11 +627,50 @@ fn snapshot_row_from_term<T: EventListener>(
         && grid_line < term.screen_lines() as i32)
         .then(|| &grid[Line(grid_line)]);
     let overrides = term.colors();
+    let mut scan = oxideterm_terminal_model::RowScan::default();
     let (cells, wrapped) =
-        if let Some(content) = source.and_then(|line| line.display_cells(size.cols)) {
+        if let Some(content) = source.and_then(|line| line.plain_history_cells(size.cols)) {
+            let blank = default_terminal_cell(palette, overrides);
+            let mut normal = blank.clone();
+            use oxideterm_terminal_engine::attributes::{Color, NamedColor};
+            normal.fg = style_colors_for_cell(
+                Color::Named(NamedColor::Foreground),
+                Color::Named(NamedColor::Background),
+                ' ',
+                TerminalAttrs::default(),
+                palette,
+                overrides,
+            )
+            .0;
             let mut cells = Vec::with_capacity(size.cols);
-            let wrapped = append_styled_cells(&mut cells, content, palette, overrides);
-            cells.resize(size.cols, default_terminal_cell(palette, overrides));
+            for (ch, wide) in content {
+                let mut cell =
+                    if normal.fg != blank.fg && crate::palette::is_terminal_decoration_glyph(ch) {
+                        blank.clone()
+                    } else {
+                        normal.clone()
+                    };
+                cell.ch = ch;
+                cell.wide = wide;
+                scan.observe(cells.len(), &cell);
+                cells.push(cell);
+            }
+            if cells.len() < size.cols {
+                scan.observe(cells.len(), &blank);
+            }
+            cells.resize(size.cols, blank);
+            (Arc::new(cells), false)
+        } else if let Some(content) = source.and_then(|line| line.display_cells(size.cols)) {
+            let mut cells = Vec::with_capacity(size.cols);
+            let wrapped = visit_styled_cells(content, palette, overrides, |cell| {
+                scan.observe(cells.len(), &cell);
+                cells.push(cell);
+            });
+            if cells.len() < size.cols {
+                let blank = default_terminal_cell(palette, overrides);
+                scan.observe(cells.len(), &blank);
+                cells.resize(size.cols, blank);
+            }
             (Arc::new(cells), wrapped)
         } else {
             // Preserve row identity while sharing the frame's empty cell buffer.
@@ -384,15 +679,33 @@ fn snapshot_row_from_term<T: EventListener>(
             });
             (Arc::clone(cells), false)
         };
-    TerminalRow {
+    let rendition = source.map_or(0, |line| line.rendition());
+    let mut row = TerminalRow {
         line_id: 0,
         source_id: source.map_or(0, |line| line.identity()),
         absolute_line: i64::from(grid_line),
         wrapped,
         active_input: false,
         signature: 0,
+        timestamp_signature: None,
+        hints: Default::default(),
         cells,
+    };
+    row.hints = row.hints.with_rendition(rendition);
+    if term
+        .mode()
+        .contains(oxideterm_terminal_engine::screen::TermMode::REVERSE_VIDEO)
+    {
+        for cell in row.cells_mut() {
+            let fg = cell.fg;
+            cell.fg = cell.bg;
+            cell.bg = fg;
+        }
+        row.refresh_signature();
+    } else {
+        row.finish_scan(scan);
     }
+    row
 }
 
 pub(crate) fn append_styled_cells<'a>(
@@ -400,6 +713,15 @@ pub(crate) fn append_styled_cells<'a>(
     source: impl Iterator<Item = oxideterm_terminal_engine::screen::cell::CellRef<'a>>,
     palette: &TerminalPalette,
     overrides: &Colors,
+) -> bool {
+    visit_styled_cells(source, palette, overrides, |cell| cells.push(cell))
+}
+
+fn visit_styled_cells<'a>(
+    source: impl Iterator<Item = oxideterm_terminal_engine::screen::cell::CellRef<'a>>,
+    palette: &TerminalPalette,
+    overrides: &Colors,
+    mut emit: impl FnMut(TerminalCell),
 ) -> bool {
     let mut recent_styles = [None, None];
     let mut next_style_slot = 0;
@@ -451,10 +773,11 @@ pub(crate) fn append_styled_cells<'a>(
         } else {
             style_origin
         };
-        let mut snapshot_cell = TerminalCell::new(ch, fg, bg, attrs, style_origin);
+        let mut snapshot_cell =
+            TerminalCell::new(ch, fg, bg, attrs, style_origin.with_effects(cell.effects()));
         snapshot_cell.wide = !spacer && cell.flags.contains(Flags::WIDE_CHAR);
         if spacer {
-            cells.push(snapshot_cell);
+            emit(snapshot_cell);
             continue;
         }
         let zerowidth = cell.zerowidth().unwrap_or_default();
@@ -484,7 +807,28 @@ pub(crate) fn append_styled_cells<'a>(
                 ));
             }
         }
-        cells.push(snapshot_cell);
+        if let Some(sized) = cell.sized()
+            && !cell.flags.contains(Flags::HIDDEN)
+        {
+            snapshot_cell.set_sized(sized.clone());
+        } else if let Some(glyph) = cell.raster()
+            && !cell.flags.contains(Flags::HIDDEN)
+        {
+            snapshot_cell.set_sized(crate::SizedCell {
+                raster: Some(glyph.clone()),
+                stretch: false,
+                text: Arc::from(ch.to_string()),
+                x: 0,
+                y: 0,
+                cols: 1,
+                scale: 1,
+                numerator: 0,
+                denominator: 0,
+                horizontal: 0,
+                vertical: 0,
+            });
+        }
+        emit(snapshot_cell);
     }
     wrapped
 }
@@ -502,6 +846,8 @@ pub fn blank_snapshot_row(
         wrapped: false,
         active_input: false,
         signature: 0,
+        timestamp_signature: None,
+        hints: Default::default(),
         cells: Arc::new(vec![blank; size.cols]),
     };
     snapshot_row.refresh_signature();
@@ -520,6 +866,14 @@ pub fn default_terminal_cell(palette: &TerminalPalette, overrides: &Colors) -> T
     )
 }
 
+fn history_stamp<T: EventListener>(term: &Term<T>) -> (u64, u64, u64) {
+    (
+        term.history_identity(),
+        term.history_switches(),
+        term.grid().history_revision(),
+    )
+}
+
 fn refresh_snapshot_metadata<T: EventListener>(
     snapshot: &mut TerminalSnapshot,
     term: &Term<T>,
@@ -527,9 +881,9 @@ fn refresh_snapshot_metadata<T: EventListener>(
     graphics: &TerminalGraphicsState,
     palette: &TerminalPalette,
     display_offset: usize,
-    metadata_rows: Vec<usize>,
+    previous: Option<&TerminalSnapshot>,
 ) {
-    crate::logical_context::capture(term, snapshot);
+    crate::logical_context::capture(term, snapshot, previous);
     let content = term.renderable_content();
     let cursor_row = (content.cursor.point.line.0 + display_offset as i32).max(0) as usize;
     let cursor_col = content.cursor.point.column.0;
@@ -538,9 +892,19 @@ fn refresh_snapshot_metadata<T: EventListener>(
     } else {
         0..0
     };
-    for (row_index, row) in snapshot.lines.iter_mut().enumerate() {
-        row.set_active_input(active_input_rows.contains(&row_index));
-    }
+    let revisions = snapshot
+        .lines
+        .iter_mut()
+        .enumerate()
+        .map(|(index, row)| {
+            row.set_active_input(active_input_rows.contains(&index));
+            if row.source_id == 0 {
+                0
+            } else {
+                term.grid()[Line(row.absolute_line as i32)].revision()
+            }
+        })
+        .collect();
     snapshot.cursor_col = cursor_col;
     snapshot.cursor_row = cursor_row;
     snapshot.cursor_shape = content.cursor.shape.into();
@@ -548,27 +912,16 @@ fn refresh_snapshot_metadata<T: EventListener>(
         .view()
         .visible_images(display_offset, snapshot.lines.len());
     resolve_sixel_backgrounds(&mut snapshot.images, palette, term.colors());
-    // Cursor-only frames share the original cells and their revision table.
-    if metadata_rows.is_empty() && snapshot.row_reuse.is_some() {
-        return;
-    }
-    for row_index in metadata_rows {
-        snapshot.lines[row_index].refresh_signature();
-    }
     snapshot.row_reuse = Some(Arc::new(crate::snapshot::TerminalSnapshotRowReuse {
+        reverse_video: term
+            .mode()
+            .contains(oxideterm_terminal_engine::screen::TermMode::REVERSE_VIDEO),
+        history: history_stamp(term),
+        prefix: term.grid().history_prefix_stamp(),
+        history_len: term.grid().history_size(),
         palette: *palette,
         overrides: std::array::from_fn(|index| term.colors()[index]),
-        revisions: snapshot
-            .lines
-            .iter()
-            .map(|row| {
-                if row.source_id == 0 {
-                    0
-                } else {
-                    term.grid()[Line(row.absolute_line as i32)].revision()
-                }
-            })
-            .collect(),
+        revisions,
     }));
 }
 

@@ -95,11 +95,13 @@ struct TerminalInputBroadcastRoute {
     terminal: gpui::WeakEntity<WorkspaceTerminalEntity>,
 }
 
+type BroadcastRecipient = (PaneId, TerminalSessionId);
+
 #[derive(Default)]
-struct LinePasteTargets(Vec<(PaneId, gpui::EntityId, u64)>);
+struct LinePasteTargets(Vec<(BroadcastRecipient, gpui::EntityId, u64)>);
 
 impl LinePasteTargets {
-    fn remaining(&mut self, live: Self) -> Vec<PaneId> {
+    fn remaining(&mut self, live: Self) -> Vec<BroadcastRecipient> {
         let live: HashSet<_> = live.0.into_iter().collect();
         // A batch can lose recipients, but never acquire one, even if a pane ID is reused.
         self.0.retain(|target| live.contains(target));
@@ -108,7 +110,7 @@ impl LinePasteTargets {
 }
 
 impl TerminalInputBroadcastRoute {
-    fn targets(&self, cx: &mut App) -> Vec<PaneId> {
+    fn targets(&self, cx: &App) -> Vec<BroadcastRecipient> {
         if self.source_is_sftp_console {
             return Vec::new();
         }
@@ -116,41 +118,26 @@ impl TerminalInputBroadcastRoute {
         else {
             return Vec::new();
         };
-        let (live_panes, mut candidates) = {
-            let tab_host = tab_host.read(cx);
-            // Exclude in-process SFTP consoles so broadcast shell commands never
-            // leak into interactive SFTP prompts. Skip reading the source pane
-            // itself because `targets()` runs synchronously inside that pane's
-            // active `update` lease during text/key input.
-            let live_panes = tab_host
-                .panes()
-                .iter()
-                .filter(|(id, pane)| {
-                    **id == self.source_pane_id
-                        || pane.read(cx).session_kind()
-                            != oxideterm_terminal::TerminalSessionKind::SftpConsole
+        let host = tab_host.read(cx);
+        let mut recipients = Vec::new();
+        // The source pane is leased during synchronous input. Only read eligible
+        // peers, in tab order, and keep the session observed on that same leaf.
+        terminal.read(cx).broadcast.ordered_targets(
+            host.tabs(),
+            self.source_pane_id,
+            |id| {
+                host.panes().get(&id).is_some_and(|pane| {
+                    pane.read(cx).session_kind()
+                        != oxideterm_terminal::TerminalSessionKind::SftpConsole
                 })
-                .map(|(id, _)| *id)
-                .collect::<HashSet<_>>();
-            let mut candidates = Vec::new();
-            for tab in tab_host.tabs() {
-                if let Some(root) = tab.root_pane.as_ref() {
-                    root.collect_pane_ids(&mut candidates);
+            },
+            |id, session| {
+                if let Some(session) = session {
+                    recipients.push((id, session));
                 }
-            }
-            (live_panes, candidates)
-        };
-        candidates
-            .retain(|pane_id| *pane_id != self.source_pane_id && live_panes.contains(pane_id));
-
-        terminal.update(cx, |terminal, _cx| {
-            terminal
-                .broadcast
-                .retain_live_broadcast_targets(&live_panes);
-            terminal
-                .broadcast
-                .filter_broadcast_targets(self.source_pane_id, candidates)
-        })
+            },
+        );
+        recipients
     }
 
     fn line_targets(&self, cx: &mut App) -> LinePasteTargets {
@@ -160,10 +147,10 @@ impl TerminalInputBroadcastRoute {
         };
         LinePasteTargets(
             ids.into_iter()
-                .filter_map(|id| {
-                    let pane = host.read(cx).panes().get(&id)?;
+                .filter_map(|recipient| {
+                    let pane = host.read(cx).panes().get(&recipient.0)?;
                     Some((
-                        id,
+                        recipient,
                         pane.entity_id(),
                         pane.read(cx).ssh_reconnect_generation(),
                     ))
@@ -185,7 +172,7 @@ impl TerminalInputBroadcastRoute {
         &self,
         kind: TerminalBroadcastInputKind,
         bytes: &[u8],
-        targets: Vec<PaneId>,
+        targets: Vec<BroadcastRecipient>,
         cx: &mut App,
     ) -> bool {
         if let Some(runtime) = self.ai_runtime.upgrade() {
@@ -225,20 +212,12 @@ impl TerminalInputBroadcastRoute {
             .map(str::to_string);
         let target_count = targets.len();
         let mut sent_count = 0usize;
-        for pane_id in targets {
-            let session_id = tab_host
-                .read(cx)
-                .tabs()
-                .iter()
-                .find_map(|tab| tab.root_pane.as_ref()?.session_id_for_pane(pane_id));
-            if let Some(runtime) = self.ai_runtime.upgrade() {
-                if let Some(key) =
-                    session_id.and_then(|id| runtime.read(cx).terminal_resource_key(id))
-                {
-                    if self.agent_resources.has_owner(&key) {
-                        self.agent_resources.invalidate(&key);
-                    }
-                }
+        for (pane_id, session_id) in targets {
+            if let Some(runtime) = self.ai_runtime.upgrade()
+                && let Some(key) = runtime.read(cx).terminal_resource_key(session_id)
+                && self.agent_resources.has_owner(&key)
+            {
+                self.agent_resources.invalidate(&key);
             }
             let Some(pane) = tab_host.read(cx).panes().get(&pane_id).cloned() else {
                 continue;
@@ -336,7 +315,7 @@ impl WorkspaceApp {
                 .unwrap_or_else(|error| error.into_inner())
                 .insert(session_id, handle);
         }
-        self.refresh_native_plugin_terminal_hooks(cx);
+        self.install_native_plugin_terminal_hooks(std::slice::from_ref(&pane), cx);
         // A newly registered pane has no stored toolbar state, so its chips
         // render the contributed default states with live plugin availability
         // without touching the states other panes display.
@@ -369,15 +348,7 @@ impl WorkspaceApp {
                     .terminal
                     .autosuggest
                     .local_shell_history;
-                let history = self
-                    .local_terminal_histories
-                    .entry(file)
-                    .or_insert_with_key(|file| {
-                        let history = SharedTerminalCommandHistory::default();
-                        history.set_local_shell_history(enabled, || file.commands());
-                        history
-                    })
-                    .clone();
+                let history = self.local_terminal_histories.bind(file, enabled);
                 pane.update(cx, |pane, cx| pane.bind_local_shell_history(history, cx));
             }
             TerminalPaneEvent::SshShellFailed(stage) => {
@@ -435,12 +406,48 @@ impl WorkspaceApp {
             }
             // TabHost consumes this signal before ordinary pane delivery.
             TerminalPaneEvent::OutputActivity => {
-                if self.active_pane_id(cx) == Some(pane_id) {
+                if self.active_pane_id(cx) == Some(pane_id)
+                    && self.active_terminal_session_id(cx) == Some(session_id)
+                    && self
+                        .active_pane(cx)
+                        .is_some_and(|pane| pane.read(cx).is_presented())
+                {
                     self.schedule_privilege_prompt_sync(cx);
                 }
             }
             // TabHost consumes BellActivity for background tab highlighting.
             TerminalPaneEvent::BellActivity => {}
+            TerminalPaneEvent::ProgramActivity => {
+                App::notify(cx, self.active_sessions.panel.entity_id());
+                cx.notify();
+            }
+            TerminalPaneEvent::NotificationRequested => {
+                if self.app_lock.locked
+                    || self.privacy_mode
+                    || self.notification_center.notifications.dnd_enabled
+                    || !self.settings_store.settings().terminal.osc_notifications
+                {
+                    return;
+                }
+                let tabs = self.tab_host.read(cx);
+                let Some(pane) = tabs.panes().get(&pane_id) else {
+                    return;
+                };
+                if tabs.terminal_session_id_for_pane(pane_id) != Some(session_id)
+                    || self
+                        .plugin_entity
+                        .read(cx)
+                        .discovery_terminal(&pane.read(cx).shared_session())
+                {
+                    return;
+                }
+                cx.show_system_notification(gpui::SystemNotification {
+                    tag: "oxideterm-terminal-attention".into(),
+                    title: "OxideTerm".into(),
+                    body: self.i18n.t("settings_view.terminal.osc_attention").into(),
+                    actions: Vec::new(),
+                });
+            }
             TerminalPaneEvent::HoverTooltipChanged => {
                 let id = format!("terminal-timestamp-{}", pane_id.0);
                 let tooltip = self
@@ -660,6 +667,52 @@ impl WorkspaceApp {
                     cx.notify();
                 }
             }
+            TerminalPaneEvent::LoginCredentialRequested(id) => {
+                if self.app_lock.locked
+                    || self.active_pane_id(cx) != Some(pane_id)
+                    || self.active_terminal_session_id(cx) != Some(session_id)
+                {
+                    return;
+                }
+                let Some(pane) = self
+                    .tab_host
+                    .read(cx)
+                    .terminal_pane_for_target(pane_id, session_id)
+                else {
+                    return;
+                };
+                let Some(notice) = pane.read(cx).login_confirmation(id) else {
+                    return;
+                };
+                let Some(reference) = &notice.credential else {
+                    return;
+                };
+                let Some(node) = self
+                    .workspace_runtime
+                    .read(cx)
+                    .ssh_terminal_node_id(session_id)
+                else {
+                    return;
+                };
+                if self
+                    .node_router
+                    .runtime_store()
+                    .discovery_origin(&node)
+                    .is_some()
+                    || self.ssh_privilege_scope_id_for_node(&node).as_ref()
+                        != Some(&reference.connection_id)
+                {
+                    notice.cancel();
+                    return;
+                }
+                notice.approve(
+                    oxideterm_gpui_connections::login_actions::resolve_credential(
+                        &self.connection_store,
+                        reference,
+                    )
+                    .unwrap_or_default(),
+                );
+            }
             TerminalPaneEvent::PrivilegePromptSubmitRequested => self
                 .deliver_terminal_pane_interaction(
                     pane_id,
@@ -794,6 +847,15 @@ impl WorkspaceApp {
                 // Unmounted panes leave tab_host.panes before sync_terminal_render_caches
                 // runs, so suspend their GPU atlas images explicitly on close.
                 pane.set_render_cache_visible(false, cx);
+                if let Some(clear) = pane.shared_session().lock().forget_resume() {
+                    cx.background_executor()
+                        .spawn(async move {
+                            if clear.save().is_err() {
+                                tracing::warn!("Could not remove protected program resume data");
+                            }
+                        })
+                        .detach();
+                }
                 pane.shutdown();
             });
         }
@@ -811,6 +873,14 @@ impl WorkspaceApp {
             .tab_host
             .read(cx)
             .terminal_session_id_for_pane(*pane_id);
+        if let Some(pane) = self.tab_host.read(cx).panes().get(pane_id).cloned()
+            && pane.read(cx).recording_status().state
+                != oxideterm_terminal_recording::TerminalRecordingState::Idle
+        {
+            use oxideterm_gpui_terminal_tools::capture::SessionCaptureHost;
+            let label = session_id.map_or_else(|| pane_id.0.to_string(), |id| id.0.to_string());
+            self.stop_capture(pane, label, cx);
+        }
         self.release_shell_ide_for_pane(*pane_id, cx);
         self.clear_workspace_tooltip(&format!("terminal-timestamp-{}", pane_id.0), cx);
         // Drop the BLE GATT registry entry with the pane. Notification pumps
@@ -1122,6 +1192,7 @@ impl WorkspaceApp {
         if mounted {
             self.bind_terminal_location(target.tab_id, pane_id, session_id, cx);
             self.mark_manual_terminal_split(target.active_pane_id, session_id, cx);
+            self.persist_session_tree_snapshot();
             self.sync_sftp_sidebar_on_pane_selection(cx);
             self.needs_active_pane_focus = true;
             self.focus_active_pane(window, cx);
@@ -1318,6 +1389,7 @@ impl WorkspaceApp {
             .tab_host
             .update(cx, |host, _| host.toggle_pane_zoom(tab_id, pane_id))
         {
+            self.sync_window_frame_delivery(cx);
             self.finish_split_drag(cx);
             self.focus_tab_terminal(tab_id, window, cx);
             cx.notify();
@@ -1398,6 +1470,14 @@ impl WorkspaceApp {
 }
 
 impl PaneHost for WorkspaceApp {
+    fn overlay_visible(&self, window: &Window) -> bool {
+        // Detached panes share the session, but only the main window mounts the rails.
+        self.rails.overlay().is_some()
+            && self
+                .window_registry
+                .handle_for_role(window_registry::WindowRole::Main)
+                .is_some_and(|main| main.window_id() == window.window_handle().window_id())
+    }
     fn mount_pane(
         &mut self,
         _tab: TabId,
@@ -1643,7 +1723,11 @@ mod tests {
     #[test]
     fn line_paste_never_sends_a_suffix_to_a_new_or_reconnected_receiver() {
         let target = |pane, entity: u64, generation| {
-            (PaneId(pane), gpui::EntityId::from(entity), generation)
+            (
+                (PaneId(pane), TerminalSessionId(pane)),
+                gpui::EntityId::from(entity),
+                generation,
+            )
         };
         let a = target(1, 11, 0);
         let b = target(2, 22, 0);
@@ -1656,10 +1740,10 @@ mod tests {
             target(4, 45, 0),
             target(5, 55, 0),
         ]);
-        assert_eq!(batch.remaining(live), [PaneId(1)]);
+        assert_eq!(batch.remaining(live), [(PaneId(1), TerminalSessionId(1))]);
         assert_eq!(
             batch.remaining(LinePasteTargets(vec![a, b, c, d])),
-            [PaneId(1)]
+            [(PaneId(1), TerminalSessionId(1))]
         );
     }
 
@@ -1823,6 +1907,10 @@ mod tests {
                 terminal.broadcast.toggle_broadcast_target(pane_id);
             }
             terminal.broadcast.toggle_broadcast();
+            // Menu selection must not change the source pane's routing group.
+            terminal
+                .broadcast
+                .select_broadcast_group(uuid::Uuid::new_v4(), &[]);
         });
 
         let make_route = |pane_id: PaneId, session_id: TerminalSessionId, is_console: bool| {
@@ -1839,11 +1927,11 @@ mod tests {
 
         let source_route = make_route(source_id, source_session, false);
         let source_targets = source_pane.update(cx, |_, cx| source_route.targets(cx));
-        assert_eq!(source_targets, vec![target_id]);
+        assert_eq!(source_targets, vec![(target_id, target_session)]);
 
         let target_route = make_route(target_id, target_session, false);
         let target_targets = target_pane.update(cx, |_, cx| target_route.targets(cx));
-        assert_eq!(target_targets, vec![source_id]);
+        assert_eq!(target_targets, vec![(source_id, source_session)]);
 
         let console_route = make_route(console_id, console_session, true);
         let console_targets = console_pane.update(cx, |_, cx| console_route.targets(cx));

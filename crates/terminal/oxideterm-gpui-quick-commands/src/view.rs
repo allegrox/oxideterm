@@ -66,16 +66,25 @@ struct QuickCommandCategoryDrag {
 impl gpui::Render for QuickCommandCategoryDrag {
     fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.tokens;
+        let modern = tokens.is_modern_shell();
         div().pl(self.position.x).pt(self.position.y).child(
             div()
                 .px_3()
                 .py_2()
                 .max_w(px(220.0))
                 .truncate()
-                .rounded(px(tokens.radii.md))
+                .rounded(px(if modern {
+                    tokens.radii.md.max(8.0)
+                } else {
+                    tokens.radii.md
+                }))
                 .border_1()
                 .border_color(rgb(tokens.ui.accent))
-                .bg(rgb(tokens.ui.bg_panel))
+                .bg(rgb(if modern {
+                    tokens.ui.bg_elevated
+                } else {
+                    tokens.ui.bg_panel
+                }))
                 .text_color(rgb(tokens.ui.text))
                 .font_family(tokens.metrics.font_family)
                 .text_size(px(tokens.metrics.ui_text_sm))
@@ -98,6 +107,7 @@ fn quick_command_editor_frame(
     scroll: &gpui::ScrollHandle,
     tokens: &oxideterm_theme::ThemeTokens,
 ) -> gpui::Stateful<gpui::Div> {
+    let modern = tokens.is_modern_shell();
     div()
         .id("quick-command-editor")
         .w_full()
@@ -107,7 +117,11 @@ fn quick_command_editor_frame(
         .overflow_hidden()
         .flex()
         .flex_col()
-        .bg(rgba((tokens.ui.bg << 8) | 0x59))
+        .bg(if modern {
+            rgba(0x00000000)
+        } else {
+            rgba((tokens.ui.bg << 8) | 0x59)
+        })
         .child(
             div()
                 .relative()
@@ -133,7 +147,11 @@ fn quick_command_editor_frame(
                 .id("quick-command-editor-footer")
                 .flex_none()
                 .border_t_1()
-                .border_color(rgb(tokens.ui.border))
+                .border_color(if modern {
+                    oxideterm_gpui_ui::hairline_divider_color(tokens, false)
+                } else {
+                    rgb(tokens.ui.border)
+                })
                 .child(footer),
         )
 }
@@ -416,6 +434,10 @@ impl QuickCommandsView {
 
     fn cancel_terminal_quick_command_execution(&mut self, cx: &mut Context<Self>) {
         if self.state.update(cx, |state, _| state.cancel_execution()) {
+            if self.state.read(cx).manager_open() {
+                self.dispatch(QuickCommandsRequest::ClearIme, None, cx);
+                self.dispatch(QuickCommandsRequest::WindowLayoutChanged, None, cx);
+            }
             cx.notify();
         }
     }
@@ -552,19 +574,22 @@ mod terminal_command_bar_quick_command_tests {
         let mut state =
             super::TerminalQuickCommandsState::load(&directory.path().join("settings.json"));
         let template = oxideterm_quick_commands::default_quick_commands().remove(0);
-        state.store.commands = [("one", "system"), ("two", "files"), ("ssh-only", "system")]
-            .into_iter()
-            .map(|(id, category)| {
-                let mut command = template.clone();
-                command.id = id.into();
-                command.category = category.into();
-                command.availability = Default::default();
-                if id == "ssh-only" {
-                    command.availability.protocols = vec![super::QuickCommandTargetProtocol::Ssh];
-                }
-                command
-            })
-            .collect();
+        state.store.set_demo_commands(
+            [("one", "system"), ("two", "files"), ("ssh-only", "system")]
+                .into_iter()
+                .map(|(id, category)| {
+                    let mut command = template.clone();
+                    command.id = id.into();
+                    command.category = category.into();
+                    command.availability = Default::default();
+                    if id == "ssh-only" {
+                        command.availability.protocols =
+                            vec![super::QuickCommandTargetProtocol::Ssh];
+                    }
+                    command
+                })
+                .collect(),
+        );
         state.store.active_category = "files".into();
         state.store.query = "no matches".into();
         let target = oxideterm_quick_commands::QuickCommandTargetContext {
@@ -580,7 +605,7 @@ mod terminal_command_bar_quick_command_tests {
             (Some("custom"), None, vec![]),
             (Some("deleted"), None, vec!["one", "two"]),
         ] {
-            let (categories, commands) = state.quick_bar_snapshot(target, category);
+            let (categories, commands, _) = state.quick_bar_snapshot(target, category);
             assert_eq!(
                 commands.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
                 expected,
@@ -588,6 +613,54 @@ mod terminal_command_bar_quick_command_tests {
             );
             assert!(categories.iter().any(|c| c.id == "custom"));
         }
+    }
+
+    #[test]
+    fn manager_navigation_and_execution_use_the_displayed_row_without_losing_edits() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state =
+            super::TerminalQuickCommandsState::load(&directory.path().join("settings.json"));
+        let mut first = oxideterm_quick_commands::default_quick_commands().remove(0);
+        first.category = "system".into();
+        first.availability = Default::default();
+        first.id = "local".into();
+        first.name = "Local".into();
+        first.command = "echo first".into();
+        first.description = None;
+        let mut second = first.clone();
+        second.id = "restricted".into();
+        second
+            .availability
+            .protocols
+            .push(super::QuickCommandTargetProtocol::Ssh);
+        second.name = "ÉTAT 服务".into();
+        second.command = "echo second".into();
+        state.store.set_demo_commands(vec![first, second.clone()]);
+        state.open_manager();
+        state.highlight_edge(None, true);
+        assert_eq!(state.highlighted_command(None).unwrap().id, "restricted");
+        state.store.query = "  état 服务 ".into();
+        assert_eq!(
+            state.prepare_highlighted_insertion(None).as_deref(),
+            Some("echo second")
+        );
+        state.store.query.clear();
+        state.start_command_edit(second.clone());
+        state.commit_field(super::QuickCommandInput::CommandName, "Unsaved");
+        state.request_execution(second);
+        assert!(!state.manager_open() && state.is_open());
+        assert!(state.cancel_execution());
+        assert!(state.manager_open() && !state.is_open());
+        assert_eq!(
+            state.input_value(super::QuickCommandInput::CommandName),
+            Some("Unsaved")
+        );
+        state.close_manager();
+        state.toggle_open();
+        state.highlight_edge(None, true);
+        assert_eq!(state.highlighted_command(None).unwrap().id, "local");
+        state.store.highlighted_command = Some("restricted".into());
+        assert!(state.highlighted_command(None).is_none());
     }
 
     #[test]

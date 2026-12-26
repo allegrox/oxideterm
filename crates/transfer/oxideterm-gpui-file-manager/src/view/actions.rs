@@ -129,11 +129,6 @@ impl FileManagerView {
                         self.file_manager.update(cx, |file_manager, cx| {
                             file_manager.preview_markdown_source =
                                 !file_manager.preview_markdown_source;
-                            if file_manager.preview_markdown_source {
-                                file_manager
-                                    .preview_markdown_cache
-                                    .release(&mut file_manager.preview_markdown_scroll);
-                            }
                             cx.notify();
                         });
                         return true;
@@ -198,6 +193,44 @@ impl FileManagerView {
         }
         if self.file_manager.read(cx).dialog.is_some() {
             return false;
+        }
+        if file_action.is_none()
+            && let Some(key) =
+                oxideterm_gpui_ui::scroll::ScrollKey::from_keystroke(&event.keystroke)
+        {
+            self.file_manager.update(cx, |state, cx| {
+                if state.loading || state.context_menu.is_some() {
+                    return;
+                }
+                let files = state.sorted_files();
+                let current = state
+                    .last_selected
+                    .as_ref()
+                    .filter(|name| state.selected.contains(*name))
+                    .and_then(|name| state.visible_position(&files, name))
+                    .or_else(|| {
+                        state
+                            .selected
+                            .iter()
+                            .filter_map(|name| state.visible_position(&files, name))
+                            .min()
+                    });
+                if let Some(next) = key.navigate_rows(
+                    &state.list_scroll,
+                    file_manager_list_virtual_spec(),
+                    current,
+                    files.len(),
+                    false,
+                ) {
+                    state.select_entry(
+                        files[next].name.clone(),
+                        gpui::Modifiers::default(),
+                        &files,
+                    );
+                    cx.notify();
+                }
+            });
+            return true;
         }
         let command = match file_action {
             Some("fileManager.selectAll") => {
@@ -543,20 +576,21 @@ impl FileManagerView {
             return;
         };
         self.file_manager.update(cx, |state, cx| {
-            let listing = state.fs.list(&parent_path, cx);
+            if !state.loading && state.error.is_none() && state.path == parent_path {
+                state.completion_task = None;
+                state
+                    .path_completion
+                    .apply_index(generation, &parent_path, || {
+                        oxideterm_local_files::PathCompletionIndex::from_directory(
+                            state.directory.clone(),
+                        )
+                    });
+                cx.notify();
+                return;
+            }
+            let listing = state.fs.completion(&parent_path, cx);
             state.completion_task = listing.deliver(state, cx, move |state, entries, cx| {
-                let entries = entries
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|entry| {
-                        let is_directory = entry.is_directory_like();
-                        PathCompletionCandidate {
-                            name: entry.name,
-                            path: entry.path,
-                            is_directory,
-                        }
-                    })
-                    .collect();
+                let entries = entries.unwrap_or_default();
                 state
                     .path_completion
                     .apply_entries(generation, &parent_path, entries);
@@ -651,11 +685,7 @@ impl FileManagerView {
                 // A pending suggestion must not be actionable until its parent has loaded.
                 if file_manager.loading {
                     file_manager.completion_selection = Some(candidate.name);
-                } else if file_manager
-                    .files
-                    .iter()
-                    .any(|entry| entry.name == candidate.name)
-                {
+                } else if file_manager.directory.by_name.contains_key(&candidate.name) {
                     file_manager.selected.insert(candidate.name.clone());
                     file_manager.last_selected = Some(candidate.name);
                     cx.notify();
@@ -733,14 +763,10 @@ impl FileManagerView {
     pub(super) fn selection_can_move(&self, cx: &App) -> bool {
         let s = self.file_manager.read(cx);
         s.fs.device_name().is_none()
-            || s.files
+            || s.selected
                 .iter()
-                .filter(|e| s.selected.contains(&e.name))
+                .filter_map(|name| s.entry(name))
                 .all(|e| s.fs.can_move(e))
-    }
-
-    pub(super) fn selected_file_manager_entries(&self, cx: &App) -> Vec<LocalFileEntry> {
-        self.file_manager.read(cx).selected_entries()
     }
 
     pub(super) fn single_selected_file_manager_file(&self, cx: &App) -> Option<LocalFileEntry> {
@@ -794,9 +820,7 @@ impl FileManagerView {
     ) {
         self.file_manager.update(cx, |file_manager, cx| {
             if file_manager
-                .files
-                .iter()
-                .find(|e| e.name == old_name)
+                .entry(&old_name)
                 .is_some_and(|e| !file_manager.fs.can_move(e))
             {
                 cx.emit(FileManagerWorkspaceEvent::Error(
@@ -820,7 +844,9 @@ impl FileManagerView {
             return;
         }
         self.file_manager.update(cx, |file_manager, cx| {
-            file_manager.dialog = Some(FileManagerDialog::Delete { files });
+            file_manager.dialog = Some(FileManagerDialog::Delete {
+                files: Arc::new(files),
+            });
             // The delete confirm has no text input, so keyboard focus starts at
             // the same first footer action that a browser/Radix dialog exposes.
             file_manager.focused_dialog_footer_action = Some(ConfirmDialogAction::Cancel);
@@ -859,6 +885,8 @@ impl FileManagerView {
         cx: &mut Context<Self>,
     ) {
         let audio_stop_error = self.file_manager.update(cx, |file_manager, cx| {
+            file_manager.dialog_exit_task = None;
+            file_manager.audio_tick = None;
             file_manager.preview_task = None;
             file_manager.stream_task = None;
             file_manager.dialog = Some(FileManagerDialog::Preview {
@@ -895,7 +923,7 @@ impl FileManagerView {
                 cx,
             );
         }
-        let work = self.file_manager.read(cx).fs.preview(&entry.path);
+        let work = self.file_manager.read(cx).fs.preview(&entry.path, cx);
         let task = work.deliver(self, cx, move |this, preview, cx| {
             this.show_file_preview(entry, preview, cx)
         });
@@ -917,7 +945,8 @@ impl FileManagerView {
                     .update(cx, |file_manager, _| file_manager.preview_plugin = view);
             }
             LocalPreview::Audio { path, .. } => {
-                if let Err(error) = self.file_manager.update(cx, |file_manager, _cx| {
+                if let Err(error) = self.file_manager.update(cx, |file_manager, cx| {
+                    file_manager.track_audio(cx);
                     file_manager.preview_audio.load(std::path::Path::new(path))
                 }) {
                     self.push_file_manager_toast(
@@ -931,26 +960,15 @@ impl FileManagerView {
             LocalPreview::Font { path, .. } => match self.file_manager.read(cx).fs.font_bytes(path)
             {
                 Ok(bytes) => {
-                    let family = font_family_name_from_bytes(&bytes).or_else(|| {
-                        std::path::Path::new(path)
-                            .file_stem()
-                            .and_then(|name| name.to_str())
-                            .map(str::to_string)
+                    let font = crate::FontSpecimen::new(bytes, entry.name.clone());
+                    self.file_manager.update(cx, |state, cx| {
+                        if font.is_none() {
+                            state.preview_font_error =
+                                Some(self.i18n.t("fileManager.fontLoadError"));
+                        }
+                        state.preview_font_family = font;
+                        cx.notify();
                     });
-                    match cx.text_system().add_fonts(vec![Cow::Owned(bytes)]) {
-                        Ok(()) => {
-                            self.file_manager.update(cx, |file_manager, cx| {
-                                file_manager.preview_font_family = family;
-                                cx.notify();
-                            });
-                        }
-                        Err(error) => {
-                            self.file_manager.update(cx, |file_manager, cx| {
-                                file_manager.preview_font_error = Some(error.to_string());
-                                cx.notify();
-                            });
-                        }
-                    }
                 }
                 Err(error) => {
                     self.file_manager.update(cx, |file_manager, cx| {
@@ -973,9 +991,12 @@ impl FileManagerView {
                     };
                     cx.notify();
                 });
-                self.load_more_file_manager_stream_preview(cx);
+                self.load_file_manager_stream_page(0, cx);
             }
             _ => {}
+        }
+        if let LocalPreview::Archive { info } = &preview {
+            self.sync_file_manager_archive_entry_list_state(&info.entries, cx);
         }
         let preview_metadata = self.file_manager.read(cx).fs.metadata(&entry.path);
         self.file_manager.update(cx, |file_manager, cx| {
@@ -991,55 +1012,30 @@ impl FileManagerView {
         });
     }
 
-    pub(super) fn load_more_file_manager_stream_preview(&mut self, cx: &mut Context<Self>) {
-        let request = self.file_manager.update(cx, |file_manager, cx| {
-            if file_manager.preview_stream.path.is_empty()
-                || file_manager.preview_stream.loading
-                || file_manager.preview_stream.eof
-                || file_manager.preview_stream.error.is_some()
-            {
-                return None;
-            }
-            file_manager.preview_stream.loading = true;
-            cx.notify();
-            Some((
-                file_manager.preview_stream.path.clone(),
-                file_manager.preview_stream.loaded_bytes,
-            ))
-        });
-        let Some((path, offset)) = request else {
-            return;
-        };
-        let result = self.file_manager.read(cx).fs.preview_range(
-            &path,
-            offset,
-            FILE_MANAGER_PREVIEW_STREAM_CHUNK_SIZE,
-        );
+    pub(super) fn load_file_manager_stream_page(&mut self, offset: u64, cx: &mut Context<Self>) {
         self.file_manager.update(cx, |state, cx| {
-            state.stream_task = result.deliver(state, cx, |file_manager, result, cx| {
-                file_manager.preview_stream.loading = false;
-                match result {
-                    Ok(chunk) => {
-                        file_manager.preview_stream.loaded_bytes += chunk.data.len() as u64;
-                        let stream = &mut file_manager.preview_stream;
-                        append_local_preview_chunk(
-                            &mut stream.lines,
-                            &mut stream.carry_text,
-                            &mut stream.carry_bytes,
-                            chunk.data,
-                            chunk.eof,
-                        );
-                        if chunk.eof
-                            || file_manager.preview_stream.loaded_bytes
-                                >= file_manager.preview_stream.size
-                        {
-                            file_manager.preview_stream.eof = true;
-                        }
-                    }
-                    Err(error) => {
-                        file_manager.preview_stream.error = Some(error);
-                        file_manager.preview_stream.eof = true;
-                    }
+            if state.dialog_exit_task.is_some() {
+                return;
+            }
+            let stream = &mut state.preview_stream;
+            if stream.loading || stream.error.is_some() || stream.path.is_empty() {
+                return;
+            }
+            stream.loading = true;
+            let result = state.fs.preview_range(
+                &stream.path,
+                offset,
+                FILE_MANAGER_PREVIEW_STREAM_CHUNK_SIZE.min(stream.size.saturating_sub(offset)),
+                cx,
+            );
+            state.stream_task = result.deliver(state, cx, move |state, result, cx| {
+                let stream = &mut state.preview_stream;
+                stream.loading = false;
+                if let Err(error) = result.and_then(|chunk| {
+                    let eof = chunk.eof || offset + chunk.data.len() as u64 >= stream.size;
+                    stream.pages.borrow_mut().insert(offset, chunk.data, eof)
+                }) {
+                    stream.error = Some(error);
                 }
                 cx.notify();
             });
@@ -1047,41 +1043,26 @@ impl FileManagerView {
     }
 
     pub(super) fn navigate_file_manager_preview(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let (entry, sorted_files) = {
-            let file_manager = self.file_manager.read(cx);
-            let Some(FileManagerDialog::Preview { entry }) = file_manager.dialog.as_ref() else {
-                return;
-            };
-            (entry.clone(), file_manager.sorted_files())
+        let state = self.file_manager.read(cx);
+        let Some(FileManagerDialog::Preview { entry }) = state.dialog.as_ref() else {
+            return;
         };
-        let files = sorted_files
-            .iter()
-            .filter(|file| file.file_type != LocalFileType::Directory)
-            .cloned()
-            .collect::<Vec<_>>();
-        if files.len() < 2 {
+        let files = state.sorted_files();
+        let (index, count) = state.preview_position(&files, entry);
+        if count < 2 {
             return;
         }
-        let index = files
-            .iter()
-            .position(|file| file.path == entry.path)
-            .unwrap_or(0);
         let next = if delta < 0 {
-            if index == 0 {
-                files.len() - 1
-            } else {
-                index - 1
-            }
-        } else if index + 1 >= files.len() {
-            0
+            (index + count - 1) % count
         } else {
-            index + 1
+            (index + 1) % count
         };
-        self.open_file_manager_preview(files[next].clone(), cx);
+        self.open_file_manager_preview(files[files.len() - count + next].clone(), cx);
     }
 
     pub(super) fn toggle_file_manager_preview_audio(&mut self, cx: &mut Context<Self>) {
-        if let Err(error) = self.file_manager.update(cx, |file_manager, _cx| {
+        if let Err(error) = self.file_manager.update(cx, |file_manager, cx| {
+            file_manager.track_audio(cx);
             file_manager
                 .preview_audio
                 .command(AudioPreviewCommand::PlayPause)
@@ -1101,7 +1082,8 @@ impl FileManagerView {
         position: std::time::Duration,
         cx: &mut Context<Self>,
     ) {
-        if let Err(error) = self.file_manager.update(cx, |file_manager, _cx| {
+        if let Err(error) = self.file_manager.update(cx, |file_manager, cx| {
+            file_manager.track_audio(cx);
             file_manager
                 .preview_audio
                 .command(AudioPreviewCommand::Seek(position))
@@ -1171,6 +1153,19 @@ impl FileManagerView {
 
     pub(super) fn file_manager_dialog_primary_disabled(&self, cx: &App) -> bool {
         let file_manager = self.file_manager.read(cx);
+        if file_manager.busy()
+            && matches!(
+                file_manager.dialog,
+                Some(
+                    FileManagerDialog::Delete { .. }
+                        | FileManagerDialog::NewFolder
+                        | FileManagerDialog::NewFile
+                        | FileManagerDialog::Rename { .. }
+                )
+            )
+        {
+            return true;
+        }
         match file_manager.dialog {
             Some(
                 FileManagerDialog::NewFolder

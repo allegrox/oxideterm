@@ -162,7 +162,9 @@ impl<T: SettingsRouteOwner> Sidebar<'_, T> {
         let settings_nav_scroll = self.state.nav_scroll.clone();
         let settings_nav_width = frame.tokens.metrics.settings_nav_width;
         let navigation_groups = &frame.groups;
+        let sidebar_active = self.state.sidebar_active.clone();
         let mut nav = div()
+            .capture_any_mouse_down(move |_, _, _| sidebar_active.set(true))
             .w(px(settings_nav_width))
             .min_w(px(settings_nav_width))
             .max_w(px(settings_nav_width))
@@ -182,11 +184,17 @@ impl<T: SettingsRouteOwner> Sidebar<'_, T> {
             // budget for the active selection pill.
             .bg(if frame.has_background {
                 rgba(0x00000000)
+            } else if frame.tokens.is_modern_shell() {
+                rgb(theme.bg_secondary)
             } else {
-                rgb(theme.bg_panel)
+                rgb(theme.shell_bg())
             })
             .border_r_1()
-            .border_color(rgb(theme.border));
+            .border_color(if frame.tokens.is_modern_shell() {
+                oxideterm_gpui_ui::hairline_divider_color(&frame.tokens, frame.has_background)
+            } else {
+                rgba((theme.border << 8) | 0x45)
+            });
 
         nav = nav.child(
             div()
@@ -200,8 +208,11 @@ impl<T: SettingsRouteOwner> Sidebar<'_, T> {
                 .flex()
                 .items_center()
                 .justify_between()
-                .border_b_1()
-                .border_color(rgb(theme.border))
+                .when(!frame.tokens.is_modern_shell(), |header| {
+                    header
+                        .border_b_1()
+                        .border_color(rgba((theme.border << 8) | 0x45))
+                })
                 .text_size(px(frame.tokens.metrics.ui_text_sm))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(rgb(theme.text_heading))
@@ -330,17 +341,38 @@ impl<T: SettingsRouteOwner> Sidebar<'_, T> {
         let transition_scroll_handle = settings_nav_scroll.clone();
         let tokens = frame.tokens;
         let owner = self.owner.clone();
+        let modern = frame.tokens.is_modern_shell();
         let selection_surface = active.then(|| {
+            let pill_bg = if modern && !theme.is_light() {
+                rgb(theme.bg_elevated)
+            } else {
+                rgb(theme.bg_card)
+            };
+            let pill_border = if modern {
+                rgba((theme.border_strong << 8) | if theme.is_light() { 0x88 } else { 0x78 })
+            } else {
+                rgba((theme.border << 8) | 0xb3)
+            };
             let surface = div()
                 .absolute()
                 .inset_0()
-                .rounded(px(frame.tokens.radii.md))
+                .rounded(px(if modern {
+                    frame.tokens.radii.md.max(8.0)
+                } else {
+                    frame.tokens.radii.md
+                }))
                 .border_1()
-                .border_color(rgb(theme.border))
-                .bg(panel_background(frame, theme.bg_panel));
-            let surface = oxideterm_gpui_ui::theme_card_surface_shadow(surface, &frame.tokens);
+                .border_color(pill_border)
+                .bg(pill_bg);
+            let surface = if modern {
+                surface.shadow(oxideterm_gpui_ui::surface::modern_pill_shadow(
+                    &frame.tokens,
+                ))
+            } else {
+                oxideterm_gpui_ui::theme_card_surface_shadow(surface, &frame.tokens)
+            };
 
-            match nav_item_index {
+            let rendered = match nav_item_index {
                 Some(index) => self.state.motion.render_vertical(
                     SETTINGS_NAVIGATION_ID,
                     index,
@@ -348,9 +380,18 @@ impl<T: SettingsRouteOwner> Sidebar<'_, T> {
                     surface,
                 ),
                 None => surface.into_any_element(),
-            }
+            };
+            // Exempt the active navigation pill from TabSurface's wallpaper tint
+            // budget so the selected category remains cleanly anchored over images.
+            oxideterm_gpui_ui::surface::opaque_control_surface(rendered)
         });
+        let a11y_owner = owner.clone();
         nav_row(&frame.tokens, &frame.i18n, tab, active, selection_surface)
+            .on_a11y_action(gpui::AccessibleAction::Click, move |_, window, cx| {
+                let _ = a11y_owner.update(cx, |this, cx| {
+                    this.select_tab(tab, window, cx);
+                });
+            })
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 let _ = owner.update(cx, |this, cx| {
                     let active_tab = this.active_tab(cx);
@@ -533,9 +574,14 @@ pub(super) fn nav_row(
     tab: SettingsTab,
     active: bool,
     selection_surface: Option<AnyElement>,
-) -> gpui::Div {
+) -> gpui::Stateful<gpui::Div> {
     let theme = tokens.ui;
+    let label = i18n.t(tab.label_key());
     div()
+        .id(SharedString::from(format!("settings-nav-{}", tab.id())))
+        .role(gpui::Role::Tab)
+        .aria_label(label.clone())
+        .aria_selected(active)
         // Keep selection and hover surfaces stable when the settings
         // window has spare vertical space. Do not clip overflow on the row
         // itself: `nav_motion.render_vertical` slides `selection_surface`
@@ -554,7 +600,11 @@ pub(super) fn nav_row(
         .rounded(px(tokens.radii.md))
         .bg(rgba(0x00000000))
         .text_size(px(tokens.metrics.ui_text_sm))
-        .font_weight(gpui::FontWeight::NORMAL)
+        .font_weight(if active {
+            gpui::FontWeight::MEDIUM
+        } else {
+            gpui::FontWeight::NORMAL
+        })
         .text_color(rgb(if active {
             theme.text_heading
         } else {
@@ -569,16 +619,14 @@ pub(super) fn nav_row(
             }
         })
         .when_some(selection_surface, |item, surface| item.child(surface))
-        .child(
-            div()
-                .flex_none()
-                .child(render_icon(tab_icon(tab), 18.0, rgb(theme.accent))),
-        )
-        .child(
-            div()
-                .min_w(px(0.0))
-                .flex_1()
-                .truncate()
-                .child(i18n.t(tab.label_key())),
-        )
+        .child(div().flex_none().child(render_icon(
+            tab_icon(tab),
+            18.0,
+            rgb(if active {
+                theme.accent
+            } else {
+                theme.text_secondary
+            }),
+        )))
+        .child(div().min_w(px(0.0)).flex_1().truncate().child(label))
 }

@@ -43,27 +43,44 @@ impl SuggestionMenu<'_> {
         highlighted: Option<usize>,
         show_history: bool,
     ) -> AnyElement {
-        const SUGGESTIONS_BG_ALPHA: u32 = 0xf2;
         const SUGGESTIONS_HEADER_BG_ALPHA: u32 = 0x99;
         const SUGGESTIONS_ROW_HOVER_ALPHA: u32 = 0x99;
 
         let theme = self.tokens.ui;
-        let mut menu = div()
-            .absolute()
-            .bottom_full()
-            .mb(px(4.0))
-            .left(px(12.0))
-            .w(px(720.0))
-            .max_w(relative(0.96))
-            .overflow_hidden()
-            .rounded(px(self.tokens.radii.lg))
-            .border_1()
-            .border_color(rgb(theme.border))
-            .bg(rgba((theme.bg_elevated << 8) | SUGGESTIONS_BG_ALPHA))
-            .shadow_lg()
-            .occlude()
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .font_family(self.mono_font.clone());
+        let modern = self.tokens.is_modern_shell();
+        let border_color = if modern && !theme.is_light() {
+            rgba(0xffffff22)
+        } else if modern {
+            oxideterm_gpui_ui::control_border_color(&self.tokens)
+        } else {
+            oxideterm_gpui_ui::control_hover_border_color(&self.tokens)
+        };
+        let mut menu = oxideterm_gpui_ui::material_surface(
+            &self.tokens,
+            div(),
+            oxideterm_gpui_ui::MaterialRole::Popover,
+        )
+        .absolute()
+        .bottom_full()
+        .mb(px(if modern { 6.0 } else { 4.0 }))
+        .left(px(12.0))
+        .w(px(720.0))
+        .max_w(relative(0.96))
+        .overflow_hidden()
+        .rounded(px(if modern {
+            self.tokens.radii.lg.max(10.0)
+        } else {
+            self.tokens.radii.lg
+        }))
+        .when(modern, |menu| menu.clip_rounded())
+        .border_1()
+        .border_color(border_color)
+        .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(
+            &self.tokens,
+        ))
+        .occlude()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .font_family(self.mono_font.clone());
 
         if show_history {
             let active_scope = usize::from(self.all);
@@ -194,7 +211,10 @@ impl SuggestionMenu<'_> {
                             header.rounded_t(px(rounded_shell_child_radius(self.tokens.radii.lg)))
                         })
                         .border_b_1()
-                        .border_color(rgba((theme.border << 8) | 0x80))
+                        .border_color(oxideterm_gpui_ui::hairline_divider_color(
+                            &self.tokens,
+                            false,
+                        ))
                         .bg(rgba((theme.bg << 8) | SUGGESTIONS_HEADER_BG_ALPHA))
                         .px(px(12.0))
                         .py(px(4.0))

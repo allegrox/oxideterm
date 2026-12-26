@@ -625,7 +625,9 @@ fn export_connection(
         icon: conn.icon.clone(),
         tags: conn.tags.clone(),
         options: crate::ConnectionOptions {
+            login_actions: None,
             pre_connect_command: None,
+            host_tool_overrides: Default::default(),
             ..conn.options.clone()
         },
         upstream_proxy: export_upstream_proxy_policy(&conn.upstream_proxy),

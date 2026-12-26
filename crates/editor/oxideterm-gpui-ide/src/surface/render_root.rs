@@ -135,7 +135,10 @@ impl Render for IdeSurface {
                         .items_center()
                         .justify_between()
                         .border_b_1()
-                        .border_color(rgb(self.tokens.ui.border))
+                        .border_color(oxideterm_gpui_ui::chrome_seam_color(
+                            &self.tokens,
+                            self.runtime_settings.background_active,
+                        ))
                         .child(
                             div()
                                 .min_w_0()
@@ -184,7 +187,7 @@ impl Render for IdeSurface {
             };
         }
         if self.search.open {
-            root = root.child(self.render_project_search_panel(cx));
+            root = root.child(self.render_project_search_panel(_window, cx));
         }
         if self.quick_open.is_some() {
             root = root.child(self.render_quick_open(cx));

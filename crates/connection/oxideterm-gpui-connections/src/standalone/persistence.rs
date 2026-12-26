@@ -102,6 +102,7 @@ impl StandaloneConnectionRegistry {
             .collect();
         Self {
             records,
+            surface_revision: 0,
             snapshot_path: Some(path),
         }
     }
@@ -363,6 +364,7 @@ impl LaunchSnapshot {
                                 ),
                             host: profile.host.clone(),
                             port: profile.port,
+                            term_type: profile.terminal.term_type.clone(),
                         },
                         terminal_options: profile.terminal.clone(),
                     }

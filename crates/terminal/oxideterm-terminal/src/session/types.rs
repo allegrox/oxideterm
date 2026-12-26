@@ -120,6 +120,8 @@ pub struct TelnetLineEndings {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TerminalResize {
+    // Preserve fractional device-pixel pitch until the entire pane has been measured.
+    pitch: Option<[u32;2]>,
     pub cols: usize,
     pub rows: usize,
     pub cell_width: u16,
@@ -127,8 +129,22 @@ pub struct TerminalResize {
 }
 
 impl TerminalResize {
+    pub fn measured(cols:usize,rows:usize,width:f32,height:f32)->Self{
+        let mut resize=Self::new(cols,rows,width.ceil().max(1.) as u16,height.ceil().max(1.) as u16);
+        resize.pitch=Some([width.to_bits(),height.to_bits()]);
+        resize
+    }
+
+    pub fn area(&self)->Option<(u32,u32)>{self.area_for(self.cols,self.rows)}
+
+    pub(crate) fn area_for(&self,cols:usize,rows:usize)->Option<(u32,u32)>{
+        let [width,height]=self.pitch?;
+        Some(((f32::from_bits(width)*cols as f32).ceil() as u32,(f32::from_bits(height)*rows as f32).ceil() as u32))
+    }
+
     pub fn new(cols: usize, rows: usize, cell_width: u16, cell_height: u16) -> Self {
         Self {
+            pitch:None,
             cols: cols.max(2),
             rows: rows.max(2),
             cell_width,
@@ -196,7 +212,13 @@ pub trait TerminalSessionBackend: Send {
     fn activity_receiver(&self) -> TerminalActivityReceiver;
     /// Only independently draining backends can defer redraws without stalling I/O.
     fn set_background_output(&self, _background: bool) {}
+    fn has_pending_display_change(&self) -> bool {
+        true
+    }
     fn take_events(&mut self) -> Vec<TerminalEvent>;
+    fn take_frame_events(&mut self, _budget: TerminalDrainBudget) -> (Vec<TerminalEvent>, bool) {
+        (self.take_events(), false)
+    }
     fn shell_channel_owned(&self) -> bool {
         false
     }
@@ -212,6 +234,32 @@ pub trait TerminalSessionBackend: Send {
         bail!("Only SSH terminals support this reconnect operation")
     }
     fn write_protocol_bytes(&mut self, bytes: &[u8]) -> Result<()>;
+    fn write_function_key(
+        &mut self,
+        number: u8,
+        shift: bool,
+        alt: bool,
+        approved: std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !self.mode().intersects(
+                TermMode::KITTY_KEYBOARD_PROTOCOL | TermMode::WIN32_INPUT | TermMode::VT52
+            ) && self
+                .function_key(number, shift, alt)
+                .is_some_and(|current| std::sync::Arc::ptr_eq(&approved, &current)),
+            "Terminal key definition expired"
+        );
+        self.write_protocol_bytes(&approved)
+    }
+    /// Automatic replies are not keyboard input and must not take over a login dialogue.
+    fn queue_device_reply(&mut self, bytes:&[u8], cancel:tokio_util::sync::CancellationToken)
+        -> Result<tokio::sync::oneshot::Receiver<bool>> {
+        anyhow::ensure!(!cancel.is_cancelled(), "Terminal reply cancelled");
+        let (done,rx)=tokio::sync::oneshot::channel();
+        self.write_protocol_bytes(bytes)?;
+        let _=done.send(true);
+        Ok(rx)
+    }
     fn write_observed_input(
         &mut self,
         _input: &[u8],
@@ -246,11 +294,32 @@ pub trait TerminalSessionBackend: Send {
     fn set_encoding(&mut self, encoding: TerminalEncoding);
     /// Replaces the colors used for ANSI/default cells and color-query replies.
     fn set_palette(&mut self, palette: TerminalPalette);
+    fn set_graphics_limits(&mut self, limits: crate::GraphicsLimits);
     /// Updates how Unicode grapheme clustering interacts with DEC Mode 2027.
+    fn function_key(
+        &self,
+        _n: u8,
+        _shift: bool,
+        _alt: bool,
+    ) -> Option<std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>> {
+        None
+    }
+
+    fn set_legacy_keys(&mut self, _keys: oxideterm_terminal_engine::attributes::LegacyKeys) {}
+    fn set_emulation_mode(&mut self, _mode: crate::TerminalEmulationMode) {}
     fn set_unicode_width_policy(&mut self, policy: crate::UnicodeWidthPolicy);
     fn set_output_processor(&mut self, _processor: Option<TerminalOutputProcessor>) {}
     fn set_output_events_enabled(&mut self, enabled: bool) {
         self.set_output_capture(enabled.into());
+    }
+    fn set_manual_recording(
+        &mut self,
+        feed: Option<oxideterm_terminal_recording::RecordingFeed>,
+    ) -> Result<()> {
+        if feed.is_some() {
+            anyhow::bail!("Terminal does not support recording");
+        }
+        Ok(())
     }
     fn set_output_capture(&mut self, _capture: crate::OutputCapture) {}
     fn set_trigger_rules(
@@ -309,6 +378,7 @@ pub trait TerminalSessionBackend: Send {
         false
     }
     fn reset_recording_playback(&mut self, _cols: usize, _rows: usize) {}
+    fn swap_playback_checkpoint(&mut self, _cols: usize, _rows: usize, _restore: bool) {}
     fn feed_trzsz_terminal_output(&mut self, _bytes: &[u8]) {}
     fn interrupt_trzsz_transfer(&mut self) {}
     fn finish_trzsz_transfer(&mut self) {}
@@ -330,6 +400,8 @@ pub trait TerminalSessionBackend: Send {
     fn interrupt_modem_transfer(&mut self) {}
     fn finish_modem_transfer(&mut self) {}
     fn mode(&self) -> TermMode;
+    /// Scheduling only. Input encoding and authorization read the live terminal.
+    fn maintenance_mode(&self) -> TermMode { self.mode() }
     fn begin_tmux_pane_selection(&mut self, col: usize, row: usize) -> Result<Option<bool>> {
         self.select_tmux_pane_at(col, row).map(Some)
     }
@@ -339,7 +411,7 @@ pub trait TerminalSessionBackend: Send {
     fn tmux_local_point(&self, col: usize, row: usize) -> (usize, usize) {
         (col, row)
     }
-    fn tmux_state(&self) -> Option<crate::TmuxUiState> {
+    fn tmux_state(&self) -> Option<std::sync::Arc<crate::TmuxUiState>> {
         None
     }
     fn tmux_action(
@@ -441,9 +513,21 @@ pub trait TerminalSessionBackend: Send {
         Option<crate::TerminalSelectionRange>,
         TermMode,
     )> {
+        self.try_render_from(oxideterm_terminal_emulator::convert::SnapshotSource::Shared(previous), allow_defer)
+    }
+
+    fn try_render_from(
+        &self,
+        source: oxideterm_terminal_emulator::convert::SnapshotSource<'_>,
+        allow_defer: bool,
+    ) -> Option<(
+        TerminalSnapshot,
+        Option<crate::TerminalSelectionRange>,
+        TermMode,
+    )> {
         let _ = allow_defer;
         Some((
-            self.snapshot_incremental(previous),
+            self.snapshot_incremental(source.previous()),
             self.selection(),
             self.mode(),
         ))
@@ -466,6 +550,7 @@ pub trait TerminalSessionBackend: Send {
     }
     fn terminate_active_task(&mut self) -> Result<()>;
     fn kill_active_task(&mut self) -> Result<()>;
+    fn forget_resume(&mut self)->Option<crate::resume::Update>{None}
     fn shutdown(&mut self);
     fn audit_context(&self) -> Option<oxideterm_audit::AuditContext> {
         None

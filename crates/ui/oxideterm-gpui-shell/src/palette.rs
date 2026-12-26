@@ -1,11 +1,14 @@
 //! Window-local command picker. Native providers retain their executable payloads.
 pub mod catalog;
+mod directory;
 pub mod model;
+pub use directory::{PaletteDirectory, PaletteResults, Source};
 mod session;
 mod state;
 use gpui::{
-    AnyElement, App, Context, CursorStyle, Entity, MouseButton, MouseDownEvent, Rgba, SharedString,
-    Window, div, prelude::*, px, rgb, rgba, svg,
+    AnchoredPositionMode, AnyElement, App, Bounds, Context, Corner, CursorStyle, Entity,
+    MouseButton, MouseDownEvent, Pixels, Rgba, SharedString, Window, anchored, div, point,
+    prelude::*, px, rgb, rgba, svg,
 };
 use model::*;
 use oxideterm_gpui_ui::{
@@ -22,28 +25,36 @@ use oxideterm_theme::ThemeTokens;
 use oxideterm_workspace::CommandPaletteMode as PaletteMode;
 pub use session::*;
 pub use state::*;
-use std::{collections::HashSet, rc::Rc, sync::Arc};
+use std::rc::Rc;
 
 #[derive(Clone)]
 pub enum ShellPaletteRequest {
     Execute(String),
     Close,
     QueryChanged(String),
-    Select(usize),
+    Select(usize, String),
 }
 
-pub fn key_request<A>(
+pub fn needs_results(stroke: &gpui::Keystroke) -> bool {
+    matches!(
+        stroke.key.as_str(),
+        "arrowdown" | "down" | "arrowup" | "up" | "pagedown" | "pageup" | "home" | "end"
+    ) || (stroke.key == "enter" && !stroke.modifiers.platform)
+}
+
+pub fn key_request<A, R: AsRef<[RankedItem<A>]>>(
     stroke: &gpui::Keystroke,
     query: &str,
     selected: Option<usize>,
-    items: impl FnOnce() -> Vec<RankedItem<A>>,
+    items: impl FnOnce() -> R,
 ) -> Option<ShellPaletteRequest> {
     use ShellPaletteRequest::*;
     let step = match stroke.key.as_str() {
         "escape" if !stroke.modifiers.platform => return Some(Close),
         "enter" if !stroke.modifiers.platform => {
             let items = items();
-            return resolve_command_palette_selected_index(&items, selected)
+            let items = items.as_ref();
+            return resolve_command_palette_selected_index(items, selected)
                 .map(|i| Execute(items[i].item.id.clone()));
         }
         "arrowdown" | "down" => PaletteStep::Forward(1),
@@ -66,14 +77,15 @@ pub fn key_request<A>(
         }
     };
     let items = items();
+    let items = items.as_ref();
     let index = match selected {
-        Some(index) => next_enabled_palette_index(&items, index, step),
+        Some(index) => next_enabled_palette_index(items, index, step),
         None if matches!(step, PaletteStep::Last | PaletteStep::Backward(_)) => {
             items.iter().rposition(|row| !row.item.disabled)
         }
         None => items.iter().position(|row| !row.item.disabled),
     };
-    index.map(Select)
+    index.map(|i| Select(i, items[i].item.id.clone()))
 }
 
 pub fn query_placeholder(i18n: &I18n, palette: &CommandPaletteView) -> String {
@@ -125,11 +137,14 @@ pub struct PaletteFrame<A> {
     pub i18n: I18n,
     pub mono_font: SharedString,
     pub palette: CommandPaletteView,
-    pub ranked_items: Vec<RankedItem<A>>,
+    pub ranked_items: Rc<PaletteResults<A>>,
     pub selected: Option<usize>,
     pub preview_selected: bool,
     pub titlebar_height: f32,
     pub scope_counts: Option<String>,
+    /// Optional trigger bounds for popovers that emerge directly from a chrome pill
+    /// (such as the titlebar tab-scope selector).
+    pub anchor: Option<Bounds<Pixels>>,
     /// Platform text field including selection, marked text and caret hit testing.
     pub input: AnyElement,
 }
@@ -167,6 +182,7 @@ impl<A: Clone + 'static> Render for ShellPalette<A> {
             preview_selected,
             titlebar_height,
             scope_counts,
+            anchor,
             input,
         } = frame;
         let selected_index = resolve_command_palette_selected_index(&ranked_items, selected);
@@ -178,7 +194,6 @@ impl<A: Clone + 'static> Render for ShellPalette<A> {
             i18n,
             mono_font,
             request: self.request.clone(),
-            query: palette.raw_query.clone(),
             content: palette.content,
         })
         .panel(
@@ -189,6 +204,7 @@ impl<A: Clone + 'static> Render for ShellPalette<A> {
             preview,
             titlebar_height,
             scope_counts,
+            anchor,
             input,
         )
     }
@@ -198,7 +214,6 @@ struct PaletteStyle {
     i18n: I18n,
     mono_font: SharedString,
     request: PaletteDispatch,
-    query: String,
     content: PaletteContent,
 }
 fn icon_element(icon: LucideIcon, size: f32, color: Rgba) -> AnyElement {
@@ -219,20 +234,36 @@ impl PaletteStyle {
             cx.stop_propagation();
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn panel<A: Clone + 'static>(
         self: Rc<Self>,
         window: &Window,
         palette: CommandPaletteView,
-        ranked_items: Vec<RankedItem<A>>,
+        ranked_items: Rc<PaletteResults<A>>,
         selected_index: Option<usize>,
         preview: Option<gpui::Stateful<gpui::Div>>,
         titlebar_height: f32,
         scope_counts: Option<String>,
+        anchor: Option<Bounds<Pixels>>,
         input: AnyElement,
     ) -> AnyElement {
         let viewport = window.viewport_size();
         let compact = palette.content != PaletteContent::Commands;
-        let palette_top = if compact {
+        let anchored_bubble = palette.content == PaletteContent::TabScopes && anchor.is_some();
+        let modern = self.tokens.is_modern_shell();
+        let bubble_placement = anchor.filter(|_| anchored_bubble).map(|bounds| {
+            let viewport_w = f32::from(viewport.width);
+            let viewport_h = f32::from(viewport.height);
+            let width = 292.0_f32.min((viewport_w - 16.0).max(220.0));
+            let left = (f32::from(bounds.left()) + self.tokens.spacing.two)
+                .clamp(8.0, (viewport_w - width - 8.0).max(8.0));
+            let top = (f32::from(bounds.bottom()) + 4.0).clamp(4.0, (viewport_h - 160.0).max(4.0));
+            let origin_x = ((f32::from(bounds.center().x) - left) / width).clamp(0.08, 0.92);
+            (width, left, top, origin_x)
+        });
+        let palette_top = if let Some((_, _, top, _)) = bubble_placement {
+            top
+        } else if compact {
             titlebar_height + 4.0
         } else {
             f32::from(viewport.height) * COMMAND_PALETTE_TOP_RATIO
@@ -249,14 +280,26 @@ impl PaletteStyle {
             compact,
         );
         let mode = palette.mode;
-        let rows = Arc::new(command_palette_virtual_rows(ranked_items));
-        let row_count = rows.len();
+        let row_count = ranked_items.rows.len();
         let rows_height =
             (row_count as f32 * COMMAND_PALETTE_VIRTUAL_ROW_HEIGHT).min(list_max_height);
-        let virtual_rows = rows;
+        let virtual_rows = ranked_items;
         let style = self.clone();
-        let divider_color = rgba((self.tokens.ui.border << 8) | 0x59);
-        let footer_bg = rgba((self.tokens.ui.bg_panel << 8) | 0x26);
+        let shell_radius = if modern || anchored_bubble {
+            self.tokens.radii.lg.max(12.0)
+        } else {
+            self.tokens.radii.lg
+        };
+        let divider_color = if modern || anchored_bubble {
+            oxideterm_gpui_ui::hairline_divider_color(&self.tokens, false)
+        } else {
+            rgba((self.tokens.ui.border << 8) | 0x59)
+        };
+        let footer_bg = if modern || anchored_bubble {
+            oxideterm_gpui_ui::control_soft_fill_color(&self.tokens)
+        } else {
+            rgba((self.tokens.ui.bg_panel << 8) | 0x26)
+        };
         let footer_left = self.i18n.t(if compact {
             "sidebar.tab_scope.hint"
         } else {
@@ -268,109 +311,169 @@ impl PaletteStyle {
             Some(self.i18n.t("command_palette.footer_hint"))
         };
 
-        let panel = dialog_content(&self.tokens)
-            .w(px(if compact {
+        let panel_shell = if let Some((width, _, _, _)) = bubble_placement {
+            let border_color = if modern {
+                oxideterm_gpui_ui::surface::modern_popover_border_color(&self.tokens)
+            } else {
+                rgb(self.tokens.ui.border)
+            };
+            let surface = oxideterm_gpui_ui::surface::material_surface(
+                &self.tokens,
+                div(),
+                oxideterm_gpui_ui::surface::MaterialRole::Popover,
+            )
+            .when(oxideterm_gpui_ui::modal::backdrop_blur_allowed(), |s| {
+                s.bg(oxideterm_gpui_ui::surface::color_with_alpha(
+                    self.tokens.ui.bg_elevated,
+                    0xf2,
+                ))
+            })
+            .w(px(width))
+            .overflow_hidden()
+            .rounded(px(shell_radius))
+            .when(modern, |s| s.clip_rounded())
+            .border_1()
+            .border_color(border_color)
+            .font_family(oxideterm_gpui_ui::tauri_ui_font_family(
+                self.tokens.metrics.font_family,
+            ))
+            .text_color(rgb(self.tokens.ui.text));
+            oxideterm_gpui_ui::surface::theme_overlay_surface_shadow(surface, &self.tokens)
+        } else {
+            dialog_content(&self.tokens).w(px(if compact {
                 compact_palette_panel_width(f32::from(viewport.width))
             } else {
                 command_palette_panel_width(f32::from(viewport.width))
             }))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .child(
+        };
+        let search_row_height = if anchored_bubble {
+            36.0
+        } else {
+            COMMAND_PALETTE_INPUT_HEIGHT
+        };
+
+        let panel = panel_shell.child(
+            div()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h(px(search_row_height))
+                        .px(px(if anchored_bubble { 10.0 } else { 12.0 }))
+                        .flex()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(divider_color)
+                        // The search row is the first painted child inside
+                        // the rounded command palette shell; match the
+                        // shell's inner curve instead of the outer border.
+                        .rounded_t(px(rounded_shell_child_radius(shell_radius)))
+                        .when(mode != PaletteMode::All, |row| {
+                            row.child(self.render_command_palette_mode_badge(mode))
+                        })
+                        .child(self.render_command_palette_icon_slot(
+                            LucideIcon::Search,
+                            rgb(self.tokens.ui.text_muted),
+                        ))
+                        .child(div().ml(px(8.0)).flex_1().min_w_0().child(input)),
+                )
+                .child(
+                    div().py(px(COMMAND_PALETTE_LIST_PADDING_Y)).child(
                         div()
-                            .h(px(COMMAND_PALETTE_INPUT_HEIGHT))
-                            .px(px(12.0))
-                            .flex()
-                            .items_center()
-                            .border_b_1()
-                            .border_color(divider_color)
-                            // The search row is the first painted child inside
-                            // the rounded command palette shell; match the
-                            // shell's inner curve instead of the outer border.
-                            .rounded_t(px(rounded_shell_child_radius(self.tokens.radii.lg)))
-                            .when(mode != PaletteMode::All, |row| {
-                                row.child(self.render_command_palette_mode_badge(mode))
-                            })
-                            .child(self.render_command_palette_icon_slot(
-                                LucideIcon::Search,
-                                rgb(self.tokens.ui.text_muted),
-                            ))
-                            .child(div().ml(px(8.0)).flex_1().min_w_0().child(input)),
-                    )
-                    .child(
-                        div().py(px(COMMAND_PALETTE_LIST_PADDING_Y)).child(
-                            div()
-                                .relative()
-                                .id("command-palette-scroll")
-                                .w_full()
-                                .h(px(rows_height))
-                                .max_h(px(list_max_height))
-                                .child(tauri_virtual_uniform_list(
-                                    "command-palette-virtual-list",
-                                    row_count,
-                                    palette.scroll_handle.clone(),
-                                    TauriVirtualListSpec::new(
-                                        px(COMMAND_PALETTE_VIRTUAL_ROW_HEIGHT),
-                                        COMMAND_PALETTE_VIRTUAL_OVERSCAN,
-                                    ),
-                                    move |range, _window, _cx| {
-                                        range
-                                            .map(|row_index| {
-                                                let row = virtual_rows[row_index].clone();
-                                                style.render_command_palette_virtual_row(
-                                                    row,
-                                                    selected_index,
-                                                )
-                                            })
-                                            .collect::<Vec<_>>()
-                                    },
-                                )),
-                        ),
-                    )
-                    .when_some(preview, |root, preview| root.child(preview))
-                    .when_some(palette.error, |root, error| {
-                        root.child(
-                            div()
-                                .border_t_1()
-                                .border_color(divider_color)
-                                .px(px(12.0))
-                                .py(px(8.0))
-                                .text_size(px(self.tokens.metrics.ui_text_xs))
-                                .text_color(rgb(self.tokens.ui.error))
-                                .child(error),
-                        )
-                    })
-                    .child(
+                            .relative()
+                            .id("command-palette-scroll")
+                            .w_full()
+                            .h(px(rows_height))
+                            .max_h(px(list_max_height))
+                            .child(tauri_virtual_uniform_list(
+                                "command-palette-virtual-list",
+                                row_count,
+                                palette.scroll_handle.clone(),
+                                TauriVirtualListSpec::new(
+                                    px(COMMAND_PALETTE_VIRTUAL_ROW_HEIGHT),
+                                    COMMAND_PALETTE_VIRTUAL_OVERSCAN,
+                                ),
+                                move |range, _window, _cx| {
+                                    range
+                                        .map(|row_index| {
+                                            style.render_command_palette_virtual_row(
+                                                virtual_rows.rows[row_index],
+                                                &virtual_rows,
+                                                selected_index,
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                },
+                            )),
+                    ),
+                )
+                .when_some(preview, |root, preview| root.child(preview))
+                .when_some(palette.error, |root, error| {
+                    root.child(
                         div()
                             .border_t_1()
                             .border_color(divider_color)
-                            .bg(footer_bg)
-                            .rounded_b(px(rounded_shell_child_radius(self.tokens.radii.lg)))
                             .px(px(12.0))
-                            .py(px(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.0))
-                            .text_size(px(self.tokens.metrics.ui_text_2xs))
-                            .line_height(px(16.0))
-                            .text_color(rgb(self.tokens.ui.text_muted))
-                            .child(footer_left)
-                            .when_some(footer_right, |footer, right_label| {
-                                footer.child(
-                                    div()
-                                        .flex_none()
-                                        .when(compact, |el| el.font_family(self.mono_font.clone()))
-                                        .child(right_label),
-                                )
-                            }),
-                    ),
-            );
+                            .py(px(8.0))
+                            .text_size(px(self.tokens.metrics.ui_text_xs))
+                            .text_color(rgb(self.tokens.ui.error))
+                            .child(error),
+                    )
+                })
+                .child(
+                    div()
+                        .border_t_1()
+                        .border_color(divider_color)
+                        .bg(footer_bg)
+                        .rounded_b(px(rounded_shell_child_radius(shell_radius)))
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .text_size(px(self.tokens.metrics.ui_text_2xs))
+                        .line_height(px(16.0))
+                        .text_color(rgb(self.tokens.ui.text_muted))
+                        .child(footer_left)
+                        .when_some(footer_right, |footer, right_label| {
+                            footer.child(
+                                div()
+                                    .flex_none()
+                                    .when(compact, |el| el.font_family(self.mono_font.clone()))
+                                    .child(right_label),
+                            )
+                        }),
+                ),
+        );
 
         let visible = palette.phase == ExitPhase::Visible;
+        if let Some((_, left, top, origin_x)) = bubble_placement {
+            return staged_overlay_root()
+                .on_mouse_down(MouseButton::Left, self.listener(ShellPaletteRequest::Close))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    self.listener(ShellPaletteRequest::Close),
+                )
+                .child(
+                    anchored()
+                        .anchor(Corner::TopLeft)
+                        .position(point(px(left), px(top)))
+                        .position_mode(AnchoredPositionMode::Window)
+                        .child(oxideterm_gpui_ui::motion::zoom_fade_y(
+                            &self.tokens,
+                            ("command-palette-panel-motion", palette.motion_generation),
+                            div().child(overlay_content_boundary(panel)),
+                            -10.0,
+                            0.86,
+                            point(origin_x, 0.0),
+                            MotionDuration::Control,
+                            visible,
+                        )),
+                )
+                .into_any_element();
+        }
         staged_overlay_root()
             .items_start()
             .justify_center()
@@ -393,7 +496,7 @@ impl PaletteStyle {
                     .child(overlay_content_boundary(panel)),
                 -6.0,
                 0.95,
-                gpui::point(0.5, 0.0),
+                point(0.5, 0.0),
                 MotionDuration::Control,
                 visible,
             ))
@@ -446,7 +549,11 @@ impl PaletteStyle {
             .when(show_separator, |heading| {
                 heading
                     .border_t_1()
-                    .border_color(rgba((self.tokens.ui.border << 8) | 0x40))
+                    .border_color(if self.tokens.is_modern_shell() {
+                        oxideterm_gpui_ui::hairline_divider_color(&self.tokens, false)
+                    } else {
+                        rgba((self.tokens.ui.border << 8) | 0x40)
+                    })
             })
             .flex()
             .items_center()
@@ -459,12 +566,25 @@ impl PaletteStyle {
     }
 
     fn render_shortcut_keycap(&self, shortcut: String) -> AnyElement {
+        let modern = self.tokens.is_modern_shell();
         div()
             .flex_none()
-            .rounded(px(self.tokens.radii.sm))
+            .rounded(px(if modern {
+                self.tokens.radii.sm.max(6.0)
+            } else {
+                self.tokens.radii.sm
+            }))
             .border_1()
-            .border_color(rgba((self.tokens.ui.border << 8) | 0x80))
-            .bg(rgb(self.tokens.ui.bg_panel))
+            .border_color(if modern {
+                oxideterm_gpui_ui::control_border_color(&self.tokens)
+            } else {
+                rgba((self.tokens.ui.border << 8) | 0x4d)
+            })
+            .bg(if modern {
+                oxideterm_gpui_ui::control_soft_fill_color(&self.tokens)
+            } else {
+                rgb(self.tokens.ui.bg_panel)
+            })
             .px(px(6.0))
             .py(px(2.0))
             .font_family(self.mono_font.clone())
@@ -478,25 +598,43 @@ impl PaletteStyle {
     fn render_command_palette_row<A>(
         &self,
         ranked: &RankedItem<A>,
+        detail_highlights: &[usize],
         index: usize,
         selected_index: Option<usize>,
     ) -> AnyElement {
         let disabled = ranked.item.disabled;
         let selected = !disabled && selected_index == Some(index);
         let id = ranked.item.id.clone();
-        let mut label_row = div().flex().flex_1().items_center().min_w_0().child(
-            self.render_highlighted_palette_text(
-                &ranked.item.label,
-                &ranked.highlights,
-                selected,
-                disabled,
-                false,
-            ),
+        let has_detail = ranked.item.detail.is_some();
+        let primary_label = self.render_highlighted_palette_text(
+            &ranked.item.label,
+            &ranked.highlights,
+            selected,
+            disabled,
+            false,
         );
+        let mut label_row = div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .min_w_0()
+            .child(if has_detail {
+                // Protect the primary title from being crushed by long secondary
+                // paths or host details; detail truncates first.
+                div()
+                    .flex_shrink_0()
+                    .max_w(gpui::relative(0.6))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(primary_label)
+            } else {
+                div().flex_1().min_w_0().child(primary_label)
+            });
         if let Some(detail) = ranked.item.detail.as_ref() {
             label_row = label_row.child(
                 div()
                     .ml(px(8.0))
+                    .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_size(px(self.tokens.metrics.ui_text_xs))
@@ -504,14 +642,19 @@ impl PaletteStyle {
                     .text_color(rgb(self.tokens.ui.text_muted))
                     .child(self.render_highlighted_palette_text(
                         detail,
-                        &palette_detail_highlights(detail, &self.query),
+                        detail_highlights,
                         false,
                         disabled,
                         true,
                     )),
             );
         }
-        let hover_bg = self.tokens.ui.bg_hover;
+        let modern = self.tokens.is_modern_shell();
+        let hover_bg = if modern {
+            oxideterm_gpui_ui::control_soft_hover_color(&self.tokens)
+        } else {
+            rgb(self.tokens.ui.bg_hover)
+        };
         let has_trailing = ranked.item.count.is_some()
             || ranked.item.active
             || disabled
@@ -519,27 +662,49 @@ impl PaletteStyle {
 
         let row_pill = div()
             .id(("command-palette-row", index))
+            .role(gpui::Role::ListBoxOption)
+            .aria_label(ranked.item.label.clone())
+            .aria_selected(selected)
+            .when(selected, |row| row.aria_active_descendant())
             .w_full()
             .h_full()
-            .px(px(8.0))
-            .rounded(px(self.tokens.radii.sm))
+            .px(px(if modern { 10.0 } else { 8.0 }))
+            .rounded(px(if modern {
+                self.tokens.radii.md.max(8.0)
+            } else {
+                self.tokens.radii.sm
+            }))
             .flex()
             .items_center()
             .gap(px(COMMAND_PALETTE_ITEM_GAP))
             .bg(if selected {
-                rgba((self.tokens.ui.accent << 8) | COMMAND_PALETTE_SELECTED_ALPHA)
+                // Keep row selection neutral so accent-highlighted match glyphs
+                // remain crisp across vivid themes.
+                if modern {
+                    if self.tokens.ui.is_light() {
+                        rgb(self.tokens.ui.bg_card)
+                    } else {
+                        rgba(0xffffff14)
+                    }
+                } else {
+                    rgb(self.tokens.ui.bg_hover)
+                }
             } else {
                 rgba(0x00000000)
             })
+            .when(selected && modern, |row| {
+                row.border_1()
+                    .border_color(oxideterm_gpui_ui::control_border_color(&self.tokens))
+            })
             .text_color(if selected {
-                rgb(self.tokens.ui.accent)
+                rgb(self.tokens.ui.text_heading)
             } else if disabled {
                 rgb(self.tokens.ui.text_muted)
             } else {
                 rgb(self.tokens.ui.text)
             })
             .when(!selected && !disabled, |row| {
-                row.hover(move |row| row.bg(rgb(hover_bg)))
+                row.hover(move |row| row.bg(hover_bg))
             })
             .cursor(if disabled {
                 CursorStyle::Arrow
@@ -549,8 +714,13 @@ impl PaletteStyle {
             .when(!disabled, |row| {
                 row.on_mouse_move({
                     let request = self.request.clone();
+                    let hover_id = id.clone();
                     move |_: &gpui::MouseMoveEvent, window, cx| {
-                        request(ShellPaletteRequest::Select(index), window, cx)
+                        request(
+                            ShellPaletteRequest::Select(index, hover_id.clone()),
+                            window,
+                            cx,
+                        )
                     }
                 })
                 .on_mouse_down(
@@ -597,8 +767,16 @@ impl PaletteStyle {
                 if disabled {
                     trailing = trailing.child(
                         div()
-                            .rounded(px(self.tokens.radii.xs))
-                            .bg(rgb(self.tokens.ui.bg_panel))
+                            .rounded(px(if modern {
+                                self.tokens.radii.sm.max(6.0)
+                            } else {
+                                self.tokens.radii.xs
+                            }))
+                            .bg(if modern {
+                                oxideterm_gpui_ui::control_soft_fill_color(&self.tokens)
+                            } else {
+                                rgb(self.tokens.ui.bg_panel)
+                            })
                             .px(px(6.0))
                             .py(px(2.0))
                             .text_size(px(self.tokens.metrics.ui_text_2xs))
@@ -622,7 +800,8 @@ impl PaletteStyle {
 
     fn render_command_palette_virtual_row<A>(
         &self,
-        row: CommandPaletteVirtualRow<A>,
+        row: CommandPaletteVirtualRow,
+        results: &PaletteResults<A>,
         selected_index: Option<usize>,
     ) -> AnyElement {
         match row {
@@ -630,9 +809,12 @@ impl PaletteStyle {
                 section,
                 show_separator,
             } => self.render_command_palette_section_heading(section, show_separator),
-            CommandPaletteVirtualRow::Item { ranked, item_index } => {
-                self.render_command_palette_row(&ranked, item_index, selected_index)
-            }
+            CommandPaletteVirtualRow::Item { item_index } => self.render_command_palette_row(
+                &results[item_index],
+                &results.details[item_index],
+                item_index,
+                selected_index,
+            ),
             CommandPaletteVirtualRow::Empty => div()
                 .w_full()
                 .h(px(COMMAND_PALETTE_VIRTUAL_ROW_HEIGHT))
@@ -666,11 +848,33 @@ impl PaletteStyle {
         disabled: bool,
         muted: bool,
     ) -> AnyElement {
-        let highlight_set = highlights.iter().copied().collect::<HashSet<_>>();
+        let label = div()
+            .min_w_0()
+            .truncate()
+            .text_size(px(if muted {
+                self.tokens.metrics.ui_text_xs
+            } else {
+                self.tokens.metrics.ui_text_sm
+            }))
+            .line_height(px(if muted { 16.0 } else { 20.0 }))
+            .text_color(rgb(if selected {
+                self.tokens.ui.text_heading
+            } else if muted || disabled {
+                self.tokens.ui.text_muted
+            } else {
+                self.tokens.ui.text
+            }));
+        if highlights.is_empty() {
+            return label.child(text.to_owned()).into_any_element();
+        }
+        let mut positions = highlights.iter().copied().peekable();
         let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
         // Search returns character indices; styled text uses UTF-8 byte ranges.
         for (index, (offset, ch)) in text.char_indices().enumerate() {
-            if highlight_set.contains(&index) {
+            if positions.peek().is_none() {
+                break;
+            }
+            if positions.next_if_eq(&index).is_some() {
                 let end = offset + ch.len_utf8();
                 if let Some(previous) = ranges.last_mut()
                     && previous.end == offset
@@ -693,23 +897,6 @@ impl PaletteStyle {
                 )
             }),
         );
-        div()
-            .min_w_0()
-            .truncate()
-            .text_size(px(if muted {
-                self.tokens.metrics.ui_text_xs
-            } else {
-                self.tokens.metrics.ui_text_sm
-            }))
-            .line_height(px(if muted { 16.0 } else { 20.0 }))
-            .text_color(rgb(if selected {
-                self.tokens.ui.accent
-            } else if muted || disabled {
-                self.tokens.ui.text_muted
-            } else {
-                self.tokens.ui.text
-            }))
-            .child(highlighted)
-            .into_any_element()
+        label.child(highlighted).into_any_element()
     }
 }

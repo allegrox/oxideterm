@@ -83,18 +83,36 @@ impl Default for ImageRenderCache {
 }
 
 impl ImageRenderCache {
+    pub(crate) fn apply_limits(&mut self, limits: oxideterm_terminal::GraphicsLimits) {
+        self.desired.clear();
+        self.retry_after.clear();
+        let bytes = (limits.storage_limit_mb as usize).saturating_mul(1024 * 1024);
+        let obsolete: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|(&key, entry)| {
+                (entry.bytes > bytes || entry.source.rgba.len() / 4 > limits.pixel_limit as usize)
+                    .then_some(key)
+            })
+            .collect();
+        for key in obsolete {
+            self.retire(key);
+        }
+        self.clocks.retain(|_, clock| clock.within_limits(limits));
+    }
+
     pub(crate) fn suspend(&mut self) -> Vec<Arc<RenderImage>> {
         let now = Instant::now();
         for clock in self.clocks.values_mut() {
             clock.suspend(now);
         }
-        for (_, entry) in self.entries.drain() {
+        for entry in std::mem::take(&mut self.entries).into_values() {
             self.retired_images.push(entry.image);
         }
         self.bytes = 0;
-        self.pending.clear();
-        self.desired.clear();
-        self.retry_after.clear();
+        self.pending = HashSet::new();
+        self.desired = HashSet::new();
+        self.retry_after = HashMap::new();
         self.take_retired_images()
     }
 
@@ -155,65 +173,63 @@ impl ImageRenderCache {
         images: &[TerminalImageSnapshot],
         decode_images: bool,
     ) -> Vec<ImagePreparation> {
-        self.desired = if decode_images {
-            images.iter().map(ImageCacheKey::from_snapshot).collect()
-        } else {
-            HashSet::new()
-        };
+        self.desired.clear();
+        if decode_images {
+            self.desired
+                .extend(images.iter().map(ImageCacheKey::from_snapshot));
+        }
         self.retry_after.retain(|key, _| self.desired.contains(key));
-        let clock_ids = self
-            .desired
-            .iter()
-            .chain(self.entries.keys())
-            .map(|key| key.id)
-            .collect::<HashSet<_>>();
-        self.clocks.retain(|id, _| clock_ids.contains(id));
+        if !self.clocks.is_empty() {
+            let clock_ids = self
+                .desired
+                .iter()
+                .chain(self.entries.keys())
+                .map(|key| key.id)
+                .collect::<HashSet<_>>();
+            self.clocks.retain(|id, _| clock_ids.contains(id));
+        }
         if !decode_images {
             return Vec::new();
         }
         let mut requests = Vec::new();
-        for snapshot in images.iter().filter(|snapshot| snapshot.data.is_some()) {
+        let mut obsolete = Vec::new();
+        for snapshot in images {
+            let Some(source) = snapshot.data.as_ref() else {
+                continue;
+            };
             let key = ImageCacheKey::from_snapshot(snapshot);
             if self.entries.contains_key(&key) || self.pending.contains(&key) {
                 continue;
             }
-            let previous = self.entries.iter().find_map(|(old, entry)| {
-                (old.id == key.id
-                    && old.source_x == key.source_x
+            let mut previous = None;
+            let mut reusable = None;
+            for (old, entry) in &self.entries {
+                if old.id != key.id || old.version == key.version {
+                    continue;
+                }
+                // All crops of older revisions expire, but only the same crop
+                // can supply previous pixels or move to the new playback state.
+                if old.source_x == key.source_x
                     && old.source_y == key.source_y
                     && old.source_width == key.source_width
-                    && old.source_height == key.source_height)
-                    .then(|| entry.image.clone())
-            });
-            // Animation controls revise the snapshot without changing its pixels.
-            // Reuse pixels independently of the per-image playback clock.
-            if !self.entries.contains_key(&key) {
-                let reusable = self.entries.iter().find_map(|(old_key, entry)| {
-                    (old_key.id == key.id
-                        && old_key.source_x == key.source_x
-                        && old_key.source_y == key.source_y
-                        && old_key.source_width == key.source_width
-                        && old_key.source_height == key.source_height
-                        && same_render_frames(&entry.source, snapshot.data.as_deref().unwrap()))
-                    .then_some(*old_key)
-                });
-                if let Some(old_key) = reusable {
-                    let mut entry = self.entries.remove(&old_key).unwrap();
-                    entry.source = snapshot.data.as_ref().unwrap().clone();
-                    self.entries.insert(key, entry);
+                    && old.source_height == key.source_height
+                    && reusable.is_none()
+                {
+                    if same_render_frames(&entry.source, source) {
+                        reusable = Some(*old);
+                        continue;
+                    }
+                    previous.get_or_insert_with(|| entry.image.clone());
                 }
-                // A newer revision supersedes every crop of the older image.
-                let obsolete = self
-                    .entries
-                    .keys()
-                    .copied()
-                    .filter(|old| old.id == key.id && old.version != key.version)
-                    .collect::<Vec<_>>();
-                for old in obsolete {
-                    self.retire(old);
-                }
+                obsolete.push(*old);
             }
-            if self.entries.contains_key(&key) || self.pending.contains(&key) {
+            for old in obsolete.drain(..) {
+                self.retire(old);
+            }
+            if let Some(old) = reusable {
+                let mut entry = self.entries.remove(&old).unwrap();
+                entry.source = source.clone();
+                self.entries.insert(key, entry);
                 continue;
             }
             if self
@@ -476,7 +492,7 @@ mod tests {
                 width: 2,
                 height: 1,
                 rgba: vec![255, 0, 0, 255, 0, 0, 255, 255].into(),
-                frames: Vec::new(),
+                frames: Default::default(),
                 animation: TerminalImageAnimationState::default(),
                 name: None,
             })),
@@ -539,7 +555,8 @@ mod tests {
                         delay_ms_denominator: 1,
                         gapless: false,
                     },
-                ],
+                ]
+                .into(),
                 animation: TerminalImageAnimationState {
                     running: true,
                     loading: false,
@@ -641,12 +658,21 @@ mod tests {
                 width: 1,
                 height: 1,
                 rgba: vec![255, 0, 0, 255].into(),
-                frames: Vec::new(),
+                frames: Default::default(),
                 animation: TerminalImageAnimationState::default(),
                 name: None,
             })),
         };
 
+        let enabled = cache.render_images(std::slice::from_ref(&snapshot), true);
+        assert_eq!(
+            enabled[0].render_image.as_ref().unwrap().as_bytes(0),
+            Some([0, 0, 255, 255].as_slice())
+        );
+        cache.apply_limits(oxideterm_terminal::GraphicsLimits {
+            pixel_limit: 1,
+            storage_limit_mb: 0,
+        });
         let rendered = cache.render_images(&[snapshot], false);
 
         assert!(rendered[0].render_image.is_none());

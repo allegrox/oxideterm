@@ -47,8 +47,12 @@ pub fn ssh_config_from_saved_connection_with_auth(
         // instead of silently turning into a direct connection.
         upstream_proxy_config_from_saved_policy(store, settings, &conn.upstream_proxy).ok()?
     };
-    let config = SshConfig {
+    let mut config = SshConfig {
         ssh_tools: conn.options.ssh_tools,
+        host_tool_preferences: (
+            Some(conn.id.clone()),
+            conn.options.host_tool_overrides.clone(),
+        ),
         totp: store.totp_binding(conn.options.totp_credential_id.as_deref()),
         host: conn.host.clone(),
         port: conn.port,
@@ -80,8 +84,10 @@ pub fn ssh_config_from_saved_connection_with_auth(
         post_connect_command: conn.post_connect_command().map(ToOwned::to_owned),
         default_project_directory: conn.default_project_directory().map(ToOwned::to_owned),
         pre_connect_command: conn.options.pre_connect_command.clone(),
+        disable_remote_env_detection: conn.options.disable_remote_env_detection,
         ..SshConfig::default()
     };
+    crate::login::bind_shell_login(&mut config, conn, settings);
     Some(config.bind_shared_login_route(store, conn))
 }
 
@@ -152,8 +158,12 @@ pub fn ssh_config_from_saved_connection_with_runtime_secrets(
             runtime_secrets.upstream_proxy.take(),
         )?
     };
-    let config = SshConfig {
+    let mut config = SshConfig {
         ssh_tools: conn.options.ssh_tools,
+        host_tool_preferences: (
+            Some(conn.id.clone()),
+            conn.options.host_tool_overrides.clone(),
+        ),
         totp: store.totp_binding(conn.options.totp_credential_id.as_deref()),
         host: conn.host.clone(),
         port: conn.port,
@@ -185,8 +195,10 @@ pub fn ssh_config_from_saved_connection_with_runtime_secrets(
         post_connect_command: conn.post_connect_command().map(ToOwned::to_owned),
         default_project_directory: conn.default_project_directory().map(ToOwned::to_owned),
         pre_connect_command: conn.options.pre_connect_command.clone(),
+        disable_remote_env_detection: conn.options.disable_remote_env_detection,
         ..SshConfig::default()
     };
+    crate::login::bind_shell_login(&mut config, conn, settings);
     Some(config.bind_shared_login_route(store, conn))
 }
 
@@ -616,6 +628,7 @@ pub fn resolve_saved_connection_hop(
                 strict_host_key_checking: hop.strict_host_key_checking,
                 trust_host_key: hop.trust_host_key,
                 expected_host_key_fingerprint: hop.expected_host_key_fingerprint,
+                disable_remote_env_detection: target.disable_remote_env_detection,
                 ..SshConfig::default()
             },
             false,

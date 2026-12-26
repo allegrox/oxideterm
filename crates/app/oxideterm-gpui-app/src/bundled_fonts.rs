@@ -32,22 +32,14 @@ const MESLO_ITALIC: &[u8] =
     include_bytes!("../resources/fonts/Meslo/MesloLGMNerdFontMono-Subset-Italic.ttf");
 const MESLO_BOLD_ITALIC: &[u8] =
     include_bytes!("../resources/fonts/Meslo/MesloLGMNerdFontMono-Subset-BoldItalic.ttf");
-const MAPLE_REGULAR: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/MapleMono-NF-CN-Subset-Regular.ttf.zst"
-));
-const MAPLE_BOLD: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/MapleMono-NF-CN-Subset-Bold.ttf.zst"
-));
-const MAPLE_ITALIC: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/MapleMono-NF-CN-Subset-Italic.ttf.zst"
-));
-const MAPLE_BOLD_ITALIC: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/MapleMono-NF-CN-Subset-BoldItalic.ttf.zst"
-));
+const MAPLE_REGULAR: &[u8] =
+    include_bytes!("../resources/fonts/MapleMono/MapleMono-NF-CN-Subset-Regular.ttf.zst");
+const MAPLE_BOLD: &[u8] =
+    include_bytes!("../resources/fonts/MapleMono/MapleMono-NF-CN-Subset-Bold.ttf.zst");
+const MAPLE_ITALIC: &[u8] =
+    include_bytes!("../resources/fonts/MapleMono/MapleMono-NF-CN-Subset-Italic.ttf.zst");
+const MAPLE_BOLD_ITALIC: &[u8] =
+    include_bytes!("../resources/fonts/MapleMono/MapleMono-NF-CN-Subset-BoldItalic.ttf.zst");
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum BundledTerminalFace {
@@ -93,7 +85,7 @@ impl BundledTerminalFace {
     pub(crate) fn load(self) -> Result<Cow<'static, [u8]>> {
         let bytes = self.embedded_bytes();
         if self.is_maple() {
-            // The build script writes frames with their original length, allowing one allocation.
+            // Each frame records its original length so decoding needs one allocation.
             let size = zstd::zstd_safe::get_frame_content_size(bytes)
                 .map_err(|error| anyhow::anyhow!("invalid bundled font {self:?}: {error}"))?
                 .context("bundled font frame has no content size")?;
@@ -148,21 +140,23 @@ pub(crate) fn load_terminal_font_open_critical(
     register_faces(text_system, &faces)
 }
 
-pub(crate) fn load_terminal_cjk_fallback_regular(text_system: &TextSystem) {
-    if let Err(error) = register_faces(text_system, &[BundledTerminalFace::MapleRegular]) {
-        tracing::warn!(
-            error = %format!("{error:#}"),
-            "failed to load bundled CJK terminal fallback; falling back to system fonts"
-        );
-    }
-}
-
-pub(crate) fn load_terminal_font_explicit_secondary_faces(
+pub(crate) fn terminal_font_loader(
     settings: &PersistedSettings,
-    text_system: &TextSystem,
-) -> Result<()> {
-    let faces = secondary_faces_for_explicit_settings(settings);
-    register_faces(text_system, &faces)
+) -> oxideterm_gpui_terminal::TerminalCjkLoader {
+    use BundledTerminalFace::*;
+    let explicit =
+        settings.terminal.cjk_font_family.trim() == oxideterm_settings::MAPLE_MONO_SUBSET_FAMILY;
+    oxideterm_gpui_terminal::TerminalCjkLoader::new(explicit, |system, bold, italic| {
+        let face = match (bold, italic) {
+            (false, false) => MapleRegular,
+            (true, false) => MapleBold,
+            (false, true) => MapleItalic,
+            (true, true) => MapleBoldItalic,
+        };
+        if let Err(error) = register_faces(system, &[face]) {
+            tracing::warn!(error = %format!("{error:#}"), "failed to load bundled terminal face");
+        }
+    })
 }
 
 fn critical_faces_for_family(family: FontFamily) -> &'static [BundledTerminalFace] {
@@ -177,7 +171,7 @@ fn critical_faces_for_family(family: FontFamily) -> &'static [BundledTerminalFac
             BundledTerminalFace::MesloBold,
         ],
         // Maple is large: regular is the critical path; other weights stay
-        // deferred until native grows an idle/background font warmer.
+        // deferred until a run actually uses that style.
         FontFamily::Maple => &[BundledTerminalFace::MapleRegular],
         FontFamily::Cascadia | FontFamily::Consolas | FontFamily::Menlo | FontFamily::Custom => &[],
     }
@@ -207,22 +201,6 @@ fn critical_faces_for_settings(settings: &PersistedSettings) -> Vec<BundledTermi
         faces.push(BundledTerminalFace::MapleRegular);
     }
     faces
-}
-
-fn secondary_faces_for_explicit_settings(settings: &PersistedSettings) -> Vec<BundledTerminalFace> {
-    let uses_maple_terminal = settings.terminal.font_family == FontFamily::Maple;
-    let uses_maple_cjk =
-        settings.terminal.cjk_font_family.trim() == oxideterm_settings::MAPLE_MONO_SUBSET_FAMILY;
-    if !uses_maple_terminal && !uses_maple_cjk {
-        return Vec::new();
-    }
-
-    // Only explicit Maple selections need the larger, style-specific faces.
-    vec![
-        BundledTerminalFace::MapleBold,
-        BundledTerminalFace::MapleItalic,
-        BundledTerminalFace::MapleBoldItalic,
-    ]
 }
 
 fn register_faces(text_system: &TextSystem, faces: &[BundledTerminalFace]) -> Result<()> {
@@ -264,23 +242,24 @@ mod tests {
 
     #[test]
     fn bundled_maple_faces_preserve_the_complete_original_fonts() {
+        use sha2::{Digest, Sha256};
+
+        let originals = include_str!("../resources/fonts/MapleMono/SHA256SUMS");
         for (face, style) in [
             (BundledTerminalFace::MapleRegular, "Regular"),
             (BundledTerminalFace::MapleBold, "Bold"),
             (BundledTerminalFace::MapleItalic, "Italic"),
             (BundledTerminalFace::MapleBoldItalic, "BoldItalic"),
         ] {
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-                "resources/fonts/MapleMono/MapleMono-NF-CN-Subset-{style}.ttf"
-            ));
-            let original = std::fs::read(path).unwrap();
             let decoded = face.load().unwrap();
+            let digest = Sha256::digest(decoded.as_ref());
+            let record = format!("{digest:x}  MapleMono-NF-CN-Subset-{style}.ttf");
             assert!(
-                decoded.as_ref() == original.as_slice(),
+                originals.lines().any(|line| line == record),
                 "{face:?} must preserve every original byte"
             );
             assert!(
-                face.embedded_bytes().len() < original.len(),
+                face.embedded_bytes().len() < decoded.len(),
                 "{face:?} must reduce embedded size"
             );
         }

@@ -95,6 +95,10 @@ impl WorkspaceApp {
                     .read(cx)
                     .view_mode_menu_open)
             || (anchor.id == SelectAnchorId::ActiveSessionSort && self.session_sort_menu_open)
+            || (anchor.id == SelectAnchorId::TitlebarTabScope
+                && self.command_palette.read(cx).is_open()
+                && self.command_palette.read(cx).content()
+                    == oxideterm_gpui_shell::palette::PaletteContent::TabScopes)
             || (anchor.id == SelectAnchorId::SessionManagerSort
                 && self.connections.session_manager.read(cx).sort_menu_open)
             || (anchor.id == SelectAnchorId::SessionManagerBatchMove
@@ -328,6 +332,7 @@ pub(in crate::workspace) fn select_anchor_tracks_while_closed(anchor_id: SelectA
     matches!(
         anchor_id,
         SelectAnchorId::ActiveSessionSort
+            | SelectAnchorId::TitlebarTabScope
             | SelectAnchorId::SettingsAppearanceUiFontSizeSlider
             | SelectAnchorId::SettingsAppearanceBorderRadiusSlider
             | SelectAnchorId::OnboardingBorderRadiusSlider
@@ -391,6 +396,8 @@ pub(in crate::workspace) fn select_anchor_tracks_while_closed(anchor_id: SelectA
             | SelectAnchorId::TerminalProjectMenu
             | SelectAnchorId::TerminalCastSeekbar
             | SelectAnchorId::RemoteDesktopResizeMenu(_)
+            | SelectAnchorId::RemoteDesktopSpiceUsbMenu(_)
+            | SelectAnchorId::RemoteDesktopSpiceDisplayMenu(_)
             // Session Manager toolbar menus use window-anchored overlays, so
             // their trigger bounds must be cached before pointer-down.
             | SelectAnchorId::SessionManagerViewMode
@@ -487,6 +494,10 @@ pub(in crate::workspace) enum WorkspaceOverlayIntent {
     ClearTooltip {
         id: String,
     },
+    SuppressTooltip {
+        id: String,
+    },
+    SuppressActiveTooltip,
     ClearAllTooltips,
     ShowZenHint {
         ttl: Duration,
@@ -580,11 +591,11 @@ struct ZenHint {
 
 /// Owns every window-global transient overlay and its delivery/timer lifetime.
 pub(in crate::workspace) struct WorkspaceOverlayEntity {
-    notice_tx: delivery::ActiveDeliverySender<TerminalNotice>,
-    notice_rx: std::sync::mpsc::Receiver<TerminalNotice>,
+    notice_tx: ToastInbox<TerminalNotice>,
     _notice_wake: delivery::ActiveDeliveryWake,
     _notice_delivery_task: Task<()>,
     deadline_task: Option<Task<()>>,
+    armed_deadline: Option<Instant>,
     deadline_generation: u64,
     transients: TransientOverlays<TerminalNotice, NoticeAction>,
     progress: ConnectionCards,
@@ -618,8 +629,22 @@ impl WorkspaceOverlayEntity {
         cx: &mut Context<Self>,
     ) -> Self {
         let notice_wake = delivery::ActiveDeliveryWake::default();
-        let (notice_tx, notice_rx) =
-            delivery::ActiveDeliverySender::channel_with_wake(notice_wake.clone());
+        let notice_tx = ToastInbox::new(
+            notice_wake.clone(),
+            |notice| {
+                let notice = clean_notice(notice);
+                log_ui_notice(&notice, "notice_channel");
+                notice
+            },
+            important_notice,
+            |a, b| {
+                a.variant == b.variant
+                    && a.title == b.title
+                    && a.description == b.description
+                    && a.progress == b.progress
+                    && a.status_text == b.status_text
+            },
+        );
         let release_wake = notice_wake.clone();
         cx.on_release(move |_, _| {
             // Background producers may outlive the window overlay Entity.
@@ -647,10 +672,10 @@ impl WorkspaceOverlayEntity {
         });
         Self {
             notice_tx,
-            notice_rx,
             _notice_wake: notice_wake,
             _notice_delivery_task: notice_delivery_task,
             deadline_task: None,
+            armed_deadline: None,
             deadline_generation: 0,
             transients: TransientOverlays::new(control_exit_duration),
             progress: ConnectionCards::default(),
@@ -667,9 +692,7 @@ impl WorkspaceOverlayEntity {
         }
     }
 
-    pub(in crate::workspace) fn notice_sender(
-        &self,
-    ) -> delivery::ActiveDeliverySender<TerminalNotice> {
+    pub(in crate::workspace) fn notice_sender(&self) -> ToastInbox<TerminalNotice> {
         self.notice_tx.clone()
     }
 
@@ -680,9 +703,16 @@ impl WorkspaceOverlayEntity {
     ) -> bool {
         let changed = match intent {
             WorkspaceOverlayIntent::Notice { notice, ttl } => {
+                let notice = clean_notice(notice);
                 log_ui_notice(&notice, "intent_notice");
-                self.transients
-                    .push_notice(notice, ttl, None, cx.background_executor().now());
+                let important = important_notice(&notice);
+                self.transients.push_prioritized(
+                    notice,
+                    ttl,
+                    None,
+                    cx.background_executor().now(),
+                    important,
+                );
                 true
             }
             WorkspaceOverlayIntent::RisingNotice {
@@ -718,6 +748,7 @@ impl WorkspaceOverlayEntity {
                 label,
                 workspace,
             } => {
+                let notice = clean_notice(notice);
                 log_ui_notice(&notice, "plugin_required");
                 self.transients.push_notice(
                     notice,
@@ -737,6 +768,7 @@ impl WorkspaceOverlayEntity {
                 label,
                 workspace,
             } => {
+                let notice = clean_notice(notice);
                 log_ui_notice(&notice, "shell_integration");
                 self.transients.push_notice(
                     notice,
@@ -756,6 +788,7 @@ impl WorkspaceOverlayEntity {
                 label,
                 workspace,
             } => {
+                let notice = clean_notice(notice);
                 log_ui_notice(&notice, "appearance_setup");
                 self.transients.push_notice(
                     notice,
@@ -770,6 +803,7 @@ impl WorkspaceOverlayEntity {
                 true
             }
             WorkspaceOverlayIntent::PluginProgress { key, notice, ttl } => {
+                let notice = clean_notice(notice);
                 if matches!(
                     notice.variant,
                     TerminalNoticeVariant::Error | TerminalNoticeVariant::Warning
@@ -834,6 +868,10 @@ impl WorkspaceOverlayEntity {
             WorkspaceOverlayIntent::ClearTooltip { id } => self
                 .transients
                 .clear_tooltip(&id, cx.background_executor().now()),
+            WorkspaceOverlayIntent::SuppressTooltip { id } => self.transients.suppress_tooltip(id),
+            WorkspaceOverlayIntent::SuppressActiveTooltip => {
+                self.transients.suppress_active_tooltip()
+            }
             WorkspaceOverlayIntent::ClearAllTooltips => self.transients.clear_all_tooltips(),
             WorkspaceOverlayIntent::ShowZenHint { ttl, label } => {
                 self.zen_hint = Some(ZenHint {
@@ -1102,22 +1140,19 @@ impl WorkspaceOverlayEntity {
     }
 
     fn drain_notices(&mut self, cx: &mut Context<Self>) -> bool {
-        let batch =
-            delivery::drain_channel(&self.notice_rx, delivery::NOTIFICATION_DELIVERY_BUDGET);
-        if !batch.items.is_empty() {
-            for notice in batch.items {
-                log_ui_notice(&notice, "notice_channel");
-                self.transients.push_notice(
-                    notice,
-                    WORKSPACE_NOTICE_TTL,
-                    None,
-                    cx.background_executor().now(),
-                );
-            }
+        let mut changed = false;
+        let now = cx.background_executor().now();
+        let remaining = self.notice_tx.drain(|notice| {
+            let important = important_notice(&notice);
+            self.transients
+                .push_prioritized(notice, WORKSPACE_NOTICE_TTL, None, now, important);
+            changed = true;
+        });
+        if changed {
             self.schedule_next_deadline(cx);
             cx.notify();
         }
-        batch.outcome.backlog_remaining
+        remaining
     }
 
     pub(in crate::workspace) fn finish_ssh_preflight_card(
@@ -1169,9 +1204,17 @@ impl WorkspaceOverlayEntity {
     }
 
     fn schedule_next_deadline(&mut self, cx: &mut Context<Self>) {
+        let next = self.next_deadline();
+        if self.armed_deadline == next
+            && self.terminal_font_size_hud.is_none()
+            && self.zen_hint.is_none()
+        {
+            return;
+        }
+        self.armed_deadline = next;
         self.deadline_generation = self.deadline_generation.wrapping_add(1);
         self.deadline_task.take();
-        let Some(deadline) = self.next_deadline() else {
+        let Some(deadline) = next else {
             return;
         };
         let generation = self.deadline_generation;
@@ -1188,6 +1231,7 @@ impl WorkspaceOverlayEntity {
         if self.deadline_generation != generation {
             return;
         }
+        self.armed_deadline = None;
         if self.process_due_deadlines(now) {
             cx.notify();
         }
@@ -1354,7 +1398,7 @@ fn render_zen_hint(tokens: &ThemeTokens, label: &str) -> AnyElement {
         .text_size(px(14.0))
         .line_height(px(20.0))
         .text_color(rgb(tokens.ui.text_muted))
-        .shadow_lg()
+        .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(tokens))
         .child(label.to_owned());
     div()
         .absolute()
@@ -1392,7 +1436,7 @@ fn render_terminal_font_size_hud(
         .flex()
         .items_baseline()
         .font_family(mono_font_family)
-        .shadow_lg()
+        .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(tokens))
         .child(
             div()
                 .text_size(px(TERMINAL_FONT_SIZE_HUD_VALUE_TEXT_SIZE))
@@ -1433,12 +1477,25 @@ fn render_terminal_font_size_hud(
         .into_any_element()
 }
 
+fn clean_notice(mut notice: TerminalNotice) -> TerminalNotice {
+    notice.title = oxideterm_audit::redact_owned(notice.title);
+    notice.description = notice.description.map(oxideterm_audit::redact_owned);
+    notice.status_text = notice.status_text.map(oxideterm_audit::redact_owned);
+    notice
+}
+
+fn important_notice(notice: &TerminalNotice) -> bool {
+    matches!(
+        notice.variant,
+        TerminalNoticeVariant::Error | TerminalNoticeVariant::Warning
+    )
+}
+
 fn log_ui_notice(notice: &TerminalNotice, source: &'static str) {
     // Mirror every user-visible toast into the main log with secret redaction so
     // reported UI errors always carry an exact timestamp in oxideterm-native.log.
-    let title = oxideterm_audit::redact(&notice.title);
-    let detail = notice.description.as_deref().map(oxideterm_audit::redact);
-    let detail_str = detail.as_deref().map_or("", String::as_str);
+    let title = &notice.title;
+    let detail_str = notice.description.as_deref().unwrap_or_default();
     match notice.variant {
         TerminalNoticeVariant::Error => {
             tracing::warn!(

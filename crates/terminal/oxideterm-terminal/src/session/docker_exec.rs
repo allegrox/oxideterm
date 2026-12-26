@@ -53,6 +53,7 @@ pub struct DockerExecSession {
     encoding: TerminalEncoding,
     output_decoder: TerminalOutputDecoder,
     output_processor: Option<TerminalOutputProcessor>,
+    manual: crate::output::ManualCapture,
     output_capture: crate::OutputCapture,
     trigger_stream: Option<oxideterm_terminal_triggers::TerminalTriggerStream>,
     input_encoder: TerminalInputEncoder,
@@ -159,6 +160,7 @@ impl DockerExecSession {
             encoding,
             output_decoder: TerminalOutputDecoder::new(encoding),
             output_processor: None,
+            manual: Default::default(),
             output_capture: crate::OutputCapture::default(),
             trigger_stream: None,
             input_encoder: TerminalInputEncoder::new(encoding),
@@ -353,7 +355,7 @@ impl DockerExecSession {
         if terminal_bytes.is_empty() {
             return;
         }
-        for kind in self.magic_scan.scan(&terminal_bytes) {
+        for kind in self.magic_scan.subscribed(self.output_capture.magic, &terminal_bytes) {
             self.pending_events.push(TerminalEvent::MagicDetected(kind));
         }
         self.advance_display(if remote_output {
@@ -368,6 +370,7 @@ impl DockerExecSession {
             self.advance_display(Input::Flush);
         }
         self.engine.end_stream();
+        self.term.lock().finish_peer();
     }
 
     fn advance_display(&mut self, input: Input<'_>) {
@@ -380,6 +383,7 @@ impl DockerExecSession {
             line_endings: None,
             prompts: None,
             recording: self.recording_sink.as_ref(),
+            manual: &self.manual,
             capture: self.output_capture,
         }
         .dispatch(
@@ -409,6 +413,7 @@ impl DockerExecSession {
             &mut self.pending_events,
             bytes,
             self.output_capture,
+            &self.manual,
         );
     }
 
@@ -423,6 +428,19 @@ impl DockerExecSession {
                 self.title = Some(self.title_text());
                 self.pending_events
                     .push(TerminalEvent::TitleChanged(self.title_text()));
+                false
+            }
+            AlacEvent::MimeClipboard(request) => {
+                self.pending_events.push(TerminalEvent::MimeClipboard(request));
+                false
+            }
+            AlacEvent::ProgramResume(_) => false,
+            AlacEvent::Activity(signals) => {
+                self.pending_events.push(TerminalEvent::Activity(signals));
+                false
+            }
+            AlacEvent::Notification(when) => {
+                self.pending_events.push(TerminalEvent::Notification(when));
                 false
             }
             AlacEvent::Bell => {
@@ -443,6 +461,10 @@ impl DockerExecSession {
                 self.pending_events
                     .push(TerminalEvent::BlinkChanged(blinking));
                 true
+            }
+            AlacEvent::PtyWriteC1(bytes) => {
+                let _ = self.write_protocol_bytes(&bytes);
+                false
             }
             AlacEvent::PtyWrite(text) => {
                 let _ = self.write_protocol_bytes(text.as_bytes());
@@ -595,6 +617,10 @@ impl TerminalSessionBackend for DockerExecSession {
         self.feed_display_output(bytes, false);
     }
 
+    fn set_graphics_limits(&mut self, limits: crate::GraphicsLimits) {
+        self.engine.set_graphics_limits(limits, GraphicsTarget::Direct(&mut self.graphics));
+    }
+
     fn set_palette(&mut self, palette: TerminalPalette) {
         if self.palette == palette {
             return;
@@ -603,6 +629,18 @@ impl TerminalSessionBackend for DockerExecSession {
         // Unchanged rows still hold colors resolved from the old palette.
         self.term.lock().mark_fully_damaged();
         self.term.lock().notify_palette_changed();
+    }
+
+    fn function_key(&self,n:u8,shift:bool,alt:bool)->Option<std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>> {
+        self.term.lock().function_key(n,shift,alt)
+    }
+
+    fn set_legacy_keys(&mut self,keys:oxideterm_terminal_engine::attributes::LegacyKeys) {
+        self.term.lock().set_legacy_keys(keys);
+    }
+
+    fn set_emulation_mode(&mut self, mode: crate::TerminalEmulationMode) {
+        self.term.lock().set_emulation_mode(mode);
     }
 
     fn set_unicode_width_policy(&mut self, policy: crate::UnicodeWidthPolicy) {
@@ -624,6 +662,14 @@ impl TerminalSessionBackend for DockerExecSession {
         self.output_processor = processor;
         self.output_decoder.reset();
         self.encoding_detector.set_encoding(self.encoding);
+    }
+
+    fn set_manual_recording(
+        &mut self,
+        feed: Option<oxideterm_terminal_recording::RecordingFeed>,
+    ) -> Result<()> {
+        self.manual.set(feed, self.resize.cols, self.resize.rows);
+        Ok(())
     }
 
     fn set_output_capture(&mut self, capture: crate::OutputCapture) {
@@ -656,6 +702,7 @@ impl TerminalSessionBackend for DockerExecSession {
 
     fn resize_with_cell_size(&mut self, resize: TerminalResize) -> Result<()> {
         let grid_changed = self.resize.cols != resize.cols || self.resize.rows != resize.rows;
+        self.manual.resize(resize.cols, resize.rows);
         self.resize = resize;
         let size = TerminalSize {
             cols: resize.cols,
@@ -665,7 +712,7 @@ impl TerminalSessionBackend for DockerExecSession {
         };
         let replies = {
             let mut term = self.term.lock();
-            term.resize(size);
+            term.resize_with_area(size,resize.area());
             self.shell_integration
                 .reflow_command_marks(&term, |event| self.pending_events.push(event));
             self.engine.sync_graphics(&mut self.graphics)

@@ -11,16 +11,464 @@ use crate::screen::cell::{Cell, Flags};
 use crate::screen::test::TermSize;
 use crate::ansi::{self, CharsetIndex, Handler, StandardCharset};
 
+#[derive(Default)]
+struct Replies(std::cell::RefCell<Vec<String>>);
+
+impl EventListener for Replies {
+    fn send_event(&self, event: Event) {
+        if let Event::PtyWrite(reply) = event {
+            self.0.borrow_mut().push(reply);
+        }
+    }
+}
+
 #[test]
-fn keyboard_input_modes_negotiate_report_and_reset() {
-    struct Replies(std::cell::RefCell<Vec<String>>);
-    impl EventListener for Replies {
+fn vt52_split_address_rejects_each_invalid_axis_and_exits_to_ansi() {
+    let mut term = Term::new(Config::default(), &TermSize::new(10, 4), Replies::default());
+    let mut parser = crate::TerminalParser::new();
+    // vttest menu 7 uses out-of-range addresses to erase the right edge.
+    for b in b"\x1b[?2l\x1bY!#\x1bY~$\x1bY\"~X\x1bZ\x1b<\x1b[6n" {
+        parser.advance(&mut term, std::slice::from_ref(b));
+    }
+    assert_eq!(term.grid[Line(2)].cell(Column(4)).c, 'X');
+    assert_eq!(*term.event_proxy.0.borrow(), ["\x1b/Z", "\x1b[3;6R"]);
+    parser.advance(&mut term, b"\x1b[H\x1b*0\x1bNqq\x1b(A#\x1b(B#");
+    let text: String = (0..4)
+        .map(|x| term.grid[Line(0)].cell(Column(x)).c)
+        .collect();
+    assert_eq!(text, "─q£#");
+    let data = b"abc\x1b[31mred\x1b[0m\r\n".repeat(10);
+    for step in [1, data.len()] {
+        let mut term = Term::new(Config::default(), &TermSize::new(40, 3), Replies::default());
+        let mut parser = crate::TerminalParser::new();
+        parser.advance(&mut term, b"\x1b[3;1H\x1b[?2l");
+        for chunk in data.chunks(step) {
+            parser.advance(&mut term, chunk);
+        }
+        let line: String = (0..11)
+            .map(|x| term.grid[Line(1)].cell(Column(x)).c)
+            .collect();
+        assert_eq!(line, "abc31mred0m");
+    }
+}
+
+#[test]
+fn split_c1_strings_respect_utf8_and_reply_width() {
+    #[derive(Default)]
+    struct Wire(std::cell::RefCell<Vec<u8>>);
+    impl EventListener for Wire {
         fn send_event(&self, event: Event) {
-            if let Event::PtyWrite(reply) = event {
-                self.0.borrow_mut().push(reply);
+            match event {
+                Event::PtyWrite(text) => self.0.borrow_mut().extend(text.bytes()),
+                Event::PtyWriteC1(data) => self.0.borrow_mut().extend(data),
+                _ => (),
             }
         }
     }
+    let wire=b"\x1b F\x9d2;a\xc3\x9cb\x9c\x9fdata\x9c\x9eprivate\x9c\x98other\x9c\x90$q\"q\x9c\x9b6n\x1b G\x1b[14t\x9b16t\x9b18t\x90$q\"q\x9c";
+    for step in [1, 3, wire.len()] {
+        let mut term = Term::new(Config::default(), &TermSize::new(40, 3), Wire::default());
+        term.cell_pixels = (8, 16);
+        let mut parser = crate::TerminalParser::new();
+        for chunk in wire.chunks(step) {
+            parser.advance(&mut term, chunk);
+        }
+        assert_eq!(term.title.as_deref(), Some("aÜb"));
+        assert_eq!(
+            term.event_proxy.0.borrow().as_slice(),
+            b"\x1bP1$r0\"q\x1b\\\x1b[1;1R\x9b4;48;320t\x9b6;16;8t\x9b8;3;40t\x901$r0\"q\x9c"
+        );
+    }
+}
+
+#[test]
+fn downloaded_keys_stay_out_of_recordings_and_soft_glyphs_are_session_local() {
+    let mut term = Term::new(Config::default(), &TermSize::new(40, 4), Replies::default());
+    let mut parser = crate::TerminalParser::new();
+    let mut wire = Vec::new();
+    for part in b"A\x1bP0;1|17/410D\x1b\\\x901;0|18/42\x9c\x1bP0;1|17/43\x1b\\\x9d7577;invalid\x9cB"
+        .chunks(1)
+    {
+        parser.advance_shell(
+            &mut term,
+            crate::parser::ShellInput::new(part, None, None),
+            Some(&mut wire),
+            &mut |_, _| {},
+        );
+    }
+    assert_eq!(wire, b"AB");
+    assert_eq!(
+        term.function_key(6, true, false).unwrap().as_slice(),
+        b"A\r"
+    );
+    assert_eq!(term.function_key(7, true, false).unwrap().as_slice(), b"B");
+    assert!(term.function_key(6, false, false).is_none());
+    assert!(term.event_proxy.0.borrow().is_empty());
+    parser.advance(
+        &mut term,
+        b"\x1bP1;1;0;5;0;2;10;0{ @~???~/@???@\x1b\\\x1b( @!\x1b(B",
+    );
+    let glyph = term.grid[Line(0)].cell(Column(2)).raster().unwrap().clone();
+    assert_eq!(
+        glyph.rows,
+        [17, 17, 17, 17, 17, 17, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+    parser.advance(&mut term, b"\x1bc\x1b( @!");
+    assert!(term.grid[Line(0)].cell(Column(0)).raster().is_none());
+    assert!(term.function_key(6, true, false).is_none());
+}
+
+#[test]
+fn page_copy_status_line_and_right_hand_sets_survive_split_controls() {
+    let mut term = Term::new(Config::default(), &TermSize::new(12, 4), Replies::default());
+    let mut parser = crate::TerminalParser::new();
+    for b in b"\x1b[?42h\x1b(K[\\]\x1b(B\x1b%@\x1b[?42l\x1b*Z\x1b}\xdc\x1b%G\xc3\x9c\x1b[2$~\x1b[1$}status\x1b[0$}\x1b[1;1;1;5;1;2;2;2$v\x1b[1 Q" {
+        parser.advance(&mut term,std::slice::from_ref(b));
+    }
+    let row = |t: &Term<Replies>, y| {
+        (0..12)
+            .map(|x| t.grid()[Line(y)].cell(Column(x)).c)
+            .collect::<String>()
+    };
+    assert_eq!(row(&term, 1).trim_end(), " ÄÖÜÑÜ");
+    assert_eq!(row(&term, 3).trim_end(), "status");
+    parser.advance(&mut term, b"\x1b[?64l\x1b[1 R\x1b[2J");
+    assert_eq!(row(&term, 1).trim_end(), " ÄÖÜÑÜ");
+    parser.advance(&mut term, b"\x1b[?64h\x1b[4;1HX");
+    assert_eq!(row(&term, 2).trim_end(), "X");
+    assert_eq!(row(&term, 3).trim_end(), "status");
+    term.resize(TermSize::new(12, 5));
+    assert_eq!(row(&term, 4).trim_end(), "status");
+    term.resize(TermSize::new(12, 4));
+    parser.advance(&mut term, b"\x1b[2 P\x1b[2J\x1b[0$~");
+    assert_eq!(row(&term, 3).trim_end(), "");
+    parser.advance(&mut term, b"\x1b[1V\x1b[?42h\x1b%@\x1b(K\xdb\x1b[U \x1b[V");
+    assert_eq!(term.grid.cursor.point, Point::default());
+    assert_eq!(row(&term, 0).trim_end(), "Ä");
+}
+
+#[test]
+fn selective_erase_and_overlapping_rectangles_preserve_wide_pairs_and_protection() {
+    let mut term = Term::new(Config::default(), &TermSize::new(10, 4), Replies::default());
+    let mut parser = crate::TerminalParser::new();
+    let row = |t: &Term<Replies>, y| {
+        (0..10)
+            .map(|x| t.grid[Line(y)].cell(Column(x)).c)
+            .collect::<String>()
+    };
+    parser.advance(
+        &mut term,
+        "A\x1b[1\"q界B\x1b[0mC\x1b[0\"qD\x1b[?2K".as_bytes(),
+    );
+    assert_eq!(row(&term, 0), " 界 BC     ");
+    parser.advance(&mut term, b"\x1b[1;2;1;5;1;1;4;1$v\x1b[1;1;1;7$\x7b");
+    assert_eq!(row(&term, 0), " 界 界 BC   ");
+    parser.advance(
+        &mut term,
+        b"\x1b[1;5;1;5$z\x1b[97;2;1;3;4$x\x1b[2*x\x1b[2;2;3;3;1$r\x1b[2;3;3;4;1$t",
+    );
+    assert_eq!(row(&term, 0), " 界   BC   ");
+    assert_eq!(row(&term, 2), "aaaa      ");
+    for i in 0..4 {
+        assert_eq!(
+            term.grid[Line(1)]
+                .cell(Column(i))
+                .flags
+                .contains(Flags::BOLD),
+            i == 1 || i == 3
+        );
+    }
+    parser.advance(&mut term, b"\x1b[2K");
+    assert_eq!(row(&term, 0), "          ");
+}
+
+#[test]
+fn double_line_width_tracks_scrolling_history_and_single_width_reset() {
+    let mut term = Term::new(Config::default(), &TermSize::new(10, 3), Replies::default());
+    let mut parser = crate::TerminalParser::new();
+    parser.advance(
+        &mut term,
+        b"abcdeXXXXX\r\x1b#6\x1b[9G\x1b[6n\r\n\x1b#3XYZ\r\n\x1b#4XYZ\n",
+    );
+    assert_eq!(*term.event_proxy.0.borrow(), ["\x1b[1;5R"]);
+    assert_eq!(term.grid[Line(-1)].rendition(), 1);
+    assert_eq!(term.grid[Line(-1)].cell(Column(5)).c, ' ');
+    assert_eq!(term.grid[Line(0)].rendition(), 2);
+    assert_eq!(term.grid[Line(1)].rendition(), 3);
+    assert_eq!(term.grid[Line(2)].rendition(), 0);
+    parser.advance(&mut term, b"\x1b[H\x1b#5\x1b[9G!");
+    assert_eq!(term.grid[Line(0)].cell(Column(8)).c, '!');
+}
+
+#[test]
+fn origin_relative_motion_and_reports_use_the_same_margins() {
+    let mut term = Term::new(Config::default(), &TermSize::new(80, 24), Replies::default());
+    let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+    parser.advance(&mut term, b"\x1b[5;20r\x1b[?6h\x1b[3;2H\x1b[B\x1b[7G\x1b[6n\x1b[?6n");
+    assert_eq!(term.grid.cursor.point, Point::new(Line(7), Column(6)));
+    parser.advance(&mut term, b"\x1b[300A\x1b[6n\x1b[300B\x1b[6n\x1b[3F\x1b[E\x1b[6n");
+    parser.advance(&mut term, b"\x1b[2d\x1b[?6$p\x1b[6n\x1b[?6l\x1b[6n\x1b[5n");
+    assert_eq!(*term.event_proxy.0.borrow(), [
+        "\x1b[4;7R", "\x1b[?4;7R", "\x1b[1;7R", "\x1b[16;7R", "\x1b[14;1R",
+        "\x1b[?6;1$y", "\x1b[2;1R", "\x1b[1;1R", "\x1b[0n",
+    ]);
+    parser.advance(&mut term, b"\x1b[2;3H\x1b[9A\x1b[99;100r\x1b[?6h");
+    assert_eq!(term.grid.cursor.point, Point::new(Line(4), Column(0)));
+}
+
+#[test]
+fn line_endings_substitution_and_tab_reset_obey_wire_controls() {
+    let mut term = Term::new(Config::default(), &TermSize::new(32, 10), Replies::default());
+    let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+    parser.advance(&mut term, b"abc\x1b[20h\nA\x0bB\x0cC\x1b[20$p\x1b[20l\nD\x1a");
+    for (row, col, ch) in [(1, 0, 'A'), (2, 0, 'B'), (3, 0, 'C'), (4, 1, 'D'), (4, 2, '\u{fffd}')] {
+        assert_eq!(term.grid[Line(row)].cell(Column(col)).c, ch);
+    }
+    parser.advance(&mut term, b"\x1b[3g\x1b[4G\x1bH\r\t\x1b[6n\x1b[?5W\r\x1b[2I\x1b[6n\x1b[Z\x1b[6n");
+    assert_eq!(*term.event_proxy.0.borrow(), ["\x1b[20;1$y", "\x1b[5;4R", "\x1b[5;17R", "\x1b[5;9R"]);
+}
+
+#[test]
+fn alternate_modes_separate_cursor_saves_from_buffer_clears() {
+    let mut term = Term::new(Config::default(), &TermSize::new(40, 12), Replies::default());
+    let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+    parser.advance(&mut term, b"P\x1b[3;6H\x1b[?1048h\x1b[?47h\x1b[HA\x1b[?47l\x1b[6n");
+    assert_eq!(term.grid[Line(0)].cell(Column(0)).c, 'P');
+    parser.advance(&mut term, b"\x1b[?1048l\x1b[6n\x1b[?1047h\x1b[?47$p\x1b[?1047$p");
+    assert_eq!(term.grid[Line(0)].cell(Column(0)).c, 'A');
+    parser.advance(&mut term, b"\x1b[?1047l\x1b[?47h");
+    assert_eq!(term.grid[Line(0)].cell(Column(0)).c, ' ');
+    parser.advance(&mut term, b"\x1b[HOLD\x1b[?47l\x1b[4;8H\x1b[?1049h");
+    assert_eq!(term.grid[Line(0)].cell(Column(0)).c, ' ');
+    parser.advance(&mut term, b"\x1b[HNEW\x1b[?1049h\x1b[?1049$p");
+    assert_eq!(term.grid[Line(0)].cell(Column(0)).c, 'N');
+    parser.advance(&mut term, b"\x1b[?1049l\x1b[6n\x1b[?1049$p\x1b[?9999$p");
+    assert_eq!(*term.event_proxy.0.borrow(), [
+        "\x1b[1;2R", "\x1b[3;6R", "\x1b[?47;1$y", "\x1b[?1047;1$y",
+        "\x1b[?1049;1$y", "\x1b[4;8R", "\x1b[?1049;2$y", "\x1b[?9999;0$y",
+    ]);
+    parser.advance(&mut term, b"\x1b[3;10r\x1b[?6h\x1b[?1049h\x1b[?6l\x1b[5;9r\x1b[?1049l");
+    assert!(term.mode.contains(TermMode::ORIGIN));
+    assert_eq!(term.grid.cursor.point, Point::new(Line(4), Column(0)));
+}
+
+#[test]
+fn terminal_queries_commit_only_at_st_and_report_current_state() {
+    for program_version in [None, Some(""), Some("bad\x1b\\version")] {
+        let config = Config { program_version, ..Config::default() };
+        let mut term = Term::new(config, &TermSize::new(80, 24), Replies::default());
+        crate::TerminalParser::new().advance(&mut term, b"\x1b[>q");
+        assert_eq!(*term.event_proxy.0.borrow(), ["\x1bP>|OxideTerm Engine\x1b\\"]);
+    }
+    let config = Config { program_version: Some("2.3.4"), ..Config::default() };
+    let mut term = Term::new(config, &TermSize::new(80, 24), Replies::default());
+    let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+    parser.advance(&mut term, b"\x1b[c\x1b[>0c\x1b[=c\x1b[>q\x1b[3;17r\x1b[5 q\x1b[1;4:3;91;48;5;7;58;2;3;4;5m");
+    assert_eq!(*term.event_proxy.0.borrow(), [
+        "\x1b[?6c", "\x1b[>0;2600;1c", "\x1bP!|00000000\x1b\\", "\x1bP>|OxideTerm(2.3.4)\x1b\\",
+    ]);
+    term.event_proxy.0.borrow_mut().clear();
+    parser.advance(&mut term, b"\x1bP$qm\x18\x1bP+q436f\x1b[1m\x1bP$qm\x1b");
+    assert!(term.event_proxy.0.borrow().is_empty());
+    for byte in b"\\\x1bP$qr\x9c\x1bP$q q\x1b\\\x1bP$qbad\x1b\\\x1bP+q436f;6b75\x1b\\\x1b[?1h\x1bP+q6B75\x1b\\\x1bP+qxyz\x1b\\" {
+        parser.advance(&mut term, std::slice::from_ref(byte));
+    }
+    assert_eq!(*term.event_proxy.0.borrow(), [
+        "\x1bP1$r0;1;4:3;91;48;5;7;58;2;3;4;5m\x1b\\",
+        "\x1bP1$r3;17r\x1b\\", "\x1bP1$r5 q\x1b\\", "\x1bP0$r\x1b\\",
+        "\x1bP1+r436f=323536;6b75=1B5B41\x1b\\", "\x1bP1+r6B75=1B4F41\x1b\\", "\x1bP0+r\x1b\\",
+    ]);
+    term.event_proxy.0.borrow_mut().clear();
+    parser.advance(&mut term, b"\x1bP+q");
+    parser.advance(&mut term, &[b'4'; 1025]);
+    parser.advance(&mut term, b"\x1b\\\x1b[6n\x1b[?62n\x1b[?63;17n\x1b[?63;1;2n");
+    assert_eq!(*term.event_proxy.0.borrow(), ["\x1b[1;1R", "\x1b[0*{", "\x1bP17!~0000\x1b\\"]);
+    term.event_proxy.0.borrow_mut().clear();
+    term.set_terminal_name(Some("vt220"));
+    term.set_legacy_keys(crate::attributes::LegacyKeys{backspace:"\x7f",delete:"\x08"});
+    parser.advance(&mut term,b"\x1b[?67h\x1b=\x1bP+q544E;6B6273;6B64636831;6B656E74\x1b\\");
+    assert_eq!(*term.event_proxy.0.borrow(),["\x1bP1+r544E=7674323230;6B6273=08;6B64636831=08;6B656E74=1B4F4D\x1b\\"]);
+}
+
+#[test]
+fn horizontal_margins_scroll_only_the_rectangle_and_decstr_preserves_cells() {
+    let mut term = Term::new(Config::default(), &TermSize::new(8, 3), Replies::default());
+    let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+    parser.advance(&mut term, b"A111111a\r\nB222222b\r\nC333333c");
+    parser.advance(&mut term, b"\x1b[?69h\x1b[2;7s\x1b[?6h\x1b[3;1H\n\x1b[6n\x1bP$qs\x1b\\");
+    let row = |t: &Term<Replies>, y| (0..8).map(|x| t.grid[Line(y)].cell(Column(x)).c).collect::<String>();
+    assert_eq!(row(&term, 0), "A222222a");
+    assert_eq!(row(&term, 1), "B333333b");
+    assert_eq!(row(&term, 2), "C      c");
+    assert_eq!(term.grid.history_size(), 0);
+    parser.advance(&mut term, "\x1b[H界1234X\x1b[1G\x1b[2@\x1b[?66h\x1b[?66$p\x1b[5;53m\x1b[!p\x1b[6n\x1b[?69$p\x1b[?66$p".as_bytes());
+    assert_eq!(row(&term, 0), "A界 1234a");
+    assert_eq!(row(&term, 1), "B  X333b");
+    assert_eq!(*term.event_proxy.0.borrow(), ["\x1b[3;1R", "\x1bP1$r2;7s\x1b\\", "\x1b[?66;1$y", "\x1b[2;2R", "\x1b[?69;2$y", "\x1b[?66;2$y"]);
+    parser.advance(&mut term, b"\rQ\x1b[8GZ");
+    assert_eq!(row(&term, 1), "Q  X333Z");
+    assert_eq!(term.grid[Line(1)].cell(Column(0)).effects(), 0);
+}
+
+#[test]
+fn osc_notifications_filter_controls_and_keep_chunk_visibility_until_completion() {
+    use crate::event::NotificationWhen;
+    #[derive(Default)]
+    struct Requests(std::cell::RefCell<Vec<NotificationWhen>>);
+    impl EventListener for Requests {
+        fn send_event(&self, event: Event) {
+            if let Event::Notification(when) = event { self.0.borrow_mut().push(when); }
+        }
+    }
+    for (bytes, expected) in [
+        (b"\x1b]9;ready\x07".as_slice(), NotificationWhen::Always),
+        (b"\x1b]777;notify;title;body\x1b\\", NotificationWhen::Always),
+        (b"\x1b]99;i=a:o=invisible:d=0;title\x07\x1b]99;i=a:p=body;done\x07", NotificationWhen::Invisible),
+        (b"\x1b]99;o=unfocused;title\x07", NotificationWhen::Unfocused),
+    ] {
+        let mut term = Term::new(Config::default(), &TermSize::new(8, 3), Requests::default());
+        let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+        parser.advance(&mut term, b"\x1b]9;4;1;80\x07\x1b]99;p=icon;abc\x07\x1b]777;other;abc\x07");
+        assert!(term.event_proxy.0.borrow().is_empty());
+        for part in bytes.chunks(2) { parser.advance(&mut term, part); }
+        parser.advance(&mut term, b"\x1bc\x1b]9;duplicate\x07");
+        assert_eq!(*term.event_proxy.0.borrow(), [expected]);
+    }
+}
+
+#[test]
+fn activity_packets_coalesce_without_losing_prompt_and_context_boundaries() {
+    #[derive(Default)]
+    struct Port(std::cell::RefCell<Vec<Event>>);
+    impl EventListener for Port {
+        fn send_event(&self, event: Event) {
+            self.0.borrow_mut().push(event);
+        }
+    }
+    let mut term = Term::new(Config::default(), &TermSize::new(40, 8), Port::default());
+    let mut parser = crate::TerminalParser::new();
+    let mut recorded = Vec::new();
+    for b in b"X\x1b]7501;?\x07\x1b]9;4;1;65\x07\x1b]7501;state=done:app=build\x07\x1b]7501;id=test:state=blocked:kind=auth:msg=SGk=\x07\x1b]7501;state=error:msg=Cg==\x07\x1b]9;4;0;0\x07\x1b]3008;start=a;type=remote;targethost=host\x07\x1b]3008;start=b;type=container;container=app\x07Y" {
+        parser.advance_shell(&mut term,crate::parser::ShellInput::new(std::slice::from_ref(b),None,None),Some(&mut recorded),&mut |_,_|{});
+    }
+    assert_eq!(recorded, b"X\x1b]9;4;1;65\x07\x1b]9;4;0;0\x07Y");
+    let mut events = term.event_proxy.0.borrow_mut();
+    let [Event::PtyWrite(answer), Event::Activity(handle)] = events.as_slice() else {
+        panic!("expected one reply and one coalesced delivery")
+    };
+    assert_eq!(answer, "\x1b]7501;?\x1b\\");
+    let handle = handle.clone();
+    events.clear();
+    drop(events);
+    let activity = handle.take_snapshot();
+    let task = activity.primary().unwrap();
+    assert!(task.need == Some(crate::signals::Need::Authentication));
+    assert_eq!(activity.application(task), Some("build"));
+    assert_eq!(task.message.as_ref().unwrap().as_str(), "Hi");
+    assert_eq!(
+        activity.contexts[1].container.as_ref().unwrap().as_str(),
+        "app"
+    );
+    parser.advance(
+        &mut term,
+        b"\x1b]133;A\x07\x1b]3008;start=a;targethost=next\x07",
+    );
+    let activity = handle.take_snapshot();
+    assert!(activity.primary().unwrap().state == crate::signals::State::Done);
+    assert_eq!(activity.contexts.len(), 1);
+    assert_eq!(
+        activity.contexts[0].target_host.as_ref().unwrap().as_str(),
+        "next"
+    );
+    parser.advance(&mut term, b"\x1bc");
+    let activity = handle.take_snapshot();
+    assert!(activity.records.is_empty());
+    assert_eq!(
+        activity.contexts[0].target_host.as_ref().unwrap().as_str(),
+        "next"
+    );
+    parser.advance(&mut term,b"\x1b]7501;id=old:state=error\x07\x1b]7501;id=next:state=working:progress=23\x07");
+    assert_eq!(handle.take_snapshot().primary().unwrap().progress,Some(23));
+}
+
+#[test]
+fn rejected_sizing_cannot_trigger_observers_or_replace_rep() {
+    #[derive(Default)]
+    struct Output(String);
+    impl crate::stream::TextObserver for Output {
+        fn text(&mut self,text:&str,_:bool){ self.0.push_str(text); }
+        fn control(&mut self,_:u8){}
+    }
+    let mut term = Term::new(Config::default(),&TermSize::new(8,3),Replies::default());
+    let mut parser=crate::TerminalParser::new();
+    let mut observer=Output::default();
+    let input=b"Q\x1b]66;s=0;Password:\x07\x1b]66;s=4;PIN:\x07\x1b[2b";
+    parser.advance_shell_observed(&mut term,crate::parser::ShellInput::new(input,None,None),None,&mut observer,&mut |_,_|{});
+    assert_eq!(observer.0,"Q");
+    assert_eq!((0..3).map(|i|term.grid[Line(0)].cell(Column(i)).c).collect::<String>(),"QQQ");
+}
+
+#[test]
+fn clipboard_fragments_require_a_complete_transaction_and_never_enter_recording() {
+    #[derive(Default)]
+    struct Port(std::cell::RefCell<Vec<Event>>);
+    impl EventListener for Port {
+        fn send_event(&self, event: Event) {
+            self.0.borrow_mut().push(event);
+        }
+    }
+    let mut term = Term::new(
+        Config {
+            osc52: Osc52::CopyPaste,
+            ..Config::default()
+        },
+        &TermSize::new(40, 8),
+        Port::default(),
+    );
+    let mut parser = crate::TerminalParser::new();
+    let mut wire = Vec::new();
+    for part in b"A\x1b]5522;type=write:id=ab\x1b\\\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;SGVsb\x07\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;G8=\x07\x1b]5522;type=wdata\x1b\\\x1b]7577;invalid\x07B".chunks(3){
+        parser.advance_shell(&mut term,crate::parser::ShellInput::new(part,None,None),Some(&mut wire),&mut |_,_|{});
+    }
+    assert_eq!(wire, b"AB");
+    let events = term.event_proxy.0.borrow();
+    let [Event::MimeClipboard(request)] = events.as_slice() else {
+        panic!("incomplete clipboard transaction")
+    };
+    assert_eq!(request.id, ":id=ab");
+    let crate::clipboard::Action::Write(entries) = &request.action else {
+        panic!("not a write")
+    };
+    assert_eq!(entries[0].0, "text/plain");
+    assert_eq!(entries[0].1.as_slice(), b"Hello");
+    drop(events);
+    term.event_proxy.0.borrow_mut().clear();
+    parser.advance(&mut term,b"\x1b]5522;type=write\x07\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;!\x07\x1b]5522;type=wdata\x07");
+    assert!(
+        matches!(term.event_proxy.0.borrow().as_slice(),[Event::PtyWrite(reply)] if reply=="\x1b]5522;type=write:status=EINVAL\x1b\\")
+    );
+    for (name, expected) in [
+        ("", None),
+        (":name=UGFzdGUgZXZlbnQ=", Some(b"test".as_slice())),
+    ] {
+        term.event_proxy.0.borrow_mut().clear();
+        parser.advance(
+            &mut term,
+            format!("\x1b]5522;type=read:pw=dGVzdA=={name};Lg==\x07").as_bytes(),
+        );
+        let events = term.event_proxy.0.borrow();
+        let [Event::MimeClipboard(request)] = events.as_slice() else {
+            panic!("expected a clipboard request")
+        };
+        let crate::clipboard::Action::Read { password, .. } = &request.action else {
+            panic!("not a read")
+        };
+        assert_eq!(password.as_ref().map(|p| p.as_slice()), expected);
+    }
+}
+
+#[test]
+fn keyboard_input_modes_negotiate_report_and_reset() {
     let mut term = Term::new(Config::default(), &TermSize::new(80, 24), Replies(Default::default()));
     let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
     parser.advance(&mut term, b"\x1b[?9001$p\x1b[?9001h\x1b[?9001$p");
@@ -40,6 +488,21 @@ fn keyboard_input_modes_negotiate_report_and_reset() {
     assert_eq!(*term.event_proxy.0.borrow(), [
         "\x1b[>4;0m", "\x1b[>4;1m", "\x1b[>4;2m", "\x1b[>4;0m", "\x1b[>4;0m", "\x1b[>4;0m",
     ]);
+
+    term.config.kitty_keyboard = true;
+    term.set_title(Some("saved".into()));
+    term.push_title();
+    term.set_title(Some("current".into()));
+    term.event_proxy.0.borrow_mut().clear();
+    parser.advance(&mut term, b"\x1b[>1u\x1b[>2u");
+    for _ in 2..=KEYBOARD_MODE_STACK_MAX_DEPTH {
+        parser.advance(&mut term, b"\x1b[>4u");
+    }
+    term.pop_title();
+    assert_eq!(term.title.as_deref(), Some("saved"));
+    term.pop_keyboard_modes((KEYBOARD_MODE_STACK_MAX_DEPTH - 1) as u16);
+    parser.advance(&mut term, b"\x1b[?u\x1b[<u\x1b[?u");
+    assert_eq!(*term.event_proxy.0.borrow(), ["\x1b[?2u", "\x1b[?0u"]);
 }
 
 fn assert_batch_input_matches_scalar(
@@ -246,6 +709,10 @@ fn wide_pair_overwrite_repairs_both_neighbors_and_wraps_combining_text() {
 fn batch_input_preserves_complex_terminal_state() {
     let size = TermSize::new(8, 3);
     assert_batch_input_matches_scalar(&size, "ASCII中文e\u{301}", |_| {});
+    for cols in [3, 7, 80] {
+        let size = TermSize::new(cols, 4);
+        assert_batch_input_matches_scalar(&size, "[INFO] 服务器 web-01 已连接，延迟 12ms שלום بَيت 한글e\u{301}", |_| {});
+    }
     for text in ["jklmnop", "jk中語"] {
         assert_batch_input_matches_scalar(&size, text, |term| {
             term.configure_charset(
@@ -561,6 +1028,7 @@ fn batch_utf8_lines_match_scalar_scrolling_history_and_style() {
         "INFO: 服务器收到新的连接请求 host=1\r\n",
         "A一二三四五六七八9九十甲乙丙丁戊己\r\n",
         "WARN 载入用户配置发生错误，正在重试 🚀\r\n",
+        "שלום العربية test界\u{301}\r\nש\u{05b0}ب\u{064e}界\r\n",
         "中文连续八个汉字e\u{301}\r\n",
         "0\r\n1\r\n2\r\n3\r\n",
         "é中文🚀é字  \r\na中b文c字d\r\n全角宽度 mixed end   \r\n",
@@ -1497,4 +1965,59 @@ fn parse_cargo_version() {
     assert_eq!(version_number("0.1.2-dev"), 1_02);
     assert_eq!(version_number("1.2.3-dev"), 1_02_03);
     assert_eq!(version_number("999.99.99"), 9_99_99_99);
+}
+
+#[test]
+fn set_emulation_mode_switches_vt52_and_da1_level_without_clearing_grid() {
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct Capture(RefCell<Vec<String>>);
+    impl EventListener for Capture {
+        fn send_event(&self, event: Event) {
+            if let Event::PtyWrite(text) = event {
+                self.0.borrow_mut().push(text);
+            }
+        }
+    }
+
+    let size = TermSize::new(20, 4);
+    let mut term = Term::new(Config::default(), &size, Capture::default());
+    let mut parser: ansi::Processor = ansi::Processor::new();
+    parser.advance(&mut term, b"KEEP");
+
+    term.set_emulation_mode(TerminalEmulationMode::Vt100);
+    assert_eq!(term.emulation_mode(), TerminalEmulationMode::Vt100);
+    parser.advance(&mut term, b"\x1b[c");
+    assert_eq!(term.event_proxy.0.borrow_mut().pop().as_deref(), Some("\x1b[?1;2c"));
+
+    term.set_emulation_mode(TerminalEmulationMode::Vt220);
+    assert_eq!(term.emulation_mode(), TerminalEmulationMode::Vt220);
+    parser.advance(&mut term, b"\x1b[c");
+    assert_eq!(term.event_proxy.0.borrow_mut().pop().as_deref(), Some("\x1b[?62;6;22c"));
+
+    term.set_emulation_mode(TerminalEmulationMode::Vt320);
+    assert_eq!(term.emulation_mode(), TerminalEmulationMode::Vt320);
+    parser.advance(&mut term, b"\x1b[c");
+    assert_eq!(term.event_proxy.0.borrow_mut().pop().as_deref(), Some("\x1b[?63;6;22c"));
+
+    term.set_emulation_mode(TerminalEmulationMode::Xterm);
+    assert_eq!(term.emulation_mode(), TerminalEmulationMode::Xterm);
+    parser.advance(&mut term, b"\x1b[c");
+    assert_eq!(term.event_proxy.0.borrow_mut().pop().as_deref(), Some("\x1b[?64;6;22;28c"));
+
+    term.set_emulation_mode(TerminalEmulationMode::Vt52);
+    assert_eq!(term.emulation_mode(), TerminalEmulationMode::Vt52);
+    assert!(term.mode().contains(TermMode::VT52));
+    parser.advance(&mut term, b"\x1bZ");
+    assert_eq!(term.event_proxy.0.borrow_mut().pop().as_deref(), Some("\x1b/Z"));
+
+    term.set_emulation_mode(TerminalEmulationMode::Auto);
+    assert_eq!(term.emulation_mode(), TerminalEmulationMode::Auto);
+    assert!(!term.mode().contains(TermMode::VT52));
+
+    let first_four: String = (0..4)
+        .map(|c| term.grid[Line(0)].cell(Column(c)).c)
+        .collect();
+    assert_eq!(first_four, "KEEP");
 }

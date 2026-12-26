@@ -60,8 +60,6 @@ const SFTP_DRAG_BG_ALPHA: u32 = 0x1a; // Tauri bg-theme-accent/10
 const SFTP_DRAG_RING_ALPHA: u32 = 0x4d; // Tauri ring-oxide-accent/30
 const SFTP_BREADCRUMB_ACTIVE_ALPHA: u32 = 0x4d; // Tauri bg-theme-bg-hover/30
 const SFTP_BREADCRUMB_HOVER_ALPHA: u32 = 0x80; // Tauri hover:bg-theme-bg-hover/50
-const SFTP_YELLOW: u32 = 0xeab308; // Tauri text-yellow-500
-const SFTP_RED: u32 = 0xf87171; // Tauri text-red-400
 const SFTP_CONTEXT_MENU_WIDTH: f32 = 180.0; // Tauri min-w-[180px]
 const SFTP_CONTEXT_MENU_MAX_HEIGHT: f32 = 288.0; // 8 items + separators, clamped like fixed portal menu
 const SFTP_CONTEXT_MENU_PADDING: f32 = 4.0; // Tauri py-1
@@ -157,6 +155,7 @@ pub struct SftpBrowserFrame {
 
 pub struct SftpBrowserView {
     source: WeakEntity<SftpWorkspaceEntity>,
+    sidebar_list_focus: FocusHandle,
     frame: SftpBrowserFrame,
     _observe: Subscription,
     _bookmarks: Subscription,
@@ -196,6 +195,7 @@ impl SftpBrowserView {
     ) -> Self {
         Self {
             source: source.downgrade(),
+            sidebar_list_focus: cx.focus_handle(),
             _bookmarks: cx.observe(&frame.bookmarks, |_, _, cx| cx.notify()),
             frame,
             _observe: cx.observe(source, |_, _, cx| cx.notify()),
@@ -659,7 +659,11 @@ impl SftpBrowserView {
             scrollbar_right_inset: self.scrollbar_right_inset,
             tokens: self.tokens,
             i18n: self.i18n.clone(),
-            focus: self.focus_handle.clone(),
+            focus: if self.sidebar {
+                self.sidebar_list_focus.clone()
+            } else {
+                self.focus_handle.clone()
+            },
             has_background,
             selectable_text: Rc::new(move |scope, key, text, color| {
                 let id = selectable_id(scope, ((key, text.as_str()), text.as_str()));
@@ -745,7 +749,14 @@ impl SftpBrowserView {
                 });
             }
             SftpFileListRequest::BlankPressed { pane, tree, go_up } => {
-                window.focus(&self.focus_handle, cx);
+                window.focus(
+                    if self.sidebar {
+                        &self.sidebar_list_focus
+                    } else {
+                        &self.focus_handle
+                    },
+                    cx,
+                );
                 let menu_changed = self
                     .sftp_view()
                     .update(cx, |sftp, cx| sftp.dismiss_context_menu(cx));
@@ -755,7 +766,10 @@ impl SftpBrowserView {
                     }
                 });
                 let selection_changed = self.sftp_view().update(cx, |state, cx| {
-                    let changed = state.clear_selection(*pane);
+                    let focus_changed = state.set_input_focus(None, cx);
+                    let changed =
+                        state.clear_selection(*pane) || focus_changed || state.active_pane != *pane;
+                    state.active_pane = *pane;
                     if changed {
                         cx.notify();
                     }
@@ -811,6 +825,7 @@ impl SftpBrowserView {
             }
             SftpFileListRequest::RowPressed { pane, file, event } => {
                 self.sftp_view().update(cx, |sftp, cx| {
+                    sftp.set_input_focus(None, cx);
                     if event.click_count >= 2 {
                         sftp.activate_file(*pane, file.clone(), cx);
                     } else {
@@ -1080,6 +1095,7 @@ mod tests {
                 find_next: String::new(),
                 find_previous: String::new(),
                 match_case: String::new(),
+                whole_word: String::new(),
                 toggle_replace: String::new(),
                 close_search: String::new(),
                 replace_btn: String::new(),
@@ -1097,9 +1113,160 @@ mod tests {
             elevate_password_ime: test_ime(103, None),
             elevate_server_path_ime: test_ime(104, None),
             has_background: false,
-            selectable: Rc::new(|_, text, _| div().child(text).into_any_element()),
+            selectable: Rc::new(|_, _, text, _| div().child(text).into_any_element()),
             dispatch: Rc::new(|_, _, _| {}),
         }
+    }
+
+    #[gpui::test]
+    fn sidebar_page_keys_follow_the_focused_list_and_expanded_tree(cx: &mut gpui::TestAppContext) {
+        let source = cx.new(SftpWorkspaceEntity::new);
+        let bookmarks = cx.new(|_| SftpBookmarks::new(PathBuf::from("/tmp/sftp-bookmarks.json")));
+        source.update(cx, |s, _| {
+            s.current_surface_id = Some(SftpSurfaceId::Sidebar);
+            s.apply_remote_path("/".into());
+            s.remote_filter = "file".into();
+            s.remote_files = std::sync::Arc::new(
+                (0..100)
+                    .rev()
+                    .map(|n| {
+                        let name = if n == 0 {
+                            "excluded".to_owned()
+                        } else {
+                            format!("file{n:02}")
+                        };
+                        sftp_file_entry(
+                            name.clone(),
+                            format!("/{name}"),
+                            SftpFileType::File,
+                            0,
+                            None,
+                        )
+                    })
+                    .collect(),
+            );
+        });
+        let mut frame = cx.update(|cx| browser_frame(bookmarks, cx));
+        frame.sidebar = true;
+        frame.active_sftp_tab = false;
+        frame.sidebar_target = Some(NodeId::new("test"));
+        frame.tree_enabled = true;
+        let (_, cx) = cx.add_window_view(|_, cx| SftpBrowserView::new(&source, frame, cx));
+        cx.simulate_resize(gpui::size(px(440.), px(480.)));
+        let (bounds, row) = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let state = source.read(cx);
+            let bounds = state.remote_file_scroll.0.borrow().base_handle.bounds();
+            (bounds, px(state.file_row_height))
+        });
+        cx.simulate_keystrokes("end");
+        let selection = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| source.read(cx).remote_last_selected.clone())
+        };
+        assert_eq!(selection(cx), None);
+        cx.simulate_click(
+            bounds.origin + gpui::point(px(30.), row * 0.5),
+            gpui::Modifiers::default(),
+        );
+        assert_eq!(selection(cx).as_deref(), Some("file01"));
+        cx.simulate_keystrokes("pagedown");
+        let page_rows = (bounds.size.height / row).floor() as usize;
+        assert_eq!(selection(cx), Some(format!("file{page_rows:02}")));
+        cx.simulate_keystrokes("pageup ctrl-end");
+        assert_eq!(selection(cx).as_deref(), Some("file01"));
+        cx.simulate_keystrokes("end up");
+        assert_eq!(selection(cx).as_deref(), Some("file98"));
+        cx.simulate_keystrokes("home down");
+        assert_eq!(selection(cx).as_deref(), Some("file02"));
+
+        // Clearing the filter switches the same focused view to tree order.
+        source.update(cx, |state, cx| {
+            state.remote_filter.clear();
+            std::sync::Arc::make_mut(&mut state.remote_files).push(sftp_file_entry(
+                "dir".into(),
+                "/dir".into(),
+                SftpFileType::Directory,
+                0,
+                None,
+            ));
+            state.tree_expanded.insert("/dir".into());
+            state.tree_children.insert(
+                "/dir".into(),
+                vec![sftp_file_entry(
+                    "file02".into(),
+                    "/dir/file02".into(),
+                    SftpFileType::File,
+                    0,
+                    None,
+                )],
+            );
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_keystrokes("home down");
+        source.read_with(cx, |state, _| {
+            assert_eq!(state.tree_selected.as_deref(), Some("/dir/file02"));
+            assert!(state.remote_selected.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn directory_filter_highlights_only_the_name_and_resets_on_navigation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let source = cx.new(SftpWorkspaceEntity::new);
+        let bookmarks = cx.new(|_| SftpBookmarks::new(PathBuf::from("/tmp/sftp-bookmarks.json")));
+        source.update(cx, |state, _| {
+            state.apply_remote_path("/".into());
+            state.remote_filter = "ETC".into();
+            state.local_filter = "keep".into();
+            // Lowercasing İ expands the prefix. Neither that prefix nor the
+            // symlink destination should receive either filename highlight.
+            let mut link = sftp_file_entry(
+                "İETC-etc".into(),
+                "/İETC-etc".into(),
+                SftpFileType::Directory,
+                0,
+                None,
+            );
+            link.is_symlink = true;
+            link.symlink_target = Some("/etc".into());
+            state.remote_files = std::sync::Arc::new(vec![link]);
+        });
+        let frame = cx.update(|cx| browser_frame(bookmarks, cx));
+        let accent = gpui::Hsla::from(rgb(frame.tokens.ui.accent));
+        let (_, window) = cx.add_window_view(|_, cx| SftpBrowserView::new(&source, frame, cx));
+        window.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let list = source
+                .read(cx)
+                .remote_file_scroll
+                .0
+                .borrow()
+                .base_handle
+                .bounds()
+                .scale(window.scale_factor());
+            let matches = window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| {
+                    list.contains(&quad.bounds.center())
+                        && quad.background.as_solid().is_some_and(|bg| {
+                            bg.h == accent.h && bg.s == accent.s && bg.a > 0. && bg.a < 1.
+                        })
+                        && quad.bounds.size.width < list.size.width
+                })
+                .count();
+            assert_eq!(matches, 2);
+            source.update(cx, |state, cx| {
+                state.set_path(SftpPane::Remote, "/".into(), cx);
+                assert_eq!(state.surface_render_snapshot().remote.filter, "ETC");
+                state.set_path(SftpPane::Remote, "/etc".into(), cx);
+                let snapshot = state.surface_render_snapshot();
+                assert_eq!(snapshot.remote.filter, "");
+                assert_eq!(snapshot.local.filter, "keep");
+            });
+        });
     }
 
     #[gpui::test]

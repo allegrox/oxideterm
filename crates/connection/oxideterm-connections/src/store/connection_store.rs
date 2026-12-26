@@ -18,21 +18,59 @@ impl ConnectionStore {
     }
 
     fn load_without_side_effects(path: PathBuf) -> Result<Self> {
+        Self::read_store(path, None)
+    }
+
+    pub fn resolve_current_managed_key(
+        path: &Path,
+        id: &str,
+    ) -> Result<(SecretString, Option<String>)> {
+        let store = Self::read_store(path.to_owned(), Some(id))?;
+        let private_key = store.resolve_managed_ssh_key_private_key(id)?;
+        let certificate = store
+            .data
+            .managed_ssh_keys
+            .into_iter()
+            .find(|key| key.id == id)
+            .and_then(|key| key.certificate);
+        Ok((private_key, certificate))
+    }
+
+    // A key-only read is private: the partial model must never escape as a writable store.
+    fn read_store(path: PathBuf, key_only: Option<&str>) -> Result<Self> {
         let revision = write_coordination::StoreRevision::open(&path);
         let gate = revision.gate.clone();
         let generation = gate.lock();
         let loaded = match fs::read(&path) {
             Ok(bytes) => {
-                let loaded = decode_connection_store_data(&bytes).map_err(|error| {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %format!("{error:#}"),
-                        "failed to parse connection store"
-                    );
-                    error.context(format!("failed to parse {}", path.display()))
-                })?;
+                let bytes = zeroize::Zeroizing::new(bytes);
                 generation.observe_file(Some(&bytes));
-                loaded
+                if let Some((format, key)) = key_only.and_then(|id| generation.managed_key(id)) {
+                    if format == ConnectionStoreStorageFormat::Encrypted {
+                        let config_key = load_config_encryption_key()?.ok_or_else(|| anyhow::anyhow!(
+                            "encrypted connections require the local config key from the OS keychain"
+                        ))?;
+                        let envelope = serde_json::from_slice(&bytes)
+                            .context("failed to parse encrypted connections envelope")?;
+                        drop(decrypt_connection_store_payload(envelope, &config_key)?);
+                    }
+                    LoadedConnectionStoreData {
+                        data: ConnectionStoreData {
+                            managed_ssh_keys: vec![key],
+                            ..Default::default()
+                        },
+                        format,
+                    }
+                } else {
+                    decode_connection_store_data(&bytes).map_err(|error| {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %format!("{error:#}"),
+                            "failed to parse connection store"
+                        );
+                        error.context(format!("failed to parse {}", path.display()))
+                    })?
+                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 generation.observe_file(None);
@@ -70,6 +108,7 @@ impl ConnectionStore {
             privilege_keychain,
         };
         store.normalize();
+        generation.remember_keys(store.storage_format, &store.data.managed_ssh_keys);
         tracing::debug!(
             path = %store.path.display(),
             connections = store.data.connections.len(),
@@ -175,6 +214,7 @@ impl ConnectionStore {
     }
 
     pub fn save(&self) -> Result<()> {
+        self.revision.invalidate_catalog();
         let generation = self.revision.gate.lock();
         if generation.get() != self.revision.observed() {
             tracing::warn!(
@@ -187,7 +227,10 @@ impl ConnectionStore {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
-        let data = encode_connection_store_data(&self.data, self.storage_format)?;
+        let data = zeroize::Zeroizing::new(encode_connection_store_data(
+            &self.data,
+            self.storage_format,
+        )?);
         if let Err(error) = atomic_write_file(&self.path, &data) {
             tracing::warn!(
                 path = %self.path.display(),
@@ -198,6 +241,11 @@ impl ConnectionStore {
                 .with_context(|| format!("failed to replace {}", self.path.display()));
         }
         generation.observe_file(Some(&data));
+        if !self.data.managed_ssh_keys.is_empty()
+            && validate_connection_store_version(&self.data).is_ok()
+        {
+            generation.remember_keys(self.storage_format, &self.data.managed_ssh_keys);
+        }
         self.revision.observe(generation.get());
         tracing::debug!(
             path = %self.path.display(),
@@ -304,9 +352,70 @@ impl ConnectionStore {
             .map(|(connection, _secrets)| connection)
     }
 
+    /// CLI and MCP edits copy options from a previously read profile. Keep
+    /// revision validation and the write under the same reentrant writer gate.
+    pub fn update_ssh_at_revision(
+        &mut self,
+        request: SaveConnectionRequest<impl SftpOnConnectUpdate>,
+        expected: DateTime<Utc>,
+    ) -> Result<ConnectionInfo> {
+        let gate = self.revision.gate.clone();
+        let generation = gate.lock();
+        self.refresh_for_write(generation.get())?;
+        let current = request.id.as_deref().and_then(|id| self.get(id));
+        anyhow::ensure!(
+            current.is_some_and(|profile| {
+                profile.profile_revision() == expected
+                    && profile.options.disable_remote_env_detection
+                        == request.disable_remote_env_detection
+            }),
+            "The saved connection changed after the supplied revision"
+        );
+        self.upsert(request)
+    }
+
     pub fn upsert_with_runtime_secrets(
         &mut self,
         request: SaveConnectionRequest<impl SftpOnConnectUpdate>,
+    ) -> Result<(ConnectionInfo, SavedConnectionRuntimeSecrets)> {
+        self.upsert_with_runtime_secrets_and_login_actions(request, None)
+    }
+
+    pub fn upsert_with_runtime_secrets_and_login_actions(
+        &mut self,
+        request: SaveConnectionRequest<impl SftpOnConnectUpdate>,
+        login_edit: Option<LoginActions>,
+    ) -> Result<(ConnectionInfo, SavedConnectionRuntimeSecrets)> {
+        self.upsert_ssh(request, Default::default(), login_edit)
+    }
+
+    /// A live temporary node changes owners only after its entire profile is durable.
+    pub fn save_temporary_ssh_profile(
+        &mut self,
+        request: SaveConnectionRequest<impl SftpOnConnectUpdate>,
+        overrides: oxideterm_settings::HostToolOverrides,
+    ) -> Result<(ConnectionInfo, SavedConnectionRuntimeSecrets)> {
+        self.save_temporary_ssh_profile_with_login_actions(request, overrides, None)
+    }
+
+    pub fn save_temporary_ssh_profile_with_login_actions(
+        &mut self,
+        request: SaveConnectionRequest<impl SftpOnConnectUpdate>,
+        overrides: oxideterm_settings::HostToolOverrides,
+        login_edit: Option<LoginActions>,
+    ) -> Result<(ConnectionInfo, SavedConnectionRuntimeSecrets)> {
+        anyhow::ensure!(request.id.is_none(), "Expected a new SSH profile");
+        let mut candidate = self.clone();
+        let saved = candidate.upsert_ssh(request, overrides, login_edit)?;
+        *self = candidate;
+        Ok(saved)
+    }
+
+    pub(super) fn upsert_ssh(
+        &mut self,
+        request: SaveConnectionRequest<impl SftpOnConnectUpdate>,
+        initial_overrides: oxideterm_settings::HostToolOverrides,
+        login_edit: Option<LoginActions>,
     ) -> Result<(ConnectionInfo, SavedConnectionRuntimeSecrets)> {
         let gate = self.revision.gate.clone();
         let generation = gate.lock();
@@ -344,7 +453,10 @@ impl ConnectionStore {
             let mut options = existing
                 .as_ref()
                 .map(|conn| conn.options.clone())
-                .unwrap_or_default();
+                .unwrap_or_else(|| ConnectionOptions {
+                    host_tool_overrides: initial_overrides,
+                    ..Default::default()
+                });
             // Tauri preserves saved per-connection SSH options on edit and only
             // overwrites fields carried by the current form. This keeps imported
             // Tauri config tails such as compression/term_type from being dropped.
@@ -387,7 +499,19 @@ impl ConnectionStore {
                 options.agent_forwarding = false;
                 options.x11_forwarding = Default::default();
             }
+            if let Some(actions) = login_edit {
+                options.login_actions = (!actions.steps.is_empty()).then_some(actions);
+            } else if existing.as_ref().is_some_and(|old| {
+                old.host != request.host.trim()
+                    || old.username != request.username.trim()
+                    || old.port != request.port
+            }) {
+                options.login_actions = None;
+            }
             options.terminal = request.terminal;
+            if let Some(term) = options.terminal.term_type.take() {
+                options.term_type = normalize_terminal_type(Some(&term));
+            }
             let (auth, auth_secret) =
                 self.materialize_auth_with_runtime_secret(request.auth, existing_auth.as_ref())?;
             let (proxy_chain, proxy_chain_secrets) =
@@ -428,6 +552,7 @@ impl ConnectionStore {
             options.pre_connect_command = normalize_optional_text(request.pre_connect_command);
             options.default_project_directory =
                 normalize_optional_text(request.default_project_directory);
+            options.disable_remote_env_detection = request.disable_remote_env_detection;
             let connection = SavedConnection {
                 id: id.clone(),
                 version: existing
@@ -1235,8 +1360,9 @@ impl ConnectionStore {
             let ftp_profile_id_set = ftp_profile_ids.iter().collect::<HashSet<_>>();
             let now = Utc::now();
             let mut updated = 0;
+            let plugin_ids = plugin_profile_ids.iter().collect::<HashSet<_>>();
             for profile in &mut self.data.plugin_profiles {
-                if plugin_profile_ids.contains(&profile.id) && profile.group != group {
+                if plugin_ids.contains(&profile.id) && profile.group != group {
                     profile.group = group.clone();
                     profile.updated_at = now;
                     updated += 1;
@@ -1379,14 +1505,96 @@ impl ConnectionStore {
     }
 
     pub fn mark_used(&mut self, id: &str) -> Result<bool> {
-        let Some(conn) = self.data.connections.iter_mut().find(|conn| conn.id == id) else {
+        self.mark_used_batch([id])
+    }
+
+    pub fn mark_used_batch<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) -> Result<bool> {
+        let mut touched = Vec::new();
+        let mut recent = None;
+        let ids = ids.into_iter().collect::<Vec<_>>();
+        let mut indices = std::collections::HashMap::new();
+        if ids.len() > 1 {
+            // Index only requested profiles, retaining caller order and repeated touches.
+            indices.extend(ids.iter().map(|id| (*id, None)));
+            for (index, conn) in self.data.connections.iter().enumerate() {
+                if let Some(slot) = indices.get_mut(conn.id.as_str()) {
+                    slot.get_or_insert(index);
+                }
+            }
+        }
+        for id in ids {
+            let index = if indices.is_empty() {
+                self.data.connections.iter().position(|conn| conn.id == id)
+            } else {
+                indices.get(id).copied().flatten()
+            };
+            let Some(index) = index else {
+                continue;
+            };
+            let conn = &mut self.data.connections[index];
+            recent.get_or_insert_with(|| self.data.recent.clone());
+            touched.push((index, conn.last_used_at, conn.updated_at));
+            conn.touch();
+            self.data.recent.retain(|recent_id| recent_id != id);
+            self.data.recent.insert(0, id.to_owned());
+            self.data.recent.truncate(10);
+        }
+        let Some(recent) = recent else {
             return Ok(false);
         };
-        conn.touch();
-        self.data.recent.retain(|recent_id| recent_id != id);
-        self.data.recent.insert(0, id.to_string());
-        self.data.recent.truncate(10);
-        self.save()?;
+        if let Err(error) = self.save() {
+            self.data.recent = recent;
+            // The same profile can be opened more than once in a single delivery.
+            for (index, last_used, updated) in touched.into_iter().rev() {
+                let conn = &mut self.data.connections[index];
+                conn.last_used_at = last_used;
+                conn.updated_at = updated;
+            }
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// The live profile may have been edited or removed by another window.
+    /// Never resurrect it or publish an in-memory value before the write commits.
+    pub fn set_host_tool_override(
+        &mut self,
+        id: &str,
+        tool: oxideterm_settings::HostToolId,
+        change: oxideterm_settings::HostToolChange,
+    ) -> Result<bool> {
+        let gate = self.revision.gate.clone();
+        let generation = gate.lock();
+        self.refresh_for_write(generation.get())?;
+        let mut overrides = self
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("Saved connection no longer exists"))?
+            .options
+            .host_tool_overrides
+            .clone();
+        if !overrides.set(tool, change)? {
+            return Ok(false);
+        }
+        let mut candidate = self.clone();
+        let connection = candidate
+            .data
+            .connections
+            .iter_mut()
+            .find(|connection| connection.id == id)
+            .expect("saved connection checked under writer lock");
+        connection.options.host_tool_overrides = overrides;
+        connection.updated_at = Some(Utc::now());
+        let audit = oxideterm_audit::AuditOperation::begin(
+            oxideterm_audit::AuditCategory::Configuration,
+            "configuration_save",
+            Some(id),
+            Some("host_tool_overrides"),
+        );
+        let result = candidate.save();
+        audit.result(&result);
+        result?;
+        self.data = candidate.data;
+        self.revision.observe(candidate.revision.observed());
         Ok(true)
     }
 
@@ -1518,6 +1726,7 @@ impl ConnectionStore {
                 profile.output_line_ending = line_ending;
             }
             profile.terminal = request.terminal;
+            profile.terminal.normalize();
             profile.pre_connect_command = normalize_optional_text(request.pre_connect_command);
             profile.connect_on_open = request.connect_on_open.unwrap_or(false);
             if !self
@@ -1683,6 +1892,7 @@ impl ConnectionStore {
             profile.working_dir = normalize_optional_text(request.working_dir);
             profile.launch = request.launch;
             profile.terminal = request.terminal;
+            profile.terminal.normalize();
             if !self
                 .data
                 .container_profiles
@@ -1945,6 +2155,7 @@ impl ConnectionStore {
             )?;
             let next_proxy_ids = collect_keychain_ids_for_upstream_proxy(&profile.upstream_proxy);
             profile.terminal = request.terminal;
+            profile.terminal.normalize();
             profile.pre_connect_command = normalize_optional_text(request.pre_connect_command);
             profile.connect_on_open = request.connect_on_open.unwrap_or(false);
             if !self
@@ -2542,6 +2753,7 @@ impl ConnectionStore {
             profile.legacy_ssh_compatibility = request.legacy_ssh_compatibility;
             profile.ssh_algorithms = request.ssh_algorithms;
             profile.terminal = request.terminal;
+            profile.terminal.normalize();
             profile.pre_connect_command = normalize_optional_text(request.pre_connect_command);
             profile.post_connect_command = normalize_optional_text(request.post_connect_command);
             profile.default_project_directory =
@@ -3729,6 +3941,11 @@ impl ConnectionStore {
         self.get_saved_auth_password(&conn.auth)
     }
 
+    pub fn privilege_credential_count(&self, connection_id: &str) -> Result<usize> {
+        self.privilege_credentials_for_scope(connection_id)
+            .map(Vec::len)
+    }
+
     pub fn list_privilege_credentials(
         &self,
         connection_id: &str,
@@ -4399,6 +4616,10 @@ impl ConnectionStore {
         })();
         audit.result(&audit_result);
         audit_result
+    }
+
+    pub fn managed_ssh_key_count(&self) -> usize {
+        self.data.managed_ssh_keys.len()
     }
 
     pub fn managed_ssh_keys(&self) -> Vec<ManagedSshKeyInfo> {
@@ -5379,102 +5600,107 @@ impl ConnectionStore {
     }
 
     fn normalize(&mut self) {
+        self.revision.invalidate_catalog();
         self.data.connection_tombstones =
             active_connection_tombstones(&self.data.connection_tombstones);
         self.data.ftp_tombstones = active_connection_tombstones(&self.data.ftp_tombstones);
         self.data.local_terminal_tombstones =
             active_connection_tombstones(&self.data.local_terminal_tombstones);
-        self.data.recent.retain(|recent_id| {
-            self.data
+        if !self.data.recent.is_empty() {
+            let ids = self
+                .data
                 .connections
                 .iter()
-                .any(|conn| &conn.id == recent_id)
-        });
-        self.data.recent.dedup();
-        self.data.groups.sort_by_key(|left| left.to_lowercase());
-        self.data.groups.dedup();
-        let implicit_groups = self
-            .data
-            .connections
-            .iter()
-            .filter_map(|conn| conn.group.clone())
-            .collect::<Vec<_>>();
-        for group in implicit_groups {
-            if !self.data.groups.contains(&group) {
-                self.data.groups.push(group);
-            }
+                .map(|conn| conn.id.as_str())
+                .collect::<HashSet<_>>();
+            self.data.recent.retain(|id| ids.contains(id.as_str()));
+            self.data.recent.dedup();
         }
-        let implicit_local_groups = self
+        self.data
+            .groups
+            .sort_by_cached_key(|left| left.to_lowercase());
+        self.data.groups.dedup();
+        let mut known = self
+            .data
+            .groups
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<_>>();
+        let implicit = self
             .data
             .serial_profiles
             .iter()
-            .filter_map(|profile| profile.group.clone())
+            .filter_map(|profile| profile.group.as_deref())
             .chain(
                 self.data
                     .container_profiles
                     .iter()
-                    .filter_map(|profile| profile.group.clone()),
+                    .filter_map(|profile| profile.group.as_deref()),
             )
             .chain(
                 self.data
                     .ftp_profiles
                     .iter()
-                    .filter_map(|profile| profile.group.clone()),
+                    .filter_map(|profile| profile.group.as_deref()),
             )
             .chain(
                 self.data
                     .telnet_profiles
                     .iter()
-                    .filter_map(|profile| profile.group.clone()),
+                    .filter_map(|profile| profile.group.as_deref()),
             )
             .chain(
                 self.data
                     .remote_desktop_profiles
                     .iter()
-                    .filter_map(|profile| profile.group.clone()),
+                    .filter_map(|profile| profile.group.as_deref()),
             )
             .chain(
                 self.data
                     .mosh_profiles
                     .iter()
-                    .filter_map(|profile| profile.group.clone()),
+                    .filter_map(|profile| profile.group.as_deref()),
             )
             .chain(
                 self.data
                     .et_profiles
                     .iter()
-                    .filter_map(|profile| profile.group.clone()),
+                    .filter_map(|profile| profile.group.as_deref()),
             )
             .chain(
                 self.data
                     .standalone_sftp_profiles
                     .iter()
-                    .filter_map(|profile| profile.group.clone()),
+                    .filter_map(|profile| profile.group.as_deref()),
             )
             .chain(
                 self.data
                     .ble_profiles
                     .iter()
-                    .filter_map(|profile| profile.group.clone()),
+                    .filter_map(|profile| profile.group.as_deref()),
             )
             .chain(
                 self.data
                     .local_terminal_profiles
                     .iter()
-                    .filter_map(|profile| profile.group.clone()),
+                    .filter_map(|profile| profile.group.as_deref()),
             )
             .chain(
                 self.data
                     .plugin_profiles
                     .iter()
-                    .filter_map(|profile| profile.group.clone()),
-            )
+                    .filter_map(|profile| profile.group.as_deref()),
+            );
+        let missing = self
+            .data
+            .connections
+            .iter()
+            .filter_map(|conn| conn.group.as_deref())
+            .chain(implicit)
+            .filter(|group| known.insert(group))
+            .map(str::to_owned)
             .collect::<Vec<_>>();
-        for group in implicit_local_groups {
-            if !self.data.groups.contains(&group) {
-                self.data.groups.push(group);
-            }
-        }
+        self.data.groups.extend(missing);
         for conn in &mut self.data.connections {
             if conn.options.post_connect_command.is_none() {
                 conn.options.post_connect_command = conn.post_connect_command.take();
@@ -5484,34 +5710,34 @@ impl ConnectionStore {
         }
         self.data
             .connections
-            .sort_by_key(|connection| connection.name.to_lowercase());
+            .sort_by_cached_key(|connection| connection.name.to_lowercase());
         self.data
             .local_terminal_profiles
-            .sort_by_key(|profile| profile.name.to_lowercase());
+            .sort_by_cached_key(|profile| profile.name.to_lowercase());
         self.data
             .serial_profiles
-            .sort_by_key(|profile| profile.name.to_lowercase());
+            .sort_by_cached_key(|profile| profile.name.to_lowercase());
         self.data
             .telnet_profiles
-            .sort_by_key(|profile| profile.name.to_lowercase());
+            .sort_by_cached_key(|profile| profile.name.to_lowercase());
         self.data
             .remote_desktop_profiles
-            .sort_by_key(|profile| profile.name.to_lowercase());
+            .sort_by_cached_key(|profile| profile.name.to_lowercase());
         self.data
             .mosh_profiles
-            .sort_by_key(|profile| profile.name.to_lowercase());
+            .sort_by_cached_key(|profile| profile.name.to_lowercase());
         self.data
             .et_profiles
-            .sort_by_key(|profile| profile.name.to_lowercase());
+            .sort_by_cached_key(|profile| profile.name.to_lowercase());
         self.data
             .standalone_sftp_profiles
-            .sort_by_key(|profile| profile.name.to_lowercase());
+            .sort_by_cached_key(|profile| profile.name.to_lowercase());
         self.data
             .ble_profiles
-            .sort_by_key(|profile| profile.name.to_lowercase());
+            .sort_by_cached_key(|profile| profile.name.to_lowercase());
         self.data
             .ftp_profiles
-            .sort_by_key(|profile| profile.name.to_lowercase());
+            .sort_by_cached_key(|profile| profile.name.to_lowercase());
     }
 
     fn add_connection(&mut self, connection: SavedConnection) {

@@ -144,7 +144,7 @@ pub enum PrivateMode {
 }
 
 impl PrivateMode {
-    pub(super) fn new(mode: u16) -> Self {
+    pub(crate) fn new(mode: u16) -> Self {
         match mode {
             1 => Self::Named(NamedPrivateMode::CursorKeys),
             3 => Self::Named(NamedPrivateMode::ColumnMode),
@@ -152,6 +152,9 @@ impl PrivateMode {
             7 => Self::Named(NamedPrivateMode::LineWrap),
             12 => Self::Named(NamedPrivateMode::BlinkingCursor),
             25 => Self::Named(NamedPrivateMode::ShowCursor),
+            47 => Self::Named(NamedPrivateMode::AlternateScreen),
+            66 => Self::Named(NamedPrivateMode::NumericKeypad),
+            69 => Self::Named(NamedPrivateMode::LeftRightMargins),
             1000 => Self::Named(NamedPrivateMode::ReportMouseClicks),
             1002 => Self::Named(NamedPrivateMode::ReportCellMouseMotion),
             1003 => Self::Named(NamedPrivateMode::ReportAllMouseMotion),
@@ -159,7 +162,12 @@ impl PrivateMode {
             1005 => Self::Named(NamedPrivateMode::Utf8Mouse),
             1006 => Self::Named(NamedPrivateMode::SgrMouse),
             1007 => Self::Named(NamedPrivateMode::AlternateScroll),
+            1016 => Self::Named(NamedPrivateMode::PixelMouse),
+            2048 => Self::Named(NamedPrivateMode::InBandResize),
+            5522 => Self::Named(NamedPrivateMode::MimePaste),
             1042 => Self::Named(NamedPrivateMode::UrgencyHints),
+            1047 => Self::Named(NamedPrivateMode::AlternateScreenClear),
+            1048 => Self::Named(NamedPrivateMode::SaveCursor),
             1049 => Self::Named(NamedPrivateMode::SwapScreenAndSetRestoreCursor),
             2004 => Self::Named(NamedPrivateMode::BracketedPaste),
             2026 => Self::Named(NamedPrivateMode::SyncUpdate),
@@ -205,6 +213,9 @@ pub enum NamedPrivateMode {
     LineWrap = 7,
     BlinkingCursor = 12,
     ShowCursor = 25,
+    AlternateScreen = 47,
+    NumericKeypad = 66,
+    LeftRightMargins = 69,
     ReportMouseClicks = 1000,
     ReportCellMouseMotion = 1002,
     ReportAllMouseMotion = 1003,
@@ -212,7 +223,12 @@ pub enum NamedPrivateMode {
     Utf8Mouse = 1005,
     SgrMouse = 1006,
     AlternateScroll = 1007,
+    PixelMouse = 1016,
+    InBandResize = 2048,
+    MimePaste = 5522,
     UrgencyHints = 1042,
+    AlternateScreenClear = 1047,
+    SaveCursor = 1048,
     SwapScreenAndSetRestoreCursor = 1049,
     BracketedPaste = 2004,
     /// The mode is handled automatically by [`Processor`](super::Processor).

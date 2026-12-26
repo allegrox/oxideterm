@@ -46,9 +46,8 @@ impl FileManagerView {
     ) -> AnyElement {
         let theme = self.tokens.ui;
         let has_background = self.background;
-        let (filtered, filtered_rows) = self.file_manager.update(cx, |file_manager, _cx| {
-            (file_manager.sorted_files(), file_manager.sorted_file_rows())
-        });
+        let filtered_rows = self.file_manager.read(cx).sorted_file_rows();
+        let filtered = filtered_rows.files.clone();
 
         let mut root = div()
             .id("file-manager-view")
@@ -122,11 +121,11 @@ impl FileManagerView {
         {
             root = root.child(completion);
         }
-        let operation_progress = self.file_manager.read(cx).operation_progress.clone();
-        if let Some(progress) = operation_progress.as_ref()
-            && progress.active
+        let state = self.file_manager.read(cx);
+        if state.operation_progress.as_ref().is_some_and(|p| p.active)
+            && let Some(overlay) = &state.operation_overlay
         {
-            root = root.child(self.render_file_manager_operation_progress(progress, cx));
+            root = root.child(overlay.clone());
         }
         let surface = self.file_manager.clone();
         let window_id = window.window_handle().window_id();
@@ -160,11 +159,17 @@ impl FileManagerView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.tokens.ui;
-        let (current_path, bookmarks_visible) = {
+        let (current_path, bookmarks_visible, has_selection, has_clipboard) = {
             let file_manager = self.file_manager.read(cx);
-            (file_manager.path.clone(), file_manager.bookmarks_visible)
+            (
+                file_manager.path.clone(),
+                file_manager.bookmarks_visible,
+                !file_manager.selected.is_empty(),
+                file_manager.clipboard.is_some() && !file_manager.busy(),
+            )
         };
         let bookmarked = self.is_file_manager_path_bookmarked(&current_path, cx);
+        let modern = self.tokens.is_modern_shell();
         div()
             .h(px(FILE_MANAGER_TOOLBAR_HEIGHT))
             .flex()
@@ -173,12 +178,16 @@ impl FileManagerView {
             .gap(px(8.0))
             .p(px(8.0))
             .border_b_1()
-            .border_color(file_manager_border(theme.border, has_background))
-            .bg(file_manager_panel_bg(
-                theme.bg_panel,
-                has_background,
-                FILE_MANAGER_PANEL_80_ALPHA,
-            ))
+            .border_color(if modern {
+                oxideterm_gpui_ui::hairline_divider_color(&self.tokens, has_background)
+            } else {
+                file_manager_border(theme.border, has_background)
+            })
+            .bg(if modern && !has_background {
+                rgb(theme.bg)
+            } else {
+                file_manager_panel_bg(theme.bg_panel, has_background, FILE_MANAGER_PANEL_80_ALPHA)
+            })
             .when(!bookmarks_visible, |toolbar| {
                 // Once the favorites rail is fully hidden, its restore action belongs
                 // to the persistent file-manager toolbar instead of an empty rail.
@@ -237,27 +246,33 @@ impl FileManagerView {
                     .h(px(20.0))
                     .bg(file_manager_border(theme.border, has_background)),
             )
-            .child(self.render_file_manager_icon_button(
+            .child(self.render_file_manager_icon_button_with_state(
                 LucideIcon::Copy,
                 self.i18n.t("fileManager.copy"),
+                rgb(theme.text),
+                !has_selection,
                 cx.listener(|this, _event, _window, cx| {
                     this.copy_file_manager_selection(false, cx);
                     cx.stop_propagation();
                 }),
                 cx.entity(),
             ))
-            .child(self.render_file_manager_icon_button(
-                LucideIcon::Pencil,
+            .child(self.render_file_manager_icon_button_with_state(
+                LucideIcon::Scissors,
                 self.i18n.t("fileManager.cut"),
+                rgb(theme.text),
+                !has_selection,
                 cx.listener(|this, _event, _window, cx| {
                     this.copy_file_manager_selection(true, cx);
                     cx.stop_propagation();
                 }),
                 cx.entity(),
             ))
-            .child(self.render_file_manager_icon_button(
-                LucideIcon::Download,
+            .child(self.render_file_manager_icon_button_with_state(
+                LucideIcon::ClipboardPaste,
                 self.i18n.t("fileManager.paste"),
+                rgb(theme.text),
+                !has_clipboard,
                 cx.listener(|this, _event, _window, cx| {
                     this.paste_file_manager_clipboard(cx);
                     cx.stop_propagation();
@@ -270,13 +285,15 @@ impl FileManagerView {
                     .h(px(20.0))
                     .bg(file_manager_border(theme.border, has_background)),
             )
-            .child(self.render_file_manager_icon_button(
+            .child(self.render_file_manager_icon_button_with_state(
                 LucideIcon::Star,
                 self.i18n.t(if bookmarked {
                     "fileManager.removeBookmark"
                 } else {
                     "fileManager.addBookmark"
                 }),
+                rgb(if bookmarked { theme.accent } else { theme.text }),
+                false,
                 cx.listener(|this, _event, _window, cx| {
                     this.blur_file_manager_inline_inputs(cx);
                     this.toggle_file_manager_current_bookmark(cx);
@@ -331,8 +348,8 @@ impl FileManagerView {
 
     fn render_file_manager_list_panel(
         &self,
-        files: Arc<Vec<LocalFileEntry>>,
-        rows: Arc<Vec<FileManagerListRow>>,
+        files: Arc<OrderedFiles>,
+        rows: Arc<FileRows>,
         has_background: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -341,22 +358,17 @@ impl FileManagerView {
         let visible_count = files.len();
         let (total_count, selected_count, selected_size_bytes, loading) = {
             let file_manager = self.file_manager.read(cx);
-            let mut selected_bytes = 0u64;
-            let mut has_known_file_size = false;
-            if !file_manager.selected.is_empty() {
-                for file in &file_manager.files {
-                    if file_manager.selected.contains(&file.name)
-                        && file.file_type != LocalFileType::Directory
-                    {
-                        selected_bytes = selected_bytes.saturating_add(file.size);
-                        has_known_file_size = true;
-                    }
-                }
-            }
+            let selected_bytes =
+                file_manager
+                    .selected
+                    .selected_bytes(file_manager.selected.iter().map(|name| {
+                        let file = file_manager.entry(name)?;
+                        (!file.is_directory_like()).then_some(file.size)
+                    }));
             (
-                file_manager.files.len(),
+                file_manager.directory.files.len(),
                 file_manager.selected.len(),
-                has_known_file_size.then_some(selected_bytes),
+                selected_bytes,
                 file_manager.loading,
             )
         };
@@ -420,13 +432,22 @@ impl FileManagerView {
                 None => label,
             }
         });
+        let modern = self.tokens.is_modern_shell();
         div()
             .h(px(24.0))
             .flex_none()
             .px(px(8.0))
             .border_t_1()
-            .border_color(file_manager_border(theme.border, has_background))
-            .bg(file_manager_panel_bg(theme.bg_panel, has_background, 0xff))
+            .border_color(if modern {
+                oxideterm_gpui_ui::hairline_divider_color(&self.tokens, has_background)
+            } else {
+                file_manager_border(theme.border, has_background)
+            })
+            .bg(if modern && !has_background {
+                rgb(theme.bg)
+            } else {
+                file_manager_panel_bg(theme.bg_panel, has_background, 0xff)
+            })
             .flex()
             .items_center()
             .justify_between()
@@ -448,6 +469,7 @@ impl FileManagerView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.tokens.ui;
+        let modern = self.tokens.is_modern_shell();
         div()
             .h(px(FILE_MANAGER_HEADER_HEIGHT))
             .flex()
@@ -456,8 +478,16 @@ impl FileManagerView {
             .gap(px(FILE_MANAGER_HEADER_GAP))
             .p(px(8.0))
             .border_b_1()
-            .border_color(file_manager_border(theme.border, has_background))
-            .bg(file_manager_panel_bg(theme.bg_panel, has_background, 0xff))
+            .border_color(if modern {
+                oxideterm_gpui_ui::hairline_divider_color(&self.tokens, has_background)
+            } else {
+                file_manager_border(theme.border, has_background)
+            })
+            .bg(if modern && !has_background {
+                rgb(theme.bg)
+            } else {
+                file_manager_panel_bg(theme.bg_panel, has_background, 0xff)
+            })
             .child(
                 div()
                     .min_w(px(FILE_MANAGER_HEADER_TITLE_MIN_WIDTH))
@@ -832,6 +862,7 @@ impl FileManagerView {
             .h_full()
             .flex()
             .items_center()
+            .when(!flexible, |col| col.justify_end())
             .gap(px(4.0))
             .text_size(px(FILE_MANAGER_TEXT_XS))
             .text_color(if active {
@@ -859,9 +890,11 @@ impl FileManagerView {
             )
             .when(active, |col| {
                 col.child(Self::render_lucide_icon(
-                    match sort_direction {
-                        LocalSortDirection::Asc => LucideIcon::ArrowUpAZ,
-                        LocalSortDirection::Desc => LucideIcon::ArrowDownAZ,
+                    match (field, sort_direction) {
+                        (LocalSortField::Name, LocalSortDirection::Asc) => LucideIcon::ArrowUpAZ,
+                        (LocalSortField::Name, LocalSortDirection::Desc) => LucideIcon::ArrowDownAZ,
+                        (_, LocalSortDirection::Asc) => LucideIcon::ArrowUp,
+                        (_, LocalSortDirection::Desc) => LucideIcon::ArrowDown,
                     },
                     FILE_MANAGER_ICON_SM,
                     rgb(self.tokens.ui.accent),
@@ -935,8 +968,8 @@ impl FileManagerView {
 
     fn render_file_manager_file_list(
         &self,
-        files: Arc<Vec<LocalFileEntry>>,
-        rows: Arc<Vec<FileManagerListRow>>,
+        files: Arc<OrderedFiles>,
+        rows: Arc<FileRows>,
         has_background: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1030,15 +1063,15 @@ impl FileManagerView {
                         .p(px(12.0))
                         .rounded(px(self.tokens.radii.sm))
                         .border_1()
-                        .border_color(rgba((FILE_MANAGER_RED << 8) | 0x80))
-                        .bg(rgba((FILE_MANAGER_RED << 8) | 0x14))
+                        .border_color(rgba((theme.error << 8) | 0x80))
+                        .bg(rgba((theme.error << 8) | 0x14))
                         .text_size(px(FILE_MANAGER_TEXT_XS))
-                        .text_color(rgb(FILE_MANAGER_RED))
+                        .text_color(rgb(theme.error))
                         .child(self.render_selectable_text_scoped(
                             "file-manager-list-error",
                             (),
                             error.clone(),
-                            FILE_MANAGER_RED,
+                            theme.error,
                             cx,
                         )),
                 )
@@ -1070,7 +1103,7 @@ impl FileManagerView {
             .on_drop(cx.listener(|this, payload: &gpui::BrowserFileDrop, _, cx| {
                 this.file_manager.update(cx, |s, cx| {
                     if s.dialog.is_none() && !payload.0.is_empty() {
-                        s.start_operation(
+                        let _ = s.start_operation(
                             FileBatch::BrowserDrop {
                                 destination: s.path.clone(),
                                 payload: payload.clone(),
@@ -1154,8 +1187,10 @@ impl FileManagerView {
                             } else {
                                 rgba(theme.bg << 8)
                             })
-                            .hover(move |row| {
-                                row.bg(file_manager_hover_bg(theme.bg_hover, has_background))
+                            .when(!selected, |row| {
+                                row.hover(move |row| {
+                                    row.bg(file_manager_hover_bg(theme.bg_hover, has_background))
+                                })
                             })
                             .cursor_pointer()
                             .child(
@@ -1191,8 +1226,8 @@ impl FileManagerView {
                             .on_mouse_down(MouseButton::Left, {
                                 let file_manager = file_manager.clone();
                                 let visible = list_items.clone();
-                                let entry = file.clone();
                                 move |event: &MouseDownEvent, _window, cx| {
+                                    let entry = &visible[index];
                                     file_manager.update(cx, |file_manager, cx| {
                                         if event.click_count >= 2 {
                                             file_manager.activate_entry(entry.clone(), cx);
@@ -1211,11 +1246,11 @@ impl FileManagerView {
                             })
                             .on_mouse_down(MouseButton::Right, {
                                 let file_manager = file_manager.clone();
-                                let entry = file.clone();
+                                let visible = list_items.clone();
                                 move |event: &MouseDownEvent, _window, cx| {
                                     file_manager.update(cx, |file_manager, cx| {
                                         file_manager.open_context_menu(
-                                            Some(entry.clone()),
+                                            Some(visible[index].clone()),
                                             f32::from(event.position.x),
                                             f32::from(event.position.y),
                                             cx,
@@ -1233,7 +1268,7 @@ impl FileManagerView {
         .into_any_element()
     }
 
-    fn render_file_manager_operation_progress(
+    pub(super) fn render_file_manager_operation_progress(
         &self,
         progress: &FileManagerOperationProgress,
         cx: &mut Context<Self>,
@@ -1322,11 +1357,33 @@ impl FileManagerView {
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
         workspace: gpui::Entity<Self>,
     ) -> AnyElement {
+        self.render_file_manager_icon_button_with_state(
+            icon,
+            tooltip,
+            rgb(self.tokens.ui.text),
+            false,
+            listener,
+            workspace,
+        )
+    }
+
+    fn render_file_manager_icon_button_with_state(
+        &self,
+        icon: LucideIcon,
+        tooltip: String,
+        color: Rgba,
+        disabled: bool,
+        listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+        workspace: gpui::Entity<Self>,
+    ) -> AnyElement {
         self.workspace_tooltip_icon_button(
             icon,
             FILE_MANAGER_ICON_MD,
-            rgb(self.tokens.ui.text),
-            IconButtonOptions::opaque_toolbar(FILE_MANAGER_TOOL_BUTTON, ButtonRadius::Sm),
+            color,
+            IconButtonOptions {
+                disabled,
+                ..IconButtonOptions::opaque_toolbar(FILE_MANAGER_TOOL_BUTTON, ButtonRadius::Sm)
+            },
             tooltip,
             "file-manager-icon-button",
             false,

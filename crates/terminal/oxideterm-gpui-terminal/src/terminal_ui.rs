@@ -116,8 +116,29 @@ impl TerminalSemanticSchemeSource {
     }
 }
 
+#[derive(Default)]
+pub struct TerminalUiLabels {
+    pub performance_overlay_labels: TerminalPerformanceOverlayLabels,
+    pub paste_labels: TerminalPasteLabels,
+    pub kitty_file_transmission_labels: TerminalKittyFileTransmissionLabels,
+    pub modem_labels: TerminalModemLabels,
+    pub trzsz_labels: TerminalTrzszLabels,
+    pub serial_control_labels: TerminalSerialControlLabels,
+    pub tmux_labels: TerminalTmuxLabels,
+    pub session_log_labels: TerminalSessionLogLabels,
+    pub drop_fallback_labels: TerminalDropFallbackLabels,
+}
+
+impl std::ops::Deref for TerminalUiPreferences {
+    type Target = TerminalUiLabels;
+    fn deref(&self) -> &Self::Target {
+        &self.labels
+    }
+}
+
 #[derive(Clone)]
 pub struct TerminalUiPreferences {
+    pub labels: Arc<TerminalUiLabels>,
     pub font_family: String,
     pub cjk_font_family: Option<String>,
     pub font_ligatures: bool,
@@ -140,6 +161,9 @@ pub struct TerminalUiPreferences {
     pub smart_copy: bool,
     pub osc52_clipboard: bool,
     pub osc52_clipboard_read: bool,
+    pub osc_png_read: bool,
+    pub osc_png_write: bool,
+    pub local_resume: bool,
     pub copy_on_select: bool,
     pub middle_click_paste: bool,
     pub right_click_action: TerminalRightClickAction,
@@ -167,42 +191,42 @@ pub struct TerminalUiPreferences {
     pub command_marks_show_hover_actions: bool,
     pub command_history: SharedTerminalCommandHistory,
     pub terminal_encoding: TerminalEncoding,
+    pub emulation_mode: oxideterm_terminal::TerminalEmulationMode,
+    pub term_type: Option<String>,
     pub show_performance_overlay: bool,
-    pub performance_overlay_labels: TerminalPerformanceOverlayLabels,
+
     pub theme: TerminalUiTheme,
     pub render_policy: EffectiveRenderPolicy,
     pub background: Option<TerminalBackgroundPreferences>,
     pub transparent_background: bool,
     pub processing_failed_message: String,
+    pub function_key_prompt: [String; 3],
     pub reconnect_label: String,
     pub reconnect_hint: String,
     pub archive_link_hint: String,
     pub archive_link_modifier_hint: String,
     pub reconnecting_label: String,
-    pub paste_labels: TerminalPasteLabels,
-    pub kitty_file_transmission_labels: TerminalKittyFileTransmissionLabels,
+
     pub autosuggest_labels: TerminalAutosuggestLabels,
     pub command_selection_labels: TerminalCommandSelectionLabels,
-    pub modem_labels: TerminalModemLabels,
-    pub trzsz_labels: TerminalTrzszLabels,
-    pub serial_control_labels: TerminalSerialControlLabels,
-    pub tmux_labels: TerminalTmuxLabels,
+
     pub control_bar_expand_label: String,
     pub control_bar_collapse_label: String,
     pub session_log_options: Option<TerminalSessionLogOptions>,
     pub session_log_automatic: bool,
-    pub session_log_labels: TerminalSessionLogLabels,
+
     pub notice_sink: Option<Arc<dyn Fn(TerminalNotice) + Send + Sync + 'static>>,
     pub highlight_rules: Arc<[TerminalHighlightRule]>,
     pub trzsz_policy: Option<TrzszTransferPolicy>,
     pub xmodem_block_size: oxideterm_settings::XmodemBlockSize,
     pub kermit: oxideterm_settings::KermitTransferSettings,
-    pub drop_fallback_labels: TerminalDropFallbackLabels,
 }
 
 #[derive(Clone, Default)]
 pub struct TerminalUiPreferenceOverrides {
     pub terminal_encoding: Option<TerminalEncoding>,
+    pub emulation_mode: Option<oxideterm_terminal::TerminalEmulationMode>,
+    pub term_type: Option<String>,
     pub backspace_sequence: Option<TerminalBackspaceSequence>,
     pub delete_sequence: Option<TerminalDeleteSequence>,
     pub semantic_scheme: Option<TerminalSemanticSchemeSource>,
@@ -225,6 +249,12 @@ impl TerminalUiPreferenceOverrides {
         // erase a saved host's explicit behavior.
         if let Some(terminal_encoding) = self.terminal_encoding {
             preferences.terminal_encoding = terminal_encoding;
+        }
+        if let Some(emulation_mode) = self.emulation_mode {
+            preferences.emulation_mode = emulation_mode;
+        }
+        if let Some(term_type) = &self.term_type {
+            preferences.term_type = Some(term_type.clone());
         }
         if let Some(backspace_sequence) = self.backspace_sequence {
             preferences.backspace_sequence = backspace_sequence;
@@ -298,6 +328,9 @@ impl Default for TerminalUiPreferences {
             smart_copy: TERMINAL_SMART_COPY,
             osc52_clipboard: TERMINAL_OSC52_CLIPBOARD,
             osc52_clipboard_read: TERMINAL_OSC52_CLIPBOARD_READ,
+            osc_png_read: false,
+            osc_png_write: false,
+            local_resume: false,
             copy_on_select: TERMINAL_COPY_ON_SELECT,
             middle_click_paste: TERMINAL_MIDDLE_CLICK_PASTE,
             right_click_action: TerminalRightClickAction::default(),
@@ -326,12 +359,15 @@ impl Default for TerminalUiPreferences {
             command_marks_show_hover_actions: TERMINAL_COMMAND_MARKS_SHOW_HOVER_ACTIONS,
             command_history: SharedTerminalCommandHistory::default(),
             terminal_encoding: TerminalEncoding::Utf8,
+            emulation_mode: oxideterm_terminal::TerminalEmulationMode::Auto,
+            term_type: None,
             show_performance_overlay: false,
-            performance_overlay_labels: TerminalPerformanceOverlayLabels::default(),
+            labels: Arc::default(),
             theme: TerminalUiTheme::default(),
             render_policy: EffectiveRenderPolicy::quality(),
             background: None,
             transparent_background: false,
+            function_key_prompt: Default::default(),
             processing_failed_message:
                 "Terminal processing stopped. Reconnect this session to continue.".into(),
             reconnect_label: String::new(),
@@ -339,25 +375,17 @@ impl Default for TerminalUiPreferences {
             archive_link_hint: String::new(),
             archive_link_modifier_hint: String::new(),
             reconnecting_label: String::new(),
-            paste_labels: TerminalPasteLabels::default(),
-            kitty_file_transmission_labels: TerminalKittyFileTransmissionLabels::default(),
             autosuggest_labels: TerminalAutosuggestLabels::default(),
             command_selection_labels: TerminalCommandSelectionLabels::default(),
-            modem_labels: TerminalModemLabels::default(),
-            trzsz_labels: TerminalTrzszLabels::default(),
-            serial_control_labels: TerminalSerialControlLabels::default(),
-            tmux_labels: TerminalTmuxLabels::default(),
             control_bar_expand_label: "Show controls".into(),
             control_bar_collapse_label: "Hide controls".into(),
             session_log_options: None,
             session_log_automatic: false,
-            session_log_labels: TerminalSessionLogLabels::default(),
             notice_sink: None,
             highlight_rules: Arc::from(Vec::<TerminalHighlightRule>::new()),
             trzsz_policy: None,
             xmodem_block_size: oxideterm_settings::XmodemBlockSize::default(),
             kermit: oxideterm_settings::KermitTransferSettings::default(),
-            drop_fallback_labels: TerminalDropFallbackLabels::default(),
         }
     }
 }
@@ -592,6 +620,7 @@ pub struct TerminalCommandSelectionLabels {
     pub replace_command_with_selection: String,
     pub find: String,
     pub long_line_view: String,
+    pub save_output_to_file: String,
     pub manage_triggers: String,
     pub select_command: String,
     pub collapse_output: String,
@@ -605,6 +634,8 @@ pub struct TerminalCommandSelectionLabels {
     pub copy_edit_submenu: String,
     pub commands_submenu: String,
     pub session_view_submenu: String,
+    pub encoding_hint_detected: String,
+    pub encoding_hint_dismiss: String,
 }
 
 impl Default for TerminalCommandSelectionLabels {
@@ -630,6 +661,7 @@ impl Default for TerminalCommandSelectionLabels {
             replace_command_with_selection: "Replace command with selection".to_string(),
             find: "Find...".to_string(),
             long_line_view: "Long-line view (no wrap)".to_string(),
+            save_output_to_file: i18n.t("terminal.session_log.save_output_to_file"),
             manage_triggers: "Manage triggers...".to_string(),
             select_command: "Select command".to_string(),
             collapse_output: "Collapse output".to_string(),
@@ -643,6 +675,8 @@ impl Default for TerminalCommandSelectionLabels {
             copy_edit_submenu: i18n.t("terminal.command_selection.copy_edit_submenu"),
             commands_submenu: i18n.t("terminal.command_selection.commands_submenu"),
             session_view_submenu: i18n.t("terminal.command_selection.session_view_submenu"),
+            encoding_hint_detected: i18n.t("terminal.encoding_hint.detected"),
+            encoding_hint_dismiss: i18n.t("window_controls.close"),
         }
     }
 }
@@ -780,6 +814,7 @@ pub struct TerminalSerialControlLabels {
     pub line_ending_crlf: String,
     pub line_ending_cr: String,
     pub line_ending_none: String,
+    pub encoding: String,
 }
 
 #[derive(Clone, Debug)]
@@ -878,6 +913,7 @@ impl Default for TerminalSerialControlLabels {
             line_ending_crlf: "CRLF".to_string(),
             line_ending_cr: "CR".to_string(),
             line_ending_none: "Raw".to_string(),
+            encoding: "Encoding".to_string(),
         }
     }
 }
@@ -1025,6 +1061,8 @@ pub(crate) struct TerminalUiSettings {
     pub(crate) smart_copy: bool,
     pub(crate) osc52_clipboard: bool,
     pub(crate) osc52_clipboard_read: bool,
+    pub(crate) osc_png_read: bool,
+    pub(crate) osc_png_write: bool,
     pub(crate) copy_on_select: bool,
     pub(crate) middle_click_paste: bool,
     pub(crate) right_click_action: TerminalRightClickAction,
@@ -1056,6 +1094,8 @@ impl TerminalUiSettings {
             smart_copy: preferences.smart_copy,
             osc52_clipboard: preferences.osc52_clipboard,
             osc52_clipboard_read: preferences.osc52_clipboard_read,
+            osc_png_read: preferences.osc_png_read,
+            osc_png_write: preferences.osc_png_write,
             copy_on_select: preferences.copy_on_select,
             middle_click_paste: preferences.middle_click_paste,
             right_click_action: preferences.right_click_action,

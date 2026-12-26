@@ -1,14 +1,17 @@
 use super::*;
 use oxideterm_connections::{resolve_ssh_config_alias, saved_connection_from_ssh_host};
 use oxideterm_gpui_palette::{
-    self as desktop, DesktopPalette, PaletteExecution, PaletteItem, RankedItem,
+    self as desktop, DesktopPalette, PaletteExecution, PaletteItem,
     shortcuts::{ShortcutFrame, ShortcutHost},
 };
 pub(super) use oxideterm_gpui_palette::{CommandPaletteEntity, PaletteAction};
 use oxideterm_gpui_shell::palette::CommandPaletteView;
 use oxideterm_gpui_shell::tabs::GroupClose;
 
-use oxideterm_gpui_shell::palette::{self, PaletteContent, ShellPaletteRequest};
+use oxideterm_gpui_shell::palette::{
+    self, PaletteContent, PaletteResults, ShellPaletteRequest, Source,
+};
+type Results = Rc<PaletteResults<PaletteAction>>;
 use oxideterm_gpui_ui::motion::{ExitPhase, MotionDuration};
 struct ShortcutWindow(gpui::WeakEntity<WorkspaceApp>);
 impl ShortcutHost for ShortcutWindow {
@@ -85,6 +88,7 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) {
         self.prepare_modal_interaction_boundary(cx);
+        self.refresh_tab_affinities(cx);
         let scope = self.tab_host.read(cx).scope();
         let index = self
             .tab_scope_choices(cx)
@@ -132,7 +136,11 @@ impl WorkspaceApp {
         self.prepare_modal_interaction_boundary(cx);
         self.discovery.ensure_visible();
         let auto_load_hosts = self.settings_store.settings().ssh_config.auto_load_hosts;
-        let existing_names = self.command_palette_existing_connection_names();
+        let existing_names = if auto_load_hosts {
+            self.command_palette_existing_connection_names()
+        } else {
+            HashSet::new()
+        };
         self.command_palette.update(cx, |palette, cx| {
             palette.open(auto_load_hosts, existing_names, cx);
         });
@@ -155,7 +163,11 @@ impl WorkspaceApp {
 
     pub(super) fn load_command_palette_ssh_config_hosts(&mut self, cx: &mut Context<Self>) {
         let auto_load_hosts = self.settings_store.settings().ssh_config.auto_load_hosts;
-        let existing_names = self.command_palette_existing_connection_names();
+        let existing_names = if auto_load_hosts {
+            self.command_palette_existing_connection_names()
+        } else {
+            HashSet::new()
+        };
         self.command_palette.update(cx, |palette, cx| {
             palette.reload_ssh_config_hosts(auto_load_hosts, existing_names, cx);
         });
@@ -234,23 +246,23 @@ impl WorkspaceApp {
             return;
         }
         let palette = self.command_palette.read(cx);
+        // Reconcile dynamic provider changes before resolving the selected row.
+        let ranked =
+            palette::needs_results(&event.keystroke).then(|| self.ranked_command_palette_items(cx));
         if let Some(request) = palette::key_request(
             &event.keystroke,
             palette.query(),
             palette.selected_index(),
-            || self.ranked_command_palette_items(cx),
+            || ranked.as_deref().map(|rows| &rows[..]).unwrap_or_default(),
         ) {
-            let reveal = matches!(request, ShellPaletteRequest::Select(_));
-            self.palette_request(request, window, cx);
-            if reveal {
-                self.scroll_selected_command_palette_item_into_view(cx);
-            }
+            self.palette_request(request, ranked, window, cx);
         }
     }
 
     fn palette_request(
         &mut self,
         request: ShellPaletteRequest,
+        ranked: Option<Results>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -259,18 +271,23 @@ impl WorkspaceApp {
         }
         match request {
             ShellPaletteRequest::Execute(id) => {
-                if let Some(item) = self
-                    .filtered_command_palette_items(cx)
-                    .into_iter()
-                    .find(|item| item.id == id)
+                // Clicks can outlive their frame. Resolve those IDs against live data.
+                if let Some(item) = ranked
+                    .unwrap_or_else(|| self.ranked_command_palette_items(cx))
+                    .iter()
+                    .find(|row| row.item.id == id && !row.item.disabled)
+                    .map(|row| row.item.clone())
                 {
                     self.execute_command_palette_item(item, window, cx);
                 }
             }
             ShellPaletteRequest::Close => self.close_command_palette(cx),
-            ShellPaletteRequest::Select(index) => {
+            ShellPaletteRequest::Select(index, id) => {
                 self.command_palette
-                    .update(cx, |p, cx| p.set_selected_index(Some(index), cx));
+                    .update(cx, |p, cx| p.select_item(index, id, cx));
+                if let Some(items) = ranked {
+                    self.command_palette.read(cx).reveal_selection(&items);
+                }
             }
             ShellPaletteRequest::QueryChanged(text) => {
                 let len = self.command_palette.read(cx).query().encode_utf16().count();
@@ -494,6 +511,7 @@ impl WorkspaceApp {
             PaletteAction::OpenRemoteDesktopConnection(profile) => {
                 self.open_remote_desktop_connection_tab(profile, None, window, cx);
             }
+            PaletteAction::ToggleRail(side) => self.toggle_whole_sidebar(side, cx),
             PaletteAction::Sidebar(section) => {
                 self.request(ShellRequest::Select(section), window, cx)
             }
@@ -764,13 +782,54 @@ impl WorkspaceApp {
     }
 
     fn record_command_palette_mru(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self
+            .settings_store
+            .settings()
+            .command_palette_mru
+            .first()
+            .is_some_and(|first| first == id)
+        {
+            return;
+        }
         self.settings_store
             .settings_mut()
             .record_command_palette_use(id);
-        let _ = self.settings_store.save();
-        self.settings_workspace.update(cx, |settings, _cx| {
-            settings.acknowledge_external_store_state()
+        let task = cx.spawn(async move |weak, cx| {
+            Timer::after(Duration::from_millis(300)).await;
+            let _ = weak.update(cx, |app, cx| app.flush_palette_mru(cx));
         });
+        self.command_palette.update(cx, |model, _| {
+            let pending = &mut model.provider.pending_mru;
+            pending.retain(|old| old != id);
+            pending.insert(0, id.to_owned());
+            pending.truncate(self.settings_store.settings().command_palette_mru.len());
+            model.provider.mru_task = Some(task);
+        });
+    }
+
+    pub(super) fn flush_palette_mru(&mut self, cx: &mut App) {
+        let acknowledged = self.command_palette.update(cx, |model, _| {
+            model.provider.mru_task = None;
+            let pending = &mut model.provider.pending_mru;
+            if pending.is_empty() {
+                return false;
+            }
+            match self.settings_store.save_palette_uses(pending) {
+                Ok(acknowledge) => {
+                    pending.clear();
+                    acknowledge
+                }
+                Err(_) => {
+                    tracing::warn!("Failed to save recent command palette entries");
+                    false
+                }
+            }
+        });
+        if acknowledged {
+            self.settings_workspace.update(cx, |settings, _| {
+                settings.acknowledge_external_store_state()
+            });
+        }
     }
 
     fn reload_window_from_palette(&mut self, cx: &mut Context<Self>) {
@@ -833,39 +892,64 @@ impl WorkspaceApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match resolve_ssh_config_alias(&alias) {
-            Ok(Some(host)) => match saved_connection_from_ssh_host(host) {
-                Ok(conn) => {
-                    self.prepare_modal_interaction_boundary(cx);
-                    let form = super::session_manager::form_from_saved_connection(&conn, None);
-                    self.update_connection_form_state(cx, |state| {
-                        state.replace_with_new_form(form);
-                    });
-                    self.show_active_input_caret(cx);
-                    self.needs_active_pane_focus = false;
-                    window.focus(&self.focus_handle, cx);
+        let runtime = self.workspace_runtime.read(cx).task_runtime();
+        let task = cx.spawn_in(window, async move |workspace, cx| {
+            let key = alias.clone();
+            let result = runtime
+                .spawn_blocking(move || resolve_ssh_config_alias(&key))
+                .await
+                .map_err(|err| err.to_string())
+                .and_then(|r| r.map_err(|err| err.to_string()));
+            let _ = workspace.update_in(cx, |this, window, cx| {
+                // Do not displace a newer modal, an edited form, or the lock screen.
+                if this.app_lock.locked
+                    || this.onboarding_disclaimer_locked()
+                    || this.connection_form_state(cx).form.is_some()
+                    || this.active_window_modal_owner(cx).is_some_and(|owner| {
+                        owner != root::modal_owner::ActiveWindowModalOwner::CommandPalette
+                            || !this.command_palette.read(cx).is_closing()
+                    })
+                {
+                    return;
                 }
-                Err(error) => {
-                    self.set_command_palette_error(error.to_string(), cx);
+                match result {
+                    Ok(Some(host)) => match saved_connection_from_ssh_host(host) {
+                        Ok(conn) => {
+                            this.prepare_modal_interaction_boundary(cx);
+                            let form =
+                                super::session_manager::form_from_saved_connection(&conn, None);
+                            this.update_connection_form_state(cx, |state| {
+                                state.replace_with_new_form(form);
+                            });
+                            this.show_active_input_caret(cx);
+                            this.needs_active_pane_focus = false;
+                            window.focus(&this.focus_handle, cx);
+                        }
+                        Err(error) => {
+                            this.set_command_palette_error(error.to_string(), cx);
+                        }
+                    },
+                    Ok(None) => {
+                        this.set_command_palette_error(
+                            this.i18n
+                                .t("command_palette.quick_connect_alias_not_found")
+                                .replace("{{alias}}", &alias),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        let message = this
+                            .i18n
+                            .t("command_palette.quick_connect_resolve_failed")
+                            .replace("{{alias}}", &alias);
+                        this.set_command_palette_error(format!("{message}: {error}"), cx);
+                    }
                 }
-            },
-            Ok(None) => {
-                self.set_command_palette_error(
-                    self.i18n
-                        .t("command_palette.quick_connect_alias_not_found")
-                        .replace("{{alias}}", &alias),
-                    cx,
-                );
-            }
-            Err(error) => {
-                let message = self
-                    .i18n
-                    .t("command_palette.quick_connect_resolve_failed")
-                    .replace("{{alias}}", &alias);
-                self.set_command_palette_error(format!("{message}: {error}"), cx);
-            }
-        }
-        cx.notify();
+                cx.notify();
+            });
+        });
+        self.command_palette
+            .update(cx, |palette, _| palette.provider.alias_task = Some(task));
     }
 
     fn set_command_palette_error(&mut self, error: String, cx: &mut Context<Self>) {
@@ -882,73 +966,78 @@ impl WorkspaceApp {
         }
     }
 
-    pub(super) fn selected_palette_item_id(&self, cx: &Context<Self>) -> Option<String> {
-        let palette = self.command_palette.read(cx);
-        if !palette.is_open() || palette.content() != PaletteContent::Commands {
-            return None;
-        }
-        let ranked = self.ranked_command_palette_items(cx);
-        palette.selected_item_id(&ranked).map(str::to_owned)
+    fn ranked_command_palette_items(&self, cx: &Context<Self>) -> Results {
+        let results = self.palette_results(cx);
+        self.command_palette.read(cx).reconcile_selection(&results);
+        results
     }
 
-    pub(super) fn restore_palette_item(&self, id: &str, cx: &mut Context<Self>) {
-        let items = self.ranked_command_palette_items(cx);
-        self.command_palette.update(cx, |palette, cx| {
-            palette.restore_item_selection(id, &items, cx)
-        });
-    }
-
-    fn filtered_command_palette_items(&self, cx: &Context<Self>) -> Vec<PaletteItem> {
-        self.ranked_command_palette_items(cx)
-            .into_iter()
-            .map(|ranked| ranked.item)
-            .collect()
-    }
-
-    fn ranked_command_palette_items(&self, cx: &Context<Self>) -> Vec<RankedItem> {
+    fn palette_results(&self, cx: &Context<Self>) -> Results {
+        use std::hash::{DefaultHasher, Hash, Hasher};
         let model = self.command_palette.read(cx);
         let query = model.query();
         let settings = self.settings_store.settings();
         match model.content() {
             PaletteContent::BackgroundTasks => {
-                return desktop::background_items(query, self.background_task_choices(cx));
+                return PaletteResults::new(
+                    desktop::background_items(query, self.background_task_choices(cx)),
+                    query,
+                );
             }
             PaletteContent::QuickBarCategories => {
-                return desktop::category_items(
+                return PaletteResults::new(
+                    desktop::category_items(
+                        query,
+                        settings.terminal.command_bar.quick_bar_category.as_deref(),
+                        &self.terminal.read(cx).quick_commands.store.commands,
+                        self.quick_bar_category_choices(cx),
+                    ),
                     query,
-                    settings.terminal.command_bar.quick_bar_category.as_deref(),
-                    &self.terminal.read(cx).quick_commands.store.commands,
-                    self.quick_bar_category_choices(cx),
                 );
             }
             PaletteContent::TabScopes => {
-                return desktop::scope_items(
+                return PaletteResults::new(
+                    desktop::scope_items(
+                        query,
+                        self.tab_host.read(cx).scope(),
+                        self.tab_scope_counts(cx),
+                        self.tab_scope_choices(cx),
+                    ),
                     query,
-                    self.tab_host.read(cx).scope(),
-                    self.tab_scope_counts(cx),
-                    self.tab_scope_choices(cx),
                 );
             }
             _ => {}
         }
-        let hosts = model.ssh_config_hosts();
+        let mode = model.mode();
+        let commands = Source::Commands.includes(mode);
+        let mut bindings = DefaultHasher::new();
+        if commands {
+            for pair in &settings.keybindings.overrides {
+                pair.hash(&mut bindings);
+            }
+        }
+        let manager = self.connections.session_manager.read(cx);
         desktop::Catalog {
             i18n: &self.i18n,
             tabs: self.tabs(cx),
             active_tab_id: self.active_tab_id(cx),
             sftp_console_enabled: settings.sftp.console_enabled,
             auto_load_hosts: settings.ssh_config.auto_load_hosts,
-            sftp_disabled: self
-                .embedded_sftp_node_id
-                .as_ref()
-                .or(self.active_ssh_node_id.as_ref())
-                .is_some_and(|node| !self.node_allows_sftp(node)),
-            kermit_available: self
-                .active_pane(cx)
-                .is_some_and(|pane| pane.read(cx).can_start_manual_kermit_transfer()),
+            sftp_disabled: commands
+                && self
+                    .embedded_sftp_node_id
+                    .as_ref()
+                    .or(self.active_ssh_node_id.as_ref())
+                    .is_some_and(|node| !self.node_allows_sftp(node)),
+            kermit_available: commands
+                && self
+                    .active_pane(cx)
+                    .is_some_and(|pane| pane.read(cx).can_start_manual_kermit_transfer()),
             quick_commands: &self.terminal.read(cx).quick_commands.store,
-            target: self
-                .active_pane_id(cx)
+            target: Source::Quick
+                .includes(mode)
+                .then(|| self.active_pane_id(cx))
+                .flatten()
                 .and_then(|id| self.quick_command_context_for_pane(id, cx)),
             shortcut: &|id| self.palette_shortcut(id),
             plugin_shortcut: &|keybinding| {
@@ -964,13 +1053,17 @@ impl WorkspaceApp {
             },
         }
         .rank(
-            query,
+            model,
             &settings.command_palette_mru,
             &self.connection_store,
-            self.saved_ssh_tunnels(),
-            &hosts,
-            &self.connections.session_manager.read(cx).discovery_entries,
+            Source::Saved
+                .includes(mode)
+                .then(|| self.forwarding_service.registry().saved_store())
+                .flatten(),
+            &manager.discovery_entries,
+            manager.discovery_revision,
             self.plugin_entity.read(cx).registry().contributions(),
+            bindings.finish(),
         )
     }
     fn palette_shortcut(&self, action_id: &str) -> Option<String> {
@@ -1017,6 +1110,13 @@ impl WorkspaceApp {
                 host.unfiltered_main_tabs().count()
             )
         });
+        let anchor = (palette.content == PaletteContent::TabScopes)
+            .then(|| {
+                self.select_anchors
+                    .get(&SelectAnchorId::TitlebarTabScope)
+                    .map(|anchor| anchor.bounds)
+            })
+            .flatten();
         palette::PaletteFrame {
             tokens: self.tokens,
             i18n: self.i18n.clone(),
@@ -1027,6 +1127,7 @@ impl WorkspaceApp {
             palette,
             titlebar_height: self.window_titlebar_height(window),
             scope_counts,
+            anchor,
             input,
         }
     }
@@ -1044,7 +1145,8 @@ impl WorkspaceApp {
                         .ok()
                 },
                 Rc::new(move |request, window, cx| {
-                    let _ = actions.update(cx, |app, cx| app.palette_request(request, window, cx));
+                    let _ = actions
+                        .update(cx, |app, cx| app.palette_request(request, None, window, cx));
                 }),
                 cx,
             )
@@ -1197,8 +1299,8 @@ mod panel_layout_tests {
                 workspace.command_palette.update(cx, |palette, cx| {
                     palette.push_query_text(query, cx)
                 });
-                let matches = workspace.filtered_command_palette_items(cx);
-                let headings = matches.iter()
+                let matches = workspace.ranked_command_palette_items(cx);
+                let headings = matches.iter().map(|row| &row.item)
                     .filter(|item| item.label == "Palette Desktop")
                     .map(|item| (item.id.as_str(), section_label_key(item.section)))
                     .collect::<Vec<_>>();
@@ -1216,22 +1318,30 @@ mod panel_layout_tests {
                 workspace.command_palette.update(cx, |palette, cx| {
                     palette.push_query_text(query, cx)
                 });
-                let results = workspace.filtered_command_palette_items(cx);
-                let [target] = results.as_slice() else {
+                let results = workspace.ranked_command_palette_items(cx);
+                let [row] = &results[..] else {
                     panic!("expected only the discovered database")
                 };
+                let target = &row.item;
                 assert_eq!(target.detail.as_deref(), Some("West · databases · 10.2.3.4 · sql · Prod › DB/A · Duty"));
-                assert!(workspace.palette_frame(window, cx).preview_selected);
+                let frame = workspace.palette_frame(window, cx);
+                assert!(frame.preview_selected);
+                assert!(Rc::ptr_eq(&frame.ranked_items, &results));
                 assert!(matches!(
                     &target.action,
                     PaletteAction::OpenSavedProfile(SessionManagerOpenTarget::Discovery((source, target)))
                         if source == "west" && target == "42"
                 ));
             }
+            workspace.toggle_privacy_mode(cx);
+            let hidden = workspace.palette_frame(window, cx);
+            assert_eq!(hidden.ranked_items[0].item.id, "discovery:4:west42");
+            assert!(!hidden.ranked_items[0].item.detail.as_deref().unwrap().contains("10.2.3.4"));
+            workspace.toggle_privacy_mode(cx);
             workspace.open_command_palette(window, cx);
             workspace.command_palette.update(cx, |palette, cx| palette.push_query_text("#desktop.example", cx));
-            let results = workspace.filtered_command_palette_items(cx);
-            assert_eq!(results.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), vec!["remote-desktop-profile:palette-rdp"]);
+            let results = workspace.ranked_command_palette_items(cx);
+            assert_eq!(results.iter().map(|row| row.item.id.as_str()).collect::<Vec<_>>(), vec!["remote-desktop-profile:palette-rdp"]);
             workspace.handle_command_palette_key(&KeyDownEvent{keystroke:gpui::Keystroke::parse("enter").unwrap(),is_held:false,prefer_character_input:false},window,cx);
             let form = workspace.connection_form_state(cx).form.as_ref().expect("missing RDP password opens the existing connection form");
             assert_eq!(form.transport, crate::workspace::new_connection::NewConnectionTransport::Rdp);

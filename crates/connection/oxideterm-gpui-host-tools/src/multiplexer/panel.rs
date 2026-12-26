@@ -8,7 +8,6 @@ impl HostToolsEntity {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_mux_panel(
         &self,
-        connections: &[MonitorConnectionOption],
         selected_id: &str,
         search_ime: &HostToolsPlainTextImeFrame,
         terminal_available: bool,
@@ -59,15 +58,6 @@ impl HostToolsEntity {
             .gap_2()
             .border_b_1()
             .border_color(rgba((tokens.ui.border << 8) | MONITOR_BORDER_ALPHA))
-            .child(self.render_connection_switcher(
-                connections,
-                selected_id,
-                self.host_tmux.mux.snapshot_running.is_some(),
-                tokens,
-                mono_font_family.clone(),
-                selectable_text,
-                cx,
-            ))
             .child(self.render_mux_tabs(cx, tokens))
             .child(self.render_host_tmux_search(search_ime, tokens, i18n, cx))
             .child(self.render_mux_status_row(
@@ -130,13 +120,12 @@ impl HostToolsEntity {
                     MouseButton::Left,
                     cx.listener(move |tools, _, _, cx| {
                         if tools.host_tmux.mux.provider != provider {
+                            tools.cancel_page_reads(cx);
+                            tools.cancel_page_prompts(cx);
+                            tools.resume_read = None;
+                            tools.resumed_read = false;
                             tools.host_tmux.mux.clear_host();
                             tools.host_tmux.mux.provider = provider;
-                            // A dialog or viewer opened for the previous
-                            // provider describes objects this one does not
-                            // have, so both close with the host state.
-                            tools.dismiss_mux_input_dialog(cx);
-                            tools.dismiss_mux_read_dialog(cx);
                             tools.request_active_tool_snapshot(HostSnapshotFeedback::Silent, cx);
                             cx.notify();
                         }
@@ -191,13 +180,12 @@ impl HostToolsEntity {
         let default_attach = self
             .mux_provider()
             .and_then(|provider| provider.attach_command(windows, None));
-        let host = host.to_owned();
-        let attach_host = host.clone();
+        let attach_host = host.to_owned();
         let new_workspace_label = i18n.t("sidebar.multiplexer.new_workspace");
         let open_label = i18n.t("sidebar.multiplexer.open");
         let attach_title = i18n.t("sidebar.multiplexer.attach_title");
         let attach_opened = i18n.t("sidebar.multiplexer.toast.attach_opened");
-        let attach_missing = i18n.t("sidebar.multiplexer.toast.connection_missing");
+        let attach_missing = i18n.t("sidebar.host_tools_polling.terminal_failed");
         div()
             .flex()
             .items_center()
@@ -281,32 +269,6 @@ impl HostToolsEntity {
                             );
                             cx.stop_propagation();
                         }),
-                    ))
-                    .child(host_tools_tooltip_icon_button(
-                        tokens,
-                        "lucide/refresh-cw.svg",
-                        13.0,
-                        rgb(theme.text),
-                        oxideterm_gpui_ui::button::IconButtonOptions {
-                            size: 24.0,
-                            disabled: self.host_tmux.mux.snapshot_running.is_some(),
-                            has_background: true,
-                            background: Some(rgb(theme.bg_hover)),
-                            hover_background: Some(rgb(theme.bg_panel)),
-                            idle_opacity: 1.0,
-                            ..oxideterm_gpui_ui::button::IconButtonOptions::compact(24.0)
-                        },
-                        i18n.t("sidebar.multiplexer.actions.refresh"),
-                        "host-mux-refresh",
-                        true,
-                        cx.listener(move |tools, _event, _window, cx| {
-                            tools.refresh_mux_sessions(
-                                host.clone(),
-                                HostSnapshotFeedback::Toast,
-                                cx,
-                            );
-                            cx.stop_propagation();
-                        }),
                     )),
             )
             .into_any_element()
@@ -355,22 +317,13 @@ impl HostToolsEntity {
                     cx,
                 );
             }
-            // The provider's own message is bounded by the model; anything else
-            // falls back to the localized failure text.
-            MuxStatus::Error(Some(message)) => {
-                return center(
-                    "lucide/alert-triangle.svg",
-                    MONITOR_RED,
-                    i18n.t("sidebar.multiplexer.error")
-                        .replace("{{error}}", message),
-                    cx,
-                );
-            }
-            MuxStatus::Error(None) => {
-                return center(
-                    "lucide/alert-triangle.svg",
-                    MONITOR_RED,
-                    i18n.t("sidebar.multiplexer.failed"),
+            MuxStatus::Error(_) => {
+                return self.render_inventory_failure(
+                    host,
+                    i18n.t("sidebar.multiplexer.error"),
+                    tokens,
+                    i18n,
+                    selectable_text,
                     cx,
                 );
             }
@@ -592,7 +545,7 @@ impl HostToolsEntity {
         let attach_command = provider.attach_command(windows, Some(&session.name));
         let attach_label = i18n.t("sidebar.multiplexer.actions.session_attach");
         let attach_opened = i18n.t("sidebar.multiplexer.toast.attach_opened");
-        let attach_missing = i18n.t("sidebar.multiplexer.toast.connection_missing");
+        let attach_missing = i18n.t("sidebar.host_tools_polling.terminal_failed");
         let attach_title = mux_row_title(provider, &session.name);
         let attach_host = host.to_owned();
         let row_host = host.to_owned();
@@ -821,7 +774,7 @@ impl HostToolsEntity {
                 i18n.t("sidebar.multiplexer.actions.agent_attach"),
                 mux_row_title(provider, session),
                 i18n.t("sidebar.multiplexer.toast.attach_opened"),
-                i18n.t("sidebar.multiplexer.toast.connection_missing"),
+                i18n.t("sidebar.host_tools_polling.terminal_failed"),
                 host.to_owned(),
             )
         });
@@ -934,7 +887,7 @@ impl HostToolsEntity {
                     div()
                         .flex_none()
                         .text_size(px(tokens.metrics.ui_text_2xs))
-                        .text_color(rgb(MONITOR_RED))
+                        .text_color(rgb(theme.error))
                         .child(i18n.t("sidebar.multiplexer.restore_error")),
                 )
             })
@@ -1079,9 +1032,9 @@ impl HostToolsEntity {
     ) -> Option<Div> {
         let status = status?;
         let color = match status {
-            "working" => MONITOR_EMERALD,
-            "blocked" => MONITOR_RED,
-            "idle" | "done" => MONITOR_AMBER,
+            "working" => tokens.ui.success,
+            "blocked" => tokens.ui.error,
+            "idle" | "done" => tokens.ui.warning,
             _ => return None,
         };
         Some(

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="../../docs/media/readme-header/vi.png" alt="OxideTerm — Ứng dụng SSH gốc, miễn phí để làm việc với máy chủ từ xa." width="920">
+<img src="../../docs/media/readme-header/en.png" alt="OxideTerm — Ứng dụng SSH gốc, miễn phí để làm việc với máy chủ từ xa." width="920">
 
 ---
 
@@ -15,6 +15,7 @@
 [**Tải xuống**](https://github.com/AnalyseDeCircuit/oxideterm/releases/latest) ·
 [**Tài liệu**](https://oxideterm.app) ·
 [**Lịch sử thay đổi**](../../.github/release-notes/stable-changelog.md) ·
+[**FAQ**](#faq) ·
 [**Báo cáo sự cố**](https://github.com/AnalyseDeCircuit/oxideterm/issues)
 
 [English](../../README.md) | [简体中文](README.zh-Hans.md) | [繁體中文](README.zh-Hant.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Français](README.fr.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Italiano](README.it.md) | [Português](README.pt-BR.md) | [Tiếng Việt](README.vi.md)
@@ -34,7 +35,7 @@ OxideTerm là một trình khách SSH gốc, miễn phí và mã nguồn mở ch
 - **Mang theo máy chủ của bạn.** Nhập từ `~/.ssh/config` hoặc từ SecureCRT, Xshell, Termius, MobaXterm, WindTerm, Electerm, FinalShell và XTerminal, có xem trước trước khi lưu.
 - **Chạy mọi nơi, kết nối mọi thứ.** macOS, Windows và Linux (x64, ARM64, RISC-V, LoongArch64), cùng [iOS & Android](https://github.com/AnalyseDeCircuit/OxideTerm-mobile). SSH, SFTP, RDP/VNC/SPICE, Mosh, Eternal Terminal, Docker, cổng nối tiếp, Telnet và BLE, từ máy chủ OpenSSH đời cũ đến KEX hậu lượng tử và SM2/SM3/SM4 (GMSSL).
 - **Bảo trì liên tục và cập nhật thường xuyên.**
-- **Nhẹ bộ nhớ.** Vẽ trên GPU bằng [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), framework đứng sau Zed. Không Electron, không WebView, không GC. Khoảng 81 MB khi rảnh trên macOS và 24 MB trên Windows, kèm nén lịch sử cuộn.
+- **Nhẹ bộ nhớ.** Vẽ trên GPU bằng [GPUI](https://gpui.rs/), framework đứng sau Zed. Không Electron, không WebView, không GC. Khoảng 81 MB khi rảnh trên macOS và 24 MB trên Windows, kèm nén lịch sử cuộn.
 - **Theo ý bạn.** Chủ đề riêng cho ứng dụng và terminal, trình chỉnh sửa chủ đề tích hợp, kính mờ, hình nền ảnh và video, và tối đa 16 ngăn chia trong một thẻ.
 - **Dùng được ngoại tuyến, AI tùy chọn.** Một công tắc, hoặc cờ `--offline`, tắt kiểm tra cập nhật, lịch sử phiên bản và yêu cầu tới kho plugin, trong khi kết nối cục bộ và mạng nội bộ vẫn hoạt động, phù hợp với mạng cách ly. AI luôn tắt cho đến khi bạn tự bật. Dù thế nào cũng không cần tài khoản và không có telemetry.
 - **Dành cho tác nhân lập trình.** Claude Code và Codex kết nối qua ACP, các CLI tác nhân khác mở bằng một cú nhấp, và qua MCP các tác nhân có thể đọc terminal đang mở và kết nối máy chủ, với quyền có thể thu hồi. Kèm kỹ năng `SKILL.md` và IDE từ xa tích hợp.
@@ -401,6 +402,23 @@ nix run github:AnalyseDeCircuit/oxideterm
 
 ---
 
+<a id="faq"></a>
+
+## Câu hỏi thường gặp (FAQ)
+
+- **OxideTerm có yêu cầu tài khoản, thu thập dữ liệu hay bật AI không?**
+  Không. Không có hệ thống tài khoản, không có telemetry và OxideSens AI mặc định tắt. Dùng `--offline` (hoặc bật chế độ ngoại tuyến trong Cài đặt) để tắt kiểm tra cập nhật, lịch sử phiên bản và truy vấn kho plugin khi làm việc trong mạng nội bộ cách ly.
+- **Mật khẩu và khóa riêng được lưu ở đâu?**
+  Thông tin xác thực được lưu trong keychain hệ thống (macOS Keychain, Windows Credential Manager hoặc libsecret trên Linux), còn dữ liệu nhạy cảm trong bộ nhớ sẽ được xóa về 0 khi giải phóng. Tệp cấu hình thông thường chỉ giữ siêu dữ liệu không nhạy cảm và tham chiếu an toàn.
+- **Tôi có thể nhập danh sách máy chủ hiện có không?**
+  Có. Hỗ trợ nhập trực tiếp từ `~/.ssh/config`, SecureCRT, Xshell, Termius, MobaXterm, WindTerm, Electerm, FinalShell, XTerminal, PuTTY và gói `.oxide`, cho xem trước trước khi lưu.
+- **Nếu cửa sổ không hiển thị hoặc bị trắng màn hình thì sao?**
+  Chạy OxideTerm với `OXIDETERM_RENDER_PROFILE=compatibility` và xem thêm [hướng dẫn khắc phục sự cố](../user-guide/en/troubleshooting.md) cho GPU, Wayland/X11 và bộ gõ IME.
+- **Tài liệu CLI, API plugin và MCP ở đâu?**
+  Xem [tài liệu CLI](../user-guide/en/cli.md), [hướng dẫn phát triển & API plugin](../user-guide/en/plugin-development.md), [hướng dẫn AI & MCP](../user-guide/en/ai-and-mcp.md) và [hướng dẫn sử dụng đầy đủ](../user-guide/en/README.md).
+
+---
+
 <a id="build-from-source"></a>
 
 ## Biên dịch từ mã nguồn
@@ -478,7 +496,7 @@ Cảm ơn tất cả những người giúp OxideTerm ngày càng tốt hơn.
 OxideTerm sử dụng các dự án mã nguồn mở sau:
 
 - [russh](https://github.com/warp-tech/russh) và [aws-lc-rs](https://github.com/aws/aws-lc-rs): SSH và mật mã
-- [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui): framework giao diện GPU của Zed
+- [GPUI](https://gpui.rs/): framework giao diện GPU của Zed
 - [Alacritty](https://github.com/alacritty/alacritty): nguồn mã quản lý màn hình, PTY gốc và các bài kiểm thử tham chiếu của [bộ máy terminal OxideTerm](../../crates/terminal/oxideterm-terminal-engine/UPSTREAM.md)
 - [portable-pty](https://github.com/wez/wezterm/tree/main/pty): shell cục bộ, dùng ConPTY trên Windows
 - [Tokio](https://tokio.rs): runtime bất đồng bộ

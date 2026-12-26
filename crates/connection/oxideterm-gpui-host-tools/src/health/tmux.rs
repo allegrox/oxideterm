@@ -4,6 +4,48 @@ use super::*;
 
 mod operations;
 
+struct TmuxRow {
+    index: usize,
+    pane_count: usize,
+    active_window: Option<usize>,
+}
+
+fn tmux_rows(snapshot: &ResourceTmuxSnapshot, query: &str) -> Vec<TmuxRow> {
+    let mut children = HashMap::with_capacity(snapshot.sessions.len());
+    for pane in &snapshot.panes {
+        children
+            .entry(pane.session_id.as_str())
+            .or_insert((0, None))
+            .0 += 1;
+    }
+    for (i, window) in snapshot
+        .windows
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.active)
+    {
+        children
+            .entry(window.session_id.as_str())
+            .or_insert((0, None))
+            .1
+            .get_or_insert(i);
+    }
+    visible_tmux_session_indices(snapshot, query)
+        .into_iter()
+        .map(|index| {
+            let (pane_count, active_window) = children
+                .get(snapshot.sessions[index].id.as_str())
+                .copied()
+                .unwrap_or_default();
+            TmuxRow {
+                index,
+                pane_count,
+                active_window,
+            }
+        })
+        .collect()
+}
+
 use oxideterm_connection_monitor::tmux_capture_snapshot;
 
 impl HostToolsEntity {
@@ -19,8 +61,7 @@ impl HostToolsEntity {
         selectable_text: &HostToolsText,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let connections = self.monitor_connections();
-        if connections.is_empty() {
+        if !self.has_monitor_connections() {
             return host_tools_center_state(
                 "lucide/wifi-off.svg",
                 tokens.ui.text_muted,
@@ -30,15 +71,14 @@ impl HostToolsEntity {
             );
         }
 
-        let selected_connection_id = self.selected_connection_id_owned();
-        let selected_id = selected_connection_id
-            .as_deref()
-            .unwrap_or(connections[0].connection_id.as_str());
+        let Some(selected_connection_id) = self.selected_connection_id_owned() else {
+            return div().into_any_element();
+        };
+        let selected_id = selected_connection_id.as_str();
         if self.host_tmux.mux.provider.is_some() {
             // Every non-tmux provider shares this tool's header and search box;
             // the panel below owns its own status row and tree.
             return self.render_mux_panel(
-                &connections,
                 selected_id,
                 &search_ime,
                 terminal_available,
@@ -53,13 +93,13 @@ impl HostToolsEntity {
         let snapshot = self.tmux_snapshot_for(selected_id);
         let rows = snapshot
             .as_ref()
-            .map(|snapshot| visible_tmux_session_rows(snapshot, &self.ui.host_tmux_search_query))
+            .map(|snapshot| tmux_rows(snapshot, &self.ui.host_tmux_search_query))
             .unwrap_or_default();
         let status = snapshot
             .as_ref()
             .map(|snapshot| snapshot.status.clone())
             .unwrap_or_default();
-        self.sync_host_tmux_list_state(&rows, snapshot.as_ref(), selected_id);
+        self.sync_host_tmux_list_state(&rows, snapshot.as_deref(), selected_id);
 
         div()
             .id("host-tmux-panel")
@@ -83,15 +123,6 @@ impl HostToolsEntity {
                     .gap_2()
                     .border_b_1()
                     .border_color(rgba((tokens.ui.border << 8) | MONITOR_BORDER_ALPHA))
-                    .child(self.render_connection_switcher(
-                        &connections,
-                        selected_id,
-                        !self.tmux_snapshot_in_flight(),
-                        tokens,
-                        mono_font_family.clone(),
-                        selectable_text,
-                        cx,
-                    ))
                     .child(provider_tabs)
                     .child(self.render_host_tmux_search(&search_ime, tokens, i18n, cx))
                     .child(self.render_host_tmux_status_row(
@@ -195,7 +226,7 @@ impl HostToolsEntity {
         let opened_notice = i18n
             .t("sidebar.host_tmux.toast.new_session_opened")
             .replace("{{name}}", &new_session_name);
-        let missing_notice = i18n.t("sidebar.host_tmux.toast.exec_terminal_missing");
+        let missing_notice = i18n.t("sidebar.host_tools_polling.terminal_failed");
         let connection_id_for_terminal = connection_id.to_string();
         div()
             .flex()
@@ -211,72 +242,44 @@ impl HostToolsEntity {
                 i18n.t("sidebar.host_tmux.count_suffix"),
                 capability_label
             )))
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(host_tools_tooltip_icon_button(
-                        tokens,
-                        "lucide/plus.svg",
-                        13.0,
-                        rgb(theme.text),
-                        oxideterm_gpui_ui::button::IconButtonOptions {
-                            size: 24.0,
-                            has_background: true,
-                            background: Some(rgb(theme.bg_hover)),
-                            hover_background: Some(rgb(theme.bg_panel)),
-                            idle_opacity: 1.0,
-                            ..oxideterm_gpui_ui::button::IconButtonOptions::compact(24.0)
-                        },
-                        i18n.t("sidebar.host_tmux.actions.new_session"),
-                        "host-tmux-new-session",
-                        true,
-                        cx.listener(move |host_tools, _event, window, cx| {
-                            host_tools.dispatch_tmux_new_session_terminal(
-                                connection_id_for_terminal.clone(),
-                                new_session_title.clone(),
-                                opened_notice.clone(),
-                                missing_notice.clone(),
-                                window,
-                                cx,
-                            );
-                            cx.stop_propagation();
-                        }),
-                    ))
-                    .child(host_tools_tooltip_icon_button(
-                        tokens,
-                        "lucide/refresh-cw.svg",
-                        13.0,
-                        rgb(theme.text),
-                        oxideterm_gpui_ui::button::IconButtonOptions {
-                            size: 24.0,
-                            disabled: self.tmux_snapshot_in_flight(),
-                            has_background: true,
-                            background: Some(rgb(theme.bg_hover)),
-                            hover_background: Some(rgb(theme.bg_panel)),
-                            idle_opacity: 1.0,
-                            ..oxideterm_gpui_ui::button::IconButtonOptions::compact(24.0)
-                        },
-                        i18n.t("sidebar.host_tmux.actions.refresh"),
-                        "host-tmux-refresh",
-                        true,
-                        cx.listener(move |host_tools, _event, _window, cx| {
-                            host_tools
-                                .request_active_tool_snapshot(HostSnapshotFeedback::Toast, cx);
-                            cx.stop_propagation();
-                        }),
-                    )),
-            )
+            .child(div().flex_none().flex().items_center().gap_1().child(
+                host_tools_tooltip_icon_button(
+                    tokens,
+                    "lucide/plus.svg",
+                    13.0,
+                    rgb(theme.text),
+                    oxideterm_gpui_ui::button::IconButtonOptions {
+                        size: 24.0,
+                        has_background: true,
+                        background: Some(rgb(theme.bg_hover)),
+                        hover_background: Some(rgb(theme.bg_panel)),
+                        idle_opacity: 1.0,
+                        ..oxideterm_gpui_ui::button::IconButtonOptions::compact(24.0)
+                    },
+                    i18n.t("sidebar.host_tmux.actions.new_session"),
+                    "host-tmux-new-session",
+                    true,
+                    cx.listener(move |host_tools, _event, window, cx| {
+                        host_tools.dispatch_tmux_new_session_terminal(
+                            connection_id_for_terminal.clone(),
+                            new_session_title.clone(),
+                            opened_notice.clone(),
+                            missing_notice.clone(),
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                ),
+            ))
             .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
     fn render_host_tmux_list(
         &self,
-        rows: Vec<ResourceTmuxSession>,
-        snapshot: Option<ResourceTmuxSnapshot>,
+        rows: Vec<TmuxRow>,
+        snapshot: Option<Arc<ResourceTmuxSnapshot>>,
         loading: bool,
         status: ResourceTmuxStatus,
         connection_id: &str,
@@ -307,11 +310,11 @@ impl HostToolsEntity {
                 );
             }
             ResourceTmuxStatus::Error { message } => {
-                return host_tools_center_state(
-                    "lucide/alert-triangle.svg",
-                    MONITOR_RED,
-                    i18n.t("sidebar.host_tmux.error")
-                        .replace("{{error}}", &message),
+                return self.render_inventory_failure(
+                    connection_id,
+                    message,
+                    tokens,
+                    i18n,
                     selectable_text,
                     cx,
                 );
@@ -328,9 +331,8 @@ impl HostToolsEntity {
             );
         }
 
-        let snapshot = Arc::new(snapshot.unwrap_or_default());
-        let rows = Arc::new(rows);
-        let connection_id = Arc::new(connection_id.to_string());
+        let snapshot = snapshot.unwrap_or_default();
+        let connection_id = connection_id.to_string();
         let state = self.ui.host_tmux_list_state.clone();
         let spec = TauriVirtualListSpec::new(px(HOST_TMUX_LIST_ESTIMATED_ROW_HEIGHT), 8);
         let host_tools = cx.entity();
@@ -355,14 +357,11 @@ impl HostToolsEntity {
                         state,
                         spec,
                         move |index, _window, cx| {
-                            let rows = Arc::clone(&rows);
-                            let snapshot = Arc::clone(&snapshot);
-                            let connection_id = Arc::clone(&connection_id);
                             host_tools.update(cx, |host_tools, cx| {
                                 host_tools.render_host_tmux_row(
                                     connection_id.as_str(),
                                     snapshot.as_ref(),
-                                    rows.get(index).cloned(),
+                                    rows.get(index),
                                     show_context_columns,
                                     &tokens,
                                     &i18n,
@@ -430,7 +429,11 @@ impl HostToolsEntity {
                     .px_4()
                     .py_3()
                     .border_b_1()
-                    .border_color(rgb(theme.border))
+                    .border_color(if tokens.is_modern_shell() {
+                        oxideterm_gpui_ui::hairline_divider_color(tokens, false)
+                    } else {
+                        rgb(theme.border)
+                    })
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -455,7 +458,11 @@ impl HostToolsEntity {
                     .px_4()
                     .py_3()
                     .border_t_1()
-                    .border_color(rgb(theme.border))
+                    .border_color(if tokens.is_modern_shell() {
+                        oxideterm_gpui_ui::hairline_divider_color(tokens, false)
+                    } else {
+                        rgb(theme.border)
+                    })
                     .flex()
                     .items_center()
                     .justify_end()
@@ -535,20 +542,21 @@ impl HostToolsEntity {
         &self,
         connection_id: &str,
         snapshot: &ResourceTmuxSnapshot,
-        session: Option<ResourceTmuxSession>,
+        row: Option<&TmuxRow>,
         show_context_columns: bool,
         tokens: &ThemeTokens,
         i18n: &I18n,
         mono_font: SharedString,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(session) = session else {
+        let Some(row) = row else {
             return div().into_any_element();
         };
+        let session = &snapshot.sessions[row.index];
         let expanded =
             self.ui.host_tmux_expanded_session_id.as_deref() == Some(session.id.as_str());
         let theme = tokens.ui;
-        let pane_count = snapshot.pane_count_for_session(&session.id);
+        let pane_count = row.pane_count;
         let attached_label = if session.attached {
             i18n.t("sidebar.host_tmux.attached.yes")
         } else {
@@ -598,10 +606,7 @@ impl HostToolsEntity {
                             })
                             .truncate()
                             .text_size(px(tokens.metrics.ui_text_2xs))
-                            .text_color(rgb(tmux_attached_color(
-                                session.attached,
-                                theme.text_muted,
-                            )))
+                            .text_color(rgb(tmux_attached_color(session.attached, &theme)))
                             .font_family(mono_font.clone())
                             .child(attached_label),
                     )
@@ -663,20 +668,28 @@ impl HostToolsEntity {
                                 format!(
                                     "{} · {}",
                                     session.id,
-                                    Self::active_tmux_window_label(snapshot, &session.id, i18n)
+                                    Self::active_tmux_window_label(
+                                        snapshot,
+                                        row.active_window,
+                                        i18n
+                                    )
                                 )
                             } else {
                                 format!(
                                     "{}w/{}p · {}",
                                     session.windows,
                                     pane_count,
-                                    Self::active_tmux_window_label(snapshot, &session.id, i18n)
+                                    Self::active_tmux_window_label(
+                                        snapshot,
+                                        row.active_window,
+                                        i18n
+                                    )
                                 )
                             }),
                     )
                     .child(self.render_host_tmux_inline_actions(
                         connection_id,
-                        &session,
+                        session,
                         tokens,
                         i18n,
                         cx,
@@ -686,7 +699,7 @@ impl HostToolsEntity {
                 row.child(self.render_host_tmux_session_detail(
                     connection_id,
                     snapshot,
-                    &session,
+                    session,
                     tokens,
                     i18n,
                     mono_font,
@@ -730,7 +743,7 @@ impl HostToolsEntity {
         let connection_id_for_kill = connection_id.to_string();
         let session_id_for_kill = session.id.clone();
         let session_name_for_kill = session.name.clone();
-        let missing_notice = i18n.t("sidebar.host_tmux.toast.exec_terminal_missing");
+        let missing_notice = i18n.t("sidebar.host_tools_polling.terminal_failed");
         let attach_title = i18n
             .t("sidebar.host_tmux.attach_title")
             .replace("{{name}}", &session.name);
@@ -812,13 +825,13 @@ impl HostToolsEntity {
                 tokens,
                 "lucide/trash-2.svg",
                 13.0,
-                rgb(MONITOR_RED),
+                rgb(tokens.ui.error),
                 oxideterm_gpui_ui::button::IconButtonOptions {
                     size: 22.0,
                     disabled: is_running,
                     has_background: true,
-                    background: Some(rgba((MONITOR_RED << 8) | MONITOR_TINT_ALPHA)),
-                    hover_background: Some(rgba((MONITOR_RED << 8) | 0x30)),
+                    background: Some(rgba((tokens.ui.error << 8) | MONITOR_TINT_ALPHA)),
+                    hover_background: Some(rgba((tokens.ui.error << 8) | 0x30)),
                     idle_opacity: 1.0,
                     ..oxideterm_gpui_ui::button::IconButtonOptions::compact(22.0)
                 },
@@ -911,13 +924,13 @@ impl HostToolsEntity {
                 tokens,
                 "lucide/trash-2.svg",
                 12.0,
-                rgb(MONITOR_RED),
+                rgb(tokens.ui.error),
                 oxideterm_gpui_ui::button::IconButtonOptions {
                     size: 20.0,
                     disabled: is_running,
                     has_background: true,
-                    background: Some(rgba((MONITOR_RED << 8) | MONITOR_TINT_ALPHA)),
-                    hover_background: Some(rgba((MONITOR_RED << 8) | 0x30)),
+                    background: Some(rgba((tokens.ui.error << 8) | MONITOR_TINT_ALPHA)),
+                    hover_background: Some(rgba((tokens.ui.error << 8) | 0x30)),
                     idle_opacity: 1.0,
                     ..oxideterm_gpui_ui::button::IconButtonOptions::compact(20.0)
                 },
@@ -1009,13 +1022,13 @@ impl HostToolsEntity {
                 tokens,
                 "lucide/trash-2.svg",
                 12.0,
-                rgb(MONITOR_RED),
+                rgb(tokens.ui.error),
                 oxideterm_gpui_ui::button::IconButtonOptions {
                     size: 20.0,
                     disabled: is_running,
                     has_background: true,
-                    background: Some(rgba((MONITOR_RED << 8) | MONITOR_TINT_ALPHA)),
-                    hover_background: Some(rgba((MONITOR_RED << 8) | 0x30)),
+                    background: Some(rgba((tokens.ui.error << 8) | MONITOR_TINT_ALPHA)),
+                    hover_background: Some(rgba((tokens.ui.error << 8) | 0x30)),
                     idle_opacity: 1.0,
                     ..oxideterm_gpui_ui::button::IconButtonOptions::compact(20.0)
                 },
@@ -1073,7 +1086,11 @@ impl HostToolsEntity {
                 tmux_time_label(&session.activity),
             ));
         // Child rows and their actions are materialized only after the session expands.
-        for window in snapshot.windows_for_session(&session.id) {
+        for window in snapshot
+            .windows
+            .iter()
+            .filter(|w| w.session_id == session.id)
+        {
             detail = detail.child(self.render_host_tmux_window_detail(
                 connection_id,
                 snapshot,
@@ -1093,7 +1110,7 @@ impl HostToolsEntity {
         connection_id: &str,
         snapshot: &ResourceTmuxSnapshot,
         session: &ResourceTmuxSession,
-        window: ResourceTmuxWindow,
+        window: &ResourceTmuxWindow,
         tokens: &ThemeTokens,
         i18n: &I18n,
         mono_font: SharedString,
@@ -1146,7 +1163,7 @@ impl HostToolsEntity {
                     .child(self.render_host_tmux_window_actions(
                         connection_id,
                         session,
-                        &window,
+                        window,
                         tokens,
                         i18n,
                         cx,
@@ -1173,7 +1190,7 @@ impl HostToolsEntity {
                     .border_t_1()
                     .border_color(rgba((theme.border << 8) | MONITOR_BORDER_ALPHA));
                 // Pane rows stay lazy so collapsed windows do not allocate action closures.
-                for pane in snapshot.panes_for_window(&window.id) {
+                for pane in snapshot.panes.iter().filter(|p| p.window_id == window.id) {
                     body = body.child(self.render_host_tmux_pane_detail(
                         connection_id,
                         session,
@@ -1193,7 +1210,7 @@ impl HostToolsEntity {
         &self,
         connection_id: &str,
         session: &ResourceTmuxSession,
-        pane: ResourceTmuxPane,
+        pane: &ResourceTmuxPane,
         tokens: &ThemeTokens,
         i18n: &I18n,
         mono_font: SharedString,
@@ -1214,7 +1231,7 @@ impl HostToolsEntity {
                     .flex_none()
                     .w(px(42.0))
                     .text_color(rgb(if pane.active {
-                        MONITOR_EMERALD
+                        theme.success
                     } else {
                         theme.text_muted
                     }))
@@ -1237,7 +1254,7 @@ impl HostToolsEntity {
             .child(self.render_host_tmux_pane_actions(
                 connection_id,
                 session,
-                &pane,
+                pane,
                 tokens,
                 i18n,
                 cx,
@@ -1258,13 +1275,11 @@ impl HostToolsEntity {
 
     fn active_tmux_window_label(
         snapshot: &ResourceTmuxSnapshot,
-        session_id: &str,
+        index: Option<usize>,
         i18n: &I18n,
     ) -> String {
-        snapshot
-            .windows
-            .iter()
-            .find(|window| window.session_id == session_id && window.active)
+        index
+            .and_then(|i| snapshot.windows.get(i))
             .map(|window| {
                 i18n.t("sidebar.host_tmux.active_window")
                     .replace("{{name}}", &window.name)
@@ -1344,11 +1359,11 @@ pub fn host_tmux_input_submit_key(kind: &HostTmuxInputDialogKind) -> &'static st
     }
 }
 
-fn tmux_attached_color(attached: bool, muted_color: u32) -> u32 {
+fn tmux_attached_color(attached: bool, theme: &AppUiColors) -> u32 {
     if attached {
-        MONITOR_EMERALD
+        theme.success
     } else {
-        muted_color
+        theme.text_muted
     }
 }
 

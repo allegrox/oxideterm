@@ -595,6 +595,14 @@ fn apply_oxide_import_with_options_inner(
                     result.forward_records.extend(saved.1);
                     result.forward_replace_owner_ids.push(existing_id.clone());
                 }
+                saved.0.options.login_actions = store
+                    .get(&existing_id)
+                    .filter(|local| {
+                        local.host == saved.0.host
+                            && local.port == saved.0.port
+                            && local.username == saved.0.username
+                    })
+                    .and_then(|local| local.options.login_actions.clone());
                 saved.0.options.pre_connect_command = store
                     .get(&existing_id)
                     .and_then(|local| local.options.pre_connect_command.clone());
@@ -1149,7 +1157,13 @@ fn encrypted_connection_to_saved(
     options.default_project_directory =
         crate::store::normalize_optional_text(options.default_project_directory);
     // Imported files cannot opt in to local command execution.
+    options.login_actions = None;
     options.pre_connect_command = None;
+    // Only causal connection sync can replace this profile's polling preferences.
+    options.host_tool_overrides = store
+        .get(&id)
+        .map(|local| local.options.host_tool_overrides.clone())
+        .unwrap_or_default();
     options.jump_host = None;
     let now = Utc::now();
     Ok((
@@ -1874,6 +1888,7 @@ fn merge_options(
     }
     existing.legacy_ssh_compatibility |= imported.legacy_ssh_compatibility;
     existing.dedicated_new_terminal_connection |= imported.dedicated_new_terminal_connection;
+    existing.disable_remote_env_detection |= imported.disable_remote_env_detection;
 
     if imported.ssh_channel_strategy.requires_dedicated_consumers() {
         existing.ssh_channel_strategy = imported.ssh_channel_strategy;

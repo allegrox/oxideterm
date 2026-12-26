@@ -43,6 +43,8 @@ fn render_file_manager_archive_row(
         .text_size(px(FILE_MANAGER_TEXT_XS))
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.0))
                 .flex()
                 .items_center()
                 .gap(px(6.0))
@@ -59,6 +61,8 @@ fn render_file_manager_archive_row(
                 // closure does not retain WorkspaceApp through selection state.
                 .child(
                     div()
+                        .min_w(px(0.0))
+                        .flex_1()
                         .truncate()
                         .text_color(rgb(text_color))
                         .child(entry.name.clone()),
@@ -67,7 +71,9 @@ fn render_file_manager_archive_row(
         .child(
             div()
                 .w(px(104.0))
+                .flex_none()
                 .text_align(gpui::TextAlign::Right)
+                .font_features(oxideterm_gpui_ui::tabular_nums_features())
                 .text_color(rgb(muted_text_color))
                 .child(if entry.is_dir {
                     "-".to_string()
@@ -78,7 +84,9 @@ fn render_file_manager_archive_row(
         .child(
             div()
                 .w(px(104.0))
+                .flex_none()
                 .text_align(gpui::TextAlign::Right)
+                .font_features(oxideterm_gpui_ui::tabular_nums_features())
                 .text_color(rgb(muted_text_color))
                 .child(if entry.is_dir {
                     "-".to_string()
@@ -89,9 +97,18 @@ fn render_file_manager_archive_row(
         .child(
             div()
                 .w(px(120.0))
+                .flex_none()
                 .text_align(gpui::TextAlign::Right)
+                .font_features(oxideterm_gpui_ui::tabular_nums_features())
                 .text_color(rgb(muted_text_color))
-                .child(entry.modified.clone().unwrap_or_else(|| "-".to_string())),
+                .child(
+                    entry
+                        .modified
+                        .map(|[y, m, d, h, i, s]| {
+                            format!("{y:04}-{m:02}-{d:02} {h:02}:{i:02}:{s:02}")
+                        })
+                        .unwrap_or_else(|| "-".to_string()),
+                ),
         )
         .into_any_element()
 }
@@ -114,14 +131,10 @@ impl FileManagerView {
                 file_manager.preview_show_metadata,
             )
         };
-        let previewable = sorted_files
-            .iter()
-            .filter(|file| file.file_type != LocalFileType::Directory);
-        let current_index = previewable
-            .clone()
-            .position(|file| file.path == entry.path)
-            .unwrap_or(0);
-        let previewable_count = previewable.count();
+        let (current_index, previewable_count) = self
+            .file_manager
+            .read(cx)
+            .preview_position(&sorted_files, &entry);
         let can_navigate = previewable_count > 1;
         let preview_icon = preview.as_deref().map(preview_icon).unwrap_or(
             if entry.file_type == LocalFileType::Symlink {
@@ -428,9 +441,12 @@ impl FileManagerView {
             Some(LocalPreview::Font { path, mime_type }) => {
                 self.render_file_manager_preview_font(entry.name, path, mime_type, cx)
             }
-            Some(LocalPreview::Archive { info }) => {
-                self.render_file_manager_archive_tree(info, has_background, cx)
-            }
+            Some(LocalPreview::Archive { info }) => self.render_file_manager_archive_tree(
+                info,
+                preview.clone().unwrap(),
+                has_background,
+                cx,
+            ),
             Some(LocalPreview::TooLarge { size }) => self.render_file_manager_preview_status(
                 LucideIcon::HelpCircle,
                 self.i18n.t("fileManager.fileTooLarge"),
@@ -613,6 +629,7 @@ impl FileManagerView {
     fn render_file_manager_archive_tree(
         &self,
         info: &LocalArchiveInfo,
+        owner: Arc<LocalPreview>,
         has_background: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -676,18 +693,17 @@ impl FileManagerView {
                         self.tokens.ui.text_muted,
                         cx,
                     ))
-                    .child(div().text_color(rgb(FILE_MANAGER_GREEN)).child(
+                    .child(div().text_color(rgb(self.tokens.ui.success)).child(
                         self.render_selectable_display_text(
                             "file-manager-archive-saved",
                             "archive-summary",
                             format!("{saved}% {}", self.i18n.t("fileManager.saved")),
-                            FILE_MANAGER_GREEN,
+                            self.tokens.ui.success,
                             cx,
                         ),
                     )),
             )
             .child(self.render_file_manager_archive_header(has_background, cx));
-        self.sync_file_manager_archive_entry_list_state(&info.entries, cx);
         let state = self
             .file_manager
             .read(cx)
@@ -696,22 +712,28 @@ impl FileManagerView {
         let spec = self.file_manager_archive_entry_list_spec();
         let tokens = self.tokens;
         let has_background_for_rows = has_background;
-        let entries = info.entries.clone();
-        let list_height = entries.len() as f32 * FILE_MANAGER_ARCHIVE_ROW_HEIGHT;
+        let list_height = info.entries.len() as f32 * FILE_MANAGER_ARCHIVE_ROW_HEIGHT;
         body = body.child(div().h(px(list_height)).child(tauri_virtual_list(
             state,
             spec,
             move |index, _window, _cx| {
-                let Some(entry) = entries.get(index).cloned() else {
+                let LocalPreview::Archive { info } = owner.as_ref() else {
+                    unreachable!()
+                };
+                let Some(entry) = info.entries.get(index) else {
                     return div().into_any_element();
                 };
-                render_file_manager_archive_row(&entry, index, has_background_for_rows, &tokens)
+                render_file_manager_archive_row(entry, index, has_background_for_rows, &tokens)
             },
         )));
         body.into_any_element()
     }
 
-    fn sync_file_manager_archive_entry_list_state(&self, entries: &[LocalArchiveEntry], cx: &App) {
+    pub(in crate::view) fn sync_file_manager_archive_entry_list_state(
+        &self,
+        entries: &[LocalArchiveEntry],
+        cx: &App,
+    ) {
         let signatures = entries
             .iter()
             .map(file_manager_archive_entry_signature)
@@ -1069,52 +1091,6 @@ fn preview_icon(preview: &LocalPreview) -> LucideIcon {
     }
 }
 
-#[derive(Clone, Debug)]
-struct FileManagerPreviewVisualLine {
-    line_number: Option<usize>,
-    content: String,
-}
-
-fn file_manager_preview_visual_lines(source: &str) -> Vec<FileManagerPreviewVisualLine> {
-    source
-        .split('\n')
-        .enumerate()
-        .flat_map(|(index, line)| {
-            wrap_file_manager_virtual_text_line(line, FILE_MANAGER_PREVIEW_CODE_WRAP_COLUMNS)
-                .into_iter()
-                .enumerate()
-                .map(move |(chunk_index, content)| FileManagerPreviewVisualLine {
-                    line_number: (chunk_index == 0).then_some(index + 1),
-                    content,
-                })
-        })
-        .collect()
-}
-
-fn wrap_file_manager_virtual_text_line(line: &str, max_columns: usize) -> Vec<String> {
-    if line.is_empty() {
-        return vec![String::new()];
-    }
-
-    // Tauri renders CodeHighlight with CSS `whitespace-pre` and browser
-    // scrolling. The native preview surface keeps a fixed row-height virtual
-    // list, so long physical lines become stable visual rows instead of oversized elements.
-    let max_columns = max_columns.max(1);
-    let mut chunks = Vec::new();
-    let mut current = String::new();
-    let mut width = 0usize;
-    for ch in line.chars() {
-        if width >= max_columns {
-            chunks.push(std::mem::take(&mut current));
-            width = 0;
-        }
-        current.push(ch);
-        width += 1;
-    }
-    chunks.push(current);
-    chunks
-}
-
 fn format_file_manager_media_time(duration: std::time::Duration) -> String {
     let seconds = duration.as_secs();
     let minutes = seconds / 60;
@@ -1241,7 +1217,30 @@ mod tests {
             readonly: false,
             symlink_target: None,
         };
-        view.update(cx, |view, cx| view.open_file_manager_preview(entry, cx));
+        let large = fixture_dir.join("large.log");
+        std::fs::write(&large, vec![b'a'; 512 * 1024]).unwrap();
+        let mut large_entry = entry.clone();
+        large_entry.name = "large.log".into();
+        large_entry.path = large.to_string_lossy().into_owned();
+        view.update(cx, |view, cx| {
+            view.open_file_manager_preview(large_entry.clone(), cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            let pages = view.file_manager.read(cx).preview_stream.pages.borrow();
+            assert_eq!(pages.row(0), Some((Some(1), "a".repeat(1024).as_str())));
+            assert!(
+                !pages.eof(),
+                "the first viewport must not consume the whole log"
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.open_file_manager_preview(large_entry, cx);
+            view.open_file_manager_preview(entry, cx);
+        });
+        cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
         let bounds = cx
             .debug_bounds("editor-language-notice")

@@ -1,4 +1,210 @@
+#[cfg(not(target_family = "wasm"))]
+impl IdeLabels {
+    pub(crate) fn probe_failure_text(
+        &self,
+        stage: oxideterm_ide_fs::IdeBindStage,
+        kind: IdeFileErrorKind,
+        login_configured: bool,
+    ) -> (String, String) {
+        let failure = SshStartupFailure {
+            access: None,
+            stage,
+            kind,
+            login_configured,
+            expanded: false,
+            blocked_transport: None,
+        };
+        (failure.title(self), failure.description(self))
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl SshStartupFailure {
+    fn from_channel(handle: &oxideterm_ssh::SshConnectionHandle) -> Option<Self> {
+        Some(Self {
+            access: None,
+            stage: oxideterm_ide_fs::IdeBindStage::ProbeChannels(handle.command_stream_failures()?),
+            kind: IdeFileErrorKind::Disconnected,
+            login_configured: handle.has_shell_login(),
+            expanded: false,
+            blocked_transport: Some(handle.transport_identity()?),
+        })
+    }
+
+    fn title(&self, labels: &IdeLabels) -> String {
+        use oxideterm_ide_fs::IdeBindStage;
+        let last = match &self.stage {
+            IdeBindStage::ProbeChannels(attempts) => attempts.last().map(|(_, probe)| probe),
+            _ => None,
+        };
+        if let Some(probe) = last {
+            match probe.failure {
+                oxideterm_ssh::RemoteEnvFailure::CredentialRequired => {
+                    return labels.i18n.t("profiler.probe.credential_required");
+                }
+                oxideterm_ssh::RemoteEnvFailure::InvalidLogin => {
+                    return labels.i18n.t("profiler.probe.invalid_login");
+                }
+                _ => {}
+            }
+        }
+        match self.stage {
+            IdeBindStage::ProbeChannels(_) => labels.i18n.t("terminal.shell_ide.ssh_probe_failed"),
+            _ => labels.ssh_unavailable.clone(),
+        }
+    }
+
+    fn hint(&self, labels: &IdeLabels) -> Option<String> {
+        use oxideterm_ide_fs::{IdeBindStage, RemoteAccess};
+        match self.stage {
+            IdeBindStage::ProbeChannels(_) => {
+                Some(labels.i18n.t("terminal.shell_ide.ssh_login_hint"))
+            }
+            // Unsupported also covers unavailable channels, before any tool checks ran.
+            IdeBindStage::StartService(_)
+                if self.access == Some(RemoteAccess::Commands)
+                    && self.kind == IdeFileErrorKind::Unsupported =>
+            {
+                Some(labels.backend_requirements.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn description(&self, labels: &IdeLabels) -> String {
+        use oxideterm_ide_fs::{IdeBindStage, RemoteAccess};
+        use oxideterm_ssh::{RemoteEnvFailure, SshCommandChannel};
+
+        let i18n = &labels.i18n;
+        let method = |channel| {
+            i18n.t(match channel {
+                SshCommandChannel::Exec => "profiler.probe.exec",
+                SshCommandChannel::Shell => "profiler.probe.shell",
+                SshCommandChannel::PtyShell => "profiler.probe.pty_shell",
+            })
+        };
+        let access = self
+            .access
+            .map(|access| labels.agent_choices[usize::from(access == RemoteAccess::Agent)].as_str())
+            .unwrap_or_default();
+        let attempt = |channel, probe: &oxideterm_ssh::RemoteEnvProbe| {
+            let mut stage = i18n.t(&format!("profiler.probe.{}", probe.stage.code()));
+            if let oxideterm_ssh::RemoteEnvStage::LoginAction(step) = probe.stage {
+                stage = stage.replace("{{step}}", &step.to_string());
+            }
+            let mut reason = i18n.t(&format!("profiler.probe.{}", probe.failure.code()));
+            if let RemoteEnvFailure::Exit(code) = probe.failure {
+                reason = reason.replace("{{code}}", &code.to_string());
+            }
+            let mut text = format!("\n\n{} · {stage} · {reason}", method(channel));
+            if let Some(line) = probe.last_line() {
+                text.push('\n');
+                text.push_str(&i18n.t("profiler.probe.last_line").replace("{{line}}", line));
+            }
+            text
+        };
+        let (stage, fallback) = match self.stage {
+            IdeBindStage::ProbeChannels(ref attempts) => {
+                let mut text = String::new();
+                if !attempts
+                    .iter()
+                    .any(|(_, probe)| probe.failure == RemoteEnvFailure::CredentialRequired)
+                {
+                    text.push_str(&i18n.ssh_login_actions_hint(self.login_configured));
+                }
+                if !access.is_empty() {
+                    text.push_str("\n\n");
+                    text.push_str(access);
+                }
+                for (channel, probe) in attempts {
+                    text.push_str(&attempt(*channel, probe));
+                }
+                return text.trim_start().to_owned();
+            }
+            IdeBindStage::Connect => (
+                i18n.t("profiler.probe.connect"),
+                "terminal.ssh_latency.unavailable",
+            ),
+            IdeBindStage::StartService(channel) => (
+                format!(
+                    "{} · {}",
+                    method(channel),
+                    i18n.t("profiler.probe.start_service")
+                ),
+                "profiler.probe.service_failed",
+            ),
+            IdeBindStage::Handshake(channel) => (
+                format!(
+                    "{} · {}",
+                    method(channel),
+                    i18n.t("profiler.probe.handshake")
+                ),
+                "profiler.probe.handshake_failed",
+            ),
+        };
+        let reason = i18n.t(match self.kind {
+            IdeFileErrorKind::Timeout => "profiler.probe.timeout",
+            IdeFileErrorKind::PermissionDenied => "sftp.toast.permission_denied",
+            IdeFileErrorKind::Unsupported => "profiler.probe.unsupported",
+            IdeFileErrorKind::Disconnected => "profiler.probe.channel",
+            _ => fallback,
+        });
+        format!("{access}\n\n{stage} · {reason}")
+    }
+}
+
 impl IdeSurface {
+    #[cfg(not(target_family = "wasm"))]
+    fn render_ssh_startup_details(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let failure = self.desktop.ssh_failure.as_ref()?;
+        let toggle = button_with(
+            &self.tokens,
+            self.labels.i18n.t(if failure.expanded {
+                "connections.trace.failure.collapse"
+            } else {
+                "profiler.probe.details"
+            }),
+            ButtonOptions {
+                variant: ButtonVariant::Link,
+                size: ButtonSize::Sm,
+                ..Default::default()
+            },
+        )
+        .id("ide-ssh-details-toggle")
+        .debug_selector(|| "ide-ssh-details-toggle".into())
+        .text_color(rgb(self.tokens.ui.accent))
+        .hover(|button| button.underline())
+        .on_click(cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            if let Some(failure) = &mut this.desktop.ssh_failure {
+                failure.expanded = !failure.expanded;
+                cx.notify();
+            }
+        }));
+        Some(
+            div()
+                .min_w_0()
+                .max_w_full()
+                .child(div().flex().justify_center().child(toggle))
+                .when(failure.expanded, |view| {
+                    view.child(
+                        div()
+                            .id("ide-ssh-details")
+                            .debug_selector(|| "ide-ssh-details".into())
+                            .max_h(px(240.0))
+                            .max_w(px(560.0))
+                            .overflow_y_scroll()
+                            .p_3()
+                            .whitespace_normal()
+                            .text_size(px(self.tokens.metrics.ui_text_xs))
+                            .text_color(rgb(self.tokens.ui.text_secondary))
+                            .child(failure.description(&self.labels)),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
     fn render_empty_project(&self, _cx: &mut Context<Self>) -> AnyElement {
         #[cfg(not(target_family = "wasm"))]
         if self.desktop.access_request.is_some() {
@@ -8,6 +214,7 @@ impl IdeSurface {
                 .gap_2()
                 .child(self.labels.access_title.clone());
             for index in 0..self.labels.access_modes.len() {
+                let disabled = index == 1 && self.ssh_access_blocked();
                 choices = choices.child(
                     button_with(
                         &self.tokens,
@@ -16,13 +223,17 @@ impl IdeSurface {
                             variant: ButtonVariant::Outline,
                             size: ButtonSize::Default,
                             radius: ButtonRadius::Md,
-                            disabled: false,
+                            disabled,
                         },
                     )
+                    .debug_selector(move || format!("ide-access-{index}"))
                     .on_mouse_down(
                         MouseButton::Left,
                         _cx.listener(move |this, _, window, cx| {
-                            if index == 1 {
+                            if disabled {
+                                cx.stop_propagation();
+                                return;
+                            } else if index == 1 {
                                 this.select_ssh_access(window, cx);
                             } else {
                                 this.select_access(oxideterm_ide_fs::RemoteAccess::Sftp, cx);
@@ -32,7 +243,42 @@ impl IdeSurface {
                     ),
                 );
             }
-            if let Some(error) = &self.last_error {
+            if let Some(failure) = &self.desktop.ssh_failure {
+                choices = choices
+                    .max_w(px(560.0))
+                    .min_w_0()
+                    .child(
+                        oxideterm_gpui_ui::state_notice(
+                            &self.tokens,
+                            oxideterm_gpui_ui::UiStateTone::Error,
+                            self.icon(
+                                "lucide/circle-alert.svg",
+                                IDE_ICON_SIZE,
+                                self.tokens.ui.error,
+                            ),
+                            failure.title(&self.labels),
+                            failure.hint(&self.labels),
+                        )
+                        .debug_selector(|| "ide-ssh-failure".into())
+                        .flex_none(),
+                    )
+                    .children(self.render_ssh_startup_details(_cx));
+            } else if let Some(key) = Self::pending_ssh_access(self.access_connection().as_ref()) {
+                let message = self.labels.i18n.t(key);
+                choices = choices.child(
+                    div()
+                        .debug_selector(|| message.clone())
+                        .text_color(rgb(self.tokens.ui.text_muted))
+                        .child(message),
+                );
+            }
+            if let Some(error) = &self.last_error
+                && self
+                    .desktop
+                    .ssh_failure
+                    .as_ref()
+                    .is_none_or(|failure| failure.blocked_transport.is_some())
+            {
                 choices = choices.child(error.clone());
             }
             return div()
@@ -40,7 +286,12 @@ impl IdeSurface {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(choices)
+                .child(
+                    choices
+                        .id("ide-access-choices")
+                        .max_h_full()
+                        .overflow_y_scroll(),
+                )
                 .into_any_element();
         }
         div()
@@ -90,6 +341,18 @@ impl IdeSurface {
 
     fn render_project_error(&self, message: String, cx: &mut Context<Self>) -> AnyElement {
         let tokens = &self.tokens;
+        #[cfg(not(target_family = "wasm"))]
+        let details = self.render_ssh_startup_details(cx);
+        #[cfg(not(target_family = "wasm"))]
+        let hint = self
+            .desktop
+            .ssh_failure
+            .as_ref()
+            .and_then(|failure| failure.hint(&self.labels));
+        #[cfg(target_family = "wasm")]
+        let details: Option<AnyElement> = None;
+        #[cfg(target_family = "wasm")]
+        let hint: Option<String> = None;
         div()
             .size_full()
             .flex()
@@ -105,6 +368,8 @@ impl IdeSurface {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(format!("{}: {message}", self.labels.open_failed)),
             )
+            .children(hint)
+            .children(details)
             .child(
                 button_with(
                     tokens,
@@ -180,6 +445,10 @@ impl IdeSurface {
         let width = self
             .tree_width
             .clamp(IDE_TREE_MIN_WIDTH, IDE_TREE_MAX_WIDTH);
+        let seam = oxideterm_gpui_ui::chrome_seam_color(
+            &self.tokens,
+            self.runtime_settings.background_active,
+        );
         let mut tree = div()
             .debug_selector(|| "ide-tree-panel".into())
             .relative()
@@ -188,13 +457,19 @@ impl IdeSurface {
             .h_full()
             .flex()
             .flex_col()
-            .bg(self.ide_bg(self.tokens.ui.bg, IDE_BG_HALF_ALPHA));
+            .border_r_1()
+            .border_color(seam)
+            .bg(self.ide_bg(self.tokens.ui.shell_bg(), IDE_BG_HALF_ALPHA));
 
-        let Some(snapshot) = self.workspace.snapshot().ok() else {
+        let (Some(root), Some(title)) = (
+            self.workspace.project_root(),
+            self.workspace.project_title(),
+        ) else {
             return tree.into_any_element();
         };
-        let root_location = snapshot.project.root.clone();
-        let root_title = snapshot.project.title.clone();
+        let root = root.clone();
+        let root_location = root.clone();
+        let root_title = title.to_owned();
         let tree_scrollbar_handle = self.tree_scroll_handle.0.borrow().base_handle.clone();
         tree = tree
             .child(
@@ -205,8 +480,10 @@ impl IdeSurface {
                     .items_center()
                     .justify_between()
                     .border_b_1()
-                    .border_color(rgb(self.tokens.ui.border))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .border_color(seam)
+                    .text_size(px(self.tokens.metrics.sidebar_title_font_size))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(self.tokens.ui.text_secondary))
                     .child(
                         div()
                             .min_w_0()
@@ -218,7 +495,7 @@ impl IdeSurface {
                                 IDE_ICON_SIZE,
                                 self.tokens.ui.info,
                             ))
-                            .child(div().truncate().child(snapshot.project.title.clone())),
+                            .child(div().truncate().child(root_title.clone())),
                     )
                     .child({
                         let remote_disabled = !self.remote_actions_ready();
@@ -451,7 +728,7 @@ impl IdeSurface {
                     // Tauri's tree is a native browser scroller over fixed-height
                     // rows. GPUI needs `uniform_list` here to keep the same
                     // trackpad feel without laying out every file on each frame.
-                    .child(self.render_tree_rows(snapshot.project.root, cx))
+                    .child(self.render_tree_rows(root, cx))
                     // UniformList owns the actual scroll range through its base
                     // handle; share that handle so the visible thumb and drag
                     // interaction always follow the virtualized file tree.
@@ -532,28 +809,23 @@ impl IdeSurface {
         }
 
         let row_count = rows.len();
-        let selected = self
-            .workspace
-            .file_tree()
-            .selection()
-            .iter()
-            .cloned()
-            .collect::<HashSet<_>>();
-        let loading_paths = Arc::new(self.loading_paths.clone());
+        let selected = self.workspace.file_tree().selected_locations().clone();
         let tokens = self.tokens;
         let entity = cx.entity();
 
         uniform_list(
             "ide-tree-scroll-content",
             row_count,
-            move |range, _window, _cx| {
+            move |range, _window, cx| {
+                let loading_paths = &entity.read(cx).loading_paths;
                 range
-                    .filter_map(|index| rows.get(index).cloned())
-                    .map(|row| {
+                    .filter(|index| *index < rows.len())
+                    .map(|index| {
                         render_tree_row_virtual(
-                            row,
+                            &rows,
+                            index,
                             &selected,
-                            loading_paths.as_ref(),
+                            loading_paths,
                             &tokens,
                             entity.clone(),
                         )
@@ -578,7 +850,7 @@ impl IdeSurface {
         }
 
         let mut rows = Vec::new();
-        self.push_flattened_tree_rows(root, 0, &mut rows);
+        self.push_flattened_tree_rows(&root, 0, &mut rows);
         // FileTreeState owns a revision counter, so the GPUI surface can keep
         // the expensive flattened tree stable across renders while selection
         // and loading state continue to resolve live per row.
@@ -593,25 +865,25 @@ impl IdeSurface {
 
     fn push_flattened_tree_rows(
         &self,
-        directory: IdeLocation,
+        directory: &IdeLocation,
         depth: usize,
         rows: &mut Vec<TreeRenderRow>,
     ) {
         let children = self
             .workspace
             .file_tree()
-            .children(&directory)
-            .map(|children| children.to_vec())
+            .children(directory)
             .unwrap_or_default();
         for entry in children {
-            let expanded = self.workspace.file_tree().is_expanded(&entry.location);
+            let expanded = matches!(entry.kind, FileKind::Directory)
+                && self.workspace.file_tree().is_expanded(&entry.location);
             rows.push(TreeRenderRow {
                 entry: entry.clone(),
                 depth,
                 expanded,
             });
-            if expanded && matches!(entry.kind, FileKind::Directory) {
-                self.push_flattened_tree_rows(entry.location, depth + 1, rows);
+            if expanded {
+                self.push_flattened_tree_rows(&entry.location, depth + 1, rows);
             }
         }
     }

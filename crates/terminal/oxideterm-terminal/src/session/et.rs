@@ -711,8 +711,24 @@ impl TerminalSessionBackend for EtTerminalSession {
         self.parser_state.set_encoding(encoding)
     }
 
+    fn set_graphics_limits(&mut self, limits: crate::GraphicsLimits) {
+        self.parser_state.set_graphics_limits(limits);
+    }
+
     fn set_palette(&mut self, palette: TerminalPalette) {
         self.parser_state.set_palette(palette)
+    }
+
+    fn function_key(&self,n:u8,shift:bool,alt:bool)->Option<std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>> {
+        self.parser_state.display_term().lock().function_key(n,shift,alt)
+    }
+
+    fn set_legacy_keys(&mut self,keys:oxideterm_terminal_engine::attributes::LegacyKeys) {
+        self.parser_state.set_legacy_keys(keys);
+    }
+
+    fn set_emulation_mode(&mut self, mode: crate::TerminalEmulationMode) {
+        self.parser_state.set_emulation_mode(mode);
     }
 
     fn set_unicode_width_policy(&mut self, policy: crate::UnicodeWidthPolicy) {
@@ -721,6 +737,13 @@ impl TerminalSessionBackend for EtTerminalSession {
 
     fn set_output_processor(&mut self, processor: Option<TerminalOutputProcessor>) {
         self.parser_state.set_output_processor(processor)
+    }
+
+    fn set_manual_recording(
+        &mut self,
+        feed: Option<oxideterm_terminal_recording::RecordingFeed>,
+    ) -> Result<()> {
+        self.parser_state.set_manual_recording(feed)
     }
 
     fn set_output_capture(&mut self, capture: crate::OutputCapture) {
@@ -746,7 +769,7 @@ impl TerminalSessionBackend for EtTerminalSession {
         self.parser_state.tmux_local_point(col, row)
     }
 
-    fn tmux_state(&self) -> Option<crate::TmuxUiState> {
+    fn tmux_state(&self) -> Option<std::sync::Arc<crate::TmuxUiState>> {
         self.parser_state.tmux_state()
     }
 

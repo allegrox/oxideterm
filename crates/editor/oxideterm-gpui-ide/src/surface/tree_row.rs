@@ -1,11 +1,13 @@
 fn render_tree_row_virtual(
-    row: TreeRenderRow,
+    rows: &Arc<Vec<TreeRenderRow>>,
+    index: usize,
     selected_locations: &HashSet<IdeLocation>,
     loading_paths: &HashSet<String>,
     tokens: &ThemeTokens,
     entity: Entity<IdeSurface>,
 ) -> AnyElement {
-    let entry = row.entry;
+    let row = &rows[index];
+    let entry = &row.entry;
     let selected = selected_locations.contains(&entry.location);
     let is_dir = matches!(entry.kind, FileKind::Directory);
     let path_key = entry.location.stable_key();
@@ -16,32 +18,56 @@ fn render_tree_row_virtual(
         file_icons::file_icon(&entry.name)
     }
     .with_symlink(matches!(entry.kind, FileKind::Symlink));
+    let modern = tokens.is_modern_shell();
     let row_bg = if selected {
-        rgba((tokens.ui.accent << 8) | IDE_TREE_SELECTED_ALPHA)
+        if modern {
+            if tokens.ui.is_light() {
+                rgb(tokens.ui.bg_card)
+            } else {
+                rgb(tokens.ui.bg_elevated)
+            }
+        } else {
+            rgba((tokens.ui.accent << 8) | IDE_TREE_SELECTED_ALPHA)
+        }
     } else {
         rgba(0x00000000)
     };
-    let left_entry = entry.clone();
-    let right_entry = entry.clone();
+    let left_rows = rows.clone();
+    let right_rows = rows.clone();
     let context_menu_entity = entity.clone();
 
     div()
         .h(px(IDE_ROW_HEIGHT))
         .w_full()
-        .px_1()
+        .when(modern, |row| row.px(px(6.0)))
+        .when(!modern, |row| row.px_1())
         .flex()
         .items_center()
         .gap_1()
         .cursor_pointer()
+        .when(modern, |row| {
+            row.rounded(px(8.0)).when(selected, |row| {
+                row.border_1()
+                    .border_color(oxideterm_gpui_ui::control_border_color(tokens))
+                    .shadow(oxideterm_gpui_ui::surface::modern_pill_shadow(tokens))
+            })
+        })
         .bg(row_bg)
         .text_size(px(tokens.metrics.ui_text_xs))
-        .hover(|style| style.bg(rgba((tokens.ui.bg_hover << 8) | IDE_HOVER_ALPHA)))
+        .when(!selected, |row| {
+            let hover_bg = if modern {
+                oxideterm_gpui_ui::control_soft_hover_color(tokens)
+            } else {
+                rgba((tokens.ui.bg_hover << 8) | IDE_HOVER_ALPHA)
+            };
+            row.hover(move |style| style.bg(hover_bg))
+        })
         .on_mouse_down(MouseButton::Left, {
             move |event: &MouseDownEvent, window, cx| {
                 let _ = entity.update(cx, |this, cx| {
                     window.focus(&this.focus_handle, cx);
                     this.tree_context_menu = None;
-                    this.select_tree_row(left_entry.clone(), event.modifiers, cx);
+                    this.select_tree_row(left_rows[index].entry.clone(), event.modifiers, cx);
                     cx.stop_propagation();
                 });
             }
@@ -50,6 +76,7 @@ fn render_tree_row_virtual(
             move |event: &MouseDownEvent, window, cx| {
                 let _ = context_menu_entity.update(cx, |this, cx| {
                     window.focus(&this.focus_handle, cx);
+                    let right_entry = &right_rows[index].entry;
                     this.open_tree_context_menu(
                         right_entry.location.clone(),
                         matches!(right_entry.kind, FileKind::Directory),
@@ -101,7 +128,7 @@ fn render_tree_row_virtual(
                 } else {
                     tokens.ui.text_muted
                 }))
-                .child(entry.name),
+                .child(entry.name.clone()),
         )
         .into_any_element()
 }

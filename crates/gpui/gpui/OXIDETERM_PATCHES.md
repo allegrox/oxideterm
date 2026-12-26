@@ -11,6 +11,13 @@ The local `gpui` manifest inherits `oxideterm-image-decoder` from
 `[workspace.dependencies]`. Keep that dependency when refreshing upstream;
 the decoder lives in `crates/media/oxideterm-image-decoder`.
 
+Keep the core and native backends on the workspace AccessKit versions from
+[GPUI #336](https://github.com/zed-industries/gpui/pull/336). The original
+0.3.0 manifests select `accesskit_macos` 0.26, which lacks the
+[macOS KVO fix](https://github.com/AccessKit/accesskit/pull/835)
+required when releasing a window observed by AppKit's Touch Bar. Preserve the
+explicit adapter drop in `MacWindow` to break the content-view retain cycle.
+
 [UPSTREAM_BASELINE.toml](./UPSTREAM_BASELINE.toml) records the eight registry
 checksums and each archive's original directory and revision from
 `.cargo_vcs_info.json`. The previous Longbridge snapshot was based on
@@ -49,6 +56,56 @@ packages use the same eight patched packages. Other GPUI dependencies are
 resolved from crates.io, including utility, macro, scheduling,
 platform, and metrics packages. Their registry checksums are enforced by Cargo.
 The old 18-directory CE closure is not the new dependency boundary.
+
+### Selected standalone GPUI fixes on the 0.3.0 baseline
+
+These are backports, not a change to the registry baseline. Keep the local
+two-frame renderer and terminal paint segments when reconciling these patches.
+
+- **Input and shaping** ([#959](https://github.com/zed-industries/gpui/pull/959), [#511](https://github.com/zed-industries/gpui/pull/511), [#1002](https://github.com/zed-industries/gpui/pull/1002), [#988](https://github.com/zed-industries/gpui/pull/988), [#944](https://github.com/zed-industries/gpui/pull/944)).
+  Autorelease attributed substrings, check Option bindings before starting
+  composition, and convert CoreText's upward offsets to GPUI coordinates.
+  Composition still wins over shortcuts; keep Insert and F1–F35 routing.
+  Check both Windows IMM byte counts and the caret position. An empty XIM
+  preedit may clear marked text, never an unrelated selection.
+- **Text caches** ([#766](https://github.com/zed-industries/gpui/pull/766), [#767](https://github.com/zed-industries/gpui/pull/767)).
+  Bound raster entries and pooled width maps; use `hashlink` for one idle
+  wrapper per size and face. Invalidate idle and checked-out widths across font
+  generations. Keep letter spacing on the wrapper, outside the pooled data.
+- **Rendering** ([#310](https://github.com/zed-industries/gpui/pull/310), [#778](https://github.com/zed-industries/gpui/pull/778), [#798](https://github.com/zed-industries/gpui/pull/798), [#803](https://github.com/zed-industries/gpui/pull/803), [#810](https://github.com/zed-industries/gpui/pull/810)).
+  Replay complete flat layers using their recorded bounds. Nested, partial,
+  scaled, animated and native-view operations retain the ordered path. Preserve
+  local path IDs, visibility, filters, braille and prepared glyph batches.
+  Frame-local element data uses the arena; mouse callbacks that can survive
+  replay own their hitbox on the heap. Preserve anonymous hover transitions
+  and the shared state slot used by both element-state APIs.
+- **Window lifecycle** ([#358](https://github.com/zed-industries/gpui/pull/358), [#711](https://github.com/zed-industries/gpui/pull/711), [#757](https://github.com/zed-industries/gpui/pull/757), [#707](https://github.com/zed-industries/gpui/pull/707), [#714](https://github.com/zed-industries/gpui/pull/714), [#636](https://github.com/zed-industries/gpui/pull/636)).
+  On Windows retain posted input-driven frames, pace draw continuations by
+  demand, and poll idle device health and cloaking every 500 ms. Rebind the
+  D3D11 rasterizer per draw and flush on renderer teardown. Include the X11
+  window manager's hidden state in refresh eligibility. Suspend the threaded
+  web mailbox on page hide and restart it on page show without retaining the
+  dispatcher.
+
+#### Backport regression checks
+
+| Test | Regression it catches |
+| --- | --- |
+| `reverse_lookup_keeps_the_first_direct_match_until_font_installation` | An alias replaces the first direct font, or an obsolete reverse mapping survives installation. |
+| `wrapper_pool_evicts_the_least_recently_returned_size` | Returning a hot size fails to refresh its place in the eviction order. |
+| `raster_bounds_never_exceeds_its_cap` | Zoom and glyph churn grow raster bounds beyond the cap, or old bounds survive a font change. |
+| `layout_buffers_shrink_to_recent_demand_after_a_spike` | A short burst leaves both frame caches sized for peak demand. |
+| `font_installation_evicts_idle_widths_and_rejects_late_returns` | Returning an outstanding wrapper restores stale widths after a font change. |
+| `oversized_width_cache_is_discarded_only_on_return` | A large multilingual line loses widths mid-wrap or pins them in the idle pool. |
+| `cold_fields_allocate_lazily_in_the_current_scope` | Plain rows allocate keyboard, drag or accessibility storage, or persistent labels depend on frame memory. |
+| `conditional_styles_use_the_element_arena` | Conditional styles use the wrong allocator or borrow the arena while running user builders. |
+| `interaction_state_is_allocated_only_for_installed_handlers` | An inert label allocates click state or a button eagerly allocates keyboard press state. |
+| `clickable_cursor_needs_no_mouse_move_listeners` | A pointer-only button adds motion handlers or stops updating the cursor and dispatching clicks. |
+| `mouse_listeners_survive_arena_clear_in_dispatch_order` | Clearing the arena drops active callbacks or changes capture and bubble order. |
+| `borrowed_and_owned_element_state_share_a_slot` | Switching between borrowed and owned access loses state between prepaint and paint. |
+| `borrowed_element_state_cannot_be_left_empty` | An uninitialized borrowed slot survives to the next phase. |
+| `ime_rejects_errors_and_decodes_only_returned_bytes` | An IMM error becomes an allocation size or unwritten bytes become input. |
+| `test_ime_shortcut_candidates` | IME candidate routing consumes a bound shortcut or overrides the active key context. |
 
 ### Migration disposition
 
@@ -285,6 +342,21 @@ the actual WGPU uniform.
   sharing a focus handle. Verify direct typing, a single Unicode paste over
   a selection, no preedit or stale commit, and restored ordinary composition.
   Include the standalone unlock window without workspace key bindings.
+
+### macOS Insert and function-key routing (#1028)
+
+- `gpui_macos/src/events.rs`: normalize both AppKit Help and Insert to
+  `insert`. Keep the existing menu equivalent and modifier normalization.
+- `gpui_macos/src/window.rs`: outside composition, offer Insert and F1–F35
+  to GPUI first. Some input methods consume these keys without invoking
+  `doCommandBySelector:`. Unhandled events retain the normal AppKit fallback;
+  never synthesize terminal bytes or replay an event consumed by the IME.
+  Marked text still takes priority. Navigation, paging, deletion and Escape
+  retain their candidate-window behavior even without marked text.
+- Rebase check: keep the native event test (the test-only `NSGraphicsContext`
+  feature exposes AppKit's key-event constructor). With Pinyin and ABC, verify
+  a single Insert enters insert mode in remote Vim, Shift+Insert pastes once,
+  Ctrl+Insert copies, and candidate navigation and cancellation still work.
 
 ### Native fullscreen exit failure delivery
 
@@ -544,6 +616,13 @@ Only use this for balanced, static paint. The caller validates geometry,
 colors, text and interaction damage and keeps its own input handling live.
 Images, callbacks, cursor visibility and animated paths stay outside segments.
 
+Fully visible, unscaled monochrome or subpixel runs on one atlas texture
+can share a conservative bounds-tree entry. The scene retains the first
+instance index, remapped through the stable sort. Replay copies the contiguous
+instances from the preceding scene and recomputes draw order. Mixed textures,
+clipped runs, transforms and visibility groups use normal glyph insertion.
+No second instance store, render target or platform shader changes are needed.
+
 The terminal view's split-pane scene regression checks the actual clipped
 underline and row paint/replay counts across hover, leave and text edits.
 
@@ -630,15 +709,26 @@ moving between, and leaving rows, including repeated movement without extra redr
 existing hover style. Keep the duplicate registration assertion on `hover` for callers that
 do not explicitly compose styles.
 
-### Nested scroll ownership — behavior to recheck
+### Windows page wheels and nested scroll ownership (#1013, #1014)
 
-In `crates/gpui/gpui/src/elements/div.rs` the overflow wheel handler notifies
-the view when the offset changes, but does not stop propagation on that basis.
-`crates/gpui/gpui/src/elements/list.rs` matches Zed 0.3.0: `scroll` returns
-unit and its wheel listener does not consume the event based on movement.
-A child can still explicitly stop propagation. The previous description of
-automatic handoff to an ancestor only at a boundary is not implemented by
-these handlers. Check nested regions with a trackpad before relying on it.
+`gpui_windows/src/events.rs` (sibling package) keeps the Windows
+`WHEEL_PAGESCROLL` sentinel separate from numeric line/character counts.
+`src/interactive.rs` carries signed fractional detents in `ScrollDelta::Pages`.
+Only a viewport can convert a page into pixels. Keep horizontal routing,
+coalescing and the fallback for consumers without a viewport (one logical
+step, e.g. zoom or a remote mouse report) when rebasing.
+
+`src/elements/{div,uniform_list,list}.rs` resolve page steps against the
+visible extent, leaving one complete row of overlap where possible.
+Uniform lists supply the measured row height. A page is clamped at the
+inner boundary; only a subsequent outward tick passes to the parent.
+Use `prevent_default` on movement, not `stop_propagation`: menu dismissal
+and anchor invalidation still observe the wheel. Pixel and line events
+retain upstream behavior, including explicit application-level chaining.
+
+On upgrade, check one-screen, numeric and disabled scrolling on Windows,
+including fractional detents, nested lists and horizontal strips. Keyboard
+navigation is scoped to product views, not a GPUI or terminal key binding.
 
 ### SVG font sources and character fallback
 
@@ -867,6 +957,38 @@ families after the upstream Latin defaults. This lets GPUI resolve fonts on
 desktops that ship Noto Sans CJK SC, Source Han Sans, WenQuanYi, or Droid Sans
 Fallback but lack the upstream families.
 
+### Linux client-side window frames (#1007)
+
+Thanks to [hotime](https://github.com/AnalyseDeCircuit/oxideterm/issues/1007)
+for the reference patch, screenshots and visual checks on deepin 25, UOS 25
+and Ubuntu 24.04, and for the [title bar switch reproducer and size fix](https://github.com/AnalyseDeCircuit/oxideterm/issues/1007#issuecomment-7993535783).
+
+Linux workspaces opt into visible startup bounds with
+`WindowOptions::initial_client_inset`. Other callers keep GPUI's outer-bounds
+contract. The workspace saves the floating inner rectangle, not a tiled size
+or the transparent shadow. Main and detached windows share the same frame:
+theme radius and border, two shadows, and resize bands straddling visible
+edges. A maximized or fullscreen window bypasses the frame and rounded clip.
+The effective decoration mode controls alpha, including asynchronous overrides.
+
+- X11 expands only supported client frames, using the same device-pixel
+  rounding as `_GTK_FRAME_EXTENTS`. Publish extents before mapping and clear
+  them when switching to system decorations. Intersect each monitor with
+  the current virtual desktop's `_NET_WORKAREA`, falling back to monitor bounds.
+  On a live switch, recover the visible size from the old extents before
+  publishing the new ones. Resize only floating windows, even when the old
+  server-side frame hides tiling flags from the application.
+- Wayland converts the visible size once at initial xdg configure, after
+  decoration negotiation. Suppress tiled margins in both the reported inner
+  size and xdg geometry. Never persist a surface-local shadow offset as a
+  global position. For live switches, wait for the compositor's decoration
+  decision and apply it with the corresponding xdg surface configure. Convert
+  the floating restore size once; do not resize constrained windows to it.
+
+When updating GPUI, check repeated floating-window restores at fractional
+scale, partial tiling, maximize/restore, and switching title bars on both
+backends. Check all eight resize targets on a detached tab as well.
+
 ### Wayland window-state restoration
 
 `gpui_linux/src/linux/wayland/window.rs` preserves the application's saved outer
@@ -1069,7 +1191,9 @@ git diff --check
 
 Run platform backends on their matching host: `gpui_platform_macos` on macOS,
 `gpui_platform_windows` on Windows, and `gpui_platform_linux` with its configured
-display dependencies on Linux or FreeBSD. Verify notices with
+display dependencies on Linux or FreeBSD. For #1028, run
+`cargo test --locked -p gpui_platform_macos --features test-support --lib -- ime_priority`
+so GPUI and the Apple renderer expose their test APIs. Verify notices with
 `python3 scripts/release/generate_third_party_notices.py --check` and the native
 packaging helper suites.
 

@@ -505,6 +505,14 @@ pub enum TerminalSessionLogFileMode {
     Overwrite,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TerminalSessionLogSizeLimitPolicy {
+    #[default]
+    Stop,
+    Rotate,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TerminalSessionLogSettings {
@@ -519,6 +527,7 @@ pub struct TerminalSessionLogSettings {
     pub include_control_sequences: bool,
     pub retention_days: i64,
     pub max_file_size_mib: i64,
+    pub size_limit_policy: TerminalSessionLogSizeLimitPolicy,
     pub file_name_template: String,
     pub content_template: String,
     pub file_mode: TerminalSessionLogFileMode,
@@ -535,6 +544,7 @@ impl Default for TerminalSessionLogSettings {
             include_control_sequences: false,
             retention_days: 30,
             max_file_size_mib: 100,
+            size_limit_policy: TerminalSessionLogSizeLimitPolicy::Stop,
             file_name_template: "{date}_{time}_{protocol}_{session}.log".to_string(),
             content_template: "[{timestamp}] {text}".to_string(),
             file_mode: TerminalSessionLogFileMode::Unique,
@@ -687,6 +697,14 @@ pub struct TerminalSettings {
     // Clipboard reads expose local data to remote programs, so legacy settings default to denied.
     #[serde(default)]
     pub osc52_clipboard_read: bool,
+    #[serde(default)]
+    pub osc_notifications: bool,
+    #[serde(default)]
+    pub osc_png_read: bool,
+    #[serde(default)]
+    pub osc_png_write: bool,
+    #[serde(default)]
+    pub local_resume: bool,
     pub copy_on_select: bool,
     pub middle_click_paste: bool,
     // Right-click paste stays opt-in because right click normally opens the
@@ -920,6 +938,10 @@ impl Default for TerminalSettings {
             smart_copy: true,
             osc52_clipboard: true,
             osc52_clipboard_read: false,
+            osc_notifications: false,
+            osc_png_read: false,
+            osc_png_write: false,
+            local_resume: false,
             copy_on_select: false,
             middle_click_paste: false,
             right_click_paste: false,
@@ -1005,7 +1027,7 @@ mod tests {
 
     #[test]
     fn missing_terminal_fields_preserve_legacy_and_safe_defaults() {
-        let defaults: [(&str, bool, fn(&TerminalSettings) -> bool); 12] = [
+        let defaults: [(&str, bool, fn(&TerminalSettings) -> bool); 16] = [
             ("applicationMouseFirst", true, |settings| {
                 settings.application_mouse_first
             }),
@@ -1013,6 +1035,10 @@ mod tests {
             ("osc52ClipboardRead", false, |settings| {
                 settings.osc52_clipboard_read
             }),
+            ("oscNotifications", false, |settings| settings.osc_notifications),
+            ("oscPngRead", false, |settings| settings.osc_png_read),
+            ("oscPngWrite", false, |settings| settings.osc_png_write),
+            ("localResume", false, |settings| settings.local_resume),
             ("confirmBeforeClosingSsh", true, |settings| {
                 settings.confirm_before_closing_ssh
             }),
@@ -1142,6 +1168,16 @@ mod tests {
         assert_eq!(
             settings.session_log.file_mode,
             TerminalSessionLogFileMode::Unique
+        );
+        assert_eq!(
+            settings.session_log.size_limit_policy,
+            TerminalSessionLogSizeLimitPolicy::Stop
+        );
+        let rotated: TerminalSessionLogSettings =
+            serde_json::from_str(r#"{"sizeLimitPolicy":"rotate"}"#).unwrap();
+        assert_eq!(
+            rotated.size_limit_policy,
+            TerminalSessionLogSizeLimitPolicy::Rotate
         );
     }
 

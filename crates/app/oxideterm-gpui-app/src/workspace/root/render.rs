@@ -38,6 +38,9 @@ impl WorkspaceApp {
         &self,
         cx: &Context<Self>,
     ) -> gpui::Div {
+        if self.settings_store.settings().sidebar_ui.zen_mode {
+            return div().flex_none();
+        }
         div().flex_none().on_mouse_down(
             MouseButton::Right,
             Self::sidebar_placement_menu_listener(cx),
@@ -276,16 +279,42 @@ impl WorkspaceApp {
 }
 
 impl WorkspaceApp {
-    pub(in crate::workspace) fn shell_environment(&self) -> ShellEnvironment {
+    pub(in crate::workspace) fn shell_environment(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> ShellEnvironment {
+        let notices = &self.notification_center.notifications;
+        let settings = self.settings_store.settings();
+        let zen_mode = settings.sidebar_ui.zen_mode;
+        let ai = settings.ai.enabled;
+        let unread = self.rails.left.hidden()
+            && !notices.dnd_enabled
+            && (if ai {
+                notices.unread_without_agent_prompts
+            } else {
+                notices.unread_count
+            }) != 0;
         ShellEnvironment {
-            swap_sidebars: self.settings_store.settings().sidebar_ui.swap_sidebars,
+            swap_sidebars: settings.sidebar_ui.swap_sidebars,
+            attention: [
+                !self.detached_local_terminals.is_empty() || unread,
+                ai && self.ai.state.read(cx).sidebar_attention(),
+            ],
+            tab_leading_inset: if cfg!(target_os = "macos") && zen_mode && !window.is_fullscreen() {
+                self.tokens.metrics.titlebar_label_x()
+            } else {
+                0.
+            },
             tokens: self.tokens,
             i18n: self.i18n.clone(),
-            zen_mode: self.settings_store.settings().sidebar_ui.zen_mode,
+            zen_mode,
+            titlebar_visible: self.window_titlebar_visible(window),
+            tabbar_visible: !zen_mode || settings.appearance.zen_mode_keep_tabbar,
             chrome_locked: self.onboarding_disclaimer_locked(),
             chrome_background: self.workspace_chrome_background(self.tokens.ui.shell_bg()),
             divider: self.workspace_chrome_divider(),
-            left_divider: self.workspace_divider_color(self.tokens.ui.border, 0x40),
+            left_divider: self.workspace_chrome_divider(),
         }
     }
 
@@ -296,6 +325,9 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) -> ShellContent {
         self.advance_theme_transition(window, cx);
+        self.rails
+            .fit(window.viewport_size().width.into(), &self.tokens);
+        self.rails.remember_focus(window, cx);
         let window_id = window.window_handle().window_id();
         let previous_tab = self.active_tab_id(cx);
         self.sync_tab_scope(cx);
@@ -525,11 +557,9 @@ impl WorkspaceApp {
         }
         #[cfg(debug_assertions)]
         overlay_layers.push(self.render_rising_notice_probe(cx));
-        let environment = self.shell_environment();
-        let settings = self.settings_store.settings();
+        let environment = self.shell_environment(window, cx);
         let zen_mode = environment.zen_mode;
-        let tabbar_visible = !zen_mode || settings.appearance.zen_mode_keep_tabbar;
-        let titlebar_visible = self.window_titlebar_visible(window);
+        let tabbar_visible = environment.tabbar_visible;
         let effective_titlebar_height = self.window_titlebar_height(window);
         let sidebar_resize_cursor_active =
             self.rails.left.resizing() || self.rails.right.resizing();
@@ -598,6 +628,9 @@ impl WorkspaceApp {
             }),
         )
         .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+            // Dismiss any visible/pending tooltip immediately on press and keep it
+            // suppressed on the same trigger until the pointer leaves.
+            this.suppress_active_workspace_tooltip(cx);
             let Some(target) = this.active_ime_target(cx) else {
                 return;
             };
@@ -635,6 +668,16 @@ impl WorkspaceApp {
                 cx.stop_propagation();
                 return;
             }
+            if let Some(menu) = &mut this.rails.toolbar_menu {
+                if let Some(choice) = menu.key(&event.keystroke.key) {
+                    use oxideterm_gpui_shell::{ShellHost, ShellRequest};
+                    this.request(ShellRequest::ToolbarChoice(choice), window, cx);
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             if this.chrome_menu.is_some() {
                 match event.keystroke.key.as_str() {
                     "escape" => {
@@ -667,7 +710,14 @@ impl WorkspaceApp {
                 cx.stop_propagation();
                 return;
             }
-            if this.audit.read(cx).owns_keyboard(window) {
+            if this.audit.read(cx).owns_keyboard(window)
+                || this
+                    .host_tools_panel
+                    .read(cx)
+                    .toolbar()
+                    .read(cx)
+                    .owns_keyboard(window)
+            {
                 return;
             }
             if this.search_editor_focused(window, cx) {
@@ -811,6 +861,37 @@ impl WorkspaceApp {
             } else if this.handle_transient_workspace_overlay_escape(event, window, cx) {
                 window.prevent_default();
                 cx.stop_propagation();
+            } else if matches!(
+                active_ime_target,
+                Some(WorkspaceImeTarget::AiChatInput | WorkspaceImeTarget::AiMessageEdit)
+            ) && (matches!(event.keystroke.key.as_str(), "enter" | "tab" | "escape")
+                || crate::keybindings::keystroke_matches_action(
+                    &event.keystroke,
+                    "terminal.aiSubmit",
+                    &this.settings_store.settings().keybindings.overrides,
+                ))
+            {
+                // The focused prompt owns these keys before the underlying
+                // SFTP or file manager tab can open a selected file.
+                let _ = this.handle_ai_sidebar_key(event, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            } else if event.keystroke.key == "escape"
+                && this.rails.overlay().is_some()
+                && !this.ai.state.read(cx).sidebar_keyboard_target_focused()
+                && !matches!(
+                    this.active_ime_target(cx),
+                    Some(ime::WorkspaceImeTarget::ActiveSessionSearch)
+                )
+                && this.active_session_manager_input(cx).is_none()
+                && !this.sftp_input_owns_keys(cx)
+                && !this.session_sort_menu_open
+                && this.context_tools_menu.is_none()
+            {
+                this.dismiss_sidebar_overlay(cx);
+                this.rails.restore_focus(&this.focus_handle, window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
             } else if this.handle_privilege_prompt_helper_key(event, window, cx) {
                 window.prevent_default();
                 cx.stop_propagation();
@@ -839,17 +920,12 @@ impl WorkspaceApp {
                 .is_some_and(|tab| tab.kind == TabKind::Sftp)
                 && this.sftp_view().read(cx).dialog.is_none()
                 && this.sftp_view().read(cx).focused_input.is_none()
-                && crate::keybindings::ACTION_DEFINITIONS
-                    .iter()
-                    .any(|definition| {
-                        definition.scope == crate::keybindings::ActionScope::Sftp
-                            && crate::keybindings::keystroke_matches_action(
-                                &event.keystroke,
-                                &definition.id,
-                                &this.settings_store.settings().keybindings.overrides,
-                            )
-                    })
-                && this.handle_sftp_key(event, window, cx)
+                && let Some(action) = crate::keybindings::matched_scoped_action(
+                    &event.keystroke,
+                    crate::keybindings::ActionScope::Sftp,
+                    &this.settings_store.settings().keybindings.overrides,
+                )
+                && this.handle_sftp_key_with_action(event, Some(action), window, cx)
             {
                 window.prevent_default();
                 cx.stop_propagation();
@@ -858,22 +934,16 @@ impl WorkspaceApp {
                 .is_some_and(|tab| tab.kind == TabKind::FileManager)
                 && this.file_manager.read(cx).dialog.is_none()
                 && this.file_manager.read(cx).focused_input.is_none()
-                && crate::keybindings::matched_scoped_action(
+                && let Some(action) = crate::keybindings::matched_scoped_action(
                     &event.keystroke,
                     crate::keybindings::ActionScope::FileManager,
                     &this.settings_store.settings().keybindings.overrides,
                 )
-                .is_some()
-                && this.handle_file_manager_key(event, cx)
+                && this.handle_file_manager_key_with_action(event, Some(action), cx)
             {
                 window.prevent_default();
                 cx.stop_propagation();
-            } else if this.dispatch_registered_keybinding(event, window, cx) {
-                window.prevent_default();
-                cx.stop_propagation();
-            } else if !this.registered_keybinding_matches(event)
-                && this.dispatch_runtime_plugin_keybinding(event, cx)
-            {
+            } else if this.dispatch_workspace_keybinding(event, window, cx) {
                 window.prevent_default();
                 cx.stop_propagation();
             } else if this.forward_terminal_tab_from_capture(event, window, cx) {
@@ -903,7 +973,7 @@ impl WorkspaceApp {
                 let _ = this.handle_graphics_key(event, cx);
                 window.prevent_default();
                 cx.stop_propagation();
-            } else if this.sftp_view().read(cx).focused_input().is_some()
+            } else if this.sftp_input_owns_keys(cx)
                 || this
                     .active_content_tab(cx)
                     .is_some_and(|tab| tab.kind == TabKind::Sftp)
@@ -940,6 +1010,18 @@ impl WorkspaceApp {
                 let _ = this.handle_ai_sidebar_key(event, cx);
                 window.prevent_default();
                 cx.stop_propagation();
+            } else if active_ime_target.is_none()
+                && this.focus_handle.is_focused(window)
+                && this
+                    .active_content_tab(cx)
+                    .is_some_and(|tab| tab.kind == TabKind::Settings)
+                && this.open_settings_select.is_none()
+                && this.settings_views.surface.update(cx, |surface, cx| {
+                    surface.handle_scroll_key(&event.keystroke, window, cx)
+                })
+            {
+                window.prevent_default();
+                cx.stop_propagation();
             }
         }))
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -964,7 +1046,7 @@ impl WorkspaceApp {
             this.update_terminal_quick_commands_resize(event, cx);
             this.update_group_resize(event, cx);
             this.update_split_drag(event, window, cx);
-            this.update_settings_slider_drag(event, cx);
+            this.update_settings_slider_drag(event, window, cx);
             this.update_terminal_cast_seek_drag(event, cx);
             if this.read_only_selection_drag_active() && !event.dragging() {
                 // A platform capture loss can omit the matching mouse-up. The
@@ -990,9 +1072,7 @@ impl WorkspaceApp {
             MouseButton::Left,
             cx.listener(|this, _event: &MouseDownEvent, window, cx| {
                 this.release_active_remote_desktop_inputs(cx);
-                this.dismiss_transient_workspace_overlays_from_outside_pointer(window, cx);
-                this.blur_text_inputs(cx);
-                this.clear_read_only_ime_selection(cx);
+                this.dismiss_workspace_overlays_and_blur_inputs(window, cx);
             }),
         )
         .on_mouse_down(
@@ -1331,18 +1411,38 @@ impl WorkspaceApp {
                 this.go_to_tab(8, window, cx);
             }))
         });
-        let title_row = titlebar_visible.then(|| self.render_title_bar(window, cx));
-        let left_rail = (!zen_mode).then(|| self.render_activity_bar(&environment, cx));
-        let left_body = (!zen_mode && self.rails.left.mounted())
+        let (mut tab_bar, content) =
+            self.render_tab_groups(content, tabbar_visible, &environment, window, cx);
+        let merged_tabs =
+            (self.tokens.is_modern_shell() && !zen_mode && environment.titlebar_visible)
+                .then(|| tab_bar.take())
+                .flatten();
+        let tabs_in_titlebar = merged_tabs.is_some();
+        let title_row = environment
+            .titlebar_visible
+            .then(|| self.render_title_bar(window, &environment, merged_tabs, cx));
+        let left_rail = self
+            .rails
+            .left
+            .rail_mounted()
+            .then(|| self.render_activity_bar(&environment, cx));
+        let left_body = self
+            .rails
+            .left
+            .mounted()
             .then(|| self.render_sidebar_region(window, cx));
         let left_panel = self.rails.left.present(
             left_body,
             !self.rails.left.collapsed(),
             &environment,
-            effective_titlebar_height,
+            effective_titlebar_height
+                + if self.rails.left.floating() && tabbar_visible && !tabs_in_titlebar {
+                    self.tokens.metrics.tabbar_height
+                } else {
+                    0.
+                },
             cx,
         );
-        let (tab_bar, content) = self.render_tab_groups(content, tabbar_visible, window, cx);
         let owner = cx.entity().downgrade();
         // Both columns must finish measuring before a drag target can be invalidated.
         let content = div()
@@ -1354,18 +1454,29 @@ impl WorkspaceApp {
                 });
             })
             .into_any_element();
-        let right_body = (!zen_mode && self.rails.right.mounted())
+        let right_body = self
+            .rails
+            .right
+            .mounted()
             .then(|| self.render_context_right_sidebar_frame(cx));
         let right_visible = self.context_sidebar_visible();
         let right_panel = self.rails.right.present(
             right_body,
             right_visible,
             &environment,
-            effective_titlebar_height,
+            effective_titlebar_height
+                + if self.rails.right.floating() && tabbar_visible && !tabs_in_titlebar {
+                    self.tokens.metrics.tabbar_height
+                } else {
+                    0.
+                },
             cx,
         );
-        let right_rail =
-            (!zen_mode).then(|| self.render_context_activity_bar(window, &environment, cx));
+        let right_rail = self
+            .rails
+            .right
+            .rail_mounted()
+            .then(|| self.render_context_activity_bar(window, &environment, cx));
         let rail = |body| {
             self.sidebar_placement_menu_target(cx)
                 .h_full()
@@ -1403,7 +1514,7 @@ impl WorkspaceApp {
                 root.child(self.zen_exit.hot_zone(top, cx))
                     .when(self.zen_exit.visible(), |root| {
                         let shortcut = tabs::effective_shortcut_label("app.zenMode", &self.settings_store.settings().keybindings.overrides).unwrap_or_default();
-                        let pill = self.zen_exit.pill(top, &root.environment, shortcut, cx);
+                        let pill = self.zen_exit.pill(top, &root.environment, shortcut, &self.rails, cx);
                         root.child(pill)
                     })
             })
@@ -1425,6 +1536,9 @@ impl WorkspaceApp {
             .when_some(self.render_context_tools_menu(window, cx), |root, menu| {
                 root.child(menu)
             })
+            .when_some(self.rails.toolbar_menu.as_ref().map(|menu| {
+                menu.render(&self.settings_store.settings().sidebar_ui, &self.tokens, &self.i18n, window, cx)
+            }), |root, menu| root.child(menu))
             .at(DesktopPortal::ConnectionForm as u16)
             .child(self.connections.form_body())
             .when_some(
@@ -1550,7 +1664,19 @@ impl WorkspaceApp {
             )
             .when(self.terminal.read(cx).broadcast.broadcast_menu_open(), |root| {
                 let placement = if self.settings_store.settings().terminal.command_bar.enabled {
-                    actions::TerminalBroadcastMenuPlacement::Bottom(62.0)
+                    let bar_bottom = self
+                        .select_anchors
+                        .get(&SelectAnchorId::TerminalCommandBar)
+                        .map(|anchor| {
+                            let viewport_h = f32::from(window.viewport_size().height);
+                            (viewport_h - f32::from(anchor.bounds.top()))
+                                .max(oxideterm_gpui_command_sender::toolbar::TERMINAL_COMMAND_TOOLBAR_HEIGHT)
+                                + oxideterm_gpui_command_sender::toolbar::TERMINAL_COMMAND_BAR_POPOVER_GAP
+                        })
+                        .unwrap_or(
+                            oxideterm_gpui_command_sender::toolbar::TERMINAL_COMMAND_BAR_POPOVER_BOTTOM,
+                        );
+                    actions::TerminalBroadcastMenuPlacement::Bottom(bar_bottom)
                 } else {
                     actions::TerminalBroadcastMenuPlacement::Top(
                         effective_titlebar_height + self.tokens.metrics.tabbar_height + 6.0,
@@ -1914,6 +2040,24 @@ impl WorkspaceApp {
             WorkspaceOverlayIntent::ClearTooltip { id: id.to_string() },
             cx,
         );
+    }
+
+    pub(in crate::workspace) fn suppress_workspace_tooltip(
+        &mut self,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_workspace_overlay_intent(
+            WorkspaceOverlayIntent::SuppressTooltip { id: id.to_string() },
+            cx,
+        );
+    }
+
+    pub(in crate::workspace) fn suppress_active_workspace_tooltip(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.apply_workspace_overlay_intent(WorkspaceOverlayIntent::SuppressActiveTooltip, cx)
     }
 
     pub(in crate::workspace) fn clear_all_workspace_tooltips(

@@ -146,10 +146,18 @@ impl TerminalBroadcastState {
     }
 
     pub fn filter_broadcast_targets(&self, source: PaneId, candidates: Vec<PaneId>) -> Vec<PaneId> {
-        let targets: HashSet<_> = self.groups.targets(source).into_iter().collect();
+        let Some(group) = self.groups.target_group(source) else {
+            return Vec::new();
+        };
         candidates
             .into_iter()
-            .filter(|pane| targets.contains(pane))
+            .filter(|pane| {
+                *pane != source
+                    && self
+                        .groups
+                        .member(*pane)
+                        .is_some_and(|m| m.group == group && !m.isolated)
+            })
             .collect()
     }
 }
@@ -243,26 +251,30 @@ impl BroadcastMenu<'_> {
         let anchor_left = trigger_right.map(terminal_broadcast_menu_left_for_trigger_right);
         let theme = tokens.ui;
 
-        let mut menu = context_menu_event_boundary({
-            let menu = div()
+        let mut menu = {
+            use oxideterm_gpui_ui::{
+                SurfaceKind, SurfaceOptions, SurfacePadding, scroll::ScrollableElement,
+                semantic_surface,
+            };
+            context_menu_event_boundary({
+                let menu = semantic_surface(
+                    tokens,
+                    SurfaceOptions::new(SurfaceKind::ElevatedPopover).padding(SurfacePadding::None),
+                )
                 .absolute()
                 .w(px(TERMINAL_BROADCAST_MENU_WIDTH))
                 .max_h(px(TERMINAL_BROADCAST_MENU_MAX_HEIGHT))
-                .rounded(px(tokens.radii.lg))
-                .border_1()
-                .border_color(rgb(theme.border))
-                .bg(rgba((theme.bg_elevated << 8) | 0xf2))
-                .shadow_lg()
                 .p(px(6.0))
                 .text_size(px(12.0));
-            if let Some(left) = anchor_left {
-                menu.left(px(left))
-            } else {
-                menu.right(px(12.0))
-            }
-        })
-        .id("terminal-broadcast-menu-scroll")
-        .overflow_y_scroll()
+                if let Some(left) = anchor_left {
+                    menu.left(px(left))
+                } else {
+                    menu.right(px(12.0))
+                }
+            })
+            .overflow_y_scrollbar()
+            .id("terminal-broadcast-menu-scroll")
+        }
         .child(
             div()
                 .flex()
@@ -342,10 +354,12 @@ impl BroadcastMenu<'_> {
                 ),
         );
 
+        let counts = state.sync_groups().counts();
+        let names: std::collections::HashMap<_, _> = groups.iter().map(|g| (g.id, g)).collect();
         for group in groups {
             let group_id = group.id;
             let selected = selected_group_id == Some(group_id);
-            let member_count = state.sync_groups().panes(Some(group_id)).len();
+            let member_count = counts.get(&Some(group_id)).copied().unwrap_or_default();
             let name = group.name.clone();
             menu = menu.child(
                 div()
@@ -364,16 +378,21 @@ impl BroadcastMenu<'_> {
                         div().size(px(12.0)).into_any_element()
                     })
                     .child(div().flex_1().truncate().child(name))
-                    .child(
+                    .child({
+                        let sync_enabled = state.sync_groups().enabled(Some(group_id));
                         div()
                             .text_size(px(10.0))
-                            .text_color(rgb(theme.accent))
-                            .child(i18n.t(if state.sync_groups().enabled(Some(group_id)) {
+                            .text_color(rgb(if sync_enabled {
+                                theme.accent
+                            } else {
+                                theme.text_muted
+                            }))
+                            .child(i18n.t(if sync_enabled {
                                 "terminal.broadcast.sync_enabled"
                             } else {
                                 "terminal.broadcast.sync_disabled"
-                            })),
-                    )
+                            }))
+                    })
                     .child(
                         div()
                             .text_size(px(10.0))
@@ -533,7 +552,7 @@ impl BroadcastMenu<'_> {
                 }),
         );
         let enabled = state.broadcast_enabled();
-        let selected_count = state.sync_groups().panes(selected_group_id).len();
+        let selected_count = counts.get(&selected_group_id).copied().unwrap_or_default();
         menu = menu.child(
             div()
                 .border_t_1()
@@ -615,7 +634,7 @@ impl BroadcastMenu<'_> {
                             .child(
                                 member
                                     .group
-                                    .and_then(|id| groups.iter().find(|g| g.id == id))
+                                    .and_then(|id| names.get(&id))
                                     .map(|g| g.name.clone())
                                     .unwrap_or_else(|| {
                                         i18n.t("terminal.broadcast.temporary_group")

@@ -132,7 +132,7 @@ pub struct Workspace {
     actions: Vec<ActionDefinition>,
     display_storage: crate::preferences::DisplayStorage,
     pub layout: BrowserTabs,
-    rails: WorkspaceRails,
+    pub(crate) rails: WorkspaceRails,
     strip: Entity<MeasuredTabStrip>,
     drag: Option<SplitDrag>,
     tab_drop: tab_drop::TabDrop,
@@ -143,8 +143,9 @@ pub struct Workspace {
     pub palette: Palette,
     sender: Entity<sender::WebSender>,
     transients: TransientOverlays<ToastContent, ()>,
-    notice_targets: HashMap<u64, NoticeTarget>,
+    notice_targets: Rc<HashMap<u64, NoticeTarget>>,
     deadline: Option<Task<()>>,
+    armed_deadline: Option<Instant>,
     notifications: NotificationState,
     center: Entity<NotificationCenter>,
     pub catalog: Entity<PortableCatalogView>,
@@ -356,7 +357,7 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|bg| bg.includes("notification_center")),
             &notifications,
-            &HashMap::new(),
+            &Rc::default(),
             cx.weak_entity(),
         );
         let center = cx.new(|_| NotificationCenter::new(frame, None));
@@ -406,6 +407,29 @@ impl Workspace {
                 )
             })
         };
+        let mut attention = false;
+        cx.observe(&assistant.read(cx).state.clone(), move |_, state, cx| {
+            let next = state.read(cx).sidebar_attention();
+            if attention != next {
+                attention = next;
+                cx.notify();
+            }
+        })
+        .detach();
+        let mut rails = WorkspaceRails::from_settings(
+            &sidebar,
+            settings.read(cx).settings(cx).ai.enabled || !demo,
+            demo,
+            &tokens,
+        );
+        if !demo
+            || !matches!(
+                rails.section,
+                SidebarSection::Sessions | SidebarSection::Connections
+            )
+        {
+            rails.section = SidebarSection::Sessions;
+        }
         cx.subscribe(
             &assistant,
             |h, _, notice: &crate::ai::ChatSetupNotice, cx| h.notice(notice.0, cx),
@@ -424,28 +448,7 @@ impl Workspace {
             side,
             actions,
             layout,
-            rails: WorkspaceRails::new(
-                RailState::new(
-                    RailSide::Left,
-                    sidebar.width as f32,
-                    sidebar.collapsed,
-                    !sidebar.collapsed,
-                    &tokens,
-                ),
-                RailState::new(
-                    RailSide::Right,
-                    sidebar.ai_sidebar_width as f32,
-                    sidebar.ai_sidebar_collapsed,
-                    !sidebar.ai_sidebar_collapsed,
-                    &tokens,
-                ),
-                SidebarSection::Sessions,
-                if demo {
-                    ContextSidebarPanel::HostTools
-                } else {
-                    ContextSidebarPanel::Assistant
-                },
-            ),
+            rails,
             strip,
             drag: None,
             tab_drop: Default::default(),
@@ -458,8 +461,9 @@ impl Workspace {
                 &tokens,
                 MotionDuration::Control,
             )),
-            notice_targets: HashMap::new(),
+            notice_targets: Rc::default(),
             deadline: None,
+            armed_deadline: None,
             notifications,
             center,
             catalog,
@@ -513,10 +517,19 @@ impl Workspace {
         if self.display_storage.restore_failed {
             self.notice("settings_view.appearance.browser_restore_failed", cx);
         }
-        if self.settings.read(cx).settings(cx).sidebar_ui.zen_mode {
-            self.rails.set_zen_mode(true, true, &self.tokens);
-        }
+        self.restore_host_tool(cx);
         if self.demo {
+            // Returning to a browser tab resumes only a cancelled first read.
+            // Reopening the drawer is a separate, explicit request to enter the page.
+            cx.observe_window_visibility(w, |host, visibility, _, cx| {
+                if let Some(monitor) = &host.tools.monitor {
+                    let visible = visibility.is_visible() && host.monitor_drawer_open(cx);
+                    if monitor.read(cx).visible(cx) != visible {
+                        monitor.update(cx, |m, cx| m.sync_lifecycle(visible, cx));
+                    }
+                }
+            })
+            .detach();
             self.open_demo_preview(w, cx);
         }
         if !self.settings.read(cx).settings(cx).onboarding_completed {
@@ -527,20 +540,75 @@ impl Workspace {
         &self,
         cx: &App,
     ) -> oxideterm_settings_model::browser_preferences::BrowserPreferences {
-        let mut next = self
-            .display_storage
-            .capture(self.settings.read(cx).settings(cx));
-        next.set_rails(
-            (
-                self.rails.left.width().round() as i64,
-                self.rails.left.collapsed(),
-            ),
-            (
-                self.rails.right.width().round() as i64,
-                self.rails.right.collapsed(),
-            ),
-        );
-        next
+        self.display_storage
+            .capture(self.settings.read(cx).settings(cx))
+    }
+
+    fn save_rails(&mut self, cx: &mut Context<Self>) {
+        if self.settings.read(cx).settings(cx).sidebar_ui.zen_mode {
+            return;
+        }
+        let tool = self
+            .tools
+            .monitor
+            .as_ref()
+            .map(|m| oxideterm_settings::HostToolId::from(m.read(cx).active_tool(cx)).as_str());
+        self.settings.update(cx, |s, cx| {
+            s.update_sidebar_layout(cx, |ui| {
+                self.rails.write_settings(ui);
+                if let Some(tool) = tool {
+                    ui.host_tool = tool.into();
+                }
+            })
+        });
+        self.save_display(cx);
+    }
+
+    fn restore_host_tool(&self, cx: &mut Context<Self>) {
+        if let Some(m) = &self.tools.monitor {
+            let tool = ContextSidebarTool::from_preference(
+                &self.settings.read(cx).settings(cx).sidebar_ui.host_tool,
+            );
+            m.read(cx)
+                .graph_controls()
+                .update(cx, |tools, cx| tools.select_tool(tool, cx));
+        }
+    }
+
+    fn schedule_rail_unmount(&mut self, side: RailSide, generation: u64, cx: &mut Context<Self>) {
+        if !self.rails.rail(side).mounted() {
+            return;
+        }
+        let delay =
+            oxideterm_gpui_ui::motion::exit_settle_duration(&self.tokens, MotionDuration::Control);
+        at_deadline(Instant::now() + delay, cx, move |h, _, cx| {
+            if h.rails.rail_mut(side).finish_collapse(generation) {
+                cx.notify();
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn dismiss_sidebar_overlay(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut dismissed_any = false;
+        for (side, generation) in self
+            .rails
+            .dismiss_overlays(&self.tokens)
+            .into_iter()
+            .flatten()
+        {
+            dismissed_any = true;
+            if self.rails.rail(side).collapsed() {
+                self.schedule_rail_unmount(side, generation, cx);
+            }
+        }
+        if !dismissed_any {
+            return false;
+        }
+        self.context_tools_menu = None;
+        self.session_sort_menu_open = false;
+        self.changed(cx);
+        true
     }
 
     pub(crate) fn persist_onboarding(&mut self, enable_ai: bool, cx: &App) -> bool {
@@ -613,8 +681,15 @@ impl Workspace {
             crate::files::file_editor_settings(self.settings.read(cx).settings(cx)),
             cx,
         );
+        let has_wallpaper = self.window_wallpaper().is_some();
         self.assistant.update(cx, |a, cx| {
-            a.environment(self.tokens, self.i18n.clone(), self.ui_font.clone(), cx)
+            a.environment(
+                self.tokens,
+                self.i18n.clone(),
+                self.ui_font.clone(),
+                has_wallpaper,
+                cx,
+            )
         });
         if let Some(m) = &self.tools.monitor {
             m.update(cx, |m, cx| {
@@ -630,6 +705,9 @@ impl Workspace {
     pub(crate) fn toggle_privacy_mode(&mut self, cx: &mut Context<Self>) {
         self.privacy_mode = !self.privacy_mode;
         oxideterm_gpui_ui::set_privacy_mode(self.privacy_mode);
+        self.palette
+            .model
+            .update(cx, |m, cx| m.invalidate_display(cx));
         self.strip.update(cx, |strip, cx| {
             strip.state.exiting_tabs.clear();
             cx.notify();
@@ -651,6 +729,7 @@ impl Workspace {
         self.notifications_notice(self.i18n.t(key), cx);
     }
     pub fn open_page(&mut self, kind: TabKind, key: &'static str, cx: &mut Context<Self>) {
+        self.dismiss_sidebar_overlay(cx);
         if kind == TabKind::SessionManager && self.rails.section == SidebarSection::Connections {
             self.rails
                 .select_section(SidebarSection::Sessions, &self.tokens);
@@ -1036,6 +1115,15 @@ impl Workspace {
         self.fields.view(Field::Marketplace)
     }
     pub fn frame(&mut self, w: &mut Window, cx: &mut Context<Self>) -> ShellContent {
+        self.rails.fit(w.viewport_size().width.into(), &self.tokens);
+        self.rails.remember_focus(w, cx);
+        let visible = self.assistant_visible() && w.is_visible();
+        let ai = self.assistant.read(cx).state.clone();
+        ai.update(cx, |state, cx| {
+            if state.set_sidebar_visible(visible) {
+                cx.notify();
+            }
+        });
         self.remember_file_terminal(cx);
         self.sync_sender_directory(cx);
         let t = self.tokens;
@@ -1043,7 +1131,7 @@ impl Workspace {
         let border = self.chrome_divider();
         let settings = self.settings.read(cx).settings(cx);
         let zen = settings.sidebar_ui.zen_mode;
-        if zen || self.rails.left.collapsed() || self.rails.section != SidebarSection::Sessions {
+        if self.rails.left.collapsed() || self.rails.section != SidebarSection::Sessions {
             self.session_sort_menu_open = false;
             self.session_list.menu = None;
         }
@@ -1060,7 +1148,11 @@ impl Workspace {
                 sidebar: catalog_sidebar,
                 privacy_mode: self.privacy_mode,
                 transition: self.rails.section_transition(SidebarSection::Connections),
-                background: self.chrome_fill(t.ui.shell_bg()),
+                background: if catalog_sidebar {
+                    self.rail_fill(RailSide::Left, t.ui.shell_bg())
+                } else {
+                    self.chrome_fill(t.ui.shell_bg())
+                },
                 divider: border,
                 font: self.ui_font.clone(),
                 chrome_width: self.occupied_rail_width(cx),
@@ -1077,9 +1169,16 @@ impl Workspace {
         }
         let env = ShellEnvironment {
             swap_sidebars: false,
+            attention: [
+                !self.notifications.dnd_enabled && self.notifications.unread_count > 0,
+                ai.read(cx).sidebar_attention(),
+            ],
+            tab_leading_inset: 0.,
             tokens: t,
             i18n: self.i18n.clone(),
             zen_mode: zen,
+            titlebar_visible: !zen && !self.onboarding_locked(),
+            tabbar_visible,
             chrome_locked: self.form.is_some()
                 || self.fields.renaming.is_some()
                 || self.tools.quick.manager_open()
@@ -1093,7 +1192,7 @@ impl Workspace {
                 || self.confirmation.is_some(),
             chrome_background: self.chrome_fill(t.ui.shell_bg()),
             divider: border,
-            left_divider: self.divider(0x40),
+            left_divider: border,
         };
         self.projects.sync_project_mounts(&self.layout, cx);
         self.tab_drop.regions.borrow_mut().clear();
@@ -1151,7 +1250,19 @@ impl Workspace {
             )
         };
         let center = self.with_sender(center, cx);
-        let top = t.metrics.titlebar_height;
+        let merge_tabs = t.is_modern_shell() && !zen && env.titlebar_visible && tabbar_visible;
+        let top = if env.titlebar_visible {
+            t.metrics.titlebar_height
+        } else {
+            0.
+        };
+        let panel_top = |rail: &RailState| {
+            top + if rail.floating() && tabbar_visible && !merge_tabs {
+                t.metrics.tabbar_height
+            } else {
+                0.
+            }
+        };
         let embedded = self
             .files_navigator_visible(cx)
             .then(|| self.embedded_files(cx))
@@ -1163,20 +1274,32 @@ impl Workspace {
                 None => drawer,
             }
         });
-        let left_panel = self
-            .rails
-            .left
-            .present(left, !self.rails.left.collapsed(), &env, top, cx);
+        let left_panel = self.rails.left.present(
+            left,
+            !self.rails.left.collapsed(),
+            &env,
+            panel_top(&self.rails.left),
+            cx,
+        );
+        if let Some(monitor) = &self.tools.monitor {
+            let visible = w.is_visible() && self.monitor_drawer_open(cx);
+            if monitor.read(cx).visible(cx) != visible {
+                monitor.update(cx, |m, cx| m.set_panel_visible(visible, cx));
+            }
+        }
         let right = self
             .rails
             .right
             .mounted()
             .then(|| self.right_drawer(cx))
             .flatten();
-        let right_panel =
-            self.rails
-                .right
-                .present(right, !self.rails.right.collapsed(), &env, top, cx);
+        let right_panel = self.rails.right.present(
+            right,
+            !self.rails.right.collapsed(),
+            &env,
+            panel_top(&self.rails.right),
+            cx,
+        );
         let root = div()
             .id("web-workspace")
             .track_focus(&self.focus)
@@ -1184,6 +1307,17 @@ impl Workspace {
             .text_color(rgb(t.ui.text))
             .bg(bg)
             .capture_key_down(cx.listener(Self::key))
+            .on_key_down(cx.listener(|host, e: &KeyDownEvent, w, cx| {
+                if e.keystroke.key == "escape"
+                    && !host.palette.model.read(cx).is_open()
+                    && host.form.is_none()
+                    && host.dismiss_sidebar_overlay(cx)
+                {
+                    host.rails.restore_focus(&host.focus, w, cx);
+                    w.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
             .on_mouse_move(cx.listener(|h, e: &MouseMoveEvent, w, cx| {
                 h.resize_sender(Some(e), cx);
                 h.resize_embedded_files(
@@ -1225,6 +1359,16 @@ impl Workspace {
         if let Some(target) = self.tab_drop.preview {
             overlays.at(1);
             overlays.extend([target.preview(w, &t)]);
+        }
+        if let Some(menu) = &self.rails.toolbar_menu {
+            overlays.at(60);
+            overlays.extend([menu.render(
+                &self.settings.read(cx).settings(cx).sidebar_ui,
+                &self.tokens,
+                &self.i18n,
+                w,
+                cx,
+            )]);
         }
         if let Some(menu) = self.render_context_tools_menu(w, cx) {
             overlays.at(60);
@@ -1297,6 +1441,7 @@ impl Workspace {
                     px(0.),
                     &env,
                     self.shortcut("app.zenMode", cx).unwrap_or_default(),
+                    &self.rails,
                     cx,
                 )]);
             }
@@ -1327,18 +1472,33 @@ impl Workspace {
             )
             .into_any_element()]);
         overlays.extend(self.transients.render_tooltip(&t));
+        let mut tab_bar = tabbar_visible.then(|| {
+            self.rails
+                .tab_row(self.strip.clone().into_any_element(), true, true, &env, cx)
+        });
+        let merged_tabs = merge_tabs.then(|| tab_bar.take()).flatten();
         ShellContent::Frame(ShellFrameSlots {
             root,
             background: self
                 .window_wallpaper()
                 .and_then(|bg| self.wallpaper_layer(bg)),
-            title_row: (!zen && !self.onboarding_locked()).then(|| self.titlebar(w, cx)),
-            left_rail: Some(self.left_activity_rail(&env, cx)),
-            right_rail: Some(self.right_activity_rail(w, &env, cx)),
+            title_row: env
+                .titlebar_visible
+                .then(|| self.titlebar(w, &env, merged_tabs, cx)),
+            left_rail: self
+                .rails
+                .left
+                .rail_mounted()
+                .then(|| self.left_activity_rail(&env, cx)),
+            right_rail: self
+                .rails
+                .right
+                .rail_mounted()
+                .then(|| self.right_activity_rail(w, &env, cx)),
             left_panel,
             right_panel,
             center,
-            tab_bar: tabbar_visible.then(|| self.strip.clone().into_any_element()),
+            tab_bar,
             overlays,
             environment: env,
         })
@@ -1436,6 +1596,10 @@ impl Workspace {
         !self.rails.right.collapsed() && self.rails.context_panel == ContextSidebarPanel::Assistant
     }
 
+    fn monitor_drawer_open(&self, _cx: &App) -> bool {
+        !self.rails.right.collapsed() && self.rails.context_panel == ContextSidebarPanel::HostTools
+    }
+
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         // Route the frontmost portal before checking focus in the page beneath it.
         if self.onboarding_legal_key(e, cx)
@@ -1529,9 +1693,24 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
+        if let Some(menu) = &mut self.rails.toolbar_menu {
+            if let Some(choice) = menu.key(&e.keystroke.key) {
+                self.request(ShellRequest::ToolbarChoice(choice), w, cx);
+            }
+            w.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.context_tools_key(&e.keystroke.key, w, cx) {
             w.prevent_default();
             cx.stop_propagation();
+            return;
+        }
+        if self.tools.monitor.as_ref().is_some_and(|monitor| {
+            let monitor = monitor.read(cx);
+            monitor.visible(cx) && monitor.toolbar.read(cx).owns_keyboard(w)
+        }) {
             return;
         }
         let page_key = match self.focused_tab().map(|t| &t.kind) {
@@ -1598,6 +1777,8 @@ impl Workspace {
                     || v.handle_file_manager_key(e, file, preview, cx)
             })
         }) {
+        } else if e.keystroke.key == "escape" && self.dismiss_sidebar_overlay(cx) {
+            self.rails.restore_focus(&self.focus, w, cx);
         } else if TerminalCtrlKeys::forwards(&e.keystroke, w, cx) {
             return;
         } else {
@@ -1645,6 +1826,24 @@ impl Workspace {
         cx.stop_propagation();
     }
     fn strip_frame(&self, s: &TabStripState, w: &Window, cx: &Context<Self>) -> TabStripFrame {
+        let program = |tab: &Tab| {
+            if self.privacy_mode {
+                return None;
+            }
+            let id = tab
+                .root_pane
+                .as_ref()?
+                .session_id_for_pane(tab.active_pane_id?)?;
+            let state = &self.sessions.get(&id)?.view.read(cx).program_activity;
+            (!state.records.is_empty() || !state.contexts.is_empty()).then_some(state)
+        };
+        let label = |tab: &Tab| {
+            let mut title = self.display_title(&tab.title);
+            if let Some(state) = program(tab) {
+                title.insert_str(0, &oxideterm_gpui_terminal_view::activity::badge(state));
+            }
+            title
+        };
         let t = self.tokens;
         let tabs = self.layout.main_tabs().map(|(_, t)| t).collect::<Vec<_>>();
         let layout = s.layout(
@@ -1652,7 +1851,7 @@ impl Workspace {
                 (
                     tab.id,
                     s.natural_width(
-                        &tab.title,
+                        &label(tab),
                         t.metrics.tab_close_button_size,
                         self.ui_font.clone(),
                         &t,
@@ -1676,6 +1875,7 @@ impl Workspace {
                     if let TabStripItemKind::Exiting(i) = item.kind {
                         let exit = &s.exiting_tabs[i];
                         return TabVisual {
+                            progress: None,
                             title: self.display_title(&exit.title),
                             tooltip: None,
                             icon: svg()
@@ -1704,14 +1904,26 @@ impl Workspace {
                         oxideterm_gpui_shell::chrome::tab_icon(&tab.kind)
                     };
                     TabVisual {
-                        title: self.display_title(&tab.title),
-                        tooltip: (tab.kind == TabKind::Sftp).then(|| {
-                            format!(
-                                "{} · {}",
-                                self.i18n.t("sidebar.panels.sftp"),
-                                self.display_title(&tab.title)
-                            )
-                        }),
+                        progress: program(tab)
+                            .and_then(|a| oxideterm_gpui_terminal_view::activity::progress(a, &t)),
+                        title: label(tab),
+                        tooltip: program(tab)
+                            .map(|a| {
+                                format!(
+                                    "{}\n{}",
+                                    self.display_title(&tab.title),
+                                    oxideterm_gpui_terminal_view::activity::details(a, &self.i18n)
+                                )
+                            })
+                            .or_else(|| {
+                                (tab.kind == TabKind::Sftp).then(|| {
+                                    format!(
+                                        "{} · {}",
+                                        self.i18n.t("sidebar.panels.sftp"),
+                                        self.display_title(&tab.title)
+                                    )
+                                })
+                            }),
                         icon: svg()
                             .path(icon.path())
                             .text_color(TabVisual::color(
@@ -1743,6 +1955,8 @@ impl Workspace {
                 rgb(t.ui.shell_bg())
             },
             translucent: self.window_wallpaper().is_some(),
+            in_titlebar: t.is_modern_shell()
+                && !self.settings.read(cx).settings(cx).sidebar_ui.zen_mode,
             leading_margin: 0.,
             filler: None,
             quick_actions,
@@ -1810,8 +2024,14 @@ impl Workspace {
         self.arm_deadline(cx);
     }
     fn arm_deadline(&mut self, cx: &mut Context<Self>) {
-        self.deadline = self.transients.next_deadline().map(|d| {
+        let next = self.transients.next_deadline();
+        if self.armed_deadline == next {
+            return;
+        }
+        self.armed_deadline = next;
+        self.deadline = next.map(|d| {
             at_deadline(d, cx, |h, now, cx| {
+                h.armed_deadline = None;
                 h.transients.process_due_deadlines(now);
                 cx.notify();
                 h.arm_deadline(cx);
@@ -1837,7 +2057,59 @@ fn dark(w: &Window) -> bool {
 }
 impl ShellHost for Workspace {
     fn request(&mut self, r: ShellRequest, w: &mut Window, cx: &mut Context<Self>) {
+        use oxideterm_gpui_shell::toolbar_menu::{Area, Choice, ToolbarMenu};
         match r {
+            ShellRequest::CustomizeToolbar(area, position) => {
+                self.context_tools_menu = None;
+                self.session_sort_menu_open = false;
+                let mut menu = ToolbarMenu::new(area, position);
+                match area {
+                    Area::Navigation => menu.navigation(|section| {
+                        self.navigation_label(section, cx)
+                            .map(|key| self.i18n.t(key))
+                    }),
+                    Area::Tools => oxideterm_gpui_host_tools::rail::menu_items(
+                        |entry| match entry {
+                            Some((id, label)) => menu.add(id, label),
+                            None => menu.separator(),
+                        },
+                        &self.i18n,
+                        self.tools.monitor.is_some(),
+                        false,
+                    ),
+                    Area::Terminal => {
+                        use oxideterm_gpui_command_sender::toolbar::BarButton::*;
+                        for (group_index, group) in [
+                            &[Directory][..],
+                            &[Sender, Expand, Horizontal, Vertical][..],
+                            &[Quick, Search][..],
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            if group_index > 0 {
+                                menu.separator();
+                            }
+                            for &button in group {
+                                if button != Quick || self.demo {
+                                    menu.add(button.id(), button.label(&self.i18n));
+                                }
+                            }
+                        }
+                    }
+                }
+                self.rails.toolbar_menu = Some(menu);
+            }
+            ShellRequest::ToolbarChoice(choice) => {
+                if matches!(choice, Choice::Dismiss) {
+                    self.rails.toolbar_menu = None;
+                } else if let Some(menu) = &self.rails.toolbar_menu {
+                    self.settings.update(cx, |s, cx| {
+                        s.edit_preferences(cx, |prefs| menu.apply(choice, &mut prefs.sidebar_ui))
+                    });
+                    App::notify(cx, self.sender.entity_id());
+                }
+            }
             ShellRequest::ExitZen => self.toggle_zen(cx),
             ShellRequest::HoverZenStrip(hovered) => {
                 self.zen_exit.set_hot_zone_hovered(hovered);
@@ -1847,8 +2119,43 @@ impl ShellHost for Workspace {
                 self.zen_exit.set_pill_hovered(hovered);
                 self.zen_hover(hovered, cx);
             }
+            ShellRequest::DismissOverlay => {
+                self.dismiss_sidebar_overlay(cx);
+                return;
+            }
+            ShellRequest::ToggleFloating => {
+                if self.settings.read(cx).settings(cx).sidebar_ui.zen_mode
+                    || self.onboarding_locked()
+                {
+                    return;
+                }
+                self.rails.toggle_floating(&self.tokens);
+                self.save_rails(cx);
+            }
+            ShellRequest::Pin(side) => {
+                if self.settings.read(cx).settings(cx).sidebar_ui.zen_mode {
+                    return;
+                }
+                self.rails.rail_mut(side).toggle_pin(&self.tokens);
+                self.save_rails(cx);
+            }
             ShellRequest::Toggle(side) => {
-                let close = !self.rails.rail_mut(side).collapsed();
+                if self.onboarding_locked() {
+                    return;
+                }
+                let generation = self.rails.rail_mut(side).toggle_whole(&self.tokens);
+                if self.rails.rail(side).collapsed() {
+                    self.schedule_rail_unmount(side, generation, cx);
+                }
+                if !self.rails.rail(side).floating() {
+                    self.save_rails(cx);
+                }
+            }
+            ShellRequest::TogglePanel(side) => {
+                if self.onboarding_locked() {
+                    return;
+                }
+                let close = !self.rails.rail(side).collapsed();
                 self.collapse(side, close, cx);
             }
             ShellRequest::Select(section) => {
@@ -1874,9 +2181,9 @@ impl ShellHost for Workspace {
                 }
                 self.collapse(RailSide::Left, close, cx);
             }
-            ShellRequest::BeginResize(side, _) => {
+            ShellRequest::BeginResize(side) => {
                 let rail = self.rails.rail_mut(side);
-                rail.begin_resize(rail.width(), &self.tokens);
+                rail.begin_resize(&self.tokens);
             }
             ShellRequest::DragResize(x) => {
                 if let Some(side) = self.rails.resizing_side() {
@@ -1885,21 +2192,11 @@ impl ShellHost for Workspace {
                         w.viewport_size().width.into(),
                         self.tokens.metrics.activity_bar_width,
                     );
-                    let (min, max) = match side {
-                        RailSide::Left => (
-                            self.tokens.metrics.sidebar_min_width,
-                            self.tokens.metrics.sidebar_max_width,
-                        ),
-                        RailSide::Right => (
-                            oxideterm_settings::AI_SIDEBAR_ABSOLUTE_MIN_WIDTH,
-                            oxideterm_settings::AI_SIDEBAR_ABSOLUTE_MAX_WIDTH,
-                        ),
-                    };
-                    let width = clamp_responsive_sidebar_width(
+                    let width = self.rails.width_for_drag(
+                        side,
                         width,
                         w.viewport_size().width.into(),
-                        min,
-                        max,
+                        &self.tokens,
                     );
                     self.rails
                         .rail_mut(side)
@@ -1909,7 +2206,7 @@ impl ShellHost for Workspace {
             ShellRequest::EndResize => {
                 if let Some(side) = self.rails.resizing_side() {
                     self.rails.rail_mut(side).end_resize();
-                    self.save_display(cx);
+                    self.save_rails(cx);
                 } else {
                     return;
                 }
@@ -1923,6 +2220,9 @@ impl ShellHost for Workspace {
     }
 }
 impl PaneHost for Workspace {
+    fn overlay_visible(&self, _window: &Window) -> bool {
+        self.rails.overlay().is_some()
+    }
     fn mount_pane(
         &mut self,
         _: TabId,

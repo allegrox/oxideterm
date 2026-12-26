@@ -23,7 +23,8 @@ use std::{
 };
 
 use crate::recording_output::RecordingOutput;
-use crossbeam_channel::Sender as CrossbeamSender;
+pub(crate) mod backlog;
+use backlog::{OutputSender, ReadReports};
 use oxideterm_modem_transfer::{ModemConsumer, ModemConsumerEvent, ModemTransfer};
 use oxideterm_pty::tty::{
     self, EventedPty, EventedReadWrite, PTY_CHILD_EVENT_TOKEN, PTY_READ_WRITE_TOKEN,
@@ -54,10 +55,15 @@ use crate::{
 #[cfg(target_os = "macos")]
 mod read_ahead;
 
+type InputPermit = Option<tokio::sync::OwnedSemaphorePermit>;
+type QueuedCommand = (LocalGraphicsMsg, InputPermit);
+const INPUT_BUDGET: usize = 16 * 1024 * 1024;
+const COMMAND_BURST: usize = 128;
+
 pub(crate) enum LocalGraphicsMsg {
     Input(Cow<'static, [u8]>),
     ObservedInput(Box<LocalObservedInput>),
-    ControlInput(Cow<'static, [u8]>, Option<crate::tmux::ExternalReply>),
+    ControlInput(Vec<Vec<u8>>, Vec<crate::tmux::ExternalReply>),
     AcquireShell(Box<LocalShellAcquisition>),
     ShellInput {
         token: String,
@@ -66,10 +72,16 @@ pub(crate) enum LocalGraphicsMsg {
     },
     CloseShell(String),
     Shutdown,
-    Resize(WindowSize, Option<(u64, Arc<std::sync::atomic::AtomicU64>)>),
+    Resize(
+        WindowSize,
+        Option<crate::TerminalResize>,
+        Option<(u64, Arc<std::sync::atomic::AtomicU64>)>,
+    ),
     SetEncoding(TerminalEncoding),
     SetPalette(TerminalPalette),
+    SetGraphicsLimits(crate::GraphicsLimits),
     SetOutputProcessor(Option<TerminalOutputProcessor>),
+    ManualRecording(Option<oxideterm_terminal_recording::RecordingFeed>),
     SetOutputCapture(crate::OutputCapture),
     SetTriggerRules(Option<Arc<oxideterm_terminal_triggers::CompiledTriggerSet>>),
     StartModemTransfer {
@@ -126,19 +138,22 @@ pub(crate) struct LocalGraphicsEventLoop<U: EventListener> {
     read_ahead: Option<read_ahead::PtyReadAhead>,
     #[cfg(target_os = "macos")]
     read_ahead_unavailable: bool,
+    parse_slice: usize,
+    pub(crate) published_mode: Arc<std::sync::atomic::AtomicU64>,
     pty: tty::Pty,
     process_tree: Arc<crate::LocalPtyProcessTree>,
-    rx: PeekableReceiver<LocalGraphicsMsg>,
-    tx: Sender<LocalGraphicsMsg>,
+    rx: PeekableReceiver<QueuedCommand>,
+    tx: Sender<QueuedCommand>,
+    input_space: Arc<tokio::sync::Semaphore>,
     terminal: Arc<FairMutex<Term<U>>>,
     event_proxy: U,
     protocol_rx: Option<crossbeam_channel::Receiver<Event>>,
     drain_on_exit: bool,
     read_eof: bool,
-    graphics_tx: CrossbeamSender<TerminalGraphicsEvent>,
-    magic_tx: CrossbeamSender<TerminalMagicKind>,
-    event_tx: CrossbeamSender<TerminalEvent>,
-    stats_tx: CrossbeamSender<LocalPtyReadReport>,
+    graphics_tx: OutputSender<TerminalGraphicsEvent>,
+    magic_tx: OutputSender<TerminalMagicKind>,
+    event_tx: OutputSender<TerminalEvent>,
+    stats_tx: Arc<ReadReports>,
     size: TerminalSize,
     graphics_options: GraphicsOptions,
     encoding: TerminalEncoding,
@@ -158,10 +173,10 @@ where
         pty: tty::Pty,
         process_tree: Arc<crate::LocalPtyProcessTree>,
         drain_on_exit: bool,
-        graphics_tx: CrossbeamSender<TerminalGraphicsEvent>,
-        magic_tx: CrossbeamSender<TerminalMagicKind>,
-        terminal_event_tx: CrossbeamSender<TerminalEvent>,
-        stats_tx: CrossbeamSender<LocalPtyReadReport>,
+        graphics_tx: OutputSender<TerminalGraphicsEvent>,
+        magic_tx: OutputSender<TerminalMagicKind>,
+        terminal_event_tx: OutputSender<TerminalEvent>,
+        stats_tx: Arc<ReadReports>,
         size: TerminalSize,
         graphics_options: GraphicsOptions,
         encoding: TerminalEncoding,
@@ -170,14 +185,18 @@ where
     ) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let poll = Arc::new(Poller::new()?);
+        let initial_mode = terminal.lock().mode().bits();
         Ok(Self {
             poll,
             #[cfg(target_os = "macos")]
             read_ahead: None,
             #[cfg(target_os = "macos")]
             read_ahead_unavailable: false,
+            parse_slice: LOCAL_PTY_READ_BUFFER_BYTES,
+            published_mode: Arc::new(std::sync::atomic::AtomicU64::new(initial_mode)),
             pty,
             process_tree,
+            input_space: Arc::new(tokio::sync::Semaphore::new(INPUT_BUDGET)),
             rx: PeekableReceiver::new(rx),
             tx,
             terminal,
@@ -204,8 +223,12 @@ where
         bytes: &[u8],
         lock_wait: &mut Duration,
         expire_sync: bool,
+        checked: Option<crate::output::ScannedText<'_>>,
     ) -> (usize, bool) {
-        for kind in state.magic_scan.scan(bytes) {
+        for kind in state
+            .magic_scan
+            .subscribed(state.output_capture.magic, bytes)
+        {
             let _ = self.magic_tx.send(kind);
         }
 
@@ -222,10 +245,12 @@ where
         let input = if expire_sync {
             Input::Flush
         } else {
-            state.engine.prepare_input(bytes)
+            crate::output::prepare_output(&mut state.engine, bytes, checked)
         };
-        let prepared = matches!(&input, Input::Prepared(_)).then(|| {
-            let (hint, valid) = state.encoding_detector.observe_checked(bytes);
+        let mut prepared = matches!(&input, Input::Prepared(_)).then(|| {
+            let (hint, valid) = state
+                .encoding_detector
+                .observe_with_text(bytes, checked.map(crate::output::ScannedText::text));
             if let Some(hint) = hint {
                 delivery.emit(TerminalEvent::EncodingHint(hint));
             }
@@ -233,10 +258,8 @@ where
 
             (decoded, valid)
         });
-        let lock_started = Instant::now();
-        let mut guard = self.terminal.lock();
-        *lock_wait += lock_started.elapsed();
-        let terminal = &mut *guard;
+        let guard;
+        let mut manual_outputs = Vec::new();
         let mut parsed_bytes = 0usize;
         let mut graphics_events = Vec::new();
         let mut priority_writes = Vec::new();
@@ -245,11 +268,17 @@ where
             let output_events_enabled = state.output_capture.raw;
             let recording_sink = state.recording_sink.as_ref();
             let recording_pending = state.recording_pending.clone();
-            let record_output = output_events_enabled
+            let record_output = state.manual.enabled()
+                || output_events_enabled
                 || recording_sink.is_some_and(oxideterm_audit::RecordingSink::is_enabled);
             let shell_integration = &mut state.shell_integration;
-            state.engine.dispatch(
-                terminal,
+            guard = state.engine.dispatch_locked(
+                || {
+                    let started = Instant::now();
+                    let guard = self.terminal.lock();
+                    *lock_wait += started.elapsed();
+                    guard
+                },
                 size,
                 input,
                 GraphicsTarget::Deferred(&mut graphics_events),
@@ -261,21 +290,18 @@ where
                         proof,
                     } => {
                         parsed_bytes += terminal_bytes.len();
-                        let decoded_late;
-                        let (decoded, valid) = if let Some((decoded, valid)) = &prepared {
-                            (decoded.as_ref(), *valid)
+                        let (decoded, valid) = if let Some((decoded, valid)) = prepared.take() {
+                            (decoded, valid)
                         } else {
                             let (hint, valid) =
                                 state.encoding_detector.observe_checked(terminal_bytes);
                             if let Some(hint) = hint {
                                 delivery.emit(TerminalEvent::EncodingHint(hint));
                             }
-                            decoded_late = output_decoder.decode_to_utf8_bytes(terminal_bytes);
-
-                            (decoded_late.as_ref(), valid)
+                            (output_decoder.decode_to_utf8_bytes(terminal_bytes), valid)
                         };
                         let input =
-                            oxideterm_terminal_engine::ShellInput::new(decoded, valid, proof);
+                            oxideterm_terminal_engine::ShellInput::new(&decoded, valid, proof);
                         let recordable = shell_integration.advance_display(
                             parser,
                             terminal,
@@ -285,13 +311,23 @@ where
                             state.output_capture.printable,
                             &mut delivery,
                         );
+                        output_decoder.recycle(decoded);
                         if !recordable.is_empty() {
                             if let Some(pending) = &recording_pending {
                                 pending.borrow_mut().output(&recordable);
                             }
                             if output_events_enabled {
+                                state.manual.output(&recordable);
                                 delivery.emit(TerminalEvent::Output(recordable));
+                            } else {
+                                manual_outputs.push(recordable);
                             }
+                        }
+                        if delivery.prompt_changes != 0 {
+                            self.prompt_changes.fetch_add(
+                                std::mem::take(&mut delivery.prompt_changes),
+                                std::sync::atomic::Ordering::Release,
+                            );
                         }
                         priority_writes.extend(protocol.drain(terminal, size));
                     }
@@ -330,7 +366,16 @@ where
                 .send(TerminalGraphicsEvent::Batch(graphics_events));
         }
 
+        self.published_mode
+            .store(guard.mode().bits(), std::sync::atomic::Ordering::Release);
         drop(guard);
+        // The parser is the sole producer. A recorder waiting on its own queue
+        // must not prevent a renderer from reading the committed grid.
+        for bytes in manual_outputs {
+            state
+                .shell_integration
+                .recycle_capture(state.manual.output_owned(bytes));
+        }
         delivery.finish();
         state.push_priority_writes(priority_writes);
         (parsed_bytes, graphics_changed)
@@ -340,6 +385,7 @@ where
         &self,
         state: &mut LocalGraphicsState,
         bytes: &[u8],
+        checked: Option<crate::output::ScannedText<'_>>,
         lock_wait: &mut Duration,
     ) -> (usize, bool) {
         let processed_output = state.process_output(bytes);
@@ -348,7 +394,8 @@ where
         let mut parsed = 0;
         let mut changed = false;
         for bytes in guarded.chunks() {
-            let (count, next_changed) = self.advance_guarded_bytes(state, bytes, lock_wait, false);
+            let (count, next_changed) =
+                self.advance_guarded_bytes(state, bytes, lock_wait, false, checked);
             parsed += count;
             changed |= next_changed;
         }
@@ -380,8 +427,88 @@ where
         } else {
             bytes
         };
-        let events = state.modem_consumer.process_server_output(bytes);
-        self.handle_modem_consumer_events(state, events, lock_wait)
+        let (events, csi_only, checked) = state.modem_consumer.filter_with_scan(bytes);
+        if let Some(events) = events {
+            self.handle_modem_consumer_events(state, events, lock_wait)
+        } else if csi_only
+            && state
+                .tmux_controller
+                .as_ref()
+                .is_some_and(|tmux| tmux.at_terminal_boundary())
+        {
+            // Only the untouched wire slice is certified. Keep the reader's
+            // budget in raw bytes even when a transform changes its length.
+            let (_, changed) = self.advance_plain_output(state, bytes, checked, lock_wait);
+            (bytes.len(), changed)
+        } else {
+            self.advance_tmux_output(state, bytes, lock_wait)
+        }
+    }
+
+    fn advance_tmux_output(
+        &self,
+        state: &mut LocalGraphicsState,
+        bytes: &[u8],
+        lock_wait: &mut Duration,
+    ) -> (usize, bool) {
+        let mut graphics_changed = false;
+        let mut controller = state
+            .tmux_controller
+            .take()
+            .expect("local tmux controller must remain owned by the reader state");
+        let manual = state.manual.clone();
+        let record_output = manual.enabled()
+            || state.output_capture.raw
+            || state
+                .recording_sink
+                .as_ref()
+                .is_some_and(oxideterm_audit::RecordingSink::is_enabled);
+        let recording_pending = state.recording_pending.clone();
+        let output_events_enabled = state.output_capture.raw;
+        let capture = crate::OutputCapture {
+            raw: record_output,
+            ..state.output_capture
+        };
+        let result = controller.advance(
+            bytes,
+            |terminal_bytes| {
+                let (_, changed) =
+                    self.advance_plain_output(state, terminal_bytes, None, lock_wait);
+                graphics_changed |= changed;
+            },
+            capture,
+            |event| {
+                if let TerminalEvent::Output(bytes) = &event {
+                    if let Some(pending) = &recording_pending {
+                        pending.borrow_mut().output(bytes);
+                    }
+                    manual.output(bytes);
+                    if !output_events_enabled {
+                        return;
+                    }
+                }
+                let _ = self.event_tx.send(event);
+            },
+        );
+        state.tmux_controller = Some(controller);
+        match result {
+            Ok(outcome) => {
+                if outcome.entered {
+                    state.utf8_guard = Utf8ResidualGuard::default();
+                    let _ = self
+                        .graphics_tx
+                        .send(TerminalGraphicsEvent::Delete { id: None });
+                }
+                state.push_tmux_writes(outcome.commands, outcome.replies, None);
+                graphics_changed |= outcome.changed;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "tmux control stream was rejected");
+                // An empty control command asks tmux to detach this client.
+                state.push_priority_write(Cow::Borrowed(b"\n"));
+            }
+        }
+        (bytes.len(), graphics_changed)
     }
 
     fn handle_modem_consumer_events(
@@ -395,61 +522,9 @@ where
         for event in events {
             match event {
                 ModemConsumerEvent::WriteTerminal(bytes) => {
-                    let byte_len = bytes.len();
-                    let mut controller = state
-                        .tmux_controller
-                        .take()
-                        .expect("local tmux controller must remain owned by the reader state");
-                    let record_output = state.output_capture.raw
-                        || state
-                            .recording_sink
-                            .as_ref()
-                            .is_some_and(oxideterm_audit::RecordingSink::is_enabled);
-                    let recording_pending = state.recording_pending.clone();
-                    let output_events_enabled = state.output_capture.raw;
-                    let capture = crate::OutputCapture {
-                        raw: record_output,
-                        ..state.output_capture
-                    };
-                    let result = controller.advance(
-                        &bytes,
-                        |terminal_bytes| {
-                            let (_, changed) =
-                                self.advance_plain_output(state, terminal_bytes, lock_wait);
-                            graphics_changed |= changed;
-                        },
-                        capture,
-                        |event| {
-                            if let TerminalEvent::Output(bytes) = &event {
-                                if let Some(pending) = &recording_pending {
-                                    pending.borrow_mut().output(bytes);
-                                }
-                                if !output_events_enabled {
-                                    return;
-                                }
-                            }
-                            let _ = self.event_tx.send(event);
-                        },
-                    );
-                    state.tmux_controller = Some(controller);
-                    match result {
-                        Ok(outcome) => {
-                            if outcome.entered {
-                                state.utf8_guard = Utf8ResidualGuard::default();
-                                let _ = self
-                                    .graphics_tx
-                                    .send(TerminalGraphicsEvent::Delete { id: None });
-                            }
-                            state.push_tmux_writes(outcome.commands, outcome.replies);
-                            graphics_changed |= outcome.changed;
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "tmux control stream was rejected");
-                            // An empty control command asks tmux to detach this client.
-                            state.push_priority_write(Cow::Borrowed(b"\n"));
-                        }
-                    }
-                    parsed_bytes = parsed_bytes.saturating_add(byte_len);
+                    let (count, changed) = self.advance_tmux_output(state, &bytes, lock_wait);
+                    parsed_bytes += count;
+                    graphics_changed |= changed;
                 }
                 ModemConsumerEvent::SendServer(bytes) => {
                     state.push_priority_write(Cow::Owned(bytes));
@@ -469,16 +544,27 @@ where
     }
 
     fn flush_synchronized(&self, state: &mut LocalGraphicsState, eof: bool) {
+        if eof && let Some(mut controller) = state.tmux_controller.take() {
+            let mut wait = Duration::ZERO;
+            controller.finish_terminal(|bytes| {
+                self.advance_plain_output(state, bytes, None, &mut wait);
+            });
+            state.tmux_controller = Some(controller);
+        }
         if state.engine.sync_due(eof) {
             let mut wait = Duration::ZERO;
-            self.advance_guarded_bytes(state, &[], &mut wait, true);
+            self.advance_guarded_bytes(state, &[], &mut wait, true, None);
+        }
+        if eof {
+            self.terminal.lock().finish_peer();
         }
         if let Some(controller) = &mut state.tmux_controller
             && controller
                 .sync_deadline()
                 .is_some_and(|at| eof || at <= Instant::now())
         {
-            let record = state.output_capture.raw
+            let record = state.manual.enabled()
+                || state.output_capture.raw
                 || state
                     .recording_sink
                     .as_ref()
@@ -494,6 +580,7 @@ where
                         if let Some(pending) = &state.recording_pending {
                             pending.borrow_mut().output(bytes);
                         }
+                        state.manual.output(bytes);
                         if !state.output_capture.raw {
                             return;
                         }
@@ -501,7 +588,7 @@ where
                     let _ = self.event_tx.send(event);
                 },
             );
-            state.push_tmux_writes(outcome.commands, outcome.replies);
+            state.push_tmux_writes(outcome.commands, outcome.replies, None);
         }
     }
 
@@ -528,12 +615,17 @@ where
     pub(crate) fn channel(&self) -> LocalGraphicsEventLoopSender {
         LocalGraphicsEventLoopSender {
             sender: self.tx.clone(),
+            input_space: self.input_space.clone(),
             poller: self.poll.clone(),
         }
     }
 
     fn drain_recv_channel(&mut self, state: &mut LocalGraphicsState, child_exited: bool) -> bool {
-        while let Some(msg) = self.rx.recv() {
+        let mut remaining = COMMAND_BURST;
+        while remaining > 0
+            && let Some((msg, permit)) = self.rx.recv()
+        {
+            remaining -= 1;
             match msg {
                 LocalGraphicsMsg::AcquireShell(request) => {
                     let LocalShellAcquisition {
@@ -571,6 +663,7 @@ where
                 } => {
                     if state.owns_shell_channel(&token) {
                         let mut write = Writing::new(Cow::Owned(std::mem::take(&mut *bytes)));
+                        write.permit = permit;
                         write.shell_completion = Some((token, written));
                         state.write_list.push_back(write);
                     }
@@ -596,6 +689,7 @@ where
                     {
                         let mut writing =
                             Writing::new(Cow::Owned(std::mem::take(&mut *input.bytes)));
+                        writing.permit = permit;
                         writing.observed = Some(input);
                         state.write_list.push_back(writing);
                     } else {
@@ -604,23 +698,36 @@ where
                 }
                 LocalGraphicsMsg::Input(input) => {
                     if !state.shell_channel_active() {
-                        state.write_list.push_back(Writing::new(input));
+                        let mut write = Writing::new(input);
+                        write.permit = permit;
+                        state.write_list.push_back(write);
                     }
                 }
                 LocalGraphicsMsg::ControlInput(input, reply) => {
                     if !state.shell_channel_active() {
-                        state.push_external_tmux_write(input, reply);
+                        state.push_tmux_writes(
+                            input,
+                            reply.into_iter().map(crate::tmux::ReplyTag::External),
+                            permit,
+                        );
                     }
                 }
-                LocalGraphicsMsg::Resize(mut window_size, mut completion) => {
+                LocalGraphicsMsg::Resize(mut window_size, mut measured, mut completion) => {
                     // Only adjacent resizes can supersede one another; input and
                     // protocol controls keep their position in the command stream.
-                    while matches!(self.rx.peek(), Some(LocalGraphicsMsg::Resize(..))) {
-                        let Some(LocalGraphicsMsg::Resize(next, next_completion)) = self.rx.recv()
+                    while remaining > 0
+                        && matches!(self.rx.peek(), Some((LocalGraphicsMsg::Resize(..), _)))
+                    {
+                        remaining -= 1;
+                        let Some((
+                            LocalGraphicsMsg::Resize(next, next_metrics, next_completion),
+                            _,
+                        )) = self.rx.recv()
                         else {
                             unreachable!()
                         };
                         window_size = next;
+                        measured = next_metrics;
                         if next_completion.is_some() {
                             completion = next_completion;
                         }
@@ -635,7 +742,7 @@ where
                     };
                     {
                         let mut terminal = self.terminal.lock();
-                        terminal.resize(self.size);
+                        terminal.resize_with_area(self.size, measured.and_then(|r| r.area()));
                         // Synchronous callers may already have resized the grid,
                         // including a round trip back to the worker's current size.
                         state
@@ -649,6 +756,7 @@ where
                         let _ = self.graphics_tx.send(changes);
                     }
                     if grid_changed {
+                        state.manual.resize(self.size.cols, self.size.rows);
                         if let Some(pending) = &state.recording_pending {
                             pending
                                 .borrow_mut()
@@ -656,7 +764,8 @@ where
                         }
                     }
                     if let Some(controller) = state.tmux_controller.as_mut() {
-                        controller.resize(self.size);
+                        let outcome = controller.resize(self.size, measured);
+                        state.push_tmux_writes(outcome.commands, outcome.replies, None);
                     }
                     if let Some((sequence, completed)) = completion {
                         completed.store(sequence, std::sync::atomic::Ordering::Release);
@@ -666,6 +775,22 @@ where
                 LocalGraphicsMsg::SetEncoding(encoding) => {
                     state.set_encoding(encoding);
                 }
+                LocalGraphicsMsg::SetGraphicsLimits(limits) => {
+                    self.graphics_options.set_limits(limits);
+                    let mut events = Vec::new();
+                    let mut changed = state
+                        .engine
+                        .set_graphics_limits(limits, GraphicsTarget::Deferred(&mut events));
+                    for event in events {
+                        let _ = self.graphics_tx.send(event);
+                    }
+                    if let Some(controller) = &mut state.tmux_controller {
+                        changed |= controller.set_graphics_limits(limits);
+                    }
+                    if changed {
+                        self.event_proxy.send_event(Event::Wakeup);
+                    }
+                }
                 LocalGraphicsMsg::SetPalette(palette) => {
                     state.protocol.palette = palette;
                     self.terminal.lock().notify_palette_changed();
@@ -674,6 +799,9 @@ where
                     state.output_processor = processor;
                     state.utf8_guard = Utf8ResidualGuard::default();
                     state.privilege_prompt = TerminalPrivilegePromptStream::default();
+                }
+                LocalGraphicsMsg::ManualRecording(feed) => {
+                    state.manual.set(feed, self.size.cols, self.size.rows);
                 }
                 LocalGraphicsMsg::SetOutputCapture(capture) => {
                     state.output_capture = capture;
@@ -700,8 +828,12 @@ where
                         // The protocol terminator and next prompt can arrive in
                         // one PTY read, so render bytes the worker did not consume.
                         let mut lock_wait = Duration::ZERO;
-                        let (parsed_bytes, graphics_changed) =
-                            self.advance_plain_output(state, &trailing_output, &mut lock_wait);
+                        let (parsed_bytes, graphics_changed) = self.advance_plain_output(
+                            state,
+                            &trailing_output,
+                            None,
+                            &mut lock_wait,
+                        );
                         if graphics_changed || parsed_bytes > 0 {
                             self.event_proxy.send_event(Event::Wakeup);
                         }
@@ -719,13 +851,19 @@ where
             }
         }
 
+        if remaining == 0 && self.rx.peek().is_some() {
+            let _ = self.poll.notify();
+        }
         true
     }
 
+    fn output_ready(&self) -> bool {
+        self.graphics_tx.ready() && self.magic_tx.ready() && self.event_tx.ready()
+    }
     fn pty_read(
         &mut self,
         state: &mut LocalGraphicsState,
-        buf: &mut [u8],
+        buf: &mut Vec<u8>,
         #[cfg(target_os = "macos")] exiting: bool,
     ) -> io::Result<LocalPtyReadReport> {
         if !state.flush_recording() {
@@ -735,6 +873,7 @@ where
             });
         }
         let mut processed = 0;
+        let before = state.engine.display_revision();
         let mut raw_bytes = 0;
         let mut max_data_chunk_bytes = 0;
         let mut output_processing_duration = Duration::ZERO;
@@ -767,24 +906,31 @@ where
             } else {
                 None
             };
-            #[cfg(target_os = "macos")]
-            let read = if let Some(batch) = &batch {
-                let remaining = LOCAL_MAX_LOCKED_PARSE_BYTES - raw_bytes;
-                let budget = if state.shell_channel.is_some()
-                    || state.modem_consumer.active_transfer().is_some()
+            // Keep a full turn bounded even when control traffic produces no text.
+            let remaining = LOCAL_MAX_LOCKED_PARSE_BYTES - raw_bytes;
+            let budget = remaining.min(
+                if state.shell_channel.is_some() || state.modem_consumer.active_transfer().is_some()
                 {
-                    remaining.min(LOCAL_PTY_READ_BUFFER_BYTES)
+                    LOCAL_PTY_READ_BUFFER_BYTES
                 } else {
-                    // Give keyboard traffic an admission point inside a large read-ahead batch.
-                    remaining.min(2 * LOCAL_PTY_READ_BUFFER_BYTES)
-                };
-                Ok(batch.prefix(budget))
-            } else {
-                let limit = buf.len().min(LOCAL_MAX_LOCKED_PARSE_BYTES - raw_bytes);
-                self.pty.reader().read(&mut buf[..limit]).map(|n| &buf[..n])
-            };
+                    self.parse_slice
+                },
+            );
+            #[cfg(target_os = "macos")]
+            let buffered = batch.as_ref().map(|b| b.prefix(budget));
             #[cfg(not(target_os = "macos"))]
-            let read = self.pty.reader().read(buf).map(|n| &buf[..n]);
+            let buffered: Option<&[u8]> = None;
+            let read = if let Some(bytes) = buffered {
+                Ok(bytes)
+            } else {
+                if buf.len() < budget {
+                    buf.resize(budget, 0);
+                }
+                self.pty
+                    .reader()
+                    .read(&mut buf[..budget])
+                    .map(|n| &buf[..n])
+            };
             let bytes = match read {
                 Ok([]) => {
                     self.read_eof = true;
@@ -816,7 +962,7 @@ where
                     .unwrap()
                     .consume(batch, chunk_bytes);
             } else {
-                buf[..chunk_bytes].zeroize();
+                read_ahead::clear_consumed(&mut buf[..chunk_bytes]);
                 // Sparse prompts stay on the event loop. Only sustained output
                 // warrants a second reader and its bounded four-slot pool.
                 if !exiting
@@ -839,8 +985,18 @@ where
                     }
                 }
             }
+            #[cfg(not(target_os = "macos"))]
+            buf[..chunk_bytes].zeroize();
             terminal_lock_wait_duration += lock_wait;
-            output_processing_duration += processing_started.elapsed().saturating_sub(lock_wait);
+            let cost = processing_started.elapsed();
+            output_processing_duration += cost.saturating_sub(lock_wait);
+            self.parse_slice = crate::backpressure::next_parse_slice(
+                self.parse_slice,
+                chunk_bytes,
+                cost,
+                LOCAL_PTY_READ_BUFFER_BYTES,
+                LOCAL_MAX_LOCKED_PARSE_BYTES,
+            );
             max_data_chunk_bytes = max_data_chunk_bytes.max(chunk_bytes);
             graphics_changed |= changed;
 
@@ -850,12 +1006,13 @@ where
             } else {
                 processed
             };
-            if !state.flush_recording()
+            if !self.output_ready()
+                || !state.flush_recording()
                 || budget_used >= LOCAL_MAX_LOCKED_PARSE_BYTES
                 || output_processing_duration + terminal_lock_wait_duration >= PARSER_TURN_BUDGET
                 || self.rx.peek().is_some()
-                || (cfg!(target_os = "macos")
-                    && (raw_bytes >= LOCAL_MAX_LOCKED_PARSE_BYTES || state.needs_write()))
+                || raw_bytes >= LOCAL_MAX_LOCKED_PARSE_BYTES
+                || state.needs_write()
             {
                 budget_exhausted = true;
                 break;
@@ -866,7 +1023,7 @@ where
             self.pty_write(state)?;
         }
 
-        if graphics_changed || (state.engine.sync_bytes_count() < processed && processed > 0) {
+        if graphics_changed || state.engine.display_revision() != before {
             self.event_proxy.send_event(Event::Wakeup);
         }
 
@@ -896,8 +1053,13 @@ where
 
         let mut terminal_lock_wait_duration = Duration::ZERO;
         let processing_started = Instant::now();
-        let (processed, graphics_changed) =
-            self.advance_guarded_bytes(state, &residual, &mut terminal_lock_wait_duration, false);
+        let (processed, graphics_changed) = self.advance_guarded_bytes(
+            state,
+            &residual,
+            &mut terminal_lock_wait_duration,
+            false,
+            None,
+        );
         let output_processing_duration = processing_started
             .elapsed()
             .saturating_sub(terminal_lock_wait_duration);
@@ -1022,21 +1184,10 @@ where
                             }
                         }
                         if current.finished() {
-                            if let Some(reply) = current.tmux_reply.take() {
-                                if let Some(controller) = state.tmux_controller.as_ref() {
-                                    match reply {
-                                        TmuxWriteReply::Internal(reply) => {
-                                            controller.register_written_reply(reply)
-                                        }
-                                        TmuxWriteReply::External(Some(reply)) => controller
-                                            .register_written_reply(
-                                                crate::tmux::ReplyTag::External(reply),
-                                            ),
-                                        TmuxWriteReply::External(None) => {
-                                            controller.register_external_write()
-                                        }
-                                    }
-                                }
+                            if let Some(reply) = current.tmux_reply.take()
+                                && let Some(controller) = state.tmux_controller.as_ref()
+                            {
+                                controller.register_written_reply(reply);
                             }
                             state.goto_next();
                             break 'write_one;
@@ -1109,7 +1260,7 @@ where
                 }
                 let mut child_exited = false;
                 let mut trailing_flushed = false;
-                let mut buf = [0u8; LOCAL_PTY_READ_BUFFER_BYTES];
+                let mut buf = Zeroizing::new(vec![0u8; LOCAL_PTY_READ_BUFFER_BYTES]);
                 let poll_opts = PollMode::Level;
                 let mut interest = PollingEvent::readable(0);
 
@@ -1121,7 +1272,7 @@ where
                 let mut events = Events::with_capacity(NonZeroUsize::new(1024).unwrap());
 
                 'event_loop: loop {
-                    let recording_ready = state.flush_recording();
+                    let recording_ready = self.output_ready() && state.flush_recording();
                     let sync_deadline = state
                         .engine
                         .sync_deadline()
@@ -1155,7 +1306,7 @@ where
                     }
 
                     let modem_writes_queued = self.flush_modem_server_writes(&mut state);
-                    let recording_ready = state.flush_recording();
+                    let recording_ready = self.output_ready() && state.flush_recording();
                     // Activity notifications are not timeouts. A spare-buffer
                     // handoff must not commit an incomplete synchronized frame.
                     if recording_ready {
@@ -1214,7 +1365,8 @@ where
                                     continue;
                                 }
 
-                                if event.readable && state.flush_recording() {
+                                if event.readable && self.output_ready() && state.flush_recording()
+                                {
                                     match self.pty_read(
                                         &mut state,
                                         &mut buf,
@@ -1266,7 +1418,7 @@ where
                         break 'event_loop;
                     }
 
-                    if child_exited && state.flush_recording() {
+                    if child_exited && self.output_ready() && state.flush_recording() {
                         if self.drain_on_exit && !self.read_eof {
                             match self.pty_read(
                                 &mut state,
@@ -1308,10 +1460,13 @@ where
                     self.queue_protocol_replies(&mut state);
                     let needs_write = state.needs_write();
                     #[cfg(target_os = "macos")]
-                    let needs_read =
-                        !self.read_eof && self.read_ahead.is_none() && state.flush_recording();
+                    let needs_read = !self.read_eof
+                        && self.output_ready()
+                        && self.read_ahead.is_none()
+                        && state.flush_recording();
                     #[cfg(not(target_os = "macos"))]
-                    let needs_read = !self.read_eof && state.flush_recording();
+                    let needs_read =
+                        !self.read_eof && self.output_ready() && state.flush_recording();
                     if needs_write != interest.writable || needs_read != interest.readable {
                         interest.writable = needs_write;
                         interest.readable = needs_read;
@@ -1336,23 +1491,19 @@ where
             || report.budget_exhausted
             || report.recording_backpressured
         {
-            let _ = self.stats_tx.send(report);
+            self.stats_tx.publish(report);
         }
     }
 }
 
 struct Writing {
+    permit: InputPermit,
     source: Cow<'static, [u8]>,
     written: usize,
     modem_completion: Option<(ModemTransfer, usize)>,
-    tmux_reply: Option<TmuxWriteReply>,
+    tmux_reply: Option<crate::tmux::ReplyTag>,
     shell_completion: Option<(String, oneshot::Sender<()>)>,
     observed: Option<Box<LocalObservedInput>>,
-}
-
-enum TmuxWriteReply {
-    Internal(crate::tmux::ReplyTag),
-    External(Option<crate::tmux::ExternalReply>),
 }
 
 pub(crate) struct LocalGraphicsNotifier(pub(crate) LocalGraphicsEventLoopSender);
@@ -1371,13 +1522,16 @@ impl Notify for LocalGraphicsNotifier {
 
 impl OnResize for LocalGraphicsNotifier {
     fn on_resize(&mut self, window_size: WindowSize) {
-        let _ = self.0.send(LocalGraphicsMsg::Resize(window_size, None));
+        let _ = self
+            .0
+            .send(LocalGraphicsMsg::Resize(window_size, None, None));
     }
 }
 
 #[derive(Debug)]
 pub(crate) enum EventLoopSendError {
     Io(io::Error),
+    Full(Box<mpsc::SendError<LocalGraphicsMsg>>),
     Send(Box<mpsc::SendError<LocalGraphicsMsg>>),
 }
 
@@ -1385,6 +1539,7 @@ impl Display for EventLoopSendError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(error) => error.fmt(f),
+            Self::Full(_) => io::Error::from(ErrorKind::WouldBlock).fmt(f),
             Self::Send(error) => error.fmt(f),
         }
     }
@@ -1394,6 +1549,7 @@ impl std::error::Error for EventLoopSendError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => error.source(),
+            Self::Full(_) => None,
             Self::Send(error) => error.source(),
         }
     }
@@ -1401,7 +1557,8 @@ impl std::error::Error for EventLoopSendError {
 
 #[derive(Clone)]
 pub(crate) struct LocalGraphicsEventLoopSender {
-    sender: Sender<LocalGraphicsMsg>,
+    sender: Sender<QueuedCommand>,
+    input_space: Arc<tokio::sync::Semaphore>,
     poller: Arc<Poller>,
 }
 
@@ -1424,9 +1581,32 @@ impl LocalGraphicsEventLoopSender {
     }
 
     pub(crate) fn send(&self, msg: LocalGraphicsMsg) -> Result<(), EventLoopSendError> {
+        // Admission covers both the command queue and short writes in the PTY
+        // thread. Always leave control messages (notably shutdown) reachable.
+        let charge = match &msg {
+            LocalGraphicsMsg::Input(bytes) => Some(bytes.len()),
+            LocalGraphicsMsg::ControlInput(commands, _) => Some(
+                commands
+                    .iter()
+                    .map(|cmd| cmd.len() + std::mem::size_of::<Writing>())
+                    .sum(),
+            ),
+            LocalGraphicsMsg::ShellInput { bytes, .. } => Some(bytes.len()),
+            LocalGraphicsMsg::ObservedInput(input) => Some(input.bytes.len()),
+            _ => None,
+        };
+        let permit = if let Some(len) = charge {
+            let charge = len.max(1024).min(INPUT_BUDGET) as u32;
+            let Ok(permit) = self.input_space.clone().try_acquire_many_owned(charge) else {
+                return Err(EventLoopSendError::Full(Box::new(mpsc::SendError(msg))));
+            };
+            Some(permit)
+        } else {
+            None
+        };
         self.sender
-            .send(msg)
-            .map_err(|error| EventLoopSendError::Send(Box::new(error)))?;
+            .send((msg, permit))
+            .map_err(|e| EventLoopSendError::Send(Box::new(mpsc::SendError(e.0.0))))?;
         self.poller.notify().map_err(EventLoopSendError::Io)
     }
 }
@@ -1441,6 +1621,7 @@ struct LocalGraphicsState {
     utf8_guard: Utf8ResidualGuard,
     magic_scan: MagicScanWindow,
     output_processor: Option<TerminalOutputProcessor>,
+    manual: crate::output::ManualCapture,
     output_capture: crate::OutputCapture,
     recording_sink: Option<oxideterm_audit::RecordingSink>,
     recording_pending: Option<Rc<RefCell<RecordingOutput>>>,
@@ -1478,6 +1659,7 @@ impl LocalGraphicsState {
             utf8_guard: Utf8ResidualGuard::default(),
             magic_scan: MagicScanWindow::default(),
             output_processor: None,
+            manual: Default::default(),
             output_capture: crate::OutputCapture::default(),
             recording_sink,
             recording_pending,
@@ -1572,26 +1754,22 @@ impl LocalGraphicsState {
         self.ensure_next();
     }
 
-    fn push_tmux_writes(&mut self, commands: Vec<Vec<u8>>, replies: Vec<crate::tmux::ReplyTag>) {
-        for (bytes, reply) in commands.into_iter().zip(replies) {
+    fn push_tmux_writes(
+        &mut self,
+        commands: Vec<Vec<u8>>,
+        replies: impl IntoIterator<Item = crate::tmux::ReplyTag>,
+        mut permit: InputPermit,
+    ) {
+        let count = commands.len();
+        for (i, (bytes, reply)) in commands.into_iter().zip(replies).enumerate() {
             let mut writing = Writing::new(Cow::Owned(bytes));
-            writing.tmux_reply = Some(TmuxWriteReply::Internal(reply));
+            writing.tmux_reply = Some(reply);
+            // FIFO order keeps the entire batch charged until the final short write.
+            if i + 1 == count {
+                writing.permit = permit.take();
+            }
             self.priority_writes.push_back(writing);
         }
-        self.ensure_next();
-    }
-
-    fn push_external_tmux_write(
-        &mut self,
-        bytes: Cow<'static, [u8]>,
-        reply: Option<crate::tmux::ExternalReply>,
-    ) {
-        if bytes.is_empty() {
-            return;
-        }
-        let mut writing = Writing::new(bytes);
-        writing.tmux_reply = Some(TmuxWriteReply::External(reply));
-        self.priority_writes.push_back(writing);
         self.ensure_next();
     }
 
@@ -1615,6 +1793,7 @@ impl Writing {
     fn new(source: Cow<'static, [u8]>) -> Self {
         Self {
             source,
+            permit: None,
             written: 0,
             modem_completion: None,
             tmux_reply: None,
@@ -1627,6 +1806,7 @@ impl Writing {
         let byte_len = source.len();
         Self {
             source: Cow::Owned(source),
+            permit: None,
             written: 0,
             modem_completion: Some((transfer, byte_len)),
             tmux_reply: None,
@@ -1735,6 +1915,57 @@ impl<T> PeekableReceiver<T> {
 mod tests {
     use super::*;
     use oxideterm_modem_transfer::ModemIo;
+
+    #[test]
+    fn local_backpressure_keeps_shutdown_reachable_until_both_queues_drain() {
+        let (tx, rx) = mpsc::channel();
+        let sender = LocalGraphicsEventLoopSender {
+            sender: tx,
+            poller: Arc::new(Poller::new().unwrap()),
+            input_space: Arc::new(tokio::sync::Semaphore::new(1024)),
+        };
+        let (output, consumer) =
+            backlog::output_channel(|_: &u8| crate::backpressure::TRANSPORT_OUTPUT_BACKLOG_BYTES);
+        output.send(7).unwrap();
+        assert!(!output.ready());
+        let input = || LocalGraphicsMsg::Input(Cow::Borrowed(b"abc"));
+        sender.send(input()).unwrap();
+        let (_, in_flight) = rx.try_recv().unwrap();
+        assert!(matches!(
+            sender.send(input()),
+            Err(EventLoopSendError::Full(_))
+        ));
+        let batch = || {
+            LocalGraphicsMsg::ControlInput(
+                vec![b"begin".to_vec(), b"end".to_vec()],
+                vec![
+                    crate::tmux::ExternalReply::Ignore,
+                    crate::tmux::ExternalReply::Ignore,
+                ],
+            )
+        };
+        assert!(matches!(
+            sender.send(batch()),
+            Err(EventLoopSendError::Full(_))
+        ));
+        sender.send(LocalGraphicsMsg::Shutdown).unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok((LocalGraphicsMsg::Shutdown, None))
+        ));
+        drop(in_flight);
+        sender.send(batch()).unwrap();
+        assert!(
+            matches!(rx.try_recv(), Ok((LocalGraphicsMsg::ControlInput(commands, replies), _))
+            if commands == [b"begin".to_vec(), b"end".to_vec()] && replies.len() == 2)
+        );
+        sender.send(input()).unwrap();
+        assert!(
+            matches!(rx.try_recv(), Ok((LocalGraphicsMsg::Input(bytes), _)) if bytes.as_ref() == b"abc")
+        );
+        assert_eq!(consumer.try_recv(&sender).unwrap(), 7);
+        assert!(output.ready());
+    }
 
     #[test]
     fn observed_local_short_write_discards_the_cancelled_suffix() {

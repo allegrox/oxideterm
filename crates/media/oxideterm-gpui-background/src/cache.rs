@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -24,6 +24,63 @@ const BACKGROUND_TARGET_ALIGN: u32 = 64;
 // Serialize source decodes across panes; cache admission only accounts for
 // final pixels, not the temporary full-resolution image.
 static BACKGROUND_DECODE_LOCK: Mutex<()> = Mutex::new(());
+// Stores sampled perceptual luminance (0.0..=1.0) per decoded RenderImage so
+// light themes can soften dark wallpapers before frosted panels composite over them.
+static IMAGE_LUMINANCE_MAP: OnceLock<Mutex<HashMap<gpui::ImageId, f32>>> = OnceLock::new();
+
+fn image_luminance_map() -> &'static Mutex<HashMap<gpui::ImageId, f32>> {
+    IMAGE_LUMINANCE_MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_image_luminance(id: gpui::ImageId, luma: f32) {
+    if let Ok(mut map) = image_luminance_map().lock() {
+        map.insert(id, luma.clamp(0.0, 1.0));
+    }
+}
+
+fn forget_image_luminances<'a>(images: impl IntoIterator<Item = &'a Arc<RenderImage>>) {
+    if let Ok(mut map) = image_luminance_map().lock() {
+        for image in images {
+            map.remove(&image.id);
+        }
+    }
+}
+
+pub(crate) fn cached_image_luminance(id: gpui::ImageId) -> Option<f32> {
+    image_luminance_map()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&id).copied())
+}
+
+/// Computes mean perceptual luminance (0.0..=1.0) across strided BGRA pixels.
+pub(crate) fn sample_bgra_luminance(pixels: &[u8]) -> f32 {
+    let pixel_count = pixels.len() / 4;
+    if pixel_count == 0 {
+        return 0.5;
+    }
+    let stride = (pixel_count / 2048).max(1);
+    let mut sum = 0.0_f64;
+    let mut weight_sum = 0.0_f64;
+    let mut idx = 0;
+    while idx < pixel_count {
+        let base = idx * 4;
+        let b = pixels[base] as f64 / 255.0;
+        let g = pixels[base + 1] as f64 / 255.0;
+        let r = pixels[base + 2] as f64 / 255.0;
+        let a = pixels[base + 3] as f64 / 255.0;
+        if a > 0.01 {
+            sum += (0.2126 * r + 0.7152 * g + 0.0722 * b) * a;
+            weight_sum += a;
+        }
+        idx += stride;
+    }
+    if weight_sum <= 0.0 {
+        0.5
+    } else {
+        (sum / weight_sum).clamp(0.0, 1.0) as f32
+    }
+}
 
 /// The device-pixel size the background image should be downscaled to.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -60,6 +117,7 @@ pub struct BackgroundImageRenderCache {
     retired_images: Vec<Arc<RenderImage>>,
     sender: mpsc::Sender<BackgroundImageLoadResult>,
     receiver: mpsc::Receiver<BackgroundImageLoadResult>,
+    completion: Option<futures::channel::oneshot::Receiver<()>>,
     bytes: usize,
     byte_limit: usize,
 }
@@ -79,6 +137,7 @@ enum BackgroundImageLoadResult {
         key: BackgroundImageCacheKey,
         image: Arc<RenderImage>,
         bytes: usize,
+        luminance: f32,
     },
     Failed {
         key: BackgroundImageCacheKey,
@@ -115,21 +174,26 @@ impl BackgroundImageRenderCache {
     }
 
     pub fn take_retired_images(&mut self) -> Vec<Arc<RenderImage>> {
-        std::mem::take(&mut self.retired_images)
+        let retired = std::mem::take(&mut self.retired_images);
+        forget_image_luminances(&retired);
+        retired
     }
 
     pub(crate) fn take_all_images(&mut self) -> Vec<Arc<RenderImage>> {
         self.cancelled.store(true, Ordering::Release);
-        let mut images = self.take_retired_images();
+        let mut images = std::mem::take(&mut self.retired_images);
         images.extend(self.entries.drain().map(|(_, entry)| entry.image));
+        forget_image_luminances(&images);
         images
     }
 
     /// Releases decoded background images and invalidates in-flight decodes while
     /// the owning pane is hidden; the next visible render decodes on demand.
     pub fn suspend(&mut self) -> Vec<Arc<RenderImage>> {
-        self.cancelled.store(true, Ordering::Release);
+        let images = self.take_all_images();
         self.cancelled = Arc::new(AtomicBool::new(false));
+        self.completion = None;
+        self.key_cache.clear();
         let (sender, receiver) = mpsc::channel();
         self.sender = sender;
         self.receiver = receiver;
@@ -137,9 +201,16 @@ impl BackgroundImageRenderCache {
         self.order.clear();
         self.failed = None;
         self.bytes = 0;
-        let mut images = self.take_retired_images();
-        images.extend(self.entries.drain().map(|(_, entry)| entry.image));
         images
+    }
+
+    // A render can drain a finished result before its wake runs. Keep notification
+    // separate from ownership of the pixels, with at most one waiter per request.
+    pub fn take_completion(&mut self) -> Option<impl Future<Output = ()> + Send + 'static + use<>> {
+        let ready = self.completion.take()?;
+        Some(async move {
+            let _ = ready.await;
+        })
     }
 
     pub fn render_background_image(
@@ -185,23 +256,42 @@ impl BackgroundImageRenderCache {
             let cancelled = self.cancelled.clone();
             let load_key = key.clone();
             let byte_limit = self.byte_limit;
-            std::thread::spawn(move || {
-                let key = load_key;
-                let _decode = BACKGROUND_DECODE_LOCK
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                if cancelled.load(Ordering::Acquire) {
-                    return;
-                }
-                let result =
-                    match load_background_image(key.clone(), &background, target, byte_limit) {
-                        Some((image, bytes)) => {
-                            BackgroundImageLoadResult::Loaded { key, image, bytes }
-                        }
+            let (notify, ready) = futures::channel::oneshot::channel();
+            self.completion = Some(ready);
+            let worker = std::thread::Builder::new()
+                .name("background-poster".into())
+                .spawn(move || {
+                    let key = load_key;
+                    let _decode = BACKGROUND_DECODE_LOCK
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let result = match load_background_image(
+                        key.clone(),
+                        &background,
+                        target,
+                        byte_limit,
+                        &cancelled,
+                    ) {
+                        Some((image, bytes, luminance)) => BackgroundImageLoadResult::Loaded {
+                            key,
+                            image,
+                            bytes,
+                            luminance,
+                        },
                         None => BackgroundImageLoadResult::Failed { key },
                     };
-                let _ = sender.send(result);
-            });
+                    let _ = sender.send(result);
+                    let _ = notify.send(());
+                });
+            if worker.is_err() {
+                self.pending.remove(&key);
+                self.completion = None;
+                self.failed = Some(key.clone());
+                log::warn!("Could not start background poster decoder");
+            }
         }
 
         // Keep the previous resolution visible while a resized image loads.
@@ -254,19 +344,26 @@ impl BackgroundImageRenderCache {
         let mut changed = false;
         while let Ok(result) = self.receiver.try_recv() {
             match result {
-                BackgroundImageLoadResult::Loaded { key, image, bytes } => {
+                BackgroundImageLoadResult::Loaded {
+                    key,
+                    image,
+                    bytes,
+                    luminance,
+                } => {
                     self.pending.remove(&key);
                     if let Some(existing) = self.entries.remove(&key) {
                         self.bytes = self.bytes.saturating_sub(existing.bytes);
                         self.retired_images.push(existing.image);
                     }
-                    self.evict_for_admission(bytes);
                     if bytes > self.byte_limit {
                         self.failed = Some(key);
                         self.retired_images.push(image);
                         changed = true;
                         continue;
                     }
+                    self.evict_for_admission(bytes);
+                    // A cancelled, undelivered or over-budget frame must never enter the global map.
+                    record_image_luminance(image.id, luminance);
                     self.entries.insert(
                         key.clone(),
                         CachedBackgroundImage {
@@ -327,6 +424,12 @@ impl BackgroundImageRenderCache {
 impl Drop for BackgroundImageRenderCache {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
+        forget_image_luminances(
+            self.entries
+                .values()
+                .map(|entry| &entry.image)
+                .chain(self.retired_images.iter()),
+        );
         self.bytes = 0;
     }
 }
@@ -344,6 +447,7 @@ impl Default for BackgroundImageRenderCache {
             retired_images: Vec::new(),
             sender,
             receiver,
+            completion: None,
             bytes: 0,
             byte_limit: DEFAULT_BACKGROUND_IMAGE_CACHE_BYTES,
         }
@@ -456,7 +560,8 @@ fn load_background_image(
     background: &TerminalBackgroundPreferences,
     target: BackgroundImageTargetSize,
     byte_limit: usize,
-) -> Option<(Arc<RenderImage>, usize)> {
+    cancelled: &AtomicBool,
+) -> Option<(Arc<RenderImage>, usize, f32)> {
     if key != BackgroundImageCacheKey::new(background, target) {
         return None;
     }
@@ -469,18 +574,23 @@ fn load_background_image(
     };
     clamp_output_limits_to_byte_limit(&background.path, &mut params, byte_limit);
     let (_, mut frame) =
-        oxideterm_background_media::decode_poster(&background.path, params).ok()?;
+        oxideterm_background_media::decode_poster_cancellable(&background.path, params, cancelled)
+            .ok()?;
+    if cancelled.load(Ordering::Acquire) {
+        return None;
+    }
     let bytes = frame.pixels.len();
+    let luminance = sample_bgra_luminance(&frame.pixels);
     // Admission continues to count the texture even after releasing CPU storage.
     // Streaming media and native-size tiles have separate playback/asset owners.
     if !crate::is_streaming_source(&background.path) {
         let image = RenderImage::from_upload(frame.width, frame.height, PosterUpload(frame))?;
-        return Some((Arc::new(image), bytes));
+        return Some((Arc::new(image), bytes, luminance));
     }
     let pixels =
         image::RgbaImage::from_raw(frame.width, frame.height, std::mem::take(&mut frame.pixels))?;
     let image = RenderImage::new(vec![Frame::new(pixels)]).retaining(frame);
-    Some((Arc::new(image), bytes))
+    Some((Arc::new(image), bytes, luminance))
 }
 
 #[cfg(test)]
@@ -628,6 +738,7 @@ mod performance_probe {
                 ),
                 image: image.clone(),
                 bytes: 4,
+                luminance: 0.25,
             })
             .unwrap();
         assert!(Arc::ptr_eq(
@@ -647,9 +758,11 @@ mod performance_probe {
         }
         assert_eq!(cache.pending.len(), 1);
         assert_eq!(cache.pending.iter().next().unwrap().target, first);
+        assert_eq!(cached_image_luminance(image.id), Some(0.25));
         let stale_sender = cache.sender.clone();
         let retired = cache.suspend();
         assert_eq!(retired.len(), 1);
+        assert_eq!(cached_image_luminance(image.id), None);
         assert!(Arc::ptr_eq(&retired[0], &image));
         assert_eq!(cache.bytes, 0);
         assert!(cache.entries.is_empty());
@@ -661,6 +774,7 @@ mod performance_probe {
                     key: BackgroundImageCacheKey::new(&background, first),
                     image,
                     bytes: 4,
+                    luminance: 0.25,
                 })
                 .is_err()
         );
@@ -702,11 +816,12 @@ mod performance_probe {
         };
         for blur in [0.0, 4.0] {
             background.blur = blur;
-            let (image, bytes) = load_background_image(
+            let (image, bytes, _) = load_background_image(
                 BackgroundImageCacheKey::new(&background, target),
                 &background,
                 target,
                 DEFAULT_BACKGROUND_IMAGE_CACHE_BYTES,
+                &AtomicBool::new(false),
             )
             .unwrap();
             assert_eq!(image.frame_count(), 1, "blur={blur}");
@@ -745,12 +860,18 @@ mod performance_probe {
             height: 2176,
         };
         assert!(cache.render_background_image(&background, target).is_none());
+        let ready = cache
+            .take_completion()
+            .expect("decode should wake the viewer");
+        assert!(cache.take_completion().is_none());
         let result = cache
             .receiver
             .recv_timeout(Duration::from_secs(10))
             .unwrap();
+        futures::executor::block_on(ready);
         match &result {
-            BackgroundImageLoadResult::Loaded { bytes, .. } => {
+            BackgroundImageLoadResult::Loaded { bytes, image, .. } => {
+                assert_eq!(cached_image_luminance(image.id), None);
                 assert!(*bytes > 0 && *bytes <= low_power_limit);
             }
             BackgroundImageLoadResult::Failed { .. } => {

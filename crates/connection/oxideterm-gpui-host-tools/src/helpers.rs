@@ -50,7 +50,8 @@ pub(crate) fn host_tools_scoped_tooltip_icon_button(
     listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let actionable = !(options.disabled || options.loading);
-    let tooltip_label = tooltip;
+    let tooltip_label = tooltip.clone();
+    let aria_label = tooltip;
     let tooltip_tokens = *tokens;
 
     oxideterm_gpui_ui::button::icon_button(
@@ -63,6 +64,8 @@ pub(crate) fn host_tools_scoped_tooltip_icon_button(
         options,
     )
     .id(element_id)
+    .role(gpui::Role::Button)
+    .aria_label(aria_label)
     .tooltip(move |_window, cx| {
         oxideterm_gpui_ui::tooltip::tooltip_view(tooltip_tokens, tooltip_label.clone(), None, cx)
     })
@@ -85,6 +88,20 @@ pub fn host_tools_center_state(
     selectable_text: &HostToolsText,
     cx: &mut App,
 ) -> AnyElement {
+    host_tools_center_message(icon, color, label, selectable_text, cx)
+        .size_full()
+        .flex_1()
+        .into_any_element()
+}
+
+// Inside a scrollable diagnostic the message must leave room for its sibling actions.
+pub(crate) fn host_tools_center_message(
+    icon: &'static str,
+    color: u32,
+    label: String,
+    selectable_text: &HostToolsText,
+    cx: &mut App,
+) -> gpui::Div {
     let label_key = label.clone();
     div()
         .p_4()
@@ -107,7 +124,6 @@ pub fn host_tools_center_state(
             color,
             cx,
         )))
-        .into_any_element()
 }
 
 fn has_connection_endpoint(connection: &MonitorConnectionOption) -> bool {
@@ -153,37 +169,68 @@ pub(crate) fn monitor_connection_label(connection: &MonitorConnectionOption) -> 
         .unwrap_or_default()
 }
 
+// None marks a label shared by distinct connections. Repeated references
+// to a single connection must not force a more verbose display name.
+pub(crate) struct ConnectionLabelIndex<'a> {
+    owners: HashMap<(&'a str, Option<&'a str>), Option<&'a str>>,
+}
+
+impl<'a> ConnectionLabelIndex<'a> {
+    pub(crate) fn new(connections: &'a [MonitorConnectionOption]) -> Self {
+        let mut owners = HashMap::new();
+        for row in connections {
+            let Some(label) = row.label.as_deref() else {
+                continue;
+            };
+            let id = row.connection_id.as_str();
+            for host in [None, Some(row.host.as_str())] {
+                let owner = owners.entry((label, host)).or_insert(Some(id));
+                if *owner != Some(id) {
+                    *owner = None;
+                }
+            }
+        }
+        Self { owners }
+    }
+
+    pub(crate) fn display(&self, row: &MonitorConnectionOption) -> String {
+        connection_label_with_conflicts(row, |label, host| {
+            self.owners
+                .get(&(label, host))
+                .is_some_and(|id| *id != Some(row.connection_id.as_str()))
+        })
+    }
+}
+
 pub(crate) fn monitor_connection_display_label(
     connection: &MonitorConnectionOption,
     connections: &[MonitorConnectionOption],
 ) -> String {
-    let label = monitor_connection_label(connection);
-    if connection.label.is_none() || !has_connection_endpoint(connection) {
-        return label;
-    }
-    let mut duplicate = false;
-    for other in connections {
-        if other.connection_id != connection.connection_id && other.label.as_deref() == Some(&label)
-        {
-            duplicate = true;
-            if other.host == connection.host
-                && let Some(endpoint) = monitor_connection_endpoint(connection)
-            {
-                return format!("{label} ({endpoint})");
-            }
-        }
-    }
-    if duplicate {
-        format!("{label} ({})", connection.host)
-    } else {
-        label
-    }
+    // The closed selector needs a single label, not a full menu index.
+    connection_label_with_conflicts(connection, |label, host| {
+        connections.iter().any(|other| {
+            other.connection_id != connection.connection_id
+                && other.label.as_deref() == Some(label)
+                && host.is_none_or(|host| other.host == host)
+        })
+    })
 }
 
-pub fn monitor_connection_can_switch(connections: &[MonitorConnectionOption]) -> bool {
-    // A single Host Tools connection is already identified by the monitor and
-    // process headers. Only expose switch affordances when another host exists.
-    connections.len() > 1
+fn connection_label_with_conflicts(
+    connection: &MonitorConnectionOption,
+    conflict: impl Fn(&str, Option<&str>) -> bool,
+) -> String {
+    let label = monitor_connection_label(connection);
+    if connection.label.is_none() || !has_connection_endpoint(connection) || !conflict(&label, None)
+    {
+        return label;
+    }
+    if conflict(&label, Some(&connection.host))
+        && let Some(endpoint) = monitor_connection_endpoint(connection)
+    {
+        return format!("{label} ({endpoint})");
+    }
+    format!("{label} ({})", connection.host)
 }
 
 pub(crate) fn host_process_table_uses_separate_user_column(sidebar_width: f32) -> bool {
@@ -214,25 +261,26 @@ pub fn topology_transform_y(y: f32, transform: TopologyTransform) -> f32 {
     transform.y + y * transform.k
 }
 
-pub fn topology_view_status_color(status: TopologyViewStatus) -> u32 {
+pub fn topology_view_status_color(status: TopologyViewStatus, theme: &AppUiColors) -> u32 {
     match status {
-        TopologyViewStatus::Connected => TOPOLOGY_CONNECTED,
-        TopologyViewStatus::Connecting => TOPOLOGY_CONNECTING,
-        TopologyViewStatus::Failed => TOPOLOGY_FAILED,
-        TopologyViewStatus::Disconnected => TOPOLOGY_DISCONNECTED,
-        TopologyViewStatus::Pending => TOPOLOGY_PENDING,
+        TopologyViewStatus::Connected => theme.success,
+        TopologyViewStatus::Connecting | TopologyViewStatus::Pending => theme.warning,
+        TopologyViewStatus::Failed => theme.error,
+        TopologyViewStatus::Disconnected => theme.text_muted,
     }
 }
 
-pub(crate) fn threshold_color(value: Option<f64>) -> u32 {
-    monitor_value_level_color(percent_level(value), 0x94a3b8)
+pub(crate) fn threshold_color(value: Option<f64>, tokens: &ThemeTokens) -> u32 {
+    monitor_value_level_color(percent_level(value), tokens)
 }
 
-pub(crate) fn monitor_value_level_color(level: MonitorValueLevel, muted_color: u32) -> u32 {
+pub(crate) fn monitor_value_level_color(level: MonitorValueLevel, tokens: &ThemeTokens) -> u32 {
     match level {
-        MonitorValueLevel::Muted => muted_color,
-        MonitorValueLevel::Normal => MONITOR_EMERALD,
-        MonitorValueLevel::Warning => MONITOR_AMBER,
-        MonitorValueLevel::Critical => MONITOR_RED,
+        MonitorValueLevel::Muted => tokens.ui.text_muted,
+        // Keep nominal process CPU/memory readouts neutral so warning and
+        // critical thresholds stand out without visual noise.
+        MonitorValueLevel::Normal => tokens.ui.text,
+        MonitorValueLevel::Warning => tokens.ui.warning,
+        MonitorValueLevel::Critical => tokens.ui.error,
     }
 }

@@ -277,6 +277,14 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
                 "settings_view.terminal.osc52_clipboard_hint",
                 "settings_view.terminal.osc52_clipboard_read",
                 "settings_view.terminal.osc52_clipboard_read_hint",
+                "settings_view.terminal.osc_notifications",
+                "settings_view.terminal.osc_notifications_hint",
+                "settings_view.terminal.osc_png_read",
+                "settings_view.terminal.osc_png_read_hint",
+                "settings_view.terminal.osc_png_write",
+                "settings_view.terminal.osc_png_write_hint",
+                "settings_view.terminal.local_resume",
+                "settings_view.terminal.local_resume_hint",
                 "settings_view.terminal.copy_on_select",
                 "settings_view.terminal.copy_on_select_hint",
                 "settings_view.terminal.middle_click_paste",
@@ -499,6 +507,7 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
                 "settings_view.terminal.session_log_control_sequences",
                 "settings_view.terminal.session_log_retention_days",
                 "settings_view.terminal.session_log_max_file_size",
+                "settings_view.terminal.session_log_size_limit_policy",
                 "settings_view.terminal.session_log_directory",
                 "settings_view.terminal.session_log_directory_template",
             ],
@@ -564,6 +573,9 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             SettingsSectionId::AppearanceLayout,
             "settings_view.appearance.layout",
             &[
+                "settings_view.appearance.ui_style",
+                "settings_view.appearance.ui_style_classic",
+                "settings_view.appearance.ui_style_modern",
                 "settings_view.appearance.density",
                 "settings_view.appearance.border_radius",
                 "settings_view.appearance.corner_style",
@@ -724,6 +736,10 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
                 "settings_view.connections.host_tools.ports_interval_hint",
                 "settings_view.connections.host_tools.filesystems_interval",
                 "settings_view.connections.host_tools.filesystems_interval_hint",
+                "sidebar.panels.tmux",
+                "sidebar.panels.schedules",
+                "sidebar.panels.packages",
+                "sidebar.panels.redis",
             ],
         ),
         settings_search_entry(
@@ -1241,14 +1257,42 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
     specs
 }
 
-fn settings_search_score(title: &str, haystack: &str, query: &str) -> Option<usize> {
-    let normalized_query = query.trim().to_lowercase();
-    if normalized_query.is_empty() {
-        return None;
-    }
-    let normalized_title = title.to_lowercase();
-    let normalized_haystack = haystack.to_lowercase();
-    let terms = normalized_query.split_whitespace().collect::<Vec<_>>();
+struct SearchEntry {
+    spec: SettingsSearchEntrySpec,
+    label: String,
+    normalized_title: String,
+    haystack: String,
+}
+
+fn build_index(i18n: &I18n, host: SettingsHost) -> Vec<SearchEntry> {
+    settings_search_specs(host)
+        .into_iter()
+        .map(|spec| {
+            let label = i18n.t(spec.title_key);
+            let mut text = format!("{} {}", label, spec.title_key.replace(['.', '_', '-'], " "));
+            for key in spec.search_keys {
+                text.push(' ');
+                text.push_str(&i18n.t(key));
+                text.push(' ');
+                text.push_str(&key.replace(['.', '_', '-'], " "));
+            }
+            SearchEntry {
+                spec,
+                normalized_title: label.to_lowercase(),
+                label,
+                haystack: text.to_lowercase(),
+            }
+        })
+        .collect()
+}
+
+fn settings_search_score(
+    entry: &SearchEntry,
+    normalized_query: &str,
+    terms: &[&str],
+) -> Option<usize> {
+    let normalized_title = entry.normalized_title.as_str();
+    let normalized_haystack = &entry.haystack;
     if !terms.iter().all(|term| normalized_haystack.contains(term)) {
         return None;
     }
@@ -1256,14 +1300,14 @@ fn settings_search_score(title: &str, haystack: &str, query: &str) -> Option<usi
     // Prefer direct card-title matches while still allowing localized row labels and hints.
     let score = if normalized_title == normalized_query {
         0
-    } else if normalized_title.starts_with(&normalized_query) {
+    } else if normalized_title.starts_with(normalized_query) {
         1
     } else if normalized_title
         .split_whitespace()
-        .any(|word| word.starts_with(&normalized_query))
+        .any(|word| word.starts_with(normalized_query))
     {
         2
-    } else if normalized_title.contains(&normalized_query) {
+    } else if normalized_title.contains(normalized_query) {
         3
     } else {
         5
@@ -1281,46 +1325,61 @@ pub(crate) fn filtered_results(
     include: fn(SettingsTab, SettingsSectionId) -> bool,
     host: SettingsHost,
 ) -> Vec<SettingsSearchResult> {
-    let mut results = settings_search_specs(host)
-        .into_iter()
-        .filter(|spec| include(spec.tab, spec.section))
-        .filter_map(|spec| {
-            let label = i18n.t(spec.title_key);
-            let mut search_text =
-                format!("{} {}", label, spec.title_key.replace(['.', '_', '-'], " "));
-            for key in spec.search_keys {
-                search_text.push(' ');
-                search_text.push_str(&i18n.t(key));
-                search_text.push(' ');
-                search_text.push_str(&key.replace(['.', '_', '-'], " "));
-            }
-            let score = settings_search_score(&label, &search_text, query)?;
-            let mut breadcrumb = i18n.t(spec.tab.label_key());
-            if let Some(page) = spec.connections_page {
-                breadcrumb.push_str(" · ");
-                breadcrumb.push_str(&i18n.t(page.label_key()));
-            }
-            if let Some(page) = spec.terminal_page {
-                breadcrumb.push_str(" · ");
-                breadcrumb.push_str(&i18n.t(page.label_key()));
-            }
-            if let Some(page) = spec.ai_page {
-                breadcrumb.push_str(" · ");
-                breadcrumb.push_str(&i18n.t(page.label_key()));
-            }
-            Some(SettingsSearchResult {
-                tab: spec.tab,
-                connections_page: spec.connections_page,
-                terminal_page: spec.terminal_page,
-                ai_page: spec.ai_page,
-                section: spec.section,
-                section_rank: search_spec_section_rank(&spec),
-                label,
-                breadcrumb,
-                score,
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let terms = query.split_whitespace().collect::<Vec<_>>();
+    // Cache only localized static text. Host capability filters still run per query.
+    type Index = (oxideterm_i18n::Locale, SettingsHost, Vec<SearchEntry>);
+    thread_local! {
+        static INDEX: std::cell::RefCell<Option<Index>> = const {std::cell::RefCell::new(None)};
+    }
+    let mut results = INDEX.with_borrow_mut(|cache| {
+        if cache
+            .as_ref()
+            .is_some_and(|(locale, platform, _)| *locale != i18n.locale() || *platform != host)
+        {
+            *cache = None;
+        }
+        let (_, _, entries) =
+            cache.get_or_insert_with(|| (i18n.locale(), host, build_index(i18n, host)));
+        entries
+            .iter()
+            .filter_map(|entry| {
+                let spec = entry.spec;
+                if !include(spec.tab, spec.section) {
+                    return None;
+                }
+                let score = settings_search_score(entry, &query, &terms)?;
+                let label = entry.label.clone();
+                let mut breadcrumb = i18n.t(spec.tab.label_key());
+                if let Some(page) = spec.connections_page {
+                    breadcrumb.push_str(" · ");
+                    breadcrumb.push_str(&i18n.t(page.label_key()));
+                }
+                if let Some(page) = spec.terminal_page {
+                    breadcrumb.push_str(" · ");
+                    breadcrumb.push_str(&i18n.t(page.label_key()));
+                }
+                if let Some(page) = spec.ai_page {
+                    breadcrumb.push_str(" · ");
+                    breadcrumb.push_str(&i18n.t(page.label_key()));
+                }
+                Some(SettingsSearchResult {
+                    tab: spec.tab,
+                    connections_page: spec.connections_page,
+                    terminal_page: spec.terminal_page,
+                    ai_page: spec.ai_page,
+                    section: spec.section,
+                    section_rank: search_spec_section_rank(&spec),
+                    label,
+                    breadcrumb,
+                    score,
+                })
             })
-        })
-        .collect::<Vec<_>>();
+            .collect::<Vec<_>>()
+    });
     results.sort_by(|left, right| {
         left.score
             .cmp(&right.score)

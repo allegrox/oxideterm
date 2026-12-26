@@ -385,8 +385,7 @@ impl SftpWorkers<'_> {
             let result = load_remote_sftp_completion_listing(backend, &parent_path)
                 .await
                 .map(|listing| {
-                    listing
-                        .files
+                    Arc::unwrap_or_clone(listing.files)
                         .into_iter()
                         .map(sftp_path_completion_candidate)
                         .collect()
@@ -464,11 +463,25 @@ impl SftpWorkers<'_> {
                     cwd,
                 ));
             }
-            SftpWorkspaceEffect::LoadBackgroundTransfers { remote_id } => {
-                self.spawn_sftp_background_transfer_load_with_sender(remote_id, delivery.clone());
+            SftpWorkspaceEffect::LoadBackgroundTransfers {
+                remote_id,
+                generation,
+            } => {
+                self.spawn_sftp_background_transfer_load_with_sender(
+                    remote_id,
+                    generation,
+                    delivery.clone(),
+                );
             }
-            SftpWorkspaceEffect::LoadIncompleteTransfers { remote_id } => {
-                self.spawn_sftp_incomplete_load_with_sender(remote_id, delivery.clone());
+            SftpWorkspaceEffect::LoadIncompleteTransfers {
+                remote_id,
+                generation,
+            } => {
+                self.spawn_sftp_incomplete_load_with_sender(
+                    remote_id,
+                    generation,
+                    delivery.clone(),
+                );
             }
             SftpWorkspaceEffect::RemoteLoadPending {
                 surface_id,

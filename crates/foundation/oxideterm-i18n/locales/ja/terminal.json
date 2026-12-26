@@ -1,5 +1,17 @@
 {
   "terminal": {
+    "toolbar_customize": {
+      "restore_defaults": "デフォルトに戻す",
+      "sender_toggle": "コマンド入力バー切替",
+      "sender_expand": "コマンド送信パネル",
+      "directory": "作業ディレクトリ",
+      "git": "Git ステータス",
+      "project": "プロジェクトタスク",
+      "latency": "SSH レイテンシ",
+      "search": "検索"
+    },
+    "function_key_confirm": "このファンクションキーにプログラムが設定した内容を送信しますか？ コマンドが直ちに実行される可能性があります。",
+    "function_key_send": "今回のみ送信",
     "demo_shell_welcome": "ブラウザーのデモ端末です。help で使えるコマンドを表示します。",
     "ssh_latency": {
       "measured": "SSH 往復遅延：{{millis}} ms。ネットワークとサーバーの応答時間を含みます。{{seconds}} 秒前に更新。",
@@ -146,7 +158,8 @@
       "clear_screen": "画面をクリア",
       "copy_edit_submenu": "コピーと編集",
       "commands_submenu": "コマンドブロック",
-      "session_view_submenu": "セッションと表示"
+      "session_view_submenu": "セッションと表示",
+      "encoding_submenu": "文字コード"
     },
     "modem": {
       "timeout": "相手側からの応答がタイムアウトしました。相手側の転送プログラムを起動してから再試行してください。",
@@ -197,6 +210,11 @@
       "line_ending_none": "そのまま"
     },
     "recording": {
+      "interrupted": "録画が中断されたか、利用できません",
+      "pending": "アプリを終了するまで録画を保持します。録画メニューから保存できます。",
+      "retry_save": "未保存の録画を保存",
+      "discard_pending": "未保存の録画を破棄",
+      "read_failed": "録画を読み込めません",
       "started": "Terminal recording started",
       "discarded": "Terminal recording discarded",
       "saved": "Terminal recording saved",
@@ -235,7 +253,10 @@
       "stop": "セッションログを停止",
       "open_file": "現在のログを開く",
       "open_directory": "ログフォルダーを開く",
-      "open_failed": "セッションログを開けませんでした"
+      "open_failed": "セッションログを開けませんでした",
+      "save_output_to_file": "セッション出力をファイルに保存...",
+      "output_saved": "端末出力を保存しました",
+      "output_save_failed": "端末出力の保存に失敗しました"
     },
     "highlight_override": {
       "title": "ハイライト",
@@ -533,6 +554,8 @@
       "group_staged": "ステージ済み",
       "group_modified": "未ステージ",
       "group_untracked": "未追跡",
+      "loading_status": "Git の状態を確認中…",
+      "status_failed": "Git の状態を完全に取得できませんでした。",
       "clean_title": "作業ツリーはクリーン",
       "clean_description": "このリポジトリにローカル変更はありません。",
       "path_action_stage": "ステージ",
@@ -668,7 +691,9 @@
       "ssh": "SSH",
       "agent_choice_hint": "純粋な Shell ではエージェントをインストールしません。使用する場合、選択した環境の ~/.oxideterm/oxideterm-agent にインストールするか既存のものを再利用します。",
       "sftp_unavailable": "SFTP を利用できません。SSH を選択してください。",
-      "ssh_unavailable": "SSH ファイルアクセスを開始できませんでした。環境を確認してください。対話ログインが必要な場合は、端末で完了後、その端末を右クリックして「IDE に変換」を選択してください。",
+      "ssh_unavailable": "SSH ファイルアクセスを開始できませんでした",
+      "ssh_probe_failed": "SSH コマンドチャネルを利用できません。サーバーに再接続してください。",
+      "ssh_login_hint": "対話式ログインが必要な場合は、端末でログインしてから、その端末を右クリックして「IDE に変換」を選択してください。",
       "ssh_shell": "SSH（Shell チャネル）",
       "agent_installing": "エージェントをインストール中：{{percent}}%（{{transferred}} / {{total}} KiB）",
       "agent_starting": "エージェントを起動中…"
@@ -745,7 +770,14 @@
       "section_rules": "ルール",
       "timestamps": "行タイムスタンプ",
       "long_line": "長行表示",
-      "back": "戻る"
+      "back": "戻る",
+      "emulation_submenu": "端末モード",
+      "emulation_live_section": "ローカルエミュレーション（即時反映）",
+      "term_reconnect_section": "TERM（次回再接続時に反映）",
+      "term_reconnect_apply": "再接続して TERM を適用"
+    },
+    "encoding_hint": {
+      "detected": "非 UTF-8 の出力を検出しました"
     }
   },
   "search": {

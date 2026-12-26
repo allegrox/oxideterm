@@ -154,6 +154,7 @@ use ssh_parser::SshParser;
 include!("session/ssh_pty.rs");
 mod ssh_worker;
 pub use ssh_worker::SshPtySession;
+pub(crate) use ssh_worker::event_bytes;
 include!("session/telnet.rs");
 include!("session/mosh.rs");
 include!("session/et.rs");
@@ -182,6 +183,7 @@ mod tests {
                 port: listener.local_addr().unwrap().port(),
                 pre_connect_command: None,
                 line_endings: Default::default(),
+                term_type: None,
             },
             80,
             24,
@@ -255,6 +257,7 @@ mod tests {
             TelnetSessionConfig {
                 pre_connect_command: None,
                 line_endings: Default::default(),
+                term_type: None,
                 host: "telnet.invalid".into(),
                 port: 2323,
             },
@@ -524,7 +527,8 @@ mod tests {
         assert_eq!(term.grid().cursor.point, Point::new(Line(0), Column(0)));
     }
 
-    fn ssh_with_ready_trigger() -> SshPtyCore {
+    pub(super) fn ready_trigger_rules()
+    -> Option<Arc<oxideterm_terminal_triggers::CompiledTriggerSet>> {
         use oxideterm_terminal_triggers::{
             TERMINAL_TRIGGERS_SCHEMA_VERSION, TerminalTrigger, TerminalTriggerAction,
             TerminalTriggerDispatch, TerminalTriggerMatch, TerminalTriggerMatchMode,
@@ -559,7 +563,11 @@ mod tests {
             }],
             updated_at: 1,
         };
-        let rules = compile_active(&snapshot, 7).unwrap();
+        compile_active(&snapshot, 7).unwrap()
+    }
+
+    fn ssh_with_ready_trigger() -> SshPtyCore {
+        let rules = ready_trigger_rules();
         let mut session = SshPtyCore::new_disconnected_for_test(
             SshSessionConfig::new("127.0.0.1", 9, "nobody"),
             80,
@@ -600,6 +608,7 @@ mod tests {
         session.set_output_capture(crate::OutputCapture {
             raw: true,
             printable: true,
+            ..Default::default()
         });
         session.take_events();
         // A mixed private-mode CSI reaches ANSI sync even with graphics enabled.

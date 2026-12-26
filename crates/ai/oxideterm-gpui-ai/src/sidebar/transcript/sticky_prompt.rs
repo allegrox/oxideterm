@@ -7,7 +7,7 @@ struct AiStickyPrompt {
 fn ai_sticky_prompt_overlay(
     mut list: AnyElement,
     state: gpui::ListState,
-    prompts: Vec<AiStickyPrompt>,
+    prompts: Rc<[AiStickyPrompt]>,
     message_end: usize,
     mut render: impl FnMut(AiStickyPrompt, &mut Window, &mut App) -> Option<AnyElement> + 'static,
 ) -> impl IntoElement {
@@ -85,7 +85,7 @@ impl AiAssistantSidebarView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let ai = self.state.read(cx);
-        let conversation = ai.conversation_state().active_conversation()?;
+        let conversation = ai.active_sidebar_conversation()?;
         if conversation.id != conversation_id {
             return None;
         }
@@ -110,10 +110,18 @@ impl AiAssistantSidebarView {
             .gap(px(tokens.spacing.two))
             .child(
                 div()
+                    .flex_none()
+                    .w(px(2.0))
+                    .h(px(14.0))
+                    .rounded_full()
+                    .bg(rgba((tokens.ui.accent << 8) | 0x99)),
+            )
+            .child(
+                div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(13.0))
-                    .line_height(px(20.0))
+                    .text_size(px(tokens.metrics.ui_text_xs))
+                    .line_height(px(18.0))
                     .text_color(rgb(tokens.ui.text))
                     .line_clamp(3)
                     .child(preview),
@@ -161,7 +169,12 @@ impl AiAssistantSidebarView {
                 .border_color(self.workspace_chrome_divider())
                 .occlude()
                 .on_scroll(cx.listener(move |_, event: &gpui::ScrollEvent, _, cx| {
-                    wheel_state.scroll_by(-event.delta.pixel_delta(px(20.0)).y);
+                    wheel_state.scroll_by(
+                        -event
+                            .delta
+                            .pixel_delta_for_viewport(px(20.0), wheel_state.viewport_bounds().size)
+                            .y,
+                    );
                     cx.notify();
                     cx.stop_propagation();
                 }))

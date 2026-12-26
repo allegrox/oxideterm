@@ -12,6 +12,15 @@ pub enum Apc<'a> {
 /// Events borrow this call's input or parser scratch space. Default observers
 /// discard controls and opaque payloads rather than rendering them as text.
 pub trait EventSink {
+    fn vt52(&self) -> bool {
+        false
+    }
+    fn legacy_encoding(&self) -> bool { false }
+    fn national_encoding(&self) -> bool { false }
+    fn c1_controls(&self) -> bool {
+        false
+    }
+    fn vt52_address(&mut self, _row: u8, _col: u8) {}
     /// Stream observers can track boundaries without buffering titles or clipboard data.
     const CAPTURE_OSC: bool = true;
 
@@ -37,6 +46,9 @@ pub trait EventSink {
     fn hook(&mut self, _params: &Params<'_>, _intermediates: &[u8], _ignore: bool, _action: char) {}
     fn put(&mut self, _byte: u8) {}
     fn unhook(&mut self) {}
+    /// Unlike unhook, this waits for both bytes of ST and distinguishes
+    /// cancellation. Raw observers keep their original callback ordering.
+    fn finish_dcs(&mut self, _complete: bool) {}
 
     /// Only CSI can transfer ownership of the remaining bytes to sync mode.
     #[inline]

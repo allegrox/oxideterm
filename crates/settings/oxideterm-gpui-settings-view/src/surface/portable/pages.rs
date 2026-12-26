@@ -33,6 +33,10 @@ pub(super) fn tokens(settings: &PersistedSettings, dark: bool) -> ThemeTokens {
         oxideterm_settings::UiDensity::Comfortable => UiDensityProfile::Comfortable,
         oxideterm_settings::UiDensity::Spacious => UiDensityProfile::Spacious,
     });
+    tokens.apply_shell_style(match settings.appearance.ui_style {
+        oxideterm_settings::UiStyle::Classic => oxideterm_theme::UiShellStyle::Classic,
+        oxideterm_settings::UiStyle::Modern => oxideterm_theme::UiShellStyle::Modern,
+    });
     tokens.apply_ui_font_scale(
         settings.appearance.ui_font_size as f32 / oxideterm_settings::DEFAULT_UI_FONT_SIZE as f32,
     );

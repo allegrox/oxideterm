@@ -1,7 +1,10 @@
 //! A transport-independent terminal grid, parser, and snapshot renderer.
 
 pub mod convert;
+pub use oxideterm_terminal_engine::attributes::LegacyKeys;
+pub use oxideterm_terminal_engine::attributes::SizedCell;
 pub use oxideterm_terminal_engine::clear_terminal_buffer;
+pub use oxideterm_terminal_engine::signals;
 mod emulator;
 pub mod graphics;
 mod grid_text;
@@ -19,22 +22,25 @@ pub use grid_text::{
     GridTextExtractMode, GridTextExtractRequest, GridTextExtractResult, TerminalRetainedBounds,
     extract_grid_text_from_term, retained_grid_bounds_from_term,
 };
+pub use logical_context::{HttpProbe, TerminalLogicalText};
 pub use logical_viewport::{
     LogicalDisplayRow, LogicalPhysicalSegment, LogicalRowKind, LogicalViewport,
     LogicalViewportAnchor, LogicalViewportRequest, MAX_LOGICAL_CHAIN_SEGMENTS,
     MAX_LOGICAL_VIEWPORT_SEGMENTS, capture_logical_viewport_from_term,
 };
-pub use oxideterm_terminal_engine::screen::{ClipboardType, TermMode};
+pub use oxideterm_terminal_engine::screen::{
+    ClipboardType, TERMINAL_EMULATION_MODES, TermMode, TerminalEmulationMode,
+};
 pub use oxideterm_terminal_engine::unicode::UnicodeWidthPolicy;
 pub use palette::TerminalPalette;
 pub use search::{TerminalSearchMatch, TerminalSearchRange};
 pub use selection::TerminalSelectionRange;
 pub use size::TerminalSize;
 pub use snapshot::{
-    GraphicsOptions, KittyFileTransmissionControl, KittyFileTransmissionPrompt, TerminalAttrs,
-    TerminalCell, TerminalColor, TerminalCursorShape, TerminalImageAnimationState,
-    TerminalImageData, TerminalImageFrame, TerminalImageId, TerminalImageProtocol,
-    TerminalImageSnapshot, TerminalLogicalContext, TerminalLogicalContextRow,
-    TerminalLogicalMember, TerminalRow, TerminalSnapshot, TerminalSnapshotRowReuse,
-    TerminalStyleOrigin, TerminalUnderlineStyle,
+    GraphicsOptions, KittyFileTransmissionControl, KittyFileTransmissionPrompt, LayoutEdit,
+    SnapshotRows, TerminalAttrs, TerminalCell, TerminalColor, TerminalCursorShape,
+    TerminalImageAnimationState, TerminalImageData, TerminalImageFrame, TerminalImageId,
+    TerminalImageProtocol, TerminalImageSnapshot, TerminalLogicalContext,
+    TerminalLogicalContextRow, TerminalLogicalMember, TerminalRow, TerminalSnapshot,
+    TerminalSnapshotRowReuse, TerminalStyleOrigin, TerminalUnderlineStyle,
 };

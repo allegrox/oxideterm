@@ -79,6 +79,7 @@ impl WorkspaceApp {
             .collect();
 
         LocalPtyConfig {
+            program_resume: false,
             command: None,
             shell,
             cwd,
@@ -127,8 +128,14 @@ impl WorkspaceApp {
         &self,
         shell_id: Option<&str>,
         cwd: Option<&str>,
+        terminal: Option<&oxideterm_connections::ConnectionTerminalOptions>,
     ) -> Result<LocalPtyConfig> {
         let mut config = self.local_terminal_config();
+        if let Some(term) = terminal
+            .and_then(|t| oxideterm_connections::normalize_terminal_type(t.term_type.as_deref()))
+        {
+            config.env.insert("TERM".to_string(), term);
+        }
         if let Some(id) = shell_id {
             config.shell = Some(
                 self.effective_local_shells_for_settings(self.settings_store.settings())
@@ -202,10 +209,13 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) {
         let result = (|| -> Result<()> {
+            let terminal_options = plan.terminal().clone();
             // Saving a portable profile does not require its shell or directory to exist here.
             let config = plan
                 .launch
-                .then(|| self.local_profile_config(plan.shell_id(), plan.cwd()))
+                .then(|| {
+                    self.local_profile_config(plan.shell_id(), plan.cwd(), Some(&terminal_options))
+                })
                 .transpose()?;
             let title = plan.title(
                 config
@@ -222,8 +232,13 @@ impl WorkspaceApp {
             }
             if let Some(config) = config {
                 let shell_id = config.shell.as_ref().map(|shell| shell.id.clone());
-                let (session_id, _) =
-                    self.create_local_terminal_tab_with_owned_session(config, title, window, cx)?;
+                let (session_id, _) = self.create_local_terminal_tab_with_terminal_options(
+                    config,
+                    title,
+                    Some(terminal_options),
+                    window,
+                    cx,
+                )?;
                 self.mark_manual_terminal_created(session_id, cx);
                 if let Some(id) = profile_id.as_deref() {
                     self.expanded_ssh_nodes.insert(local_profile_node_id(id));
@@ -247,7 +262,10 @@ impl WorkspaceApp {
             Ok(())
         })();
         match result {
-            Ok(()) => self.close_new_connection_form(window, cx),
+            Ok(()) => {
+                self.dismiss_sidebar_overlay(cx);
+                self.close_new_connection_form(window, cx);
+            }
             Err(error) => self.connections.flow.update(cx, |flow, cx| {
                 flow.set_local_form_error(error.to_string(), cx);
             }),
@@ -280,7 +298,7 @@ impl WorkspaceApp {
         let count = hidden.len();
         hidden.retain(|hidden_id| hidden_id != id);
         if hidden.len() != count {
-            self.persist_sidebar_settings(cx);
+            self.persist_sidebar_settings_store(cx);
         }
     }
 
@@ -310,7 +328,7 @@ impl WorkspaceApp {
             .hidden_local_terminal_profile_ids;
         if !hidden.iter().any(|hidden_id| hidden_id == id) {
             hidden.push(id.to_owned());
-            self.persist_sidebar_settings(cx);
+            self.persist_sidebar_settings_store(cx);
         }
         // The tool-menu remove reports through the same rising notice as the
         // batch removal so all session removes share one feedback channel.
@@ -422,9 +440,19 @@ impl WorkspaceApp {
             return;
         };
         let result = self
-            .local_profile_config(profile.shell_id.as_deref(), profile.cwd.as_deref())
+            .local_profile_config(
+                profile.shell_id.as_deref(),
+                profile.cwd.as_deref(),
+                Some(&profile.terminal),
+            )
             .and_then(|config| {
-                self.create_local_terminal_tab_with_owned_session(config, profile.name, window, cx)
+                self.create_local_terminal_tab_with_terminal_options(
+                    config,
+                    profile.name,
+                    Some(profile.terminal.clone()),
+                    window,
+                    cx,
+                )
             });
         match result {
             Ok((session_id, _)) => {
@@ -434,6 +462,7 @@ impl WorkspaceApp {
                 self.expanded_ssh_nodes
                     .insert(local_profile_node_id(&profile.id));
                 self.focus_terminal_session(session_id, window, cx);
+                self.dismiss_sidebar_overlay(cx);
             }
             Err(error) => {
                 let message = error.to_string();
@@ -481,6 +510,8 @@ impl WorkspaceApp {
         form.icon_background_color = profile.icon_background_color.unwrap_or_default();
         form.local_shell_id = profile.shell_id;
         form.local_cwd = profile.cwd.unwrap_or_default();
+        form.pre_connect_command = profile.pre_connect_command.unwrap_or_default();
+        form.terminal = profile.terminal;
         form.group = profile
             .group
             .unwrap_or_else(|| self.i18n.t("ssh.form.ungrouped"));

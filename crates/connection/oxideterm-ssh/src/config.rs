@@ -128,6 +128,15 @@ pub struct SshConfig {
         skip_serializing_if = "oxideterm_connections::ConnectionSshTools::is_default"
     )]
     pub ssh_tools: oxideterm_connections::ConnectionSshTools,
+    // The session carries only committed overrides. Restored trees reload them from their profile.
+    #[serde(skip)]
+    pub host_tool_preferences: (Option<String>, oxideterm_settings::HostToolOverrides),
+    /// A local profile authorizes input only for its destination, never an imported snapshot.
+    #[serde(skip)]
+    pub shell_login: Option<std::sync::Arc<crate::login::ShellLogin>>,
+    // Startup diagnostics also decode prompts on connections without login actions.
+    #[serde(skip)]
+    pub shell_encoding: oxideterm_terminal_encoding::TerminalEncoding,
     #[serde(skip)]
     pub discovery_origin: Option<oxideterm_discovery::DiscoveryOrigin>,
     /// Resolves the explicitly bound credential at authentication time.
@@ -185,9 +194,15 @@ pub struct SshConfig {
     /// Local command that must succeed before this attempt opens a transport.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_connect_command: Option<String>,
+    /// Suppresses the hidden post-connect remote environment probe.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disable_remote_env_detection: bool,
     /// True only while a caller already ran that command for this attempt.
     #[serde(skip)]
     pub pre_connect_completed: bool,
+    /// One-shot, unauthenticated transport. Never part of a persisted profile or pool identity.
+    #[serde(skip)]
+    pub direct_preflight: crate::transport::DirectPreflight,
 }
 
 impl fmt::Debug for SshConfig {
@@ -245,6 +260,10 @@ impl fmt::Debug for SshConfig {
             .field(
                 "pre_connect_command_configured",
                 &self.pre_connect_command.is_some(),
+            )
+            .field(
+                "remote_env_detection_disabled",
+                &self.disable_remote_env_detection,
             )
             .finish()
     }
@@ -442,13 +461,29 @@ impl SshConfig {
         } else {
             String::new()
         };
+        let remote_env_detection_key = if self.disable_remote_env_detection {
+            "|remote_env_detection=disabled"
+        } else {
+            ""
+        };
         let instance = self
             .discovery_origin
             .as_ref()
             .map(|origin| format!("|discovery={}", origin.instance_id))
             .unwrap_or_default();
+        // Remote environment results are shared by pool entry. Different menu
+        // selections on the same gateway can lead to different machines.
+        let login = self
+            .shell_login
+            .as_deref()
+            .map_or("", |plan| plan.pool_suffix());
+        let encoding = if self.shell_login.is_none() && self.shell_encoding != Default::default() {
+            format!("|encoding={}", self.shell_encoding.label())
+        } else {
+            String::new()
+        };
         format!(
-            "{}@{}:{}|{}{}{}{}{}{}{}{}{}{}{keep_alive_key}{host_key_suffix}{instance}",
+            "{}@{}:{}|{}{}{}{}{}{}{}{}{}{}{keep_alive_key}{host_key_suffix}{remote_env_detection_key}{instance}{login}{encoding}",
             self.username,
             self.host,
             self.port,
@@ -701,6 +736,9 @@ impl Default for SshConfig {
     fn default() -> Self {
         Self {
             ssh_tools: Default::default(),
+            host_tool_preferences: Default::default(),
+            shell_login: None,
+            shell_encoding: Default::default(),
             discovery_origin: None,
             totp: None,
             host: String::new(),
@@ -729,9 +767,15 @@ impl Default for SshConfig {
             post_connect_command: None,
             default_project_directory: None,
             pre_connect_command: None,
+            disable_remote_env_detection: false,
             pre_connect_completed: false,
+            direct_preflight: Default::default(),
         }
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 const fn default_port() -> u16 {
@@ -776,6 +820,27 @@ mod tests {
         assert_ne!(algorithms.connection_key(), baseline);
         assert_ne!(dedicated.connection_key(), baseline);
         assert_ne!(algorithms.connection_key(), dedicated.connection_key());
+    }
+
+    #[test]
+    fn remote_env_detection_defaults_enabled_and_separates_pool_identity() {
+        let default = SshConfig::password("host", 22, "operator", "pw");
+        assert!(!default.disable_remote_env_detection);
+        let serialized = serde_json::to_value(&default).unwrap();
+        assert!(serialized.get("disable_remote_env_detection").is_none());
+
+        let legacy: SshConfig = serde_json::from_str(
+            r#"{"host":"host","port":22,"username":"operator","auth":{"type":"agent"}}"#,
+        )
+        .unwrap();
+        assert!(!legacy.disable_remote_env_detection);
+
+        let mut disabled = default.clone();
+        disabled.disable_remote_env_detection = true;
+        assert_ne!(default.connection_key(), disabled.connection_key());
+        let decoded: SshConfig =
+            serde_json::from_value(serde_json::to_value(&disabled).unwrap()).unwrap();
+        assert!(decoded.disable_remote_env_detection);
     }
 
     #[test]

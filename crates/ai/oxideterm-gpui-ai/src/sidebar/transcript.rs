@@ -23,11 +23,9 @@ use oxideterm_ai::{AiAutocompleteCandidate, AiAutocompleteKind, AiProviderView};
 use oxideterm_ai::{
     AiChatMessage, AiChatRole, AiImageAttachment,
     agent::{AgentModel, AgentState, AgentText},
-    ai_visible_suggestion_content,
 };
 use oxideterm_gpui_markdown::{
-    MarkdownBlockLayout, MarkdownDocument, MarkdownOptions, parser as markdown_parser,
-    render as markdown_render,
+    MarkdownDocument, MarkdownOptions, parser as markdown_parser, render as markdown_render,
     render::{MarkdownCodeBlockActions, MarkdownTextLink},
 };
 use oxideterm_gpui_ui::select::{OverlayAnchor, SelectAnchorId, select_anchor_probe};
@@ -334,7 +332,24 @@ impl From<AiTranscriptBindings> for PortableTranscriptBindings {
     }
 }
 
+#[derive(Default)]
+struct ToolScrolls {
+    handles: HashMap<String, ScrollHandle>,
+}
+
+struct TranscriptBody(gpui::WeakEntity<AiAssistantSidebarView>);
+impl Render for TranscriptBody {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.0
+            .update(cx, |view, cx| view.render_ai_sidebar_chat_body(cx))
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
 pub struct AiAssistantSidebarView {
+    body: Entity<TranscriptBody>,
+    rows: Option<Rc<ChatRows>>,
+    markdown: RefCell<TranscriptMarkdown>,
+
     state: Entity<AiWorkspaceEntity>,
     message_editor: gpui::AnyView,
     views: AiSidebarChildren,
@@ -343,7 +358,8 @@ pub struct AiAssistantSidebarView {
     tokens: ThemeTokens,
     i18n: I18n,
     disclosure_motions: DisclosureMotions,
-    scroll_handles: RefCell<HashMap<String, ScrollHandle>>,
+    conversation_scroll: gpui::UniformListScrollHandle,
+    tool_scrolls: RefCell<HashMap<String, ToolScrolls>>,
 }
 
 impl AiAssistantSidebarView {
@@ -378,7 +394,19 @@ impl AiAssistantSidebarView {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        let parent = cx.weak_entity();
+        let body = cx.new(|cx| {
+            cx.subscribe(
+                &state,
+                |_, _, _: &crate::state::TranscriptTextChanged, cx| cx.notify(),
+            )
+            .detach();
+            TranscriptBody(parent)
+        });
         Self {
+            body,
+            rows: None,
+            markdown: Default::default(),
             state,
             message_editor: message_editor.into(),
             views,
@@ -387,7 +415,8 @@ impl AiAssistantSidebarView {
             tokens,
             i18n,
             disclosure_motions: DisclosureMotions::default(),
-            scroll_handles: RefCell::new(HashMap::new()),
+            conversation_scroll: gpui::UniformListScrollHandle::new(),
+            tool_scrolls: RefCell::default(),
         }
     }
 
@@ -435,12 +464,19 @@ impl AiAssistantSidebarView {
         self.frame().divider
     }
 
-    fn selectable_text_scroll_handle(&self, key: impl Into<String>) -> ScrollHandle {
-        self.scroll_handles
-            .borrow_mut()
-            .entry(key.into())
-            .or_default()
-            .clone()
+    fn tool_scroll_handle(&self, owner: &str, key: String) -> ScrollHandle {
+        let mut scrolls = self.tool_scrolls.borrow_mut();
+        if let Some(group) = scrolls.get_mut(owner) {
+            return group.handles.entry(key).or_default().clone();
+        }
+        let handle = ScrollHandle::new();
+        scrolls.insert(
+            owner.to_owned(),
+            ToolScrolls {
+                handles: HashMap::from([(key, handle.clone())]),
+            },
+        );
+        handle
     }
 
     fn localized_markdown_options(&self) -> MarkdownOptions {
@@ -666,6 +702,12 @@ impl AiAssistantSidebarView {
             cx.background_executor().timer(delay).await;
             let _ = weak.update(cx, |this, cx| {
                 if this.disclosure_motions.finish(&key, generation) {
+                    this.state
+                        .read(cx)
+                        .chat_ui()
+                        .message_signature_cache
+                        .borrow_mut()
+                        .relayout();
                     cx.notify();
                 }
             });

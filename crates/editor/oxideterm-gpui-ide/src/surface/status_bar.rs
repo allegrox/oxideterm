@@ -15,6 +15,34 @@ impl IdeSurface {
                 IdeLocation::Local { path } => path.display().to_string(),
             })
             .unwrap_or_default();
+        let (cursor_label, language_label) = self
+            .active_editor()
+            .map(|editor| {
+                let editor = editor.read(cx);
+                let position = editor
+                    .buffer()
+                    .offset_to_line_col(editor.cursor().selection().head)
+                    .ok()
+                    .map(|pos| {
+                        format!(
+                            "{} {}, {} {}",
+                            self.labels.status_line,
+                            pos.line + 1,
+                            self.labels.status_column,
+                            editor
+                                .buffer()
+                                .grapheme_column(editor.cursor().selection().head)
+                                .unwrap_or(pos.column)
+                                + 1
+                        )
+                    });
+                let language = editor
+                    .language()
+                    .map(|language| language.display_name().to_string())
+                    .unwrap_or_else(|| self.labels.status_plain_text.clone());
+                (position, Some(language))
+            })
+            .unwrap_or((None, None));
 
         let project = div().flex().items_center();
         #[cfg(not(target_family = "wasm"))]
@@ -47,8 +75,12 @@ impl IdeSurface {
         let branch_label = self
             .git_branch
             .as_ref()
-            .map(|branch| format!("git: {branch}"));
-        let dirty_label = (dirty_count > 0).then(|| format!("{dirty_count} unsaved"));
+            .map(|branch| self.labels.status_git_branch.replace("{{branch}}", branch));
+        let dirty_label = (dirty_count > 0).then(|| {
+            self.labels
+                .status_unsaved_count
+                .replace("{{count}}", &dirty_count.to_string())
+        });
         div()
             .flex_none()
             .h(px(oxideterm_gpui_ui::WORKSPACE_STATUS_BAR_HEIGHT))
@@ -57,7 +89,10 @@ impl IdeSurface {
             .items_center()
             .justify_between()
             .border_t_1()
-            .border_color(rgb(self.tokens.ui.border))
+            .border_color(oxideterm_gpui_ui::chrome_seam_color(
+                &self.tokens,
+                self.runtime_settings.background_active,
+            ))
             .bg(if self.runtime_settings.background_active {
                 rgba((self.tokens.ui.bg_panel << 8) | IDE_BG_ACTIVE_THEME_ALPHA)
             } else {
@@ -107,6 +142,17 @@ impl IdeSurface {
                     .gap_2()
                     .min_w_0()
                     .child(div().truncate().child(active_path))
+                    .when_some(cursor_label, |row, position| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .font_features(oxideterm_gpui_ui::tabular_nums_features())
+                                .child(position),
+                        )
+                    })
+                    .when_some(language_label, |row, language| {
+                        row.child(div().flex_none().child(language))
+                    })
                     .child(self.render_file_format_triggers(cx)),
             )
             .into_any_element()
@@ -120,7 +166,7 @@ impl IdeSurface {
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
         let text_color = if danger {
-            TAILWIND_RED_400
+            self.tokens.ui.error
         } else {
             self.tokens.ui.text
         };

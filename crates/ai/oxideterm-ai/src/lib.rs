@@ -34,7 +34,9 @@ pub use images::{
     model_image_input, prepare_image_history, set_message_images,
 };
 mod history_journal;
-pub use history_journal::{HistoryMutation, HistoryStreamDelta, HistoryStreamSnapshot};
+pub use history_journal::{
+    HistoryMutation, HistoryStreamDelta, HistoryStreamSnapshot, HistoryTextUpdate,
+};
 #[path = "persistence/view.rs"]
 mod history_view;
 #[path = "persistence/live_windows.rs"]
@@ -46,6 +48,8 @@ mod persistence;
 mod policy;
 mod profiles;
 mod provider_embeddings;
+pub mod provider_headers;
+pub use provider_headers::SharedAiProviderHeaders;
 pub mod provider_proxy;
 mod providers;
 #[cfg(not(target_family = "wasm"))]
@@ -181,7 +185,8 @@ pub use rag::{
     rag_get_collection_stats, rag_get_document, rag_get_document_content,
     rag_get_pending_embeddings, rag_keyword_index_state, rag_list_collections, rag_list_documents,
     rag_reindex_collection, rag_reindex_collection_with_progress, rag_remove_document,
-    rag_save_document, rag_search, rag_store_embeddings, rag_update_document,
+    rag_save_document, rag_save_document_text, rag_search, rag_store_embeddings,
+    rag_update_document,
 };
 pub use rag_model::{
     AddDocumentRequest as RagAddDocumentRequest, CollectionResponse as RagCollectionResponse,
@@ -235,7 +240,7 @@ pub use slash::{
 };
 pub use stream_state::*;
 #[cfg(not(target_family = "wasm"))]
-pub use streaming::stream_chat_completion;
+pub use streaming::{stream_chat_completion, stream_chat_completion_with};
 pub use suggestions::{
     AiSuggestionParseResult, ai_has_partial_suggestions_block, ai_visible_suggestion_content,
     parse_ai_suggestions,

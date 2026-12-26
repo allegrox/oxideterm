@@ -29,8 +29,7 @@ pub struct ProjectProbeKey {
 impl ProjectProbeKey {
     pub fn new(scope: ProjectProbeScope, cwd: impl Into<String>) -> Option<Self> {
         let cwd = cwd.into();
-        let cwd = cwd.trim();
-        if cwd.is_empty() || cwd.chars().any(char::is_control) {
+        if cwd.trim().is_empty() || cwd.chars().any(char::is_control) {
             return None;
         }
         Some(Self {
@@ -72,8 +71,7 @@ pub struct ProjectManifestEntry {
 impl ProjectManifestEntry {
     pub fn new(path: impl Into<String>, content: impl Into<String>) -> Option<Self> {
         let path = path.into();
-        let path = path.trim();
-        if path.is_empty() || path.chars().any(char::is_control) {
+        if path.trim().is_empty() || path.chars().any(char::is_control) {
             return None;
         }
         Some(Self {
@@ -282,7 +280,7 @@ impl ProjectSnapshot {
         if facets.is_empty() {
             return None;
         }
-        facets.sort_by_key(|facet| (facet.root_path().to_string(), facet.kind()));
+        facets.sort_by(|a, b| (a.root_path(), a.kind()).cmp(&(b.root_path(), b.kind())));
         Some(Self { root_path, facets })
     }
 
@@ -294,13 +292,25 @@ impl ProjectSnapshot {
         &self.facets
     }
 
+    pub fn task_count(&self) -> usize {
+        self.facets.iter().map(|facet| facet.tasks.len()).sum()
+    }
+
     pub fn tasks(&self) -> Vec<ProjectTask> {
+        self.tasks_matching(|_| true)
+    }
+
+    pub fn tasks_matching(&self, mut keep: impl FnMut(&ProjectTask) -> bool) -> Vec<ProjectTask> {
         let mut tasks = self
             .facets
             .iter()
-            .flat_map(|facet| facet.tasks().iter().cloned())
+            .flat_map(|facet| facet.tasks())
+            .filter(|task| keep(task))
+            .cloned()
             .collect::<Vec<_>>();
-        tasks.sort_by_key(|task| (task.group(), task.source(), task.label().to_string()));
+        tasks.sort_by(|a, b| {
+            (a.group(), a.source(), a.label()).cmp(&(b.group(), b.source(), b.label()))
+        });
         tasks
     }
 
@@ -347,11 +357,10 @@ pub enum ProjectProbeOutcome {
 
 fn normalize_project_path(path: impl Into<String>) -> Option<String> {
     let path = path.into();
-    let path = path.trim();
-    if path.is_empty() || path.chars().any(char::is_control) {
+    if path.trim().is_empty() || path.chars().any(char::is_control) {
         return None;
     }
-    Some(trim_trailing_project_separators(path))
+    Some(trim_trailing_project_separators(&path))
 }
 
 fn trim_trailing_project_separators(path: &str) -> String {

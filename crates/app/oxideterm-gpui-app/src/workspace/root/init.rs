@@ -3,6 +3,7 @@ use oxideterm_terminal::TerminalSessionKind;
 
 // Keep lookup and style reuse local to a single synchronous refresh. Mixed
 // splits use the pane's actual protocol; a detached tree still owns its IDs.
+#[derive(Default)]
 pub(super) struct TerminalPreferenceBatch {
     locations: HashMap<PaneId, (TabKind, Option<TerminalSessionId>)>,
     bases: HashMap<&'static str, TerminalUiPreferences>,
@@ -14,10 +15,13 @@ impl TerminalPreferenceBatch {
         pane_id: PaneId,
         cx: &App,
     ) -> (TerminalUiPreferences, Option<TerminalSessionId>) {
-        let (kind, session_id) = self
-            .locations
-            .remove(&pane_id)
-            .unwrap_or((TabKind::LocalTerminal, None));
+        let (kind, session_id) = self.locations.remove(&pane_id).unwrap_or_else(|| {
+            (
+                app.terminal_tab_kind_for_pane(pane_id, cx)
+                    .unwrap_or(TabKind::LocalTerminal),
+                app.tab_host.read(cx).terminal_session_id_for_pane(pane_id),
+            )
+        });
         let key = tab_background_key(&kind);
         let base = self
             .bases
@@ -30,7 +34,80 @@ impl TerminalPreferenceBatch {
     }
 }
 
+pub(crate) struct WorkspaceStartup {
+    settings_store: SettingsStore,
+    connection_store: ConnectionStore,
+    plugin_registry: plugin_host::NativePluginRegistry,
+    local_shells: Vec<ShellInfo>,
+    cloud_sync_store: oxideterm_cloud_sync::state::CloudSyncStateStore,
+    standalone_connections: standalone_connections::StandaloneConnectionRegistry,
+    session_tree: Option<oxideterm_ssh::NodeTreeSnapshot>,
+    forwards: Option<SavedForwardStore>,
+    trigger_snapshot: Option<oxideterm_terminal_triggers::TerminalTriggersSnapshot>,
+}
+
 impl WorkspaceApp {
+    pub(crate) fn prepare_startup(store: Option<SettingsStore>) -> Result<WorkspaceStartup> {
+        let mut settings_store = match store {
+            Some(s) => s,
+            None => SettingsStore::load_default()?,
+        };
+        let settings_path = settings_store.path().to_path_buf();
+        std::thread::scope(|scope| -> Result<_> {
+            // Manifest discovery is independent of the connection recovery journal.
+            let discovery = std::thread::Builder::new()
+                .name("workspace-catalog".into())
+                .spawn_scoped(scope, move || {
+                    let registry = plugin_host::NativePluginRegistry::discover(&settings_path);
+                    (registry, scan_shells_fast())
+                })?;
+            let mut connection_store = ConnectionStore::load(default_connections_path())?;
+            oxideterm_cloud_sync::sync_v3::RecoveryJournal::recover_pending(
+                &mut connection_store,
+                &mut settings_store,
+                &default_saved_forwards_path(),
+                &mut oxideterm_cloud_sync::secrets::CloudSyncKeychainSecretProvider::new(
+                    Default::default(),
+                ),
+            )?;
+
+            let cloud_sync_store = oxideterm_cloud_sync::state::CloudSyncStateStore::load(
+                oxideterm_cloud_sync::state::default_cloud_sync_state_path(settings_store.path()),
+            )?;
+
+            let forwards = match SavedForwardStore::load(default_saved_forwards_path()) {
+                Ok(store) => Some(store),
+                Err(error) => {
+                    tracing::warn!(error=%format!("{error:#}"),"failed to load saved forwards store");
+                    None
+                }
+            };
+            let session_tree =
+                Self::load_session_tree_snapshot(&connection_store, settings_store.settings());
+            let standalone_connections =
+                standalone_connections::StandaloneConnectionRegistry::restore(
+                    default_session_tree_path().with_file_name("standalone_sessions.json"),
+                    &connection_store,
+                );
+            let trigger_snapshot =
+                oxideterm_terminal_triggers::load_snapshot(settings_store.path()).ok();
+            let (plugin_registry, local_shells) = discovery
+                .join()
+                .map_err(|_| anyhow::anyhow!("workspace discovery failed"))?;
+            Ok(WorkspaceStartup {
+                settings_store,
+                connection_store,
+                plugin_registry,
+                local_shells,
+                cloud_sync_store,
+                standalone_connections,
+                session_tree,
+                forwards,
+                trigger_snapshot,
+            })
+        })
+    }
+
     pub(super) fn terminal_layout(
         &self,
         cx: &App,
@@ -69,28 +146,40 @@ impl WorkspaceApp {
     }
     const WORKSPACE_ASYNC_RUNTIME_WORKER_THREADS: usize = 2;
 
+    #[cfg(test)]
     pub(crate) fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
         desktop_presence_rx: Option<oxideterm_desktop_presence::DesktopPresenceReceiver>,
         single_instance_rx: Option<crate::single_instance::SingleInstanceReceiver>,
     ) -> Result<Self> {
-        Self::with_settings(
+        Self::with_startup(
             window,
             cx,
             desktop_presence_rx,
             single_instance_rx,
-            SettingsStore::load_default()?,
+            Self::prepare_startup(None)?,
         )
     }
 
-    pub(crate) fn with_settings(
+    pub(crate) fn with_startup(
         window: &mut Window,
         cx: &mut Context<Self>,
         desktop_presence_rx: Option<oxideterm_desktop_presence::DesktopPresenceReceiver>,
         single_instance_rx: Option<crate::single_instance::SingleInstanceReceiver>,
-        mut settings_store: SettingsStore,
+        startup: WorkspaceStartup,
     ) -> Result<Self> {
+        let WorkspaceStartup {
+            settings_store,
+            connection_store,
+            plugin_registry,
+            local_shells,
+            cloud_sync_store,
+            standalone_connections,
+            session_tree,
+            forwards,
+            trigger_snapshot,
+        } = startup;
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let window_registry = window_registry::WorkspaceWindowRegistry::default();
@@ -105,23 +194,6 @@ impl WorkspaceApp {
         );
         let window_button_layout_subscription =
             cx.observe_button_layout_changed(window, |_workspace, _window, cx| cx.notify());
-        let mut connection_store = ConnectionStore::load(default_connections_path())?;
-        oxideterm_cloud_sync::sync_v3::RecoveryJournal::recover_pending(
-            &mut connection_store,
-            &mut settings_store,
-            &default_saved_forwards_path(),
-            &mut oxideterm_cloud_sync::secrets::CloudSyncKeychainSecretProvider::new(
-                Default::default(),
-            ),
-        )?;
-        settings_store.settings_mut().sidebar_ui.zen_mode = false;
-        if let Err(error) = ensure_bundled_workspace_backgrounds(settings_store.path()) {
-            // A background-gallery failure must not prevent the workspace from opening.
-            tracing::warn!(
-                error = %format!("{error:#}"),
-                "failed to install built-in workspace backgrounds"
-            );
-        }
         let version_migration = VersionMigrationState::from_settings_path(
             settings_store.path(),
             settings_store.settings().onboarding_completed,
@@ -168,10 +240,6 @@ impl WorkspaceApp {
             &connection_store,
         );
         oxideterm_ai::provider_proxy::configure(settings, &connection_store);
-        // Native plugin discovery intentionally stops at manifest parsing.
-        // Legacy Tauri ESM plugins remain visible in Plugin Manager, but
-        // the native path never evaluates JS or creates a WebView runtime.
-        let plugin_registry = plugin_host::NativePluginRegistry::discover(settings_store.path());
         // Capture one stable root for this window. Shell `cd` must not silently
         // replace the available workflow catalog.
         let skill_workspace_root = std::env::current_dir().ok();
@@ -204,28 +272,19 @@ impl WorkspaceApp {
                 disabled_paths,
             },
         );
-        // Use fast filesystem/PATH discovery before first frame so external probes
-        // (e.g. wsl.exe) cannot block UI startup.
-        let local_shells = scan_shells_fast();
         let system_dark = matches!(
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
         );
         let tokens = tokens_from_settings(settings, system_dark);
         let audit = Self::mount_audit(audit_state, tokens, &i18n, cx);
-        let initial_viewport_width = current_window_size(window).0;
-        let initial_sidebar_width = sidebar::clamp_responsive_sidebar_width(
-            settings.sidebar_ui.width as f32,
-            initial_viewport_width,
-            tokens.metrics.sidebar_min_width,
-            tokens.metrics.sidebar_max_width,
-        );
-        let initial_context_sidebar_width = sidebar::clamp_responsive_sidebar_width(
-            settings.sidebar_ui.ai_sidebar_width as f32,
-            initial_viewport_width,
-            AI_SIDEBAR_ABSOLUTE_MIN_WIDTH,
-            AI_SIDEBAR_ABSOLUTE_MAX_WIDTH,
-        );
+        let mut rails =
+            WorkspaceRails::from_settings(&settings.sidebar_ui, settings.ai.enabled, true, &tokens);
+        // Extension panel identities belong to the running plugin registry.
+        if rails.section == SidebarSection::Extensions {
+            rails.section = SidebarSection::Sessions;
+        }
+        rails.fit(current_window_size(window).0, &tokens);
         let overlay_exit_duration = oxideterm_gpui_ui::motion::duration(
             &tokens,
             oxideterm_gpui_ui::motion::MotionDuration::Control,
@@ -305,17 +364,11 @@ impl WorkspaceApp {
             forwarding_event_tx,
             Arc::new(move || event_wake.mark()),
         );
-        let forwarding_registry = match SavedForwardStore::load(default_saved_forwards_path()) {
-            Ok(store) => {
+        let forwarding_registry = match forwards {
+            Some(store) => {
                 ForwardingRegistry::new_with_event_delivery_and_store(forwarding_event_tx, store)
             }
-            Err(error) => {
-                tracing::warn!(
-                    error = %format!("{error:#}"),
-                    "failed to load saved forwards store"
-                );
-                ForwardingRegistry::new_with_event_delivery(forwarding_event_tx)
-            }
+            None => ForwardingRegistry::new_with_event_delivery(forwarding_event_tx),
         };
         // Mirror Tauri's split between SessionTree runtime state and NodeRouter:
         // the router resolves capabilities from this shared node runtime store
@@ -349,8 +402,10 @@ impl WorkspaceApp {
         let settings_workspace = cx.new(move |cx| {
             let mut settings = settings::SettingsWorkspaceEntity::new(cx);
             settings.appearance_edit_dark = appearance_edit_dark;
-            settings.terminal_triggers =
-                settings::TerminalTriggersSettingsState::load(&settings_path);
+            settings.terminal_triggers = settings::TerminalTriggersSettingsState::from_loaded(
+                &settings_path,
+                trigger_snapshot,
+            );
             settings.start_external_store_watch(settings_path, connections_path, cx);
             settings
         });
@@ -551,6 +606,9 @@ impl WorkspaceApp {
         );
         let (profiler_update_tx, profiler_update_rx) = tokio::sync::mpsc::channel(1);
         let host_tools_messages = HostToolsMessages::from_i18n(&i18n);
+        node_router
+            .runtime_store()
+            .set_host_tool_defaults(&settings_store.settings().host_tools);
         let host_tools = cx.new(|cx| {
             let mut host_tools = HostToolsEntity::new(
                 profiler_update_tx,
@@ -558,12 +616,13 @@ impl WorkspaceApp {
                 ssh_registry.clone(),
                 cx,
             );
-            host_tools.set_ssh_consumer_context(
-                node_router.clone(),
-                ssh_consumer_prompt_handler.clone(),
-                ssh_consumer_managed_key_resolver.clone(),
-            );
+            host_tools
+                .set_ssh_consumer_context(node_router.clone(), ssh_consumer_prompt_handler.clone());
             host_tools.set_messages(host_tools_messages);
+            host_tools.select_tool(
+                ContextSidebarTool::from_preference(&settings.sidebar_ui.host_tool),
+                cx,
+            );
             host_tools
         });
         let host_tools_panel = Self::mount_host_tools_panel(host_tools.clone(), cx);
@@ -609,6 +668,7 @@ impl WorkspaceApp {
                     workspace.push_host_tools_notice(notice.clone(), cx);
                 }
                 HostToolsEvent::ToolSelected => {
+                    workspace.persist_sidebar_settings(cx);
                     workspace.clear_ime_selection();
                     workspace.ime_marked_text = None;
                     cx.notify();
@@ -639,9 +699,6 @@ impl WorkspaceApp {
             node_router.clone(),
             crate::workspace::ide::node_agent_mode_from_settings(settings),
         );
-        let cloud_sync_store = oxideterm_cloud_sync::state::CloudSyncStateStore::load(
-            oxideterm_cloud_sync::state::default_cloud_sync_state_path(settings_store.path()),
-        )?;
         let cloud_sync =
             cx.new(|cx| cloud_sync::CloudSyncWorkspaceEntity::new(cloud_sync_store, cx));
         let cloud_sync_panel = Self::mount_cloud_sync_panel(&cloud_sync, cx);
@@ -652,28 +709,50 @@ impl WorkspaceApp {
                 workspace.enqueue_cloud_sync_window_effect(event.clone(), cx);
             },
         );
-        let mut background_images = match list_background_images(settings_store.path()) {
-            Ok(paths) => paths
-                .into_iter()
-                .map(|path| path.to_string_lossy().to_string())
-                .collect::<Vec<_>>(),
-            Err(error) => {
+        let gallery_path = settings_store.path().to_path_buf();
+        let active_path = settings.terminal.background_image.clone();
+        let initial = active_path.iter().cloned().collect::<Vec<_>>();
+        let original =
+            settings_workspace.update(cx, |settings, _| settings.begin_background_gallery(initial));
+        let owner = settings_workspace.downgrade();
+        let gallery = cx.background_executor().spawn(async move {
+            if let Err(error) = ensure_bundled_workspace_backgrounds(&gallery_path) {
+                // A background-gallery failure must not prevent the workspace from opening.
                 tracing::warn!(
                     error = %format!("{error:#}"),
-                    "failed to load background image gallery"
+                    "failed to install built-in workspace backgrounds"
                 );
-                Vec::new()
             }
-        };
-        if let Some(active_path) = settings.terminal.background_image.as_ref()
-            && !background_images.contains(active_path)
-        {
-            // A pre-gallery GPUI setting may still point directly at a user file.
-            background_images.insert(0, active_path.clone());
-        }
-        settings_workspace.update(cx, |settings, _cx| {
-            settings.initialize_background_gallery(background_images);
+
+            let mut background_images = match list_background_images(&gallery_path) {
+                Ok(paths) => paths
+                    .into_iter()
+                    .map(|path| path.to_string_lossy().to_string())
+                    .collect::<Vec<_>>(),
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "failed to load background image gallery"
+                    );
+                    Vec::new()
+                }
+            };
+            if let Some(active_path) = active_path.as_ref()
+                && !background_images.contains(active_path)
+            {
+                // A pre-gallery GPUI setting may still point directly at a user file.
+                background_images.insert(0, active_path.clone());
+            }
+
+            background_images
         });
+        cx.spawn(async move |_, cx| {
+            let images = gallery.await;
+            let _ = owner.update(cx, |settings, cx| {
+                settings.finish_background_gallery(original, images, cx)
+            });
+        })
+        .detach();
         let app_lock = app_lock::AppLockState::load(
             oxideterm_app_lock::AppLockStore::new(),
             settings_store.path(),
@@ -1120,7 +1199,7 @@ impl WorkspaceApp {
             terminal_saved_connection_refs: HashMap::new(),
             terminal_command_sender,
             sender_views,
-            local_terminal_histories: HashMap::new(),
+            local_terminal_histories: Default::default(),
             terminal_history_store,
             _terminal_history_updates: terminal_history_updates,
             terminal_history_all_connections: false,
@@ -1130,7 +1209,7 @@ impl WorkspaceApp {
             serial_terminal_configs: HashMap::new(),
             telnet_terminal_profile_ids: HashMap::new(),
             session_retention: Default::default(),
-            standalone_connections: standalone_connections::StandaloneConnectionRegistry::default(),
+            standalone_connections,
             detached_local_terminals_popover_open: false,
             command_palette,
             palette_surface,
@@ -1174,26 +1253,7 @@ impl WorkspaceApp {
             ),
             split_drag: None,
             disclosure_motions: disclosure_motion::DisclosureMotions::default(),
-            rails: WorkspaceRails::new(
-                RailState::new(
-                    RailSide::Left,
-                    initial_sidebar_width,
-                    settings.sidebar_ui.collapsed,
-                    !settings.sidebar_ui.collapsed,
-                    &tokens,
-                ),
-                RailState::new(
-                    RailSide::Right,
-                    initial_context_sidebar_width,
-                    settings.sidebar_ui.ai_sidebar_collapsed,
-                    !settings.sidebar_ui.ai_sidebar_collapsed
-                        && !settings.sidebar_ui.zen_mode
-                        && settings.ai.enabled,
-                    &tokens,
-                ),
-                SidebarSection::from_settings_key(&settings.sidebar_ui.active_section),
-                ContextSidebarPanel::Assistant,
-            ),
+            rails,
             embedded_sftp_sidebar_resizing: false,
             zen_exit: zen_exit::ZenExitAffordance::default(),
             ai: AiWorkspaceViews {
@@ -1361,7 +1421,7 @@ impl WorkspaceApp {
             _overlay_observation: overlay_observation,
         };
         let workspace_window_bounds = cx.observe_window_bounds(window, |this, window, cx| {
-            this.clamp_sidebar_widths_to_viewport(current_window_size(window).0, cx);
+            this.rails.fit(current_window_size(window).0, &this.tokens);
             this.update_ai_sidebar_overlay_for_window_bounds(window, cx);
             this.capture_main_window_state(window, cx);
         });
@@ -1386,26 +1446,50 @@ impl WorkspaceApp {
             this.handle_window_activation_change(window.is_window_active(), visible, cx);
         })
         .detach();
-        // Wake event-driven plugin subscription sampling whenever core workspace
-        // entities notify, avoiding periodic background polling while idle.
+        // Only the workspace itself can combine arbitrary changes in one notification.
+        use plugin_entity::PluginSubscriptionSample as Sample;
         cx.observe(&cx.entity(), |this, _, cx| {
             this.plugin_entity.read(cx).request_subscription_sample();
         })
         .detach();
         cx.observe(&workspace.tab_host, |this, _, cx| {
-            this.plugin_entity.read(cx).request_subscription_sample();
+            this.plugin_entity.read(cx).request_subscription_samples(&[
+                Sample::Layout,
+                Sample::Sessions,
+                Sample::Ide,
+            ]);
         })
         .detach();
         cx.observe(&workspace.workspace_runtime, |this, _, cx| {
-            this.plugin_entity.read(cx).request_subscription_sample();
+            this.plugin_entity.read(cx).request_subscription_samples(&[
+                Sample::Sessions,
+                Sample::SavedForwards,
+                Sample::Profiler,
+            ]);
         })
         .detach();
         cx.observe(&workspace.host_tools, |this, _, cx| {
-            this.plugin_entity.read(cx).request_subscription_sample();
+            this.plugin_entity
+                .read(cx)
+                .request_subscription_samples(&[Sample::Profiler]);
         })
         .detach();
-        cx.observe(&workspace.ai.state, |this, _, cx| {
-            this.plugin_entity.read(cx).request_subscription_sample();
+        cx.observe(&workspace.ide_workspace, |this, _, cx| {
+            this.plugin_entity
+                .read(cx)
+                .request_subscription_samples(&[Sample::Ide]);
+        })
+        .detach();
+        let mut attention = workspace.ai.state.read(cx).sidebar_attention();
+        cx.observe(&workspace.ai.state, move |this, ai, cx| {
+            let next = ai.read(cx).sidebar_attention();
+            if attention != next {
+                attention = next;
+                cx.notify();
+            }
+            this.plugin_entity
+                .read(cx)
+                .request_subscription_samples(&[Sample::Ai]);
         })
         .detach();
         workspace.ai.state.update(cx, |ai, _cx| {
@@ -1418,6 +1502,7 @@ impl WorkspaceApp {
             window.is_visible(),
             cx,
         );
+        workspace.inspect_app_lock_configuration(window, cx);
         if workspace.app_lock.locked {
             workspace.focus_app_lock_screen(window, cx);
         }
@@ -1441,16 +1526,13 @@ impl WorkspaceApp {
             workspace.refresh_session_manager_ssh_config_hosts(cx);
             workspace.discovery.ensure_visible();
         }
-        workspace.restore_session_tree_snapshot();
+        if let Some(tree) = session_tree {
+            workspace.restore_session_tree_snapshot(tree);
+        }
         workspace.start_startup_ssh_tunnels(window, cx);
         if workspace.onboarding.open {
             workspace.ensure_onboarding_tab(Some(window), cx);
         }
-        workspace.standalone_connections =
-            standalone_connections::StandaloneConnectionRegistry::restore(
-                default_session_tree_path().with_file_name("standalone_sessions.json"),
-                &workspace.connection_store,
-            );
         workspace.configure_session_retention(cx);
         workspace.sync_terminal_command_sender_appearance(cx);
         workspace.sync_active_terminal_metadata_context(cx);
@@ -1484,7 +1566,9 @@ impl WorkspaceApp {
         cx.on_release(|workspace, cx| {
             workspace.mosh_plugin_sessions.set_available(false);
             workspace.et_plugin_sessions.set_available(false);
+            workspace.flush_ssh_open_writes(cx);
             workspace.flush_main_window_state(cx);
+            workspace.flush_palette_mru(cx);
             workspace.shutdown_terminal_trigger_runtime();
             // Shutdown ordering is security-sensitive: late broker callbacks
             // fail before user-decision waiters and owner projections disappear.
@@ -1594,7 +1678,7 @@ impl WorkspaceApp {
             return TerminalUiPreferenceOverrides::default();
         };
         let mut overrides = terminal_preference_overrides(
-            connection.options.terminal.clone(),
+            connection.options.ssh_terminal(),
             &self.settings_store.settings().terminal,
         );
         overrides.session_log_context = Some(TerminalSessionLogContext {
@@ -1815,7 +1899,7 @@ impl WorkspaceApp {
     }
 
     pub(in crate::workspace) fn workspace_chrome_divider(&self) -> Rgba {
-        self.workspace_divider_color(self.tokens.ui.border, 0x66)
+        self.workspace_divider_color(self.tokens.ui.border, 0x45)
     }
 
     pub(in crate::workspace) fn workspace_divider_color(
@@ -1831,7 +1915,7 @@ impl WorkspaceApp {
             || (background.enabled && (background.image.is_some() || background.effect.is_some()));
         // Decorative seams should not cut through translucent surfaces like control outlines.
         let alpha = if translucent {
-            opaque_alpha.min(0x26)
+            opaque_alpha.min(0x20)
         } else {
             opaque_alpha
         };
@@ -1856,12 +1940,21 @@ impl WorkspaceApp {
         )
     }
 
+    pub(in crate::workspace) fn rail_surface_background(&self, side: RailSide, color: u32) -> Rgba {
+        if self.rails.rail(side).floating() {
+            rgba(0x00000000)
+        } else {
+            self.workspace_sidebar_background(color)
+        }
+    }
+
     pub(in crate::workspace) fn context_sidebar_content_background(&self, color: u32) -> Rgba {
-        // The context sidebar frame owns the sole full-height tint. Nested AI
-        // and Host Tools roots stay transparent so opacity cannot stack.
+        // The context sidebar frame (or floating overlay) owns the sole full-height tint.
+        // Nested AI and Host Tools roots stay transparent so opacity cannot stack.
         context_sidebar_inner_surface_background(
             color,
-            self.window_background_preferences().is_some()
+            self.rails.right.floating()
+                || self.window_background_preferences().is_some()
                 || oxideterm_gpui_ui::in_app_frosted_glass_enabled(),
         )
     }

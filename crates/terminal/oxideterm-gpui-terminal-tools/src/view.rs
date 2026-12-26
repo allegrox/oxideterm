@@ -11,7 +11,7 @@ use oxideterm_environment::{
 };
 use oxideterm_gpui_command_sender::{
     directory::{self, DirectoryAction, TERMINAL_CWD_MENU_MARGIN, terminal_cwd_browse_element_id},
-    toolbar::TERMINAL_COMMAND_TOOLBAR_HEIGHT,
+    toolbar::TERMINAL_COMMAND_BAR_POPOVER_BOTTOM,
 };
 use oxideterm_gpui_ui::button::{ButtonRadius, IconButtonOptions};
 use oxideterm_gpui_ui::context_menu::context_menu_pointer_event_boundary;
@@ -29,7 +29,6 @@ const TERMINAL_GIT_BRANCH_MENU_WIDTH: f32 = 440.0;
 const TERMINAL_GIT_BRANCH_MENU_BODY_MAX_HEIGHT: f32 = 360.0;
 const TERMINAL_GIT_BRANCH_MENU_MARGIN: f32 = 12.0;
 const TERMINAL_PROJECT_MENU_WIDTH: f32 = 500.0;
-const TERMINAL_PROJECT_MENU_BODY_MAX_HEIGHT: f32 = 360.0;
 const TERMINAL_PROJECT_MENU_MARGIN: f32 = 12.0;
 
 #[derive(Clone, Copy)]
@@ -98,7 +97,15 @@ pub struct ToolPanel {
     pub host: Box<dyn PanelHost>,
 }
 
+pub(crate) fn panel_list_state(len: usize) -> ListState {
+    oxideterm_gpui_ui::virtual_list::tauri_virtual_list_state(
+        len,
+        ListAlignment::Top,
+        directory::list_spec(),
+    )
+}
 struct PanelView {
+    paths: std::cell::RefCell<Option<git::PathRows>>,
     panel: ToolPanel,
     _changes: Subscription,
 }
@@ -121,6 +128,7 @@ impl RenderOnce for ToolPanel {
                 } else {
                     cx.new(|cx| PanelView {
                         _changes: cx.observe(&self.terminal, |_, _, cx| cx.notify()),
+                        paths: Default::default(),
                         panel: self,
                     })
                 };
@@ -169,10 +177,16 @@ impl PanelView {
             (f32::from(bar.size.width) - width - margin).max(margin),
         )
     }
-    fn active_terminal_git_snapshot(&self, cx: &App) -> Option<GitRepositorySnapshot> {
+    fn active_terminal_git_snapshot(
+        &self,
+        cx: &App,
+    ) -> Option<std::sync::Arc<GitRepositorySnapshot>> {
         self.terminal.read(cx).git_snapshot(self.git_key.as_ref()?)
     }
-    fn active_terminal_project_snapshot(&self, cx: &App) -> Option<ProjectSnapshot> {
+    fn active_terminal_project_snapshot(
+        &self,
+        cx: &App,
+    ) -> Option<std::sync::Arc<ProjectSnapshot>> {
         self.terminal
             .read(cx)
             .project_snapshot(self.project_key.as_ref()?)

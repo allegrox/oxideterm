@@ -98,13 +98,22 @@ impl WorkspaceApp {
         &mut self,
         focused: AnyElement,
         show_tabs: bool,
+        env: &ShellEnvironment,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Option<AnyElement>, AnyElement) {
         let host = self.tab_host.read(cx);
         if !self.two_groups_visible(cx) {
             return (
-                show_tabs.then(|| self.main_window_tabs.clone().into_any_element()),
+                show_tabs.then(|| {
+                    self.rails.tab_row(
+                        self.main_window_tabs.clone().into_any_element(),
+                        true,
+                        true,
+                        env,
+                        cx,
+                    )
+                }),
                 focused,
             );
         }
@@ -167,16 +176,31 @@ impl WorkspaceApp {
         let handle = self.tokens.metrics.split_handle_size;
         let width = Rc::new(Cell::new(1.0_f32));
         let extent = width.clone();
+        let line_color = self.workspace_chrome_divider();
+        let hover_line_color = rgba((self.tokens.ui.accent << 8) | 0xcc);
         let divider = div()
+            .group("main-tab-group-divider")
+            .relative()
             .w(px(handle))
             .h_full()
             .flex_none()
             .cursor(CursorStyle::ResizeColumn)
-            .bg(self.workspace_chrome_divider())
-            .hover({
-                let accent = self.tokens.ui.accent;
-                move |style| style.bg(rgb(accent))
-            })
+            .bg(rgba(0x00000000))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px((handle - 1.0) / 2.0))
+                    .w(px(1.0))
+                    .bg(line_color)
+                    .group_hover("main-tab-group-divider", move |style| {
+                        style
+                            .left(px((handle - 2.0) / 2.0))
+                            .w(px(2.0))
+                            .bg(hover_line_color)
+                    }),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -208,7 +232,13 @@ impl WorkspaceApp {
                 .h_full()
                 .overflow_hidden()
                 .when(show_tabs, |col| {
-                    col.child(div().flex_none().child(self.group_strip(side).clone()))
+                    col.child(self.rails.tab_row(
+                        self.group_strip(side).clone().into_any_element(),
+                        !side,
+                        side,
+                        env,
+                        cx,
+                    ))
                 })
                 .child(
                     div()

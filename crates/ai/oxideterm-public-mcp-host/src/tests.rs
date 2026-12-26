@@ -11,11 +11,10 @@ impl PublicMcpForwardPort for NoForwards {
         unreachable!("the request must not reach forwarding")
     }
 
-    fn public_mcp_forward_is_persisted(&self, _forward_id: &str) -> bool {
-        unreachable!("the request must not reach forwarding")
-    }
-
-    fn public_mcp_forward_owner_connection_id(&self, _forward_id: &str) -> Option<String> {
+    fn public_mcp_saved_owners(
+        &self,
+        _ids: &std::collections::HashSet<&str>,
+    ) -> std::collections::HashMap<String, String> {
         unreachable!("the request must not reach forwarding")
     }
 
@@ -380,6 +379,46 @@ async fn live_lease_cannot_bypass_host_tools_revocation() {
     backend.acquire_node_lease(request, node.clone(), "saved".into(), None);
     let node_ref: NodeRef =
         serde_json::from_value(response.await.unwrap().data.unwrap()["node_ref"].clone()).unwrap();
+    let capture = |resource| {
+        PublicToolCall::HostToolsCapture(HostToolsCaptureArgs {
+            node_ref: node_ref.clone(),
+            resource,
+            log_preset: Default::default(),
+            limit: 10,
+        })
+    };
+    let restart = || {
+        PublicToolCall::HostToolsOperate(Box::new(HostToolsOperateArgs {
+            node_ref: node_ref.clone(),
+            operation: HostToolOperation::ServiceRestart {
+                service_id: "demo.service".into(),
+            },
+        }))
+    };
+    router
+        .runtime_store()
+        .update_temporary_host_tool(
+            &node,
+            handle.connection_id(),
+            oxideterm_settings::HostToolId::Services,
+            oxideterm_settings::HostToolChange::Enabled(Some(false)),
+        )
+        .unwrap();
+    let disabled = "The requested Host Tool is disabled";
+    for (call, expected) in [
+        (capture(HostToolResource::Services), disabled),
+        (restart(), disabled),
+        // The unrelated system read reaches the marker transport, which cannot run commands.
+        (
+            capture(HostToolResource::System),
+            "The remote command could not be completed",
+        ),
+    ] {
+        let (request, response) = queued_request(&host, &mut receiver, &client, call).await;
+        assert!(backend.dispatch(request).is_ok());
+        assert_eq!(response.await.unwrap().error.as_deref(), Some(expected));
+    }
+
     let mut tools = router.node_ssh_tools(&node).unwrap();
     tools.host_tools = false;
     router.update_node_ssh_tools(&node, tools);
@@ -387,18 +426,8 @@ async fn live_lease_cannot_bypass_host_tools_revocation() {
         PublicToolCall::HostToolsCatalog(HostToolsCatalogArgs {
             node_ref: node_ref.clone(),
         }),
-        PublicToolCall::HostToolsCapture(HostToolsCaptureArgs {
-            node_ref: node_ref.clone(),
-            resource: HostToolResource::Services,
-            log_preset: Default::default(),
-            limit: 10,
-        }),
-        PublicToolCall::HostToolsOperate(Box::new(HostToolsOperateArgs {
-            node_ref,
-            operation: HostToolOperation::ServiceRestart {
-                service_id: "demo.service".into(),
-            },
-        })),
+        capture(HostToolResource::Services),
+        restart(),
     ] {
         let (request, response) = queued_request(&host, &mut receiver, &client, call).await;
         assert!(backend.dispatch(request).is_ok());
@@ -2239,6 +2268,16 @@ async fn borrowed_terminal_references_follow_client_scope_and_survive_another_cl
     };
     let a = browse(&mut host, &first);
     assert_eq!(browse(&mut host, &first), a);
+    let mut replacement = rows();
+    replacement[0].session = Arc::new(Mutex::new(
+        oxideterm_terminal::TerminalSession::recording_playback(10, 3, Default::default(), 10),
+    ));
+    let page = host
+        .browse_visible_terminals(&first, &args, replacement)
+        .unwrap();
+    let replaced: TerminalRef =
+        serde_json::from_value(page["terminals"][0]["terminal_ref"].clone()).unwrap();
+    assert_ne!(replaced, a, "a new backend must receive a new reference");
     let b = browse(&mut host, &second);
     assert_ne!(a, b);
     assert!(host.observable_terminal(&second, &a).is_none());

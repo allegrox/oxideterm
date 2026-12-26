@@ -143,6 +143,67 @@ fn responses_history_delivery_ignores_cancelled_generations(cx: &mut gpui::TestA
 }
 
 #[gpui::test]
+fn send_plan_keeps_paged_budget_separate_from_model_history(cx: &mut gpui::TestAppContext) {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let entity =
+        cx.new(|cx| AiWorkspaceEntity::new(runtime, oxideterm_ai::AiProviderKeyStore::new(), cx));
+    entity.update(cx, |ai, _| {
+        let id = ai.create_conversation("budget".into(), None, 1, None);
+        ai.add_message(&id, test_message("visible", AiChatRole::User, "abc".into()));
+        let mut model = ai
+            .conversation_state()
+            .active_conversation()
+            .unwrap()
+            .clone();
+        model.messages = vec![test_message(
+            "model-user",
+            AiChatRole::User,
+            "model request".into(),
+        )];
+        ai.history.model_contexts.insert(id.clone(), model);
+        let mut settings = oxideterm_settings::AiSettings::default();
+        settings.skills.enabled = false;
+        let skills = crate::state::skills::AiSkillCatalog::discover(Default::default());
+        let prompt = crate::conversation::AiConversationPrompt {
+            state: ai,
+            settings: &settings,
+            settings_updated_at: 0,
+            skills: &skills,
+        };
+        let plan = prompt
+            .plan_provider_turn(
+                crate::state::AiPendingChatStream {
+                    launch_id: None,
+                    conversation_id: id,
+                    config: crate::state::entity_tests::queued_turn("budget").config,
+                    request_content: None,
+                    task_system_prompt: None,
+                    rag_system_prompt: None,
+                },
+                true,
+            )
+            .unwrap();
+        let crate::conversation::AiProviderSendPlan::Launch(turn) = plan else {
+            panic!("short conversation should launch immediately")
+        };
+        assert_eq!(turn.budget_diagnostic_payload["historyTokens"], 1);
+        assert_eq!(
+            turn.history
+                .iter()
+                .filter(|m| m.role == AiChatRole::User)
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            ["model request"]
+        );
+    });
+}
+
+#[gpui::test]
 fn chat_batch_leaves_deliveries_after_the_host_boundary_unapplied(cx: &mut gpui::TestAppContext) {
     use crate::stream::{
         AiChatDeliveryBatch, AiChatWindowDelivery, AiStreamDelivery, AiStreamDeliveryEvent,
@@ -174,6 +235,16 @@ fn chat_batch_leaves_deliveries_after_the_host_boundary_unapplied(cx: &mut gpui:
             [
                 delivery(AiStreamEvent::Content("one".into())),
                 delivery(AiStreamEvent::Content(" two".into())),
+                delivery(AiStreamEvent::ToolCall {
+                    id: "approval".into(),
+                    name: "write_resource".into(),
+                    arguments: "{\"path\":\"first\"}".into(),
+                }),
+                delivery(AiStreamEvent::ToolCall {
+                    id: "approval".into(),
+                    name: "write_resource".into(),
+                    arguments: "{\"command\":\"unfinished-private-input".into(),
+                }),
                 AiStreamDelivery {
                     event: AiStreamDeliveryEvent::ToolApprovalRequested {
                         tool_call_id: "approval".into(),
@@ -202,7 +273,20 @@ fn chat_batch_leaves_deliveries_after_the_host_boundary_unapplied(cx: &mut gpui:
             approval_rx.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         );
+        let message = &ai
+            .conversation_state()
+            .active_conversation()
+            .unwrap()
+            .messages[0];
+        assert_eq!(message.tool_calls[0]["arguments"], "{}");
+        assert!(
+            !serde_json::to_string(message)
+                .unwrap()
+                .contains("unfinished-private-input")
+        );
+        assert!(ai.sidebar_attention());
         assert!(ai.resolve_tool_approval(generation, "approval", false));
+        assert!(!ai.sidebar_attention());
         assert_eq!(approval_rx.try_recv().unwrap(), false);
         assert!(matches!(
             batch.next_window_delivery(ai, &oxideterm_i18n::I18n::default(), |data| data, cx),
@@ -221,6 +305,9 @@ fn chat_batch_leaves_deliveries_after_the_host_boundary_unapplied(cx: &mut gpui:
         );
 
         ai.apply_stream_event_state(generation, &id, "assistant", AiStreamEvent::Done, None);
+        assert!(ai.sidebar_attention());
+        ai.set_sidebar_visible(true);
+        assert!(!ai.sidebar_attention());
         assert!(
             batch
                 .next_window_delivery(ai, &oxideterm_i18n::I18n::default(), |data| data, cx)

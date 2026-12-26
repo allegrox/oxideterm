@@ -15,6 +15,7 @@ use oxideterm_environment::{
 use oxideterm_ssh::{NodeId, NodeRouter};
 use oxideterm_workspace::delivery;
 use std::{
+    collections::HashMap,
     ops::Range,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -38,12 +39,25 @@ enum TerminalGitProbeDelivery {
     },
 }
 
+pub(crate) struct PanelJob(pub tokio::task::AbortHandle);
+impl Drop for PanelJob {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Owns terminal-wide delivery channels and their foreground cancellation lifecycle.
 pub struct TerminalTools {
+    fig_refresh: std::cell::RefCell<Option<Task<()>>>,
+    fig_checked: std::cell::Cell<Option<std::time::Instant>>,
+    pub(crate) history: std::cell::RefCell<crate::history::HistoryCache>,
     git_tx: delivery::ActiveDeliverySender<TerminalGitProbeDelivery>,
     git_rx: std::sync::mpsc::Receiver<TerminalGitProbeDelivery>,
     git_store: GitStatusStore,
     active_git_probe_key: Option<GitProbeKey>,
+    git_jobs: HashMap<u64, tokio::task::AbortHandle>,
+    project_jobs: HashMap<u64, tokio::task::AbortHandle>,
+    local_probe_slots: Arc<tokio::sync::Semaphore>,
     metadata_generation: u64,
     metadata_task: Option<Task<()>>,
     metadata_backed_off: bool,
@@ -81,7 +95,14 @@ impl TerminalTools {
         let (cwd_tx, cwd_rx) =
             delivery::ActiveDeliverySender::channel_with_wake(delivery_wake.clone());
         let release_wake = delivery_wake.clone();
-        cx.on_release(move |_, _| {
+        cx.on_release(move |terminal, _| {
+            for job in terminal
+                .git_jobs
+                .values()
+                .chain(terminal.project_jobs.values())
+            {
+                job.abort();
+            }
             // External sinks may outlive the UI owner, so release must stop
             // the foreground waiter independently of sender lifetime.
             release_wake.stop();
@@ -112,10 +133,16 @@ impl TerminalTools {
         .detach();
 
         Self {
+            fig_refresh: Default::default(),
+            fig_checked: Default::default(),
+            history: Default::default(),
             git_tx,
             git_rx,
             git_store: GitStatusStore::default(),
             active_git_probe_key: None,
+            git_jobs: HashMap::new(),
+            project_jobs: HashMap::new(),
+            local_probe_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             metadata_generation: 0,
             metadata_task: None,
             metadata_backed_off: false,
@@ -137,8 +164,47 @@ impl TerminalTools {
         }
     }
 
-    pub fn project_snapshot(&self, key: &ProjectProbeKey) -> Option<ProjectSnapshot> {
-        self.project_store.snapshot(key).cloned()
+    pub fn refresh_fig_specs<W: 'static>(
+        owner: gpui::Entity<Self>,
+        path: &std::path::Path,
+        cx: &mut Context<W>,
+    ) {
+        use oxideterm_terminal::command_completion::{cached_fig_specs, terminal_fig_specs};
+        let model = owner.read(cx);
+        if model.fig_refresh.borrow().is_some() {
+            return;
+        }
+        let before = cached_fig_specs(path);
+        if before.is_some()
+            && model
+                .fig_checked
+                .get()
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+        {
+            return;
+        }
+        let path = path.to_owned();
+        let job = cx
+            .background_executor()
+            .spawn(async move { terminal_fig_specs(&path) });
+        let weak = owner.downgrade();
+        let task = cx.spawn(async move |window, cx| {
+            let after = job.await;
+            let _ = window.update(cx, |_, cx| {
+                if let Some(owner) = weak.upgrade() {
+                    let model = owner.read(cx);
+                    model.fig_checked.set(Some(std::time::Instant::now()));
+                    model.fig_refresh.borrow_mut().take();
+                    if before.is_none_or(|old| !Arc::ptr_eq(&old, &after)) {
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        *owner.read(cx).fig_refresh.borrow_mut() = Some(task);
+    }
+    pub fn project_snapshot(&self, key: &ProjectProbeKey) -> Option<Arc<ProjectSnapshot>> {
+        self.project_store.shared_snapshot(key)
     }
 
     pub fn project_panel_open(&self) -> bool {
@@ -167,25 +233,19 @@ impl TerminalTools {
         was_open
     }
 
-    pub fn visible_project_tasks(&self, key: &ProjectProbeKey) -> Vec<ProjectTask> {
-        let Some(snapshot) = self.project_store.snapshot(key) else {
-            return Vec::new();
-        };
-        let query = self.project_panel.query.trim().to_ascii_lowercase();
-        snapshot
-            .tasks()
-            .into_iter()
-            .filter(|task| {
-                query.is_empty()
-                    || task.label().to_ascii_lowercase().contains(&query)
-                    || task.command().to_ascii_lowercase().contains(&query)
-                    || task
-                        .source()
-                        .display_name()
-                        .to_ascii_lowercase()
-                        .contains(&query)
-            })
-            .collect()
+    pub fn visible_project_tasks(&self, key: &ProjectProbeKey) -> Arc<[Arc<ProjectTask>]> {
+        self.project_snapshot(key)
+            .map(|s| self.project_panel.tasks(s))
+            .unwrap_or_default()
+    }
+    pub(crate) fn project_list_state(&self) -> gpui::ListState {
+        self.project_panel
+            .rows
+            .borrow()
+            .as_ref()
+            .expect("visible project tasks")
+            .scroll
+            .clone()
     }
 
     pub fn replace_project_query(
@@ -204,11 +264,11 @@ impl TerminalTools {
     }
 
     pub fn ensure_project_task_highlight(&mut self, key: &ProjectProbeKey) {
+        if !self.project_panel.open {
+            return;
+        }
         let tasks = self.visible_project_tasks(key);
-        if tasks
-            .iter()
-            .any(|task| Some(task.id()) == self.project_panel.highlighted_task_id.as_deref())
-        {
+        if self.project_panel.position().is_some() {
             return;
         }
         self.project_panel.highlighted_task_id = tasks.first().map(|task| task.id().to_string());
@@ -220,11 +280,7 @@ impl TerminalTools {
             self.project_panel.highlighted_task_id = None;
             return;
         }
-        let current = self
-            .project_panel
-            .highlighted_task_id
-            .as_deref()
-            .and_then(|id| tasks.iter().position(|task| task.id() == id));
+        let current = self.project_panel.position();
         let next = match (current, forward) {
             (Some(index), true) => (index + 1).min(tasks.len() - 1),
             (Some(index), false) => index.saturating_sub(1),
@@ -232,12 +288,16 @@ impl TerminalTools {
             (None, false) => tasks.len() - 1,
         };
         self.project_panel.highlighted_task_id = Some(tasks[next].id().to_string());
+        self.project_list_state().scroll_to_reveal_item(next);
     }
 
     pub fn highlight_project_task_edge(&mut self, key: &ProjectProbeKey, last: bool) {
         let tasks = self.visible_project_tasks(key);
         self.project_panel.highlighted_task_id =
             if last { tasks.last() } else { tasks.first() }.map(|task| task.id().to_string());
+        if let Some(i) = self.project_panel.position() {
+            self.project_list_state().scroll_to_reveal_item(i);
+        }
     }
 
     pub fn set_project_task_highlight(&mut self, task_id: &str) -> bool {
@@ -249,10 +309,10 @@ impl TerminalTools {
     }
 
     pub fn selected_project_task(&self, key: &ProjectProbeKey) -> Option<ProjectTask> {
-        let highlighted_task_id = self.project_panel.highlighted_task_id.as_deref()?;
-        self.visible_project_tasks(key)
-            .into_iter()
-            .find(|task| task.id() == highlighted_task_id)
+        let tasks = self.visible_project_tasks(key);
+        tasks
+            .get(self.project_panel.position()?)
+            .map(|t| t.as_ref().clone())
     }
 
     pub fn project_task_command(
@@ -265,8 +325,14 @@ impl TerminalTools {
         Some(format!("{cd_command} && {}", task.command()))
     }
 
-    pub fn git_snapshot(&self, key: &GitProbeKey) -> Option<GitRepositorySnapshot> {
-        self.git_store.snapshot(key).cloned()
+    pub(crate) fn git_probe_state(
+        &self,
+        key: &GitProbeKey,
+    ) -> Option<&oxideterm_environment::GitProbeState> {
+        self.git_store.get(key).map(|entry| entry.state())
+    }
+    pub fn git_snapshot(&self, key: &GitProbeKey) -> Option<Arc<GitRepositorySnapshot>> {
+        self.git_store.shared_snapshot(key)
     }
 
     pub fn maybe_refresh_git(&mut self, key: GitProbeKey, cx: &mut Context<Self>) {
@@ -299,9 +365,31 @@ impl TerminalTools {
         if self.active_git_probe_key == git && self.active_project_probe_key == project {
             return;
         }
+        if let Some(key) = &git {
+            self.git_store.touch(key);
+        }
+        if let Some(key) = &project {
+            self.project_store.touch(key);
+        }
+        if self.git_panel_open() && !self.panel_matches(git.as_ref()) {
+            self.close_git_panel();
+            cx.notify();
+        }
         self.active_git_probe_key = git;
         self.active_project_probe_key = project;
         self.schedule_metadata(cx);
+    }
+
+    pub fn forget_node_metadata(&mut self, node_id: &NodeId, cx: &mut Context<Self>) {
+        let keep_git = |key: &GitProbeKey| !matches!(key.scope(), GitProbeScope::SshNode(id) if id == &node_id.0);
+        let keep_project = |key: &ProjectProbeKey| !matches!(key.scope(), ProjectProbeScope::SshNode(id) if id == &node_id.0);
+        self.git_store.retain_keys(keep_git);
+        self.project_store.retain_keys(keep_project);
+        self.set_metadata_targets(
+            self.active_git_probe_key.clone().filter(keep_git),
+            self.active_project_probe_key.clone().filter(keep_project),
+            cx,
+        );
     }
 
     pub fn metadata_activity(&mut self, cx: &mut Context<Self>) {
@@ -379,6 +467,9 @@ impl TerminalTools {
             self.set_metadata_targets(self.active_git_probe_key.clone(), None, cx);
             // Disabling invalidates in-flight generations so late completions
             // cannot leave a permanently loading cache entry.
+            for (_, job) in self.project_jobs.drain() {
+                job.abort();
+            }
             self.project_store.retain_keys(|_| false);
             self.project_panel.close();
             cx.emit(ToolEvent::ProjectMetadataChanged);
@@ -432,12 +523,16 @@ impl TerminalTools {
                     generation,
                     outcome,
                 } => {
-                    changed |= self.project_store.finish_probe(
+                    self.project_jobs.remove(&generation);
+                    let active = self.active_project_probe_key.as_ref();
+                    let updated = self.project_store.apply_probe(
                         &key,
                         generation,
                         outcome,
                         terminal_project_now_ms(),
+                        active,
                     );
+                    changed |= updated == Some(true) && active == Some(&key);
                 }
             }
         }
@@ -458,12 +553,16 @@ impl TerminalTools {
                     generation,
                     outcome,
                 } => {
-                    changed |= self.git_store.finish_probe(
+                    self.git_jobs.remove(&generation);
+                    let active = self.active_git_probe_key.as_ref();
+                    let updated = self.git_store.apply_probe(
                         &key,
                         generation,
                         outcome,
                         terminal_git::terminal_git_now_ms(),
+                        active,
                     );
+                    changed |= updated == Some(true) && active == Some(&key);
                 }
             }
         }
@@ -473,17 +572,21 @@ impl TerminalTools {
         delivery_batch.outcome.backlog_remaining
     }
 
-    fn spawn_local_git_probe(&self, key: GitProbeKey, generation: u64) {
+    fn spawn_local_git_probe(&mut self, key: GitProbeKey, generation: u64) {
         let git_tx = self.git_tx.clone();
-        let cwd = key.cwd().to_string();
-        self.runtime.spawn(async move {
-            let outcome = oxideterm_terminal_tools::git::run_local_git_probe(&cwd).await;
+        let slots = self.local_probe_slots.clone();
+        let job = self.runtime.spawn(async move {
+            let Ok(_slot) = slots.acquire_owned().await else {
+                return;
+            };
+            let outcome = oxideterm_terminal_tools::git::run_local_git_probe(key.cwd()).await;
             let _ = git_tx.send(TerminalGitProbeDelivery::Probe {
                 key,
                 generation,
                 outcome,
             });
         });
+        self.git_jobs.insert(generation, job.abort_handle());
     }
 
     fn spawn_remote_git_probe(
@@ -496,14 +599,18 @@ impl TerminalTools {
         let handle = match self.node_router.resolve_connection_now(&node_id) {
             Ok(resolved) => resolved.handle,
             Err(_) => {
-                if self.git_store.finish_probe(
+                let active = self.active_git_probe_key.as_ref();
+                if self.git_store.apply_probe(
                     &key,
                     generation,
                     GitProbeOutcome::Error(GitProbeError::new(
                         "ssh node is not ready for git probing",
                     )),
                     terminal_git::terminal_git_now_ms(),
-                ) {
+                    active,
+                ) == Some(true)
+                    && active == Some(&key)
+                {
                     cx.emit(ToolEvent::GitMetadataChanged);
                 }
                 return;
@@ -512,7 +619,7 @@ impl TerminalTools {
 
         let git_tx = self.git_tx.clone();
         let command = remote_shell_probe_command(key.cwd());
-        self.runtime.spawn(async move {
+        let job = self.runtime.spawn(async move {
             let outcome = match handle
                 .run_command_capture(
                     &command,
@@ -521,8 +628,14 @@ impl TerminalTools {
                 )
                 .await
             {
-                Ok(output) => parse_shell_probe_output(&output.stdout),
-                Err(_) => GitProbeOutcome::Error(GitProbeError::new("ssh git probe failed")),
+                Ok(output)
+                    if !output.truncated
+                        && output.exit_code == Some(0)
+                        && output.stdout.ends_with('\0') =>
+                {
+                    parse_shell_probe_output(&output.stdout)
+                }
+                _ => GitProbeOutcome::Error(GitProbeError::new("ssh git probe failed")),
             };
             let _ = git_tx.send(TerminalGitProbeDelivery::Probe {
                 key,
@@ -530,19 +643,32 @@ impl TerminalTools {
                 outcome,
             });
         });
+        self.git_jobs.insert(generation, job.abort_handle());
     }
 
-    fn spawn_local_project_probe(&self, key: ProjectProbeKey, generation: u64) {
+    fn spawn_local_project_probe(&mut self, key: ProjectProbeKey, generation: u64) {
         let project_tx = self.project_tx.clone();
         let cwd = key.cwd().to_string();
-        self.runtime.spawn(async move {
-            let outcome = probe_local_project(&cwd);
+        let slots = self.local_probe_slots.clone();
+        let job = self.runtime.spawn(async move {
+            let Ok(slot) = slots.acquire_owned().await else {
+                return;
+            };
+            let outcome = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                probe_local_project(&cwd)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                ProjectProbeOutcome::Error(ProjectProbeError::new("local project probe failed"))
+            });
             let _ = project_tx.send(terminal_project::TerminalProjectDelivery::Probe {
                 key,
                 generation,
                 outcome,
             });
         });
+        self.project_jobs.insert(generation, job.abort_handle());
     }
 
     fn spawn_remote_project_probe(
@@ -555,14 +681,18 @@ impl TerminalTools {
         let handle = match self.node_router.resolve_connection_now(&node_id) {
             Ok(resolved) => resolved.handle,
             Err(_) => {
-                if self.project_store.finish_probe(
+                let active = self.active_project_probe_key.as_ref();
+                if self.project_store.apply_probe(
                     &key,
                     generation,
                     ProjectProbeOutcome::Error(ProjectProbeError::new(
                         "ssh node is not ready for project probing",
                     )),
                     terminal_project_now_ms(),
-                ) {
+                    active,
+                ) == Some(true)
+                    && active == Some(&key)
+                {
                     cx.emit(ToolEvent::ProjectMetadataChanged);
                 }
                 return;
@@ -571,7 +701,7 @@ impl TerminalTools {
 
         let project_tx = self.project_tx.clone();
         let command = remote_shell_project_probe_command(key.cwd());
-        self.runtime.spawn(async move {
+        let job = self.runtime.spawn(async move {
             let outcome = match handle
                 .run_command_capture(
                     &command,
@@ -580,7 +710,16 @@ impl TerminalTools {
                 )
                 .await
             {
-                Ok(output) => parse_remote_shell_project_probe_output(&output.stdout),
+                Ok(output)
+                    if !output.truncated
+                        && output.exit_code.is_none_or(|code| code == 0)
+                        && output.stdout.ends_with('\0') =>
+                {
+                    parse_remote_shell_project_probe_output(&output.stdout)
+                }
+                Ok(_) => ProjectProbeOutcome::Error(ProjectProbeError::new(
+                    "incomplete ssh project probe",
+                )),
                 Err(_) => {
                     ProjectProbeOutcome::Error(ProjectProbeError::new("ssh project probe failed"))
                 }
@@ -591,6 +730,7 @@ impl TerminalTools {
                 outcome,
             });
         });
+        self.project_jobs.insert(generation, job.abort_handle());
     }
 }
 

@@ -107,7 +107,7 @@ impl SessionManagerState {
         self.expanded_discovery
             .extend(self.discovery_groups.iter().map(|g| vec![g.id.clone()]));
         #[cfg(not(target_family = "wasm"))]
-        for entry in &self.discovery_entries {
+        for entry in self.discovery_entries.iter() {
             for path in &entry.group_paths {
                 let mut key = vec![entry.source_id.clone()];
                 for segment in path {
@@ -373,8 +373,8 @@ impl SessionManagerState {
         targets: Vec<SessionManagerSelectionTarget>,
     ) {
         // Rewritten on every render from the same data, so no notify is needed.
-        if self.visible_selection_targets != targets {
-            self.visible_selection_targets = targets;
+        if self.visible_selection_targets.as_ref() != targets {
+            self.visible_selection_targets = targets.into();
         }
     }
 
@@ -387,8 +387,8 @@ impl SessionManagerState {
             .into_iter()
             .filter(|target| seen.insert(target.clone()))
             .collect::<Vec<_>>();
-        if self.all_selection_targets != deduped {
-            self.all_selection_targets = deduped;
+        if self.all_selection_targets.as_ref() != deduped {
+            self.all_selection_targets = deduped.into();
         }
     }
 

@@ -49,6 +49,7 @@ use crate::{
     agent_endpoint::{
         SshAgentEndpoint, resolve_ssh_agent_endpoint, resolve_ssh_agent_forwarding_endpoint,
     },
+    connection_registry::ProbeCapture,
     host_key::{
         HostKeyStatus, HostKeyVerification, accept_host_key_for_session, check_host_key_via_stream,
         learn_host_key, public_key_fingerprint, verify_host_key,
@@ -198,6 +199,10 @@ pub enum SshTransportError {
     DnsResolution { address: String, message: String },
     #[error("SSH connection timed out")]
     Timeout,
+    #[error("SSH login action failed ({0:?})")]
+    LoginAction(crate::RemoteEnvFailure),
+    #[error("SSH shell readiness check failed ({0:?})")]
+    ShellReadiness(crate::RemoteEnvFailure),
     #[error("Sample output exceeded the size limit")]
     SampleOutputLimit { channel_reusable: bool },
     #[error("No verified SSH command channel is available")]
@@ -634,7 +639,7 @@ pub struct SshPtyHandle {
 
 pub struct SshOutputChunk {
     sequence: u64,
-    bytes: Vec<u8>,
+    bytes: bytes::Bytes,
     _byte_permit: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -740,8 +745,8 @@ struct SshOutputSender {
 }
 
 impl SshOutputSender {
-    async fn send(&self, bytes: Vec<u8>) -> Result<(), Vec<u8>> {
-        let Ok(byte_count) = u32::try_from(bytes.len()) else {
+    async fn send<B: AsRef<[u8]> + Into<bytes::Bytes>>(&self, bytes: B) -> Result<(), B> {
+        let Ok(byte_count) = u32::try_from(bytes.as_ref().len()) else {
             return Err(bytes);
         };
         let permit = match tokio::select! {
@@ -768,7 +773,7 @@ impl SshOutputSender {
         // the sequence so a rejected send cannot leave an unfillable boundary.
         let sequence = self.published.fetch_add(1, Ordering::AcqRel) + 1;
         slot.send(SshOutputChunk {
-            bytes,
+            bytes: bytes.into(),
             sequence,
             _byte_permit: permit,
         });
@@ -879,7 +884,7 @@ impl Drop for RegistryConsumerGuard {
 }
 
 pub struct SshShellChannel {
-    channel: Channel<client::Msg>,
+    channel: ChannelCloseGuard,
     with_pty: bool,
 }
 
@@ -930,7 +935,24 @@ impl<'a> ShellSampleCapture<'a> {
     }
 }
 
+fn shell_input(command: &str, with_pty: bool) -> std::borrow::Cow<'_, str> {
+    // PTY gateways consume terminal Enter (CR), while pipe shells consume LF.
+    if with_pty {
+        std::borrow::Cow::Owned(command.replace("\r\n", "\n").replace('\n', "\r"))
+    } else {
+        std::borrow::Cow::Borrowed(command)
+    }
+}
+
 impl SshShellChannel {
+    pub(crate) fn kind(&self) -> SshCommandChannel {
+        if self.with_pty {
+            SshCommandChannel::PtyShell
+        } else {
+            SshCommandChannel::Shell
+        }
+    }
+
     pub async fn sample_until(
         &mut self,
         command: &str,
@@ -938,21 +960,32 @@ impl SshShellChannel {
         timeout: Duration,
         max_output_size: usize,
     ) -> Result<String, SshTransportError> {
-        // PTY gateways consume terminal Enter (CR), while pipe shells consume LF.
-        let input: std::borrow::Cow<'_, str> = if self.with_pty {
-            std::borrow::Cow::Owned(command.replace("\r\n", "\n").replace('\n', "\r"))
-        } else {
-            std::borrow::Cow::Borrowed(command)
-        };
-        self.channel
-            .data(input.as_bytes())
+        self.sample_until_observed(command, end_marker, timeout, max_output_size, None)
             .await
-            .map_err(|error| SshTransportError::Channel(error.to_string()))?;
+    }
 
+    pub(crate) async fn sample_until_observed(
+        &mut self,
+        command: &str,
+        end_marker: &str,
+        timeout: Duration,
+        max_output_size: usize,
+        mut probe: Option<&mut ProbeCapture>,
+    ) -> Result<String, SshTransportError> {
+        let input = shell_input(command, self.with_pty);
         let mut capture = ShellSampleCapture::new(end_marker, max_output_size);
         let result = tokio::time::timeout(timeout, async {
+            self.channel
+                .get_mut()
+                .data(input.as_bytes())
+                .await
+                .map_err(|error| SshTransportError::Channel(error.to_string()))?;
             loop {
-                match self.channel.wait().await {
+                let message = self.channel.get_mut().wait().await;
+                if let (Some(probe), Some(message)) = (probe.as_deref_mut(), message.as_ref()) {
+                    probe.observe(message);
+                }
+                match message {
                     Some(ChannelMsg::Data { data }) => {
                         // Continue draining after overflow so this persistent shell stays framed.
                         if capture.feed(&data) {
@@ -986,7 +1019,7 @@ impl SshShellChannel {
 
         if result.is_err() && capture.overflow {
             // Only retire the sampling channel, never the shared SSH connection.
-            let _ = tokio::time::timeout(timeout, self.channel.close()).await;
+            let _ = tokio::time::timeout(timeout, self.close()).await;
         }
         if capture.overflow {
             return Err(SshTransportError::SampleOutputLimit {
@@ -1010,7 +1043,10 @@ impl SshShellChannel {
     }
 
     pub async fn close(&mut self) -> Result<(), SshTransportError> {
-        self.channel
+        let Some(channel) = self.channel.take() else {
+            return Ok(());
+        };
+        channel
             .close()
             .await
             .map_err(|error| SshTransportError::Channel(error.to_string()))
@@ -1056,6 +1092,8 @@ impl Drop for SshPtyHandle {
 
 #[derive(Clone)]
 pub struct SshTransportClient {
+    // Channel metadata never participates in pooled transport identity.
+    term_type: Option<String>,
     audit: Option<oxideterm_audit::AuditContext>,
     config: SshConfig,
     prompt_handler: Option<Arc<dyn SshPromptHandler>>,
@@ -1064,12 +1102,18 @@ pub struct SshTransportClient {
 }
 
 mod command;
-pub use command::{SshCommandChannel, SshCommandExecution};
+mod controlled_input;
+mod readiness;
+pub use command::{
+    CommandChannelState, SshCommandChannel, SshCommandExecution, SshSnapshotDiagnostics,
+    SshSnapshotShell,
+};
 
 mod latency;
 pub use latency::{SSH_LATENCY_TIMEOUT, SshLatencyMonitor, SshLatencySnapshot};
 
 include!("transport/connection.rs");
+pub(crate) mod docker_monitor;
 include!("transport/signers.rs");
 include!("transport/security_key.rs");
 include!("transport/output.rs");

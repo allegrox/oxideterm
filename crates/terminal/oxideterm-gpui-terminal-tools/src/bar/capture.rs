@@ -11,16 +11,22 @@ use oxideterm_i18n::I18n;
 use oxideterm_theme::ThemeTokens;
 
 const TERMINAL_RECORDING_MENU_WIDTH: f32 = 220.0;
-const TERMINAL_RECORDING_MENU_BOTTOM: f32 = 30.0;
+// The capture trigger is a 24px button vertically centered inside the 32px command bar
+// (4px above the bar bottom), so bottom=32px aligns this menu 4px above the bar top,
+// matching TERMINAL_COMMAND_BAR_POPOVER_BOTTOM.
+const TERMINAL_RECORDING_MENU_BOTTOM: f32 = 32.0;
 
 #[derive(Clone, Copy)]
 pub enum CaptureAction {
     Record,
+    SavePending,
+    DiscardPending,
     OpenCast,
     StartLog,
     PauseLog,
     ResumeLog,
     StopLog,
+    SaveOutput,
     OpenLog,
     OpenFolder,
 }
@@ -30,11 +36,16 @@ pub fn capture_menu(
     i18n: &I18n,
     session_log_status: TerminalSessionLogStatus,
     session_log_available: bool,
+    recording: bool,
+    pending: Option<&str>,
     mut bind: impl FnMut(Div, bool, CaptureAction) -> Div,
 ) -> AnyElement {
     use CaptureAction::*;
+    let save_pending =
+        pending.map(|name| format!("{} · {}", i18n.t("terminal.recording.retry_save"), name));
     let start_label = i18n.t("terminal.recording.start");
     let open_label = i18n.t("terminal.recording.open_cast");
+    let save_output_label = i18n.t("terminal.session_log.save_output_to_file");
     let log_labels = match session_log_status.state {
         TerminalSessionLogState::Idle => vec![(i18n.t("terminal.session_log.start"), StartLog)],
         TerminalSessionLogState::Logging => vec![
@@ -51,9 +62,14 @@ pub fn capture_menu(
         TERMINAL_RECORDING_MENU_WIDTH,
         340.0,
         false,
-        [start_label.as_str(), open_label.as_str()]
-            .into_iter()
-            .chain(log_labels.iter().map(|(label, _)| label.as_str())),
+        [
+            start_label.as_str(),
+            open_label.as_str(),
+            save_output_label.as_str(),
+        ]
+        .into_iter()
+        .chain(save_pending.iter().map(String::as_str))
+        .chain(log_labels.iter().map(|(label, _)| label.as_str())),
     );
     let menu = context_menu_event_boundary(
         dropdown_menu_content(tokens)
@@ -64,7 +80,8 @@ pub fn capture_menu(
             .occlude(),
     );
     let mut row = |label: String, action: CaptureAction| {
-        let disabled = matches!(action, StartLog) && !session_log_available;
+        let disabled = (matches!(action, StartLog) && !session_log_available)
+            || (matches!(action, Record) && recording);
         bind(
             dropdown_menu_item(tokens, label, DropdownMenuItemKind::Plain, false, disabled),
             disabled,
@@ -75,9 +92,19 @@ pub fn capture_menu(
         .child(row(start_label, Record))
         .child(row(open_label, OpenCast))
         .child(dropdown_menu_separator(tokens));
+    if let Some(label) = save_pending {
+        menu = menu
+            .child(row(label, SavePending))
+            .child(row(
+                i18n.t("terminal.recording.discard_pending"),
+                DiscardPending,
+            ))
+            .child(dropdown_menu_separator(tokens));
+    }
     for (label, action) in log_labels {
         menu = menu.child(row(label, action));
     }
+    menu = menu.child(row(save_output_label, SaveOutput));
     if session_log_status.path.is_some() {
         menu = menu.child(row(i18n.t("terminal.session_log.open_file"), OpenLog));
     }

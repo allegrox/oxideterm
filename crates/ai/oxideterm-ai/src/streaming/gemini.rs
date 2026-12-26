@@ -16,8 +16,8 @@ use super::common::{ModelScope, ParsedStreamLine, StreamParseResult, stream_sse_
 static GEMINI_TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) async fn stream_gemini_completion(
-    config: AiChatStreamConfig,
-    messages: Vec<AiChatMessage>,
+    config: &AiChatStreamConfig,
+    messages: &[AiChatMessage],
     events: tokio::sync::mpsc::UnboundedSender<AiStreamEvent>,
 ) -> Result<()> {
     let api_key = api_key_required_ref(
@@ -26,29 +26,34 @@ pub(crate) async fn stream_gemini_completion(
     )?;
     let url = gemini_stream_url(&config.base_url, &config.model)?;
     // Reuse the provider pool while keeping the query-string API key request-scoped.
-    let client = crate::provider_proxy::client(config.provider_id.as_deref())
-        .await
-        .context("failed to acquire Gemini chat client")?;
-    let body = gemini_chat_body(&config, &messages);
-    let response = client
+    let client = crate::provider_proxy::client(
+        config.provider_id.as_deref(),
+        config.custom_headers.as_ref(),
+    )
+    .await
+    .context("failed to acquire Gemini chat client")?;
+    let body = gemini_chat_body(config, messages);
+    let request = client
         .post(&url)
         .timeout(CHAT_STREAM_TIMEOUT)
         // Gemini requires the API key as a query parameter. Let reqwest attach
         // it to the request and strip URLs from transport errors below.
         .query(&[("alt", "sse"), ("key", api_key)])
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|error| anyhow::Error::new(error.without_url()))?;
+        .json(&body);
+    let response =
+        crate::provider_headers::apply_custom_headers(request, config.custom_headers.as_ref())?
+            .send()
+            .await
+            .map_err(|error| anyhow::Error::new(error.without_url()))?;
     if !response.status().is_success() {
         super::retry::check_transient_response(&response)?;
         return Err(anyhow!(
-            super::openai::rejected_request(response, &config).await
+            super::openai::rejected_request(response, config).await
         ));
     }
-    let result = stream_sse_response(response, &events, |line| {
-        parse_gemini_line(line, (&config).into())
+    let result = stream_sse_response(response, &events, false, |data| {
+        parse_gemini_data(data, config.into())
     })
     .await?;
     if !matches!(result, StreamParseResult::Done) {
@@ -305,16 +310,16 @@ fn gemini_tool_config(tool_choice: &AiToolChoice) -> Option<Value> {
 
 #[cfg(test)]
 pub(crate) fn parse_gemini_data_line(line: &str) -> ParsedStreamLine {
-    parse_gemini_line(line, ModelScope::default())
-}
-
-fn parse_gemini_line(line: &str, model: ModelScope<'_>) -> ParsedStreamLine {
-    let Some(data) = line.strip_prefix("data: ") else {
+    let Some(line) = line.strip_prefix("data: ") else {
         return ParsedStreamLine {
             events: Vec::new(),
             saw_frame: false,
         };
     };
+    parse_gemini_data(line, ModelScope::default())
+}
+
+fn parse_gemini_data(data: &str, model: ModelScope<'_>) -> ParsedStreamLine {
     let data = data.trim();
     if data.is_empty() {
         return ParsedStreamLine {
@@ -445,6 +450,8 @@ mod tests {
             base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
             model: model.to_string(),
             api_key: None,
+            custom_header_names: Vec::new(),
+            custom_headers: None,
             max_response_tokens: Some(4096),
             reasoning_effort: Some(effort.to_string()),
             safety_mode: AiPolicySafetyMode::Default,

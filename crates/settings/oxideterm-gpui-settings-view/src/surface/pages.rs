@@ -30,10 +30,14 @@ use crate::{
 };
 
 pub enum PreparedSettingsPage {
+    Mcp(
+        Rc<[oxideterm_public_mcp::ClientProjection]>,
+        Rc<[oxideterm_public_mcp::ApprovalProjection]>,
+    ),
     Knowledge(crate::knowledge_page::KnowledgeSection),
     ThemePreview(AnyElement),
     Background {
-        settings: Box<oxideterm_settings::PersistedSettings>,
+        style: Box<oxideterm_settings::BackgroundStyle>,
         preview: Option<AnyElement>,
         animated: bool,
     },
@@ -98,7 +102,7 @@ pub enum SettingsPageData<'a> {
     RemoteShell(Option<String>, RemoteShellIntegrationCardSnapshot),
     Triggers(TriggerPageRuntime<'a>),
     Highlight,
-    Keybindings(Vec<crate::keybindings::ActionDefinition>),
+    Keybindings(Rc<[crate::keybindings::ActionDefinition]>),
     Knowledge(
         crate::knowledge_page::KnowledgeSection,
         KnowledgePageData<'a>,
@@ -381,7 +385,7 @@ impl SettingsPageFrame<'_> {
                 );
                 match prepared {
                     Some(PreparedSettingsPage::Background {
-                        settings,
+                        style,
                         preview,
                         animated,
                     }) => BackgroundPage {
@@ -397,7 +401,7 @@ impl SettingsPageFrame<'_> {
                             action(SettingsPageAction::EditBackground(edit), cx)
                         }),
                     }
-                    .render(&settings, cx),
+                    .render(&style, cx),
                     Some(PreparedSettingsPage::ThemePreview(preview)) => {
                         appearance.section(section, appearance.settings, Some(preview), cx)
                     }

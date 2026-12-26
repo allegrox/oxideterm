@@ -7,12 +7,10 @@ impl HostToolsEntity {
         &self,
         tokens: &ThemeTokens,
         i18n: &I18n,
-        mono_font_family: SharedString,
         selectable_text: &HostToolsText,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let connections = self.monitor_connections();
-        if connections.is_empty() {
+        if !self.has_monitor_connections() {
             return host_tools_center_state(
                 "lucide/wifi-off.svg",
                 tokens.ui.text_muted,
@@ -22,25 +20,20 @@ impl HostToolsEntity {
             );
         }
 
-        let selected_connection_id = self.selected_connection_id_owned();
-        let selected_id = selected_connection_id
-            .as_deref()
-            .unwrap_or(connections[0].connection_id.as_str());
+        let Some(selected_connection_id) = self.selected_connection_id_owned() else {
+            return div().into_any_element();
+        };
+        let selected_id = selected_connection_id.as_str();
         let snapshot = self.gpu_snapshot_for(selected_id);
-        let is_running = self.gpu_sampling_is_running(selected_id);
-        let snapshot = snapshot.as_ref();
         let devices = snapshot
-            .map(|snapshot| snapshot.devices.clone())
+            .as_ref()
+            .map(|snapshot| snapshot.devices.as_slice())
             .unwrap_or_default();
-        self.sync_gpu_list_state(&devices, snapshot, selected_id);
-        let summary = snapshot.map(|snapshot| self.render_host_gpu_summary(snapshot, tokens, i18n));
-        let status = self.render_host_gpu_status_row(
-            devices.len(),
-            selected_id.to_string(),
-            tokens,
-            i18n,
-            cx,
-        );
+        self.sync_gpu_list_state(devices, snapshot.as_deref(), selected_id);
+        let summary = snapshot
+            .as_ref()
+            .map(|snapshot| self.render_host_gpu_summary(snapshot, tokens, i18n));
+        let status = self.render_host_gpu_status_row(devices.len(), tokens, i18n);
 
         div()
             .id("host-gpu-panel")
@@ -64,21 +57,12 @@ impl HostToolsEntity {
                     .gap_2()
                     .border_b_1()
                     .border_color(rgba((tokens.ui.border << 8) | MONITOR_BORDER_ALPHA))
-                    .child(self.render_connection_switcher(
-                        &connections,
-                        selected_id,
-                        is_running,
-                        tokens,
-                        mono_font_family,
-                        selectable_text,
-                        cx,
-                    ))
                     .when_some(summary, |header, summary| header.child(summary))
                     .child(status),
             )
             .child(self.render_host_gpu_list(
-                devices,
-                snapshot.cloned(),
+                selected_id,
+                snapshot,
                 tokens,
                 i18n,
                 selectable_text,
@@ -89,8 +73,8 @@ impl HostToolsEntity {
 
     fn render_host_gpu_list(
         &self,
-        devices: Vec<GpuDevice>,
-        snapshot: Option<GpuSnapshot>,
+        id: &str,
+        snapshot: Option<Arc<GpuSnapshot>>,
         tokens: &ThemeTokens,
         i18n: &I18n,
         selectable_text: &HostToolsText,
@@ -133,19 +117,35 @@ impl HostToolsEntity {
                     cx,
                 );
             }
-            GpuSnapshotStatus::Error(message) => {
-                let error = i18n
-                    .t("sidebar.host_gpu.error")
-                    .replace("{{error}}", message);
-                return host_tools_center_state(
-                    "lucide/alert-triangle.svg",
-                    MONITOR_RED,
-                    error,
-                    selectable_text,
-                    cx,
-                );
+            GpuSnapshotStatus::Error(_) => {
+                let message = i18n.t("sidebar.host_gpu.error");
+                if snapshot.devices.is_empty() {
+                    return self.render_inventory_failure(
+                        id,
+                        message,
+                        tokens,
+                        i18n,
+                        selectable_text,
+                        cx,
+                    );
+                }
+                return div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_inline_failure(
+                        id,
+                        message,
+                        tokens,
+                        i18n,
+                        selectable_text,
+                        cx,
+                    ))
+                    .child(self.render_gpu_device_list(snapshot, tokens, i18n, cx))
+                    .into_any_element();
             }
-            GpuSnapshotStatus::Unknown if devices.is_empty() => {
+            GpuSnapshotStatus::Unknown if snapshot.devices.is_empty() => {
                 return host_tools_center_state(
                     "lucide/cpu.svg",
                     tokens.ui.text_muted,
@@ -157,7 +157,7 @@ impl HostToolsEntity {
             GpuSnapshotStatus::Available | GpuSnapshotStatus::Unknown => {}
         }
 
-        self.render_gpu_device_list(devices, snapshot, tokens, i18n, cx)
+        self.render_gpu_device_list(snapshot, tokens, i18n, cx)
     }
 
     fn render_host_gpu_summary(
@@ -273,18 +273,10 @@ impl HostToolsEntity {
     fn render_host_gpu_status_row(
         &self,
         count: usize,
-        selected_id: String,
         tokens: &ThemeTokens,
         i18n: &I18n,
-        cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = tokens.ui;
-        let interval_button = self.render_tool_sampling_interval_pill(
-            ContextSidebarTool::Gpu,
-            &selected_id,
-            tokens,
-            i18n,
-        );
         div()
             .flex()
             .items_center()
@@ -298,41 +290,16 @@ impl HostToolsEntity {
                 count,
                 i18n.t("sidebar.host_gpu.count_suffix")
             )))
-            .children(interval_button)
-            .child(host_tools_tooltip_icon_button(
-                tokens,
-                "lucide/refresh-cw.svg",
-                13.0,
-                rgb(theme.text),
-                oxideterm_gpui_ui::button::IconButtonOptions {
-                    size: 24.0,
-                    has_background: true,
-                    background: Some(rgb(theme.bg_hover)),
-                    hover_background: Some(rgb(theme.bg_panel)),
-                    idle_opacity: 1.0,
-                    ..oxideterm_gpui_ui::button::IconButtonOptions::compact(24.0)
-                },
-                i18n.t("sidebar.host_gpu.actions.refresh"),
-                "host-gpu-refresh",
-                true,
-                cx.listener(move |host_tools, _event, _window, cx| {
-                    host_tools.request_gpu_refresh(selected_id.clone(), cx);
-                    cx.stop_propagation();
-                }),
-            ))
             .into_any_element()
     }
 
     fn render_gpu_device_list(
         &self,
-        devices: Vec<GpuDevice>,
-        snapshot: GpuSnapshot,
+        snapshot: Arc<GpuSnapshot>,
         tokens: &ThemeTokens,
         i18n: &I18n,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let devices = Arc::new(devices);
-        let snapshot = Arc::new(snapshot);
         let state = self.gpu_list_state();
         let spec = TauriVirtualListSpec::new(px(HOST_GPU_LIST_ESTIMATED_ROW_HEIGHT), 8);
         let host_tools = cx.entity();
@@ -358,7 +325,7 @@ impl HostToolsEntity {
                         move |index, _window, cx| {
                             host_tools.update(cx, |host_tools, cx| {
                                 host_tools.render_host_gpu_row(
-                                    devices.get(index).cloned(),
+                                    snapshot.devices.get(index),
                                     snapshot.as_ref(),
                                     &row_tokens,
                                     &row_i18n,
@@ -384,7 +351,7 @@ impl HostToolsEntity {
             .gap_2()
             .border_b_1()
             .border_color(rgba((theme.border << 8) | MONITOR_BORDER_ALPHA))
-            .bg(rgb(theme.bg))
+            .bg(oxideterm_gpui_ui::control_soft_fill_color(tokens))
             .text_size(px(tokens.metrics.ui_text_2xs))
             .text_color(rgb(theme.text_muted))
             .child(
@@ -411,7 +378,7 @@ impl HostToolsEntity {
 
     fn render_host_gpu_row(
         &self,
-        device: Option<GpuDevice>,
+        device: Option<&GpuDevice>,
         snapshot: &GpuSnapshot,
         tokens: &ThemeTokens,
         i18n: &I18n,
@@ -440,7 +407,6 @@ impl HostToolsEntity {
             (Some(used), None) => format_bytes(used),
             _ => percent_text(device.memory_utilization_percent),
         };
-        let process_rows = snapshot.processes_for(&device).cloned().collect::<Vec<_>>();
 
         div()
             .w_full()
@@ -520,10 +486,7 @@ impl HostToolsEntity {
             )
             .when(expanded, |row| {
                 row.child(Self::render_host_gpu_details(
-                    &device,
-                    &process_rows,
-                    tokens,
-                    i18n,
+                    device, snapshot, tokens, i18n,
                 ))
             })
             .into_any_element()
@@ -531,7 +494,7 @@ impl HostToolsEntity {
 
     fn render_host_gpu_details(
         device: &GpuDevice,
-        processes: &[oxideterm_connection_monitor::GpuProcess],
+        snapshot: &GpuSnapshot,
         tokens: &ThemeTokens,
         i18n: &I18n,
     ) -> AnyElement {
@@ -598,9 +561,10 @@ impl HostToolsEntity {
                     .text_color(rgb(theme.text))
                     .child(i18n.t("sidebar.host_gpu.processes.title")),
             );
+        let mut processes = snapshot.processes_for(device).peekable();
         if device.provider == GpuProvider::Apple {
             details = details.child(i18n.t("sidebar.host_gpu.processes.unavailable"));
-        } else if processes.is_empty() {
+        } else if processes.peek().is_none() {
             details = details.child(i18n.t("sidebar.host_gpu.processes.empty"));
         } else {
             for process in processes {

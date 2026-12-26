@@ -3,6 +3,34 @@ use oxideterm_i18n::I18n;
 use oxideterm_settings::PersistedSettings;
 use oxideterm_theme::ThemeTokens;
 
+pub(crate) fn nested_settings_list<R: IntoElement>(
+    scrollbar_id: impl Into<gpui::ElementId>,
+    list_height: f32,
+    state: gpui::ListState,
+    spec: oxideterm_gpui_ui::virtual_list::TauriVirtualListSpec,
+    render_row: impl FnMut(usize, &mut gpui::Window, &mut gpui::App) -> R + 'static,
+) -> gpui::Div {
+    let rows = oxideterm_gpui_ui::virtual_list::tauri_virtual_list(state.clone(), spec, render_row);
+    let previous = std::cell::Cell::new(state.logical_scroll_top());
+    let scrollbar = oxideterm_gpui_ui::scroll::Scrollbar::for_list(&state).id(scrollbar_id);
+    div()
+        .relative()
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .h(px(list_height))
+        // Each list handles the wheel before its frame. Only pass it up to
+        // the next list if this one stayed put, including at either edge.
+        .on_scroll(move |_, _, cx| {
+            let current = state.logical_scroll_top();
+            if previous.replace(current) != current {
+                cx.stop_propagation();
+            }
+        })
+        .child(rows)
+        .child(scrollbar)
+}
+
 mod terminal_display;
 pub use terminal_display::TerminalPreviewFont;
 mod controls;
@@ -21,6 +49,14 @@ pub enum SettingsCalloutTone {
     Error,
 }
 
+pub(crate) fn card_separator(tokens: &ThemeTokens) -> AnyElement {
+    div()
+        .h(px(1.0))
+        .w_full()
+        .bg(rgba((tokens.ui.border << 8) | 0x36))
+        .into_any_element()
+}
+
 /// Shared page styling; does not own input focus or application state.
 #[derive(Clone, Copy)]
 pub struct SettingsComponents<'a> {
@@ -32,14 +68,23 @@ pub struct SettingsComponents<'a> {
 
 impl SettingsComponents<'_> {
     fn settings_card_frame(&self, children: Vec<AnyElement>) -> AnyElement {
+        let modern = self.tokens.is_modern_shell();
         let card = div()
             .w_full()
             .min_w(px(0.0))
-            .rounded(px(self.tokens.radii.lg.max(10.0)))
+            .rounded(px(if modern {
+                self.tokens.radii.lg.max(10.0)
+            } else {
+                self.tokens.radii.lg.max(10.0)
+            }))
             .border_1()
-            .border_color(rgb(self.tokens.ui.border))
+            .border_color(if modern {
+                oxideterm_gpui_ui::control_border_color(self.tokens)
+            } else {
+                rgb(self.tokens.ui.border)
+            })
             .px(px(self.tokens.metrics.settings_card_padding))
-            .py(px(12.0))
+            .py(px(if modern { 14.0 } else { 12.0 }))
             .flex()
             .flex_col()
             .gap(px(self.tokens.metrics.settings_card_gap))
@@ -293,11 +338,7 @@ impl SettingsComponents<'_> {
     }
 
     pub fn card_separator(&self) -> AnyElement {
-        div()
-            .h(px(1.0))
-            .w_full()
-            .bg(rgba((self.tokens.ui.border << 8) | 0x66))
-            .into_any_element()
+        card_separator(self.tokens)
     }
 
     pub fn settings_panel_background(&self, color: u32) -> Rgba {
@@ -369,7 +410,13 @@ pub fn settings_card_surface_chrome(
     } else {
         chrome.background
     };
-    card.rounded(px(chrome.radius.max(10.0)))
+    let card = card
+        .rounded(px(chrome.radius.max(10.0)))
         .border_color(chrome.border)
-        .bg(background)
+        .bg(background);
+    if has_background {
+        card
+    } else {
+        oxideterm_gpui_ui::theme_card_surface_shadow(card, tokens)
+    }
 }

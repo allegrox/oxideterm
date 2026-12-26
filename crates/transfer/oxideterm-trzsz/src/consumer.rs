@@ -131,6 +131,12 @@ impl TrzszConsumer {
         self.consume_filter_outputs(filter_output)
     }
 
+    /// None means the caller may forward the input slice before draining handshakes.
+    pub fn filter_output(&mut self, output: &[u8]) -> Option<Vec<TrzszConsumerEvent>> {
+        let events = self.filter.filter_output(output, self.is_windows_shell)?;
+        Some(self.consume_filter_outputs(events))
+    }
+
     pub fn drain_detected_handshakes(&mut self) -> Vec<TrzszConsumerEvent> {
         let filter_output = self.filter.drain_detected_handshakes(self.is_windows_shell);
         self.consume_filter_outputs(filter_output)
@@ -185,10 +191,8 @@ impl TrzszConsumer {
                     events.push(TrzszConsumerEvent::SendServer(bytes));
                 }
                 TrzszFilterOutput::TransferData(bytes) => {
-                    if let Some(transfer) = self.transfer.as_mut() {
-                        transfer.add_received_data(&bytes);
-                    } else if let Some(input) = self.transfer_input.as_ref() {
-                        input.add_received_data(&bytes);
+                    if let Some(input) = self.transfer_input.as_ref() {
+                        input.push_owned(bytes);
                     }
                     events.push(TrzszConsumerEvent::TransferDataQueued);
                 }

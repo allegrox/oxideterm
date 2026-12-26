@@ -34,24 +34,187 @@ impl Render for WorkspaceShell {
             ShellContent::Frame(slots) => slots,
         };
         let env = slots.environment;
-        let chrome = |slot: Option<AnyElement>| {
-            slot.filter(|_| !env.zen_mode)
-                .map(|child| lock_chrome(child, env.chrome_locked))
+        let chrome =
+            |slot: Option<AnyElement>| slot.map(|child| lock_chrome(child, env.chrome_locked));
+        let mut left = slots.left_panel;
+        let mut right = slots.right_panel;
+        let mut left_rail = slots.left_rail;
+        let mut right_rail = slots.right_rail;
+        let mut overlays: [Option<AnyElement>; 2] = [None, None];
+        // Split groups render their strips inside the center instead of the tab bar slot;
+        // Modern mode merges the tab bar into the titlebar, leaving `slots.tab_bar` empty.
+        let toolbar = if !env.tabbar_visible || slots.tab_bar.is_none() {
+            0.
+        } else {
+            env.tokens.metrics.tabbar_height
         };
-        let center = div()
+        for (index, (physical_left, rail, panel)) in [
+            (true, &mut left_rail, &mut left),
+            (false, &mut right_rail, &mut right),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if panel.floating {
+                let icons = chrome(rail.take()).map(|icons| {
+                    // Separate the floating icon column from the panel header so its
+                    // bottom hairline terminates cleanly at a vertical T-junction.
+                    div()
+                        .w(px(env.tokens.metrics.activity_bar_width))
+                        .h_full()
+                        .flex_none()
+                        .overflow_hidden()
+                        .when(physical_left, |col| col.border_r_1())
+                        .when(!physical_left, |col| col.border_l_1())
+                        .border_color(env.divider)
+                        .child(icons)
+                        .into_any_element()
+                });
+                let drawer = chrome(panel.drawer.take()).map(|drawer| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .overflow_hidden()
+                        .child(drawer)
+                        .into_any_element()
+                });
+                let surface = oxideterm_gpui_ui::surface::material_surface(
+                    &env.tokens,
+                    div()
+                        .size_full()
+                        .when(physical_left, |layer| layer.border_r_1())
+                        .when(!physical_left, |layer| layer.border_l_1())
+                        .border_color(gpui::rgb(env.tokens.ui.border))
+                        .flex()
+                        .flex_row()
+                        .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(
+                            &env.tokens,
+                        )),
+                    oxideterm_gpui_ui::surface::MaterialRole::Popover,
+                )
+                .children(
+                    if physical_left {
+                        [icons, drawer]
+                    } else {
+                        [drawer, icons]
+                    }
+                    .into_iter()
+                    .flatten(),
+                );
+                let animated = if let Some((motion, edge)) = panel.overlay_motion.take() {
+                    motion.animate_overlay(
+                        &env.tokens,
+                        if physical_left {
+                            "workspace-left-floating-sidebar-motion"
+                        } else {
+                            "workspace-right-floating-sidebar-motion"
+                        },
+                        panel.width,
+                        edge,
+                        surface,
+                    )
+                } else {
+                    surface.into_any_element()
+                };
+                overlays[index] = Some(
+                    div()
+                        .absolute()
+                        .top(px(toolbar))
+                        .bottom_0()
+                        .w(px(panel.width))
+                        .when(physical_left, |layer| layer.left_0())
+                        .when(!physical_left, |layer| layer.right_0())
+                        .when(panel.floating_open, |layer| {
+                            layer
+                                .debug_selector(|| "workspace-sidebar-overlay".into())
+                                .occlude()
+                        })
+                        .child(animated)
+                        .into_any_element(),
+                );
+            }
+        }
+        let use_sheet = !env.zen_mode && env.tokens.is_modern_shell();
+        let solid_chrome = env.chrome_background.a >= 0.99;
+        let sheet_radius = oxideterm_gpui_ui::surface::modern_workspace_sheet_radius(&env.tokens);
+        let title_row = slots.title_row.filter(|_| !env.zen_mode);
+        let top_gutter = if title_row.is_some() { 2.0 } else { 6.0 };
+        let bottom_gutter = 6.0;
+        let left_gutter = 6.0;
+        let right_gutter = 6.0;
+        let sheet_bg = gpui::rgb(env.tokens.ui.bg);
+        let sheet_border = {
+            // Blend smoothly across luminance instead of snapping at `is_light()` so
+            // light/dark appearance crossfades animate the sheet rim without a jump.
+            let r = ((env.tokens.ui.bg >> 16) & 0xff) as f32 / 255.0;
+            let g = ((env.tokens.ui.bg >> 8) & 0xff) as f32 / 255.0;
+            let b = (env.tokens.ui.bg & 0xff) as f32 / 255.0;
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let light_t = ((luma - 0.18) / (0.65 - 0.18)).clamp(0.0, 1.0);
+            let light_rgba = gpui::rgba((env.tokens.ui.border_strong << 8) | 0xb3);
+            let dark_rgba = gpui::rgba(0xffffff1c);
+            gpui::Rgba {
+                r: dark_rgba.r + (light_rgba.r - dark_rgba.r) * light_t,
+                g: dark_rgba.g + (light_rgba.g - dark_rgba.g) * light_t,
+                b: dark_rgba.b + (light_rgba.b - dark_rgba.b) * light_t,
+                a: dark_rgba.a + (light_rgba.a - dark_rgba.a) * light_t,
+            }
+        };
+        let main_content = div()
             .flex_1()
-            .flex()
-            .flex_col()
-            .min_w(px(env.tokens.metrics.min_main_width))
+            .debug_selector(|| "workspace-main-content".into())
+            .relative()
             .overflow_hidden()
-            .children(slots.tab_bar)
-            .child(
-                div()
-                    .flex_1()
-                    .relative()
-                    .overflow_hidden()
-                    .child(div().absolute().inset_0().child(slots.center)),
-            );
+            .child(div().absolute().inset_0().child(slots.center))
+            // Capture after terminal panes have had first refusal, below the
+            // sidebar and its popovers. Ordinary controls still get the press.
+            .children(left.content_press.or(right.content_press));
+        let center = if use_sheet {
+            // Frame the workspace tab strip and active canvas inside one
+            // cohesive GPU-clipped rounded sheet over the matte outer chrome.
+            // Drop shadow paints outside `clip_rounded()`, while background,
+            // children, and border clip cleanly to the exact 20px curve in both
+            // solid and wallpaper/frosted-glass modes.
+            let sheet = div()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .relative()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .rounded(px(sheet_radius))
+                .clip_rounded()
+                .when(solid_chrome, |sheet| sheet.bg(sheet_bg))
+                .border_1()
+                .border_color(sheet_border)
+                .shadow(oxideterm_gpui_ui::surface::modern_sheet_shadow(&env.tokens))
+                .children(slots.tab_bar)
+                .child(main_content);
+            div()
+                .flex_1()
+                .min_w(px(env.tokens.metrics.min_main_width))
+                .min_h_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .pt(px(top_gutter))
+                .pb(px(bottom_gutter))
+                .pl(px(left_gutter))
+                .pr(px(right_gutter))
+                .when(solid_chrome, |gutter| gutter.bg(env.chrome_background))
+                .child(sheet)
+        } else {
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .min_w(px(env.tokens.metrics.min_main_width))
+                .overflow_hidden()
+                .children(slots.tab_bar)
+                .child(main_content)
+        };
         slots
             .root
             .size_full()
@@ -59,21 +222,26 @@ impl Render for WorkspaceShell {
             .flex()
             .flex_col()
             .children(slots.background)
-            .children(slots.title_row.filter(|_| !env.zen_mode))
+            .children(title_row)
             .child(
                 div()
                     .flex_1()
                     .flex()
+                    .relative()
                     .flex_row()
                     .overflow_hidden()
-                    .children(chrome(slots.left_rail))
-                    .children(chrome(slots.left_panel.drawer))
+                    .when(use_sheet && solid_chrome, |row| {
+                        row.bg(env.chrome_background)
+                    })
+                    .children(chrome(left_rail))
+                    .children(chrome(left.drawer))
                     .child(center)
-                    .children(chrome(slots.right_panel.drawer))
-                    .children(chrome(slots.right_rail)),
+                    .children(chrome(right.drawer))
+                    .children(chrome(right_rail))
+                    .children(overlays.into_iter().flatten()),
             )
-            .children(slots.left_panel.handle.filter(|_| !env.zen_mode))
-            .children(slots.right_panel.handle.filter(|_| !env.zen_mode))
+            .children(left.handle)
+            .children(right.handle)
             .children(slots.overlays.ordered())
             .into_any_element()
     }

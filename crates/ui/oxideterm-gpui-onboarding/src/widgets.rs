@@ -13,18 +13,14 @@ use oxideterm_gpui_ui::theme_glass_card_background_alpha;
 use oxideterm_theme::ThemeTokens;
 
 pub(crate) const ONBOARDING_ACCENT_SUBTLE_ALPHA: u32 = 0x12;
-pub(crate) const ONBOARDING_ACCENT_BORDER_ALPHA: u32 = 0x70;
-pub(crate) const ONBOARDING_HAIRLINE_ALPHA: u32 = 0x45;
-pub(crate) const ONBOARDING_HEADER_BORDER_ALPHA: u32 = 0x55;
-pub(crate) const ONBOARDING_CARD_BORDER_ALPHA: u32 = 0x80;
+pub(crate) const ONBOARDING_ACCENT_BORDER_ALPHA: u32 = 0x66;
+pub(crate) const ONBOARDING_HAIRLINE_ALPHA: u32 = oxideterm_gpui_ui::HAIRLINE_DIVIDER_ALPHA;
+pub(crate) const ONBOARDING_HEADER_BORDER_ALPHA: u32 = oxideterm_gpui_ui::CHROME_SEAM_ALPHA;
+pub(crate) const ONBOARDING_CARD_BORDER_ALPHA: u32 = oxideterm_gpui_ui::CHROME_SEAM_ALPHA;
 pub(crate) const ONBOARDING_DISABLED_OPACITY: f32 = 0.45;
 
 pub(crate) fn card_bg(tokens: &ThemeTokens, has_background: bool) -> Rgba {
-    let base = if tokens.ui.is_light() {
-        tokens.ui.bg_panel
-    } else {
-        tokens.ui.bg_card
-    };
+    let base = tokens.ui.bg_card;
     if has_background {
         rgba((base << 8) | theme_glass_card_background_alpha(tokens))
     } else {
@@ -98,16 +94,29 @@ pub(crate) fn grouped_surface(
     has_background: bool,
     rows: Vec<AnyElement>,
 ) -> Div {
+    let modern = tokens.is_modern_shell();
     let mut card = div()
         .w_full()
         .min_w(px(0.0))
-        .rounded(px(tokens.radii.lg))
+        .rounded(px(if modern {
+            tokens.radii.lg.max(10.0)
+        } else {
+            tokens.radii.lg
+        }))
+        .when(modern, |card| card.clip_rounded())
         .border_1()
-        .border_color(rgba((tokens.ui.border << 8) | ONBOARDING_CARD_BORDER_ALPHA))
+        .border_color(if modern {
+            oxideterm_gpui_ui::control_border_color(tokens)
+        } else {
+            rgba((tokens.ui.border << 8) | ONBOARDING_CARD_BORDER_ALPHA)
+        })
         .bg(card_bg(tokens, has_background))
         .overflow_hidden()
         .flex()
         .flex_col();
+    if !has_background && !modern {
+        card = oxideterm_gpui_ui::theme_card_surface_shadow(card, tokens);
+    }
     for (index, row) in rows.into_iter().enumerate() {
         if index > 0 {
             card = card.child(hairline(tokens));

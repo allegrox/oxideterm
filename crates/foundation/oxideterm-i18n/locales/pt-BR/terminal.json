@@ -1,5 +1,17 @@
 {
   "terminal": {
+    "toolbar_customize": {
+      "restore_defaults": "Restaurar padrões",
+      "sender_toggle": "Barra de comandos",
+      "sender_expand": "Painel de envio de comandos",
+      "directory": "Diretório de trabalho",
+      "git": "Status do Git",
+      "project": "Tarefas do projeto",
+      "latency": "Latência SSH",
+      "search": "Pesquisar"
+    },
+    "function_key_confirm": "Enviar a sequência definida pelo programa para esta tecla de função? Ela pode executar comandos imediatamente.",
+    "function_key_send": "Enviar uma vez",
     "demo_shell_welcome": "Terminal de demonstração no navegador. Digite help para listar os comandos.",
     "ssh_latency": {
       "measured": "Tempo de ida e volta SSH: {{millis}} ms, incluindo rede e resposta do servidor. Atualizado há {{seconds}} s.",
@@ -146,7 +158,8 @@
       "clear_screen": "Limpar tela",
       "copy_edit_submenu": "Copiar e editar",
       "commands_submenu": "Blocos de comando",
-      "session_view_submenu": "Sessão e visualização"
+      "session_view_submenu": "Sessão e visualização",
+      "encoding_submenu": "Codificação"
     },
     "modem": {
       "timeout": "O outro dispositivo não respondeu a tempo. Inicie o programa de transferência nele e tente novamente.",
@@ -197,6 +210,11 @@
       "line_ending_none": "Bruto"
     },
     "recording": {
+      "interrupted": "Gravação interrompida ou indisponível",
+      "pending": "A gravação será mantida até você sair. Salve-a no menu de gravação.",
+      "retry_save": "Salvar gravação pendente",
+      "discard_pending": "Descartar gravação pendente",
+      "read_failed": "Não foi possível ler a gravação",
       "started": "Terminal recording started",
       "discarded": "Terminal recording discarded",
       "saved": "Terminal recording saved",
@@ -235,7 +253,10 @@
       "stop": "Parar registro de sessão",
       "open_file": "Abrir registro atual",
       "open_directory": "Abrir pasta de registros",
-      "open_failed": "Não foi possível abrir o registro de sessão"
+      "open_failed": "Não foi possível abrir o registro de sessão",
+      "save_output_to_file": "Salvar saída da sessão em arquivo...",
+      "output_saved": "Saída do terminal salva",
+      "output_save_failed": "Falha ao salvar a saída do terminal"
     },
     "highlight_override": {
       "title": "Destaque",
@@ -533,6 +554,8 @@
       "group_staged": "Preparados",
       "group_modified": "Não preparados",
       "group_untracked": "Não rastreados",
+      "loading_status": "Verificando o estado do Git…",
+      "status_failed": "Não foi possível ler o estado completo do Git.",
       "clean_title": "Árvore de trabalho limpa",
       "clean_description": "Este repositório não tem alterações locais.",
       "path_action_stage": "Preparar",
@@ -668,7 +691,9 @@
       "ssh": "SSH",
       "agent_choice_hint": "Shell puro não instala agentes. O agente é instalado ou reutilizado em ~/.oxideterm/oxideterm-agent no ambiente selecionado.",
       "sftp_unavailable": "SFTP indisponível. Escolha SSH.",
-      "ssh_unavailable": "Falha no acesso a arquivos SSH. Verifique o ambiente. Se for necessário login interativo, conclua-o no terminal e depois clique nele com o botão direito e escolha Converter para IDE.",
+      "ssh_unavailable": "Falha no acesso a arquivos por SSH",
+      "ssh_probe_failed": "O canal de comandos SSH não está disponível. Reconecte-se ao servidor.",
+      "ssh_login_hint": "Se for necessário login interativo, entre pelo terminal, clique nele com o botão direito e escolha Converter para IDE.",
       "ssh_shell": "SSH (canal Shell)",
       "agent_installing": "Instalando agente: {{percent}}% ({{transferred}} / {{total}} KiB)",
       "agent_starting": "Iniciando agente…"
@@ -745,7 +770,14 @@
       "section_rules": "Regras",
       "timestamps": "Carimbo de hora por linha",
       "long_line": "Modo linha longa",
-      "back": "Voltar"
+      "back": "Voltar",
+      "emulation_submenu": "Modo do terminal",
+      "emulation_live_section": "Emulação local (imediata)",
+      "term_reconnect_section": "TERM (na próxima reconexão)",
+      "term_reconnect_apply": "Reconectar para aplicar TERM"
+    },
+    "encoding_hint": {
+      "detected": "Saída não UTF-8 detectada"
     }
   },
   "search": {

@@ -19,7 +19,7 @@ use crate::workspace::standalone_connections::{
 impl WorkspaceApp {
     pub(super) fn append_non_ssh_canvas_nodes(
         &self,
-        known_ssh_ids: &HashSet<String>,
+        known_ssh_ids: &HashSet<&str>,
         nodes: &mut Vec<ConnectionTopologyNode>,
         edges: &mut Vec<ConnectionTopologyEdge>,
         host_meta: &mut HashMap<String, CanvasHostMeta>,
@@ -257,7 +257,7 @@ impl WorkspaceApp {
                     None => {}
                 }
             }
-            self.rails.section = SidebarSection::Sessions;
+            self.set_sidebar_section(SidebarSection::Sessions, cx);
             cx.notify();
         } else if let Some(endpoint) = non_ssh_id
             .strip_prefix("standalone-sftp:")

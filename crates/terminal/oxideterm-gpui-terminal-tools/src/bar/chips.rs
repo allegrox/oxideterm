@@ -191,7 +191,7 @@ impl BarView {
 
     pub(super) fn render_terminal_git_chip(
         &self,
-        snapshot: oxideterm_environment::GitRepositorySnapshot,
+        snapshot: &oxideterm_environment::GitRepositorySnapshot,
         cx: &mut Context<BarEvents>,
     ) -> AnyElement {
         let label = if snapshot.branch.is_detached() {
@@ -208,17 +208,22 @@ impl BarView {
             .saturating_add(status.modified())
             .saturating_add(status.untracked());
         let workspace = cx.entity();
+        let theme = self.tokens.ui;
         let active = self.terminal.read(cx).git_panel_open();
         let foreground = if active {
-            rgb(self.tokens.ui.accent)
+            rgb(theme.accent)
         } else {
-            rgba(0x86efacff)
+            rgb(theme.text_secondary)
         };
         let mut trailing: Vec<AnyElement> = Vec::new();
         if ahead > 0 {
             trailing.push(
-                self.render_terminal_git_status_badge(LucideIcon::ArrowUp, ahead, rgba(0x86efacff))
-                    .into_any_element(),
+                self.render_terminal_git_status_badge(
+                    LucideIcon::ArrowUp,
+                    ahead,
+                    rgb(theme.success),
+                )
+                .into_any_element(),
             );
         }
         if behind > 0 {
@@ -226,7 +231,7 @@ impl BarView {
                 self.render_terminal_git_status_badge(
                     LucideIcon::ArrowDown,
                     behind,
-                    rgba(0x67e8f9ff),
+                    rgb(theme.info),
                 )
                 .into_any_element(),
             );
@@ -236,7 +241,7 @@ impl BarView {
                 self.render_terminal_git_status_badge(
                     LucideIcon::Pencil,
                     changed,
-                    rgba(0xfbbf24ff),
+                    rgb(theme.warning),
                 )
                 .into_any_element(),
             );
@@ -246,7 +251,7 @@ impl BarView {
                 self.render_terminal_git_status_badge(
                     LucideIcon::AlertTriangle,
                     conflicts,
-                    rgba(0xf87171ff),
+                    rgb(theme.error),
                 )
                 .into_any_element(),
             );
@@ -262,7 +267,7 @@ impl BarView {
                     .border_color(rgba(0x00000000))
                     .background_color(rgba(0x00000000))
                     .text_color(foreground)
-                    .hover_background_color(rgba(0x22c55e26)),
+                    .hover_background_color(rgba((theme.success << 8) | 0x26)),
                 Some(Self::render_lucide_icon(
                     LucideIcon::GitFork,
                     12.0,
@@ -309,18 +314,18 @@ impl BarView {
 
     pub(super) fn render_terminal_project_chip(
         &self,
-        snapshot: ProjectSnapshot,
+        snapshot: &ProjectSnapshot,
         cx: &mut Context<BarEvents>,
     ) -> AnyElement {
         let theme = self.tokens.ui;
         let active = self.terminal.read(cx).project_panel_open();
         let workspace = cx.entity();
         let label = snapshot.display_label();
-        let task_count = snapshot.tasks().len();
+        let task_count = snapshot.task_count();
         let foreground = if active {
             rgb(theme.accent)
         } else {
-            rgba(0x7dd3fcff)
+            rgb(theme.text_secondary)
         };
         let mut trailing: Vec<AnyElement> = Vec::new();
         if task_count > 0 {
@@ -344,7 +349,9 @@ impl BarView {
                     .border_color(rgba(0x00000000))
                     .background_color(rgba(0x00000000))
                     .text_color(foreground)
-                    .hover_background_color(rgba(0x38bdf826)),
+                    .hover_background_color(oxideterm_gpui_ui::control_soft_hover_color(
+                        &self.tokens,
+                    )),
                 Some(Self::render_lucide_icon(
                     LucideIcon::ListChecks,
                     12.0,

@@ -160,12 +160,35 @@ impl TerminalSessionBackend for LocalPtySession {
         LocalPtySession::set_output_processor(self, processor);
     }
 
+    fn set_manual_recording(
+        &mut self,
+        feed: Option<oxideterm_terminal_recording::RecordingFeed>,
+    ) -> Result<()> {
+        LocalPtySession::set_manual_recording(self, feed)
+    }
+
     fn set_output_capture(&mut self, capture: crate::OutputCapture) {
         LocalPtySession::set_output_capture(self, capture);
     }
 
+    fn set_graphics_limits(&mut self, limits: crate::GraphicsLimits) {
+        LocalPtySession::set_graphics_limits(self, limits);
+    }
+
     fn set_palette(&mut self, palette: TerminalPalette) {
         LocalPtySession::set_palette(self, palette);
+    }
+
+    fn function_key(&self,n:u8,shift:bool,alt:bool)->Option<std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>> {
+        self.display_term().lock().function_key(n,shift,alt)
+    }
+
+    fn set_legacy_keys(&mut self,keys:oxideterm_terminal_engine::attributes::LegacyKeys) {
+        self.apply_legacy_keys(keys);
+    }
+
+    fn set_emulation_mode(&mut self, mode: crate::TerminalEmulationMode) {
+        LocalPtySession::set_emulation_mode(self, mode);
     }
 
     fn set_unicode_width_policy(&mut self, policy: crate::UnicodeWidthPolicy) {
@@ -194,6 +217,8 @@ impl TerminalSessionBackend for LocalPtySession {
         LocalPtySession::finish_modem_transfer(self);
     }
 
+    fn maintenance_mode(&self) -> TermMode { LocalPtySession::maintenance_mode(self) }
+
     fn mode(&self) -> TermMode {
         LocalPtySession::mode(self)
     }
@@ -206,7 +231,7 @@ impl TerminalSessionBackend for LocalPtySession {
         LocalPtySession::tmux_local_point(self, col, row)
     }
 
-    fn tmux_state(&self) -> Option<crate::TmuxUiState> {
+    fn tmux_state(&self) -> Option<std::sync::Arc<crate::TmuxUiState>> {
         LocalPtySession::tmux_state(self)
     }
 
@@ -346,16 +371,16 @@ impl TerminalSessionBackend for LocalPtySession {
         LocalPtySession::snapshot_incremental(self, previous)
     }
 
-    fn try_render_snapshot(
+    fn try_render_from(
         &self,
-        previous: &TerminalSnapshot,
+        source: oxideterm_terminal_emulator::convert::SnapshotSource<'_>,
         allow_defer: bool,
     ) -> Option<(
         TerminalSnapshot,
         Option<crate::TerminalSelectionRange>,
         TermMode,
     )> {
-        LocalPtySession::try_render_snapshot(self, previous, allow_defer)
+        LocalPtySession::try_render_from(self, source, allow_defer)
     }
 
     fn capture_logical_viewport(
@@ -382,6 +407,7 @@ impl TerminalSessionBackend for LocalPtySession {
         LocalPtySession::kill_active_task(self)
     }
 
+    fn forget_resume(&mut self)->Option<crate::resume::Update>{LocalPtySession::forget_resume(self)}
     fn shutdown(&mut self) {
         LocalPtySession::shutdown(self);
     }

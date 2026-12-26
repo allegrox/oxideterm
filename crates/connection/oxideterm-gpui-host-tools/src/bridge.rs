@@ -1,6 +1,8 @@
 use super::*;
 use crate::delivery::HostToolsSamplerDelivery;
-use oxideterm_connection_monitor::{ConnectionProfilerSnapshot, ResourceSamplingConfig};
+use oxideterm_connection_monitor::{
+    ProfilerFailure, ProfilerState, ResourceSamplingConfig, ResourceTrendSample,
+};
 use oxideterm_topology::ConnectionTopologySnapshot;
 use oxideterm_workspace::delivery::ActiveDeliverySender;
 use zeroize::Zeroizing;
@@ -51,8 +53,8 @@ impl HostToolsRuntime {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub type HostCaptureFuture<'a, T> =
-    std::pin::Pin<Box<dyn Future<Output = Result<T, ()>> + Send + 'a>>;
+pub type HostCaptureFuture<'a, T, E = ()> =
+    std::pin::Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 #[cfg(target_family = "wasm")]
 pub type HostCaptureFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = Result<T, ()>> + 'a>>;
 
@@ -61,15 +63,55 @@ pub type HostCaptureTarget = Arc<dyn HostCapture + Send + Sync>;
 #[cfg(target_family = "wasm")]
 pub type HostCaptureTarget = std::rc::Rc<dyn HostCapture>;
 
+/// Only the transport knows whether an interrupted action may have run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostCaptureFailure {
+    NotSubmitted,
+    OutcomeUnknown,
+}
+
 /// A connection-scoped capability. Dropping a pending future cancels that capture,
 /// not the shared connection.
 pub trait HostCapture {
+    #[cfg(not(target_family = "wasm"))]
+    fn capture_observed<'a>(
+        &'a self,
+        command: &'a str,
+        timeout: Duration,
+        max_output_size: usize,
+        _report: &'a mut oxideterm_ssh::SshSnapshotDiagnostics,
+    ) -> HostCaptureFuture<'a, HostCommandOutput, HostCaptureFailure> {
+        let capture = self.run_command_capture(command, timeout, max_output_size);
+        Box::pin(async move {
+            capture
+                .await
+                .map_err(|_| HostCaptureFailure::OutcomeUnknown)
+        })
+    }
+
     fn run_command_capture<'a>(
         &'a self,
         command: &'a str,
         timeout: Duration,
         max_output_size: usize,
     ) -> HostCaptureFuture<'a, HostCommandOutput>;
+    #[cfg(not(target_family = "wasm"))]
+    fn capture_input_observed<'a>(
+        &'a self,
+        command: &'a str,
+        stdin: Zeroizing<Vec<u8>>,
+        timeout: Duration,
+        max_output_size: usize,
+        _report: &'a mut oxideterm_ssh::SshSnapshotDiagnostics,
+    ) -> HostCaptureFuture<'a, HostSecretCommandOutput, HostCaptureFailure> {
+        let capture =
+            self.run_secret_command_capture_with_stdin(command, stdin, timeout, max_output_size);
+        Box::pin(async move {
+            capture
+                .await
+                .map_err(|_| HostCaptureFailure::OutcomeUnknown)
+        })
+    }
     fn run_secret_command_capture_with_stdin<'a>(
         &'a self,
         command: &'a str,
@@ -81,6 +123,16 @@ pub trait HostCapture {
 
 #[cfg(not(target_family = "wasm"))]
 impl HostCapture for HostCommandTarget {
+    fn capture_observed<'a>(
+        &'a self,
+        command: &'a str,
+        timeout: Duration,
+        max_output_size: usize,
+        report: &'a mut oxideterm_ssh::SshSnapshotDiagnostics,
+    ) -> HostCaptureFuture<'a, HostCommandOutput, HostCaptureFailure> {
+        Box::pin(self.capture_observed(command, timeout, max_output_size, report))
+    }
+
     fn run_command_capture<'a>(
         &'a self,
         command: &'a str,
@@ -89,6 +141,17 @@ impl HostCapture for HostCommandTarget {
     ) -> HostCaptureFuture<'a, HostCommandOutput> {
         Box::pin(self.run_command_capture(command, timeout, max_output_size))
     }
+    fn capture_input_observed<'a>(
+        &'a self,
+        command: &'a str,
+        stdin: Zeroizing<Vec<u8>>,
+        timeout: Duration,
+        max_output_size: usize,
+        report: &'a mut oxideterm_ssh::SshSnapshotDiagnostics,
+    ) -> HostCaptureFuture<'a, HostSecretCommandOutput, HostCaptureFailure> {
+        Box::pin(self.capture_input_observed(command, stdin, timeout, max_output_size, report))
+    }
+
     fn run_secret_command_capture_with_stdin<'a>(
         &'a self,
         command: &'a str,
@@ -131,6 +194,7 @@ impl HostSamplerUpdates {
 pub trait HostToolsBridge {
     fn pool_snapshot(&self) -> HostPoolSnapshot;
     fn connections(&self) -> Vec<MonitorConnectionOption>;
+    fn has_connections(&self) -> bool;
     fn os_type(&self, id: &str) -> Option<String>;
     fn is_local(&self, id: &str) -> bool;
     fn detecting_os(&self, id: &str) -> bool;
@@ -138,7 +202,17 @@ pub trait HostToolsBridge {
     /// captures that have been submitted but not polled yet. None retires the page.
     fn cancel_captures(&self, id: Option<&str>);
     fn target(&self, id: &str) -> Option<HostCaptureTarget>;
-    fn profiler_snapshot(&self, id: &str) -> Option<ConnectionProfilerSnapshot>;
+    fn profiler_current(&self, id: &str) -> Option<(Option<ResourceMetrics>, ProfilerState)>;
+    fn profiler_services(
+        &self,
+        id: &str,
+    ) -> Option<Arc<oxideterm_connection_monitor::ResourceServiceSnapshot>> {
+        self.profiler_current(id)?.0.map(|m| Arc::new(m.services))
+    }
+    fn profiler_processes(&self, id: &str) -> Option<Arc<Vec<ResourceTopProcess>>>;
+    fn profiler_state(&self, id: &str) -> Option<ProfilerState>;
+    fn profiler_failure(&self, id: &str) -> Option<ProfilerFailure>;
+    fn profiler_trends(&self, id: &str) -> Vec<ResourceTrendSample>;
     fn profiler_ids(&self) -> Vec<String>;
     fn start_profiler(&self, id: &str, config: ResourceSamplingConfig, updates: HostSamplerUpdates);
     fn refresh_profiler(&self, id: &str);

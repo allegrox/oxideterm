@@ -121,6 +121,8 @@ impl PaddedBool32 {
 }
 
 struct Layer {
+    /// Index of the layer's `StartLayer` in the scene's paint operations.
+    start: usize,
     primitives: SmallVec<[Range<usize>; 1]>,
     bounds: Bounds<ScaledPixels>,
     max_kind: PrimitiveKind,
@@ -243,9 +245,15 @@ impl Scene {
             return;
         }
         self.layer_stack.fill(usize::MAX);
+        self.submit_layers();
+    }
+
+    fn submit_layers(&mut self) {
+        let operations = std::mem::take(&mut self.paint_operations);
         while let Some(layer) = self.layers.pop_front() {
-            self.insert_layer(layer);
+            self.insert_layer(layer, &operations);
         }
+        self.paint_operations = operations;
     }
 
     pub fn raise_order_floor(&mut self) {
@@ -343,40 +351,55 @@ impl Scene {
     pub fn push_layer(&mut self) {
         self.layer_stack.push(self.layers.len());
         self.layers.push_back(Layer {
+            start: self.paint_operations.len(),
             primitives: SmallVec::new(),
             bounds: Bounds::default(),
             max_kind: PrimitiveKind::Shadow,
             max_shared_kind: PrimitiveKind::NativeView,
             has_native_view: false,
         });
-        self.paint_operations.push(PaintOperation::StartLayer);
+        self.paint_operations.push(PaintOperation::StartLayer(None));
     }
 
     pub fn pop_layer(&mut self) {
-        self.layer_stack.pop();
+        let layer = self
+            .layer_stack
+            .pop()
+            .and_then(|index| self.layers.get(index));
+        // A layer whose primitives fill everything after its start has no
+        // nested layers, so replaying it can insert them all with these bounds.
+        if let Some(layer) = layer
+            && !layer.has_native_view
+            && layer.primitives.as_slice() == [layer.start + 1..self.paint_operations.len()]
+        {
+            self.paint_operations[layer.start] = PaintOperation::StartLayer(Some(LayerBounds {
+                bounds: layer.bounds,
+                max_kind: layer.max_kind,
+                max_shared_kind: layer.max_shared_kind,
+            }));
+        }
         if self.layer_stack.is_empty() {
-            while let Some(layer) = self.layers.pop_front() {
-                self.insert_layer(layer);
-            }
+            self.submit_layers();
         }
         self.paint_operations.push(PaintOperation::EndLayer);
     }
 
-    fn insert_layer(&mut self, layer: Layer) {
+    fn insert_layer(&mut self, layer: Layer, paint_operations: &[PaintOperation]) {
         if layer.primitives.is_empty() {
             return;
         }
         if layer.has_native_view {
-            self.insert_layer_around_native_views(layer);
+            self.insert_layer_around_native_views(layer, paint_operations);
             return;
         }
         let order =
             self.primitive_bounds
                 .insert(layer.bounds, layer.max_kind, layer.max_shared_kind);
-        for index in layer.primitives.into_iter().flatten() {
-            if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
-                let primitive = primitive.clone();
-                self.push_primitive(primitive, order);
+        for range in layer.primitives {
+            for operation in &paint_operations[range] {
+                if let PaintOperation::Primitive(primitive) = operation {
+                    self.push_primitive(primitive, order);
+                }
             }
         }
     }
@@ -387,31 +410,35 @@ impl Scene {
     /// are drawn by kind and not in the order they were painted. A native
     /// view erases what is drawn before it, so the layer is inserted in parts:
     /// what was painted before each view, the view, and what was painted after.
-    fn insert_layer_around_native_views(&mut self, layer: Layer) {
+    fn insert_layer_around_native_views(
+        &mut self,
+        layer: Layer,
+        paint_operations: &[PaintOperation],
+    ) {
         let mut part = Vec::new();
         for index in layer.primitives.into_iter().flatten() {
-            let PaintOperation::Primitive(primitive) = &self.paint_operations[index] else {
+            let PaintOperation::Primitive(primitive) = &paint_operations[index] else {
                 continue;
             };
-            let primitive = primitive.clone();
             if primitive.kind() == PrimitiveKind::NativeView {
-                self.insert_layer_part(std::mem::take(&mut part));
-                self.insert_layer_part(vec![primitive]);
+                self.insert_layer_part(&part);
+                part.clear();
+                self.insert_layer_part(&[primitive]);
             } else {
                 part.push(primitive);
             }
         }
-        self.insert_layer_part(part);
+        self.insert_layer_part(&part);
     }
 
-    fn insert_layer_part(&mut self, primitives: Vec<Primitive>) {
+    fn insert_layer_part(&mut self, primitives: &[&Primitive]) {
         let Some(first) = primitives.first() else {
             return;
         };
         let mut bounds = first.clipped_bounds();
         let mut max_kind = PrimitiveKind::Shadow;
         let mut max_shared_kind = PrimitiveKind::NativeView;
-        for primitive in &primitives {
+        for primitive in primitives {
             let kind = primitive.kind();
             bounds = bounds.join(&primitive.clipped_bounds());
             max_kind = max_kind.max(kind);
@@ -446,7 +473,7 @@ impl Scene {
                 primitive.kind(),
                 PrimitiveKind::FilterBoundaryStart,
             );
-            self.push_primitive(primitive.clone(), order);
+            self.push_primitive(&primitive, order);
             self.primitive_bounds.raise_floor();
             self.paint_operations
                 .push(PaintOperation::Primitive(original.unwrap_or(primitive)));
@@ -458,8 +485,11 @@ impl Scene {
         }
 
         let kind = primitive.kind();
-        if let Some(&layer) = self.layer_stack.last()
-            && let Some(layer) = self.layers.get_mut(layer)
+        // A flushed layer stays on the stack only to balance its eventual pop.
+        if let Some(layer) = self
+            .layer_stack
+            .last()
+            .and_then(|&index| self.layers.get_mut(index))
         {
             layer.bounds = layer.bounds.join(&clipped_bounds);
             layer.max_kind = layer.max_kind.max(kind);
@@ -474,48 +504,53 @@ impl Scene {
             let order = self
                 .primitive_bounds
                 .insert(clipped_bounds, kind, kind.max_shared_kind());
-            self.push_primitive(primitive.clone(), order);
+            self.push_primitive(&primitive, order);
         }
         self.paint_operations
             .push(PaintOperation::Primitive(original.unwrap_or(primitive)));
         true
     }
 
-    fn push_primitive(&mut self, primitive: Primitive, order: DrawOrder) {
+    fn push_primitive(&mut self, primitive: &Primitive, order: DrawOrder) {
         match primitive {
-            Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..shadow }),
-            Primitive::Quad(quad) => self.quads.push(Quad { order, ..quad }),
-            Primitive::Path(mut path) => {
+            Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..*shadow }),
+            Primitive::Quad(quad) => self.quads.push(Quad { order, ..*quad }),
+            Primitive::Path(path) => {
+                let mut path = path.clone();
                 path.order = order;
                 path.id = PathId(self.next_path_id);
                 self.next_path_id += 1;
                 self.paths.push(path);
             }
-            Primitive::Underline(underline) => {
-                self.underlines.push(Underline { order, ..underline })
-            }
+            Primitive::Underline(underline) => self.underlines.push(Underline {
+                order,
+                ..*underline
+            }),
             Primitive::MonochromeSprite(sprite) => self
                 .monochrome_sprites
-                .push(MonochromeSprite { order, ..sprite }),
+                .push(MonochromeSprite { order, ..*sprite }),
             Primitive::SubpixelSprite(sprite) => self
                 .subpixel_sprites
-                .push(SubpixelSprite { order, ..sprite }),
+                .push(SubpixelSprite { order, ..*sprite }),
             Primitive::PolychromeSprite(sprite) => self
                 .polychrome_sprites
-                .push(PolychromeSprite { order, ..sprite }),
-            Primitive::Surface(mut surface) => {
+                .push(PolychromeSprite { order, ..*sprite }),
+            Primitive::Surface(surface) => {
+                let mut surface = surface.clone();
                 surface.order = order;
                 self.surfaces.push(surface);
             }
-            Primitive::BackdropFilter(filter) => self
-                .backdrop_filters
-                .push(BackdropFilter { order, ..filter }),
-            Primitive::FilterBoundary(boundary) => self
-                .filter_boundaries
-                .push(FilterBoundary { order, ..boundary }),
+            Primitive::BackdropFilter(filter) => self.backdrop_filters.push(BackdropFilter {
+                order,
+                ..filter.clone()
+            }),
+            Primitive::FilterBoundary(boundary) => self.filter_boundaries.push(FilterBoundary {
+                order,
+                ..boundary.clone()
+            }),
             Primitive::NativeView(native_view) => self.native_views.push(PaintNativeView {
                 order,
-                ..native_view
+                ..*native_view
             }),
         }
     }
@@ -678,6 +713,47 @@ impl Scene {
             bounds.intersect(&effective_mask.bounds) == bounds
         });
         let glyph_opacity = opacity.clamp(0.0, 1.0);
+        // A homogeneous run draws in insertion order (stable atlas sort).
+        // Grouping its bounds is conservative for all subsequent primitives.
+        let group = if fully_visible
+            && self.scale_stack.is_empty()
+            && batch.polychrome.is_empty()
+            && !self
+                .visibility_groups
+                .iter()
+                .any(|g| g.orders.end == u32::MAX)
+        {
+            let (glyphs, kind, start) = if batch.subpixel.is_empty() {
+                (
+                    &batch.monochrome,
+                    PrimitiveKind::MonochromeSprite,
+                    self.monochrome_sprites.len(),
+                )
+            } else {
+                (
+                    &batch.subpixel,
+                    PrimitiveKind::SubpixelSprite,
+                    self.subpixel_sprites.len(),
+                )
+            };
+            (glyphs.len() >= 4
+                && (batch.monochrome.is_empty() || batch.subpixel.is_empty())
+                && glyphs
+                    .iter()
+                    .all(|g| g.tile.texture_id == glyphs[0].tile.texture_id))
+            .then(|| {
+                (
+                    start,
+                    self.primitive_bounds.insert(
+                        batch.bounds().unwrap() + origin,
+                        kind,
+                        kind.max_shared_kind(),
+                    ),
+                )
+            })
+        } else {
+            None
+        };
         for glyph in &batch.monochrome {
             let color = color_override.unwrap_or(glyph.color);
             let mut sprite = MonochromeSprite {
@@ -705,10 +781,15 @@ impl Scene {
                 }
                 clipped
             };
-            sprite.order = self.primitive_bounds.insert(
-                clipped_bounds,
-                PrimitiveKind::MonochromeSprite,
-                PrimitiveKind::MonochromeSprite.max_shared_kind(),
+            sprite.order = group.map_or_else(
+                || {
+                    self.primitive_bounds.insert(
+                        clipped_bounds,
+                        PrimitiveKind::MonochromeSprite,
+                        PrimitiveKind::MonochromeSprite.max_shared_kind(),
+                    )
+                },
+                |(_, order)| order,
             );
             self.monochrome_sprites.push(sprite);
         }
@@ -739,10 +820,15 @@ impl Scene {
                 }
                 clipped
             };
-            sprite.order = self.primitive_bounds.insert(
-                clipped_bounds,
-                PrimitiveKind::SubpixelSprite,
-                PrimitiveKind::SubpixelSprite.max_shared_kind(),
+            sprite.order = group.map_or_else(
+                || {
+                    self.primitive_bounds.insert(
+                        clipped_bounds,
+                        PrimitiveKind::SubpixelSprite,
+                        PrimitiveKind::SubpixelSprite.max_shared_kind(),
+                    )
+                },
+                |(_, order)| order,
             );
             self.subpixel_sprites.push(sprite);
         }
@@ -775,6 +861,7 @@ impl Scene {
         }
         self.paint_operations
             .push(PaintOperation::PreparedGlyphBatch {
+                instance_start: group.map(|(start, _)| start),
                 batch,
                 origin,
                 content_mask,
@@ -785,7 +872,17 @@ impl Scene {
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
-        for operation in &prev_scene.paint_operations[range] {
+        let mut operations = &prev_scene.paint_operations[range];
+        self.paint_operations.reserve(operations.len());
+        while let [operation, rest @ ..] = operations {
+            if matches!(operation, PaintOperation::StartLayer(Some(_)))
+                && let Some(consumed) =
+                    self.try_replay_flat_layer(operations, &prev_scene.animations)
+            {
+                operations = &operations[consumed..];
+                continue;
+            }
+            operations = rest;
             match operation {
                 PaintOperation::Primitive(primitive) => {
                     // Animation ids index the scene they were inserted into.
@@ -811,26 +908,127 @@ impl Scene {
                     self.insert_braille_batch(strips.clone(), *origin, *content_mask, *color);
                 }
                 PaintOperation::PreparedGlyphBatch {
+                    instance_start,
                     batch,
                     origin,
                     content_mask,
                     opacity,
                     enhance_glyph_edges,
                     color_override,
-                } => self.insert_prepared_glyph_batch_with_color(
-                    batch.clone(),
-                    *origin,
-                    *content_mask,
-                    *opacity,
-                    *enhance_glyph_edges,
-                    *color_override,
-                ),
+                } => {
+                    if let Some(start) = *instance_start
+                        && self.scale_stack.is_empty()
+                        && !self
+                            .visibility_groups
+                            .iter()
+                            .any(|g| g.orders.end == u32::MAX)
+                    {
+                        // Reuse expanded instances, not an extra per-pane texture
+                        // or a duplicate glyph buffer. Only draw order is local.
+                        self.flush_layers();
+                        let bounds = batch.bounds().unwrap() + *origin;
+                        let next = if batch.subpixel.is_empty() {
+                            let kind = PrimitiveKind::MonochromeSprite;
+                            let order =
+                                self.primitive_bounds
+                                    .insert(bounds, kind, kind.max_shared_kind());
+                            let next = self.monochrome_sprites.len();
+                            let src = &prev_scene.monochrome_sprites
+                                [start..start + batch.monochrome.len()];
+                            self.monochrome_sprites.extend_from_slice(src);
+                            if src[0].order != order {
+                                for sprite in &mut self.monochrome_sprites[next..] {
+                                    sprite.order = order;
+                                }
+                            }
+                            next
+                        } else {
+                            let kind = PrimitiveKind::SubpixelSprite;
+                            let order =
+                                self.primitive_bounds
+                                    .insert(bounds, kind, kind.max_shared_kind());
+                            let next = self.subpixel_sprites.len();
+                            let src =
+                                &prev_scene.subpixel_sprites[start..start + batch.subpixel.len()];
+                            self.subpixel_sprites.extend_from_slice(src);
+                            if src[0].order != order {
+                                for sprite in &mut self.subpixel_sprites[next..] {
+                                    sprite.order = order;
+                                }
+                            }
+                            next
+                        };
+                        self.paint_operations
+                            .push(PaintOperation::PreparedGlyphBatch {
+                                instance_start: Some(next),
+                                batch: batch.clone(),
+                                origin: *origin,
+                                content_mask: *content_mask,
+                                opacity: *opacity,
+                                enhance_glyph_edges: *enhance_glyph_edges,
+                                color_override: *color_override,
+                            });
+                    } else {
+                        self.insert_prepared_glyph_batch_with_color(
+                            batch.clone(),
+                            *origin,
+                            *content_mask,
+                            *opacity,
+                            *enhance_glyph_edges,
+                            *color_override,
+                        );
+                    }
+                }
                 PaintOperation::BeginVisibility(hidden) => self.begin_visibility(hidden.clone()),
                 PaintOperation::EndVisibility => self.end_visibility(),
-                PaintOperation::StartLayer => self.push_layer(),
+                PaintOperation::StartLayer(_) => self.push_layer(),
                 PaintOperation::EndLayer => self.pop_layer(),
             }
         }
+    }
+
+    /// Replays a layer without nested layers in one insertion when it is at
+    /// the top level, returning how many operations it consumed.
+    ///
+    /// `operations` starts at the layer's `StartLayer`.
+    fn try_replay_flat_layer(
+        &mut self,
+        operations: &[PaintOperation],
+        prev_animations: &[SpriteAnimation],
+    ) -> Option<usize> {
+        if !self.layer_stack.is_empty() || !self.scale_stack.is_empty() {
+            return None;
+        }
+        let [PaintOperation::StartLayer(Some(layer_bounds)), body @ ..] = operations else {
+            return None;
+        };
+        // Animated sprites have to be registered with this scene.
+        let is_animated = |primitive: &Primitive| {
+            matches!(primitive, Primitive::MonochromeSprite(sprite)
+                if prev_animations.get(sprite.animation_id().0 as usize).is_some())
+        };
+        let end = body.iter().position(|operation| {
+            !matches!(operation, PaintOperation::Primitive(primitive) if !is_animated(primitive))
+        })?;
+        let (primitives, [PaintOperation::EndLayer, ..]) = body.split_at(end) else {
+            return None;
+        };
+        if !primitives.is_empty() {
+            let order = self.primitive_bounds.insert(
+                layer_bounds.bounds,
+                layer_bounds.max_kind,
+                layer_bounds.max_shared_kind,
+            );
+            for operation in primitives {
+                if let PaintOperation::Primitive(primitive) = operation {
+                    self.push_primitive(primitive, order);
+                }
+            }
+        }
+        let consumed = end + 2;
+        self.paint_operations
+            .extend(operations[..consumed].iter().cloned());
+        Some(consumed)
     }
 
     pub fn finish(&mut self) {
@@ -840,12 +1038,16 @@ impl Scene {
         sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
         self.paths.sort_by_key(|path| path.order);
         sort_in_place(&mut self.underlines, keys, |underline| (underline.order, 0));
-        sort_in_place(&mut self.monochrome_sprites, keys, |sprite| {
+        if sort_in_place(&mut self.monochrome_sprites, keys, |sprite| {
             (sprite.order, sprite.tile.texture_id.index)
-        });
-        sort_in_place(&mut self.subpixel_sprites, keys, |sprite| {
+        }) {
+            self.remap_instances(keys, false);
+        }
+        if sort_in_place(&mut self.subpixel_sprites, keys, |sprite| {
             (sprite.order, sprite.tile.texture_id.index)
-        });
+        }) {
+            self.remap_instances(keys, true);
+        }
         sort_in_place(&mut self.polychrome_sprites, keys, |sprite| {
             (sprite.order, sprite.tile.texture_id.index)
         });
@@ -896,6 +1098,20 @@ impl Scene {
             .retain(|native_view| first_painted.contains(&(native_view.id, native_view.hitbox_id)));
     }
 
+    fn remap_instances(&mut self, keys: &[(u64, u32)], subpixel: bool) {
+        for op in &mut self.paint_operations {
+            if let PaintOperation::PreparedGlyphBatch {
+                batch,
+                instance_start: Some(start),
+                ..
+            } = op
+                && subpixel != batch.subpixel.is_empty()
+            {
+                *start = keys[*start].0 as usize;
+            }
+        }
+    }
+
     #[cfg_attr(
         all(
             any(target_os = "linux", target_os = "freebsd"),
@@ -939,9 +1155,9 @@ fn sort_in_place<T: Copy>(
     primitives: &mut [T],
     keys: &mut Vec<(u64, u32)>,
     key: impl Fn(&T) -> (u32, u32),
-) {
+) -> bool {
     if primitives.is_sorted_by_key(&key) {
-        return;
+        return false;
     }
     keys.clear();
     keys.extend(primitives.iter().enumerate().map(|(index, primitive)| {
@@ -949,6 +1165,12 @@ fn sort_in_place<T: Copy>(
         ((major as u64) << 32 | minor as u64, index as u32)
     }));
     keys.sort_unstable();
+
+    // The sort key is dead; retain the inverse permutation in its storage.
+    for target in 0..keys.len() {
+        let source = keys[target].1 as usize;
+        keys[source].0 = target as u64;
+    }
 
     // `keys[target].1` is the source index for `target`. Follow each cycle of that
     // permutation, marking visited slots by pointing them at themselves.
@@ -969,6 +1191,7 @@ fn sort_in_place<T: Copy>(
             target = source;
         }
     }
+    true
 }
 
 /// The depth step between consecutive quads in a frame with `quad_count` quads.
@@ -1027,6 +1250,14 @@ impl PrimitiveKind {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct LayerBounds {
+    bounds: Bounds<ScaledPixels>,
+    max_kind: PrimitiveKind,
+    max_shared_kind: PrimitiveKind,
+}
+
+#[derive(Clone)]
 pub(crate) enum PaintOperation {
     BeginVisibility(Arc<AtomicBool>),
     EndVisibility,
@@ -1043,6 +1274,7 @@ pub(crate) enum PaintOperation {
         color: crate::Hsla,
     },
     PreparedGlyphBatch {
+        instance_start: Option<usize>,
         batch: Arc<PreparedGlyphBatch>,
         origin: Point<ScaledPixels>,
         content_mask: ContentMask<ScaledPixels>,
@@ -1050,7 +1282,7 @@ pub(crate) enum PaintOperation {
         enhance_glyph_edges: GlyphEdgeEnhancement,
         color_override: Option<SceneHsla>,
     },
-    StartLayer,
+    StartLayer(Option<LayerBounds>),
     EndLayer,
 }
 
@@ -2421,6 +2653,17 @@ mod upstream_tests {
             ["quads (1)", "underlines (2)", "quads (1)"]
         );
 
+        // A partial replay cannot consume the end of a layer outside its range.
+        for split in [3, scene.paint_operations.len()] {
+            let mut replay = Scene::default();
+            replay.replay(0..split, &scene);
+            replay.replay(split..scene.paint_operations.len(), &scene);
+            assert_eq!(
+                batch_labels(&mut replay),
+                ["quads (1)", "underlines (2)", "quads (1)"]
+            );
+        }
+
         // A layer goes above the layer painted before it.
         let mut scene = Scene::default();
         scene.push_layer();
@@ -2623,12 +2866,15 @@ mod tests {
     #[test]
     fn content_filter_group_brackets_its_children() {
         let mut scene = Scene::default();
+        // The boundary submits the layer before its matching pop.
+        scene.push_layer();
         // Background painted before the filtered element.
         scene.insert_primitive(quad());
         // A content-filtered element: start marker, its child, end marker.
         scene.insert_primitive(boundary(true));
         scene.insert_primitive(quad());
         scene.insert_primitive(boundary(false));
+        scene.pop_layer();
 
         // The start must precede the group's child and the end must follow it, so the
         // renderer can redirect rendering for exactly the group's span.
@@ -2780,6 +3026,43 @@ mod tests {
         replayed.replay(0..scene.len(), &scene);
         assert_eq!(replayed.monochrome_sprites[0].color, expected);
         assert_eq!(replayed.subpixel_sprites[0].color, expected);
+    }
+
+    #[test]
+    fn prepared_glyph_batch_replay_uses_sorted_source_and_new_layer_order() {
+        let mut scene = Scene::default();
+        for (x, atlas) in [(0., 2), (50., 1)] {
+            let mut bounds = full_bounds();
+            bounds.size.width = sp(8.);
+            let mut glyph = prepared_monochrome_glyph(bounds);
+            glyph.tile.texture_id.index = atlas;
+            scene.insert_prepared_glyph_batch(
+                Arc::new(PreparedGlyphBatch {
+                    monochrome: vec![glyph; 4],
+                    ..Default::default()
+                }),
+                point(sp(x), sp(0.)),
+                mask(),
+                0.5,
+                GlyphEdgeEnhancement::None,
+            );
+        }
+        scene.finish();
+        assert_eq!(scene.monochrome_sprites[0].tile.texture_id.index, 1);
+        let mut replayed = Scene::default();
+        replayed.raise_order_floor();
+        replayed.raise_order_floor();
+        replayed.replay(0..1, &scene);
+        assert_eq!(
+            replayed
+                .monochrome_sprites
+                .iter()
+                .map(|s| s.tile.texture_id.index)
+                .collect::<Vec<_>>(),
+            [2; 4]
+        );
+        assert_eq!(replayed.monochrome_sprites[0].bounds.origin.x, sp(0.));
+        assert!(replayed.monochrome_sprites[0].order > scene.monochrome_sprites[4].order);
     }
 
     #[test]

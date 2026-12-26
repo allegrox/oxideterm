@@ -30,6 +30,8 @@ async fn configure_ai_child_model(
         .get(&(model.provider_id.clone(), model.model.clone()))
         .ok_or("Subagent model configuration is unavailable")?;
     if config.provider_id.as_deref() != Some(model.provider_id.as_str()) {
+        config.custom_headers = None;
+        config.custom_header_names = provider.custom_header_names.clone();
         let keys = services.ai_key_store.clone();
         let id = model.provider_id.clone();
         config.api_key = agent
@@ -41,6 +43,18 @@ async fn configure_ai_child_model(
             .map_err(|_| "Provider key access was interrupted")?
             .map_err(|_| "Cannot access the selected provider key")?
             .map(crate::SharedAiProviderKey::new);
+        if !provider.custom_header_names.is_empty() {
+            let id = provider.id.clone();
+            let names = provider.custom_header_names;
+            config.custom_headers = agent
+                .cancellable(tokio::task::spawn_blocking(move || {
+                    crate::provider_headers::load_headers(&id, &names)
+                }))
+                .await
+                .map_err(|_| "Subagent was cancelled")?
+                .map_err(|_| "Provider header access was interrupted")?
+                .map_err(|_| "Cannot access the selected provider headers")?;
+        }
     }
     if ai_provider_chat_requires_key(&provider.provider_type) && config.api_key.is_none() {
         return Err("The selected provider requires an API key".into());
@@ -193,9 +207,10 @@ async fn execute_ai_agent_coordination(
     session: &ToolSessionId,
     conversation_id: &str,
     assistant_id: &str,
-    call: &AiToolCall,
+    prepared: &RoundCall,
     dispatch: Option<&crate::agent::AgentDispatch>,
 ) -> AiExecutedToolResult {
+    let call = &prepared.call;
     let rejected = |message: String| {
         rejected_ai_tool_result(
             call.id.clone(),
@@ -207,9 +222,8 @@ async fn execute_ai_agent_coordination(
     let Some(agent) = execution.as_mut() else {
         return rejected("Agent coordination is unavailable".into());
     };
-    let args: serde_json::Value = match serde_json::from_str(&call.arguments) {
-        Ok(value) => value,
-        Err(_) => return rejected("Invalid agent arguments".into()),
+    let Some(args) = prepared.arguments.as_ref() else {
+        return rejected("Invalid agent arguments".into());
     };
     if call.name == "ask_user" && !agent.is_child() {
         let question = args

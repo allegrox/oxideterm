@@ -7,6 +7,7 @@ mod modem_worker;
 mod privilege_prompt;
 mod session_log;
 mod session_log_prompt;
+pub use oxideterm_gpui_terminal_view::activity;
 pub mod terminal_ui;
 mod terminal_view;
 mod trzsz_worker;
@@ -26,9 +27,9 @@ pub use background_cache::{
     BackgroundImageRenderCache, BackgroundImageTargetSize, background_display_target,
 };
 pub use command_facts::{
-    SharedTerminalCommandHistory, TerminalAiCommandRecord, TerminalAutosuggestCommandRecord,
-    TerminalAutosuggestInputState, TerminalCommandFact, TerminalCommandFactStatus,
-    TerminalHistoryStore,
+    LocalShellHistories, SharedTerminalCommandHistory, TerminalAiCommandRecord,
+    TerminalAutosuggestCommandRecord, TerminalAutosuggestInputState, TerminalCommandFact,
+    TerminalCommandFactStatus, TerminalHistoryStore,
 };
 pub use oxideterm_gpui_terminal_view::metrics::TerminalCjkLoader;
 pub use oxideterm_gpui_terminal_view::theme::terminal_highlight_rules;
@@ -37,6 +38,8 @@ pub use oxideterm_gpui_terminal_view::{
 };
 pub use oxideterm_terminal::TerminalOutputProcessor;
 pub use oxideterm_terminal_recording::{TerminalRecordingState, TerminalRecordingStatus};
+mod cast_stream;
+pub use cast_stream::{CastStep, CastStream};
 pub use oxideterm_terminal_semantic::SemanticShellDialect;
 pub use privilege_prompt::{
     PrivilegePromptConfidence, PrivilegePromptMatch, PrivilegePromptSnapshot,

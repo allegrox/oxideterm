@@ -23,8 +23,7 @@ impl HostToolsEntity {
         selectable_text: &HostToolsText,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let connections = self.monitor_connections();
-        if connections.is_empty() {
+        if !self.has_monitor_connections() {
             return host_tools_center_state(
                 "lucide/wifi-off.svg",
                 tokens.ui.text_muted,
@@ -34,10 +33,10 @@ impl HostToolsEntity {
             );
         }
 
-        let selected_connection_id = self.selected_connection_id_owned();
-        let selected_id = selected_connection_id
-            .as_deref()
-            .unwrap_or(connections[0].connection_id.as_str());
+        let Some(selected_connection_id) = self.selected_connection_id_owned() else {
+            return div().into_any_element();
+        };
+        let selected_id = selected_connection_id.as_str();
         let snapshot = self.schedule_snapshot_for(selected_id);
         let rows = snapshot
             .as_ref()
@@ -77,15 +76,6 @@ impl HostToolsEntity {
                     .gap_2()
                     .border_b_1()
                     .border_color(rgba((tokens.ui.border << 8) | MONITOR_BORDER_ALPHA))
-                    .child(self.render_connection_switcher(
-                        &connections,
-                        selected_id,
-                        !self.schedule_snapshot_in_flight(),
-                        tokens,
-                        mono_font_family.clone(),
-                        selectable_text,
-                        cx,
-                    ))
                     .child(self.render_host_schedule_search(&search_ime, tokens, i18n, cx))
                     .child(self.render_host_schedule_filter_row(tokens, i18n, cx))
                     .child(self.render_host_schedule_status_row(
@@ -178,7 +168,10 @@ impl HostToolsEntity {
         selectable_text: &HostToolsText,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if loading && rows.is_empty() {
+        if loading
+            && rows.is_empty()
+            && !matches!(&status, ResourceScheduledTaskStatus::Error { .. })
+        {
             return host_tools_center_state(
                 "lucide/clock.svg",
                 tokens.ui.text_muted,
@@ -198,11 +191,11 @@ impl HostToolsEntity {
                 );
             }
             ResourceScheduledTaskStatus::Error { message } => {
-                return host_tools_center_state(
-                    "lucide/alert-triangle.svg",
-                    MONITOR_RED,
-                    i18n.t("sidebar.host_schedules.error")
-                        .replace("{{error}}", &message),
+                return self.render_inventory_failure(
+                    selected_id,
+                    message,
+                    tokens,
+                    i18n,
                     selectable_text,
                     cx,
                 );
@@ -305,76 +298,43 @@ impl HostToolsEntity {
                 i18n.t("sidebar.host_schedules.count_suffix"),
                 capability_label
             )))
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(host_tools_tooltip_icon_button(
-                        tokens,
-                        "lucide/terminal.svg",
-                        13.0,
-                        rgb(theme.text),
-                        oxideterm_gpui_ui::button::IconButtonOptions {
-                            size: 24.0,
-                            has_background: true,
-                            background: Some(rgb(theme.bg_hover)),
-                            hover_background: Some(rgb(theme.bg_panel)),
-                            idle_opacity: 1.0,
-                            ..oxideterm_gpui_ui::button::IconButtonOptions::compact(24.0)
-                        },
-                        i18n.t("sidebar.host_schedules.actions.diagnostic"),
-                        "host-schedule-diagnostic",
-                        true,
-                        cx.listener({
-                            let selected_id = selected_id.clone();
-                            let title = i18n.t("sidebar.host_schedules.diagnostic_title");
-                            let opened_notice =
-                                i18n.t("sidebar.host_schedules.toast.diagnostic_opened");
-                            let missing_notice =
-                                i18n.t("sidebar.host_schedules.toast.exec_terminal_missing");
-                            move |host_tools, _event, window, cx| {
-                                host_tools.dispatch_schedule_diagnostic_terminal(
-                                    selected_id.clone(),
-                                    title.clone(),
-                                    opened_notice.clone(),
-                                    missing_notice.clone(),
-                                    window,
-                                    cx,
-                                );
-                                cx.stop_propagation();
-                            }
-                        }),
-                    ))
-                    .child(host_tools_tooltip_icon_button(
-                        tokens,
-                        "lucide/refresh-cw.svg",
-                        13.0,
-                        rgb(theme.text),
-                        oxideterm_gpui_ui::button::IconButtonOptions {
-                            size: 24.0,
-                            disabled: self.schedule_snapshot_in_flight(),
-                            has_background: true,
-                            background: Some(rgb(theme.bg_hover)),
-                            hover_background: Some(rgb(theme.bg_panel)),
-                            idle_opacity: 1.0,
-                            ..oxideterm_gpui_ui::button::IconButtonOptions::compact(24.0)
-                        },
-                        i18n.t("sidebar.host_schedules.actions.refresh"),
-                        "host-schedule-refresh",
-                        true,
-                        cx.listener(move |host_tools, _event, _window, cx| {
-                            // Snapshot refresh is an Entity-owned worker transition.
-                            host_tools.request_schedule_snapshot_from_view(
+            .child(div().flex_none().flex().items_center().gap_1().child(
+                host_tools_tooltip_icon_button(
+                    tokens,
+                    "lucide/terminal.svg",
+                    13.0,
+                    rgb(theme.text),
+                    oxideterm_gpui_ui::button::IconButtonOptions {
+                        size: 24.0,
+                        has_background: true,
+                        background: Some(rgb(theme.bg_hover)),
+                        hover_background: Some(rgb(theme.bg_panel)),
+                        idle_opacity: 1.0,
+                        ..oxideterm_gpui_ui::button::IconButtonOptions::compact(24.0)
+                    },
+                    i18n.t("sidebar.host_schedules.actions.diagnostic"),
+                    "host-schedule-diagnostic",
+                    true,
+                    cx.listener({
+                        let selected_id = selected_id.clone();
+                        let title = i18n.t("sidebar.host_schedules.diagnostic_title");
+                        let opened_notice =
+                            i18n.t("sidebar.host_schedules.toast.diagnostic_opened");
+                        let missing_notice = i18n.t("sidebar.host_tools_polling.terminal_failed");
+                        move |host_tools, _event, window, cx| {
+                            host_tools.dispatch_schedule_diagnostic_terminal(
                                 selected_id.clone(),
-                                HostSnapshotFeedback::Toast,
+                                title.clone(),
+                                opened_notice.clone(),
+                                missing_notice.clone(),
+                                window,
                                 cx,
                             );
                             cx.stop_propagation();
-                        }),
-                    )),
-            )
+                        }
+                    }),
+                ),
+            ))
             .into_any_element()
     }
 
@@ -595,10 +555,7 @@ impl HostToolsEntity {
                             .when(!show_context_columns, |col| col.max_w(px(110.0)))
                             .truncate()
                             .text_size(px(tokens.metrics.ui_text_2xs))
-                            .text_color(rgb(host_schedule_active_color(
-                                &entry.active,
-                                theme.text_muted,
-                            )))
+                            .text_color(rgb(host_schedule_active_color(&entry.active, &theme)))
                             .font_family(mono_font.clone())
                             .child(active),
                     )
@@ -611,7 +568,7 @@ impl HostToolsEntity {
                                 .text_size(px(tokens.metrics.ui_text_2xs))
                                 .text_color(rgb(host_schedule_enabled_color(
                                     &entry.enabled,
-                                    theme.text_muted,
+                                    &theme,
                                 )))
                                 .font_family(mono_font.clone())
                                 .child(enabled.clone()),
@@ -789,10 +746,12 @@ impl HostToolsEntity {
     }
 
     fn render_host_schedule_logs_content(
+        &self,
         dialog: &HostScheduleLogsDialog,
         tokens: &ThemeTokens,
         i18n: &I18n,
         mono_font: SharedString,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = tokens.ui;
         if dialog.loading {
@@ -803,11 +762,7 @@ impl HostToolsEntity {
                 .into_any_element();
         }
         if let Some(error) = dialog.error.as_ref() {
-            return div()
-                .p_4()
-                .text_color(rgb(MONITOR_RED))
-                .child(error.clone())
-                .into_any_element();
+            return self.render_dialog_failure(error.clone(), tokens, i18n, cx);
         }
 
         let output = dialog.output.clone().unwrap_or_default();
@@ -891,7 +846,7 @@ impl HostToolsEntity {
         let follow_opened_notice = i18n
             .t("sidebar.host_schedules.toast.follow_opened")
             .replace("{{name}}", &entry.name);
-        let terminal_missing_notice = i18n.t("sidebar.host_schedules.toast.exec_terminal_missing");
+        let terminal_missing_notice = i18n.t("sidebar.host_tools_polling.terminal_failed");
         div()
             .flex_none()
             .flex()
@@ -1007,7 +962,7 @@ impl HostToolsEntity {
                 rgb(if should_enable {
                     theme.text
                 } else {
-                    MONITOR_RED
+                    theme.error
                 }),
                 oxideterm_gpui_ui::button::IconButtonOptions {
                     size: 22.0,
@@ -1101,9 +1056,9 @@ impl HostToolsEntity {
         let follow_opened_notice = i18n
             .t("sidebar.host_schedules.toast.follow_opened")
             .replace("{{name}}", &dialog.request.task_name);
-        let terminal_missing_notice = i18n.t("sidebar.host_schedules.toast.exec_terminal_missing");
+        let terminal_missing_notice = i18n.t("sidebar.host_tools_polling.terminal_failed");
         let content =
-            Self::render_host_schedule_logs_content(&dialog, tokens, i18n, mono_font_family);
+            self.render_host_schedule_logs_content(&dialog, tokens, i18n, mono_font_family, cx);
 
         Some(
             oxideterm_gpui_ui::modal::dismissible_dialog_backdrop()
@@ -1124,7 +1079,11 @@ impl HostToolsEntity {
                                 .px_4()
                                 .py_3()
                                 .border_b_1()
-                                .border_color(rgb(theme.border))
+                                .border_color(if tokens.is_modern_shell() {
+                                    oxideterm_gpui_ui::hairline_divider_color(tokens, false)
+                                } else {
+                                    rgb(theme.border)
+                                })
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -1363,22 +1322,22 @@ fn host_schedule_active_display(i18n: &I18n, active: &str) -> String {
     }
 }
 
-fn host_schedule_active_color(active: &str, muted_color: u32) -> u32 {
+fn host_schedule_active_color(active: &str, theme: &AppUiColors) -> u32 {
     match active.trim().to_lowercase().as_str() {
-        "active" | "running" | "loaded" | "ready" => MONITOR_EMERALD,
-        "failed" | "error" => MONITOR_RED,
-        "activating" | "waiting" | "queued" => MONITOR_AMBER,
-        _ => muted_color,
+        "active" | "running" | "loaded" | "ready" => theme.success,
+        "failed" | "error" => theme.error,
+        "activating" | "waiting" | "queued" => theme.warning,
+        _ => theme.text_muted,
     }
 }
 
-fn host_schedule_enabled_color(enabled: &str, muted_color: u32) -> u32 {
+fn host_schedule_enabled_color(enabled: &str, theme: &AppUiColors) -> u32 {
     match enabled.trim().to_lowercase().as_str() {
-        "enabled" => MONITOR_EMERALD,
-        "masked" => MONITOR_RED,
-        "static" | "generated" | "indirect" | "transient" => MONITOR_AMBER,
-        "disabled" => muted_color,
-        _ => muted_color,
+        "enabled" => theme.success,
+        "masked" => theme.error,
+        "static" | "generated" | "indirect" | "transient" => theme.warning,
+        "disabled" => theme.text_muted,
+        _ => theme.text_muted,
     }
 }
 

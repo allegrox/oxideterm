@@ -181,6 +181,7 @@ pub struct SerialSession {
     encoding: TerminalEncoding,
     output_decoder: TerminalOutputDecoder,
     output_processor: Option<TerminalOutputProcessor>,
+    manual: crate::output::ManualCapture,
     output_capture: crate::OutputCapture,
     trigger_stream: Option<oxideterm_terminal_triggers::TerminalTriggerStream>,
     input_encoder: TerminalInputEncoder,
@@ -388,6 +389,7 @@ impl SerialSession {
             encoding,
             output_decoder: TerminalOutputDecoder::new(encoding),
             output_processor: None,
+            manual: Default::default(),
             output_capture: crate::OutputCapture::default(),
             trigger_stream: None,
             input_encoder: TerminalInputEncoder::new(encoding),
@@ -585,7 +587,7 @@ impl SerialSession {
             return;
         }
 
-        for kind in self.magic_scan.scan(&terminal_bytes) {
+        for kind in self.magic_scan.subscribed(self.output_capture.magic, &terminal_bytes) {
             self.pending_events.push(TerminalEvent::MagicDetected(kind));
         }
         self.advance_display(if remote_output {
@@ -663,6 +665,7 @@ impl TerminalSessionBackend for SerialSession {
 
     fn resize_with_cell_size(&mut self, resize: TerminalResize) -> Result<()> {
         let grid_changed = self.resize.cols != resize.cols || self.resize.rows != resize.rows;
+        self.manual.resize(resize.cols, resize.rows);
         self.resize = resize;
         let size = TerminalSize {
             cols: resize.cols,
@@ -672,7 +675,7 @@ impl TerminalSessionBackend for SerialSession {
         };
         let replies = {
             let mut term = self.term.lock();
-            term.resize(size);
+            term.resize_with_area(size,resize.area());
             self.shell_integration
                 .reflow_command_marks(&term, |event| self.pending_events.push(event));
             self.engine.sync_graphics(&mut self.graphics)
@@ -1392,6 +1395,7 @@ mod serial_tests {
             encoding: TerminalEncoding::Utf8,
             output_decoder: TerminalOutputDecoder::new(TerminalEncoding::Utf8),
             output_processor: None,
+            manual: Default::default(),
             output_capture: crate::OutputCapture::default(),
             trigger_stream: None,
             input_encoder: TerminalInputEncoder::new(TerminalEncoding::Utf8),

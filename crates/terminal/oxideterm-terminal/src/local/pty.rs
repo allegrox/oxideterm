@@ -1,14 +1,16 @@
 pub struct LocalPtySession {
+    resume: Option<crate::resume::Verifier>,
     pub(crate) audit: Option<oxideterm_audit::AuditContext>,
     term: Arc<FairMutex<Term<LocalEventListener>>>,
     notifier: LocalGraphicsNotifier,
+    published_mode: Arc<std::sync::atomic::AtomicU64>,
     prompt_changes: Arc<std::sync::atomic::AtomicU64>,
     shell_release: Option<tokio::sync::watch::Receiver<bool>>,
     event_rx: LocalEventReceiver,
-    graphics_rx: Receiver<TerminalGraphicsEvent>,
-    magic_rx: Receiver<TerminalMagicKind>,
-    terminal_event_rx: Receiver<TerminalEvent>,
-    stats_rx: Receiver<LocalPtyReadReport>,
+    graphics_rx: OutputReceiver<TerminalGraphicsEvent>,
+    magic_rx: OutputReceiver<TerminalMagicKind>,
+    terminal_event_rx: OutputReceiver<TerminalEvent>,
+    stats_rx: Arc<ReadReports>,
     pending_events: Vec<TerminalEvent>,
     io_thread: Option<JoinHandle<()>>,
     size: TerminalSize,
@@ -163,8 +165,20 @@ impl LocalPtySession {
             anyhow::bail!("local terminal shell executable is unavailable");
         }
 
-        let terminal_env = oxideterm_terminal_env(&local_config, &shell);
-        let (shell_program, launch) = if let Some(command) = local_config.command.as_ref() {
+        let mut terminal_env = oxideterm_terminal_env(&local_config, &shell);
+        terminal_env.retain(|key, _| !key.eq_ignore_ascii_case(crate::resume::TOKEN));
+        let mut resume = (local_config.program_resume
+            && crate::resume::allowed()
+            && !shell.id.starts_with("wsl"))
+        .then(crate::resume::Verifier::new);
+        if resume.is_none() {
+            local_config.remove_env.push(crate::resume::TOKEN.into());
+        } else {
+            local_config
+                .remove_env
+                .retain(|key| !key.eq_ignore_ascii_case(crate::resume::TOKEN));
+        }
+        let (shell_program, mut launch) = if let Some(command) = local_config.command.as_ref() {
             if !command.program.is_absolute() || !crate::is_shell_executable(&command.program) {
                 anyhow::bail!("local terminal program is unavailable");
             }
@@ -196,12 +210,13 @@ impl LocalPtySession {
         listener.protocol_tx = Some(protocol_tx);
         let tmux_display = Arc::new(crate::tmux::TmuxDisplay::default());
         tmux_display.set_unicode_width_policy(local_config.unicode_width_policy);
-        let (graphics_tx, graphics_rx) = unbounded();
-        let (magic_tx, magic_rx) = unbounded();
-        let (terminal_event_tx, terminal_event_rx) = unbounded();
-        let (stats_tx, stats_rx) = unbounded();
-
+        let (graphics_tx, graphics_rx) = output_channel(graphics_bytes);
+        let (magic_tx, magic_rx) = output_channel(|_| 0);
+        let (terminal_event_tx, terminal_event_rx) = output_channel(crate::session::event_bytes);
+        let stats_rx = Arc::<ReadReports>::default();
+        let stats_tx = stats_rx.clone();
         let mut terminal_config = interactive_terminal_config(scrollback_lines);
+        terminal_config.local_resume = resume.is_some();
         terminal_config.unicode_width_policy = local_config.unicode_width_policy;
 
         let term = Arc::new(FairMutex::new(Term::new(
@@ -209,6 +224,7 @@ impl LocalPtySession {
             &size,
             listener.clone(),
         )));
+        term.lock().set_terminal_name(launch.env.get("TERM").map(String::as_str));
         let cwd = local_config
             .cwd
             .filter(|path| !path.as_os_str().is_empty())
@@ -225,9 +241,9 @@ impl LocalPtySession {
         };
         #[cfg(not(target_os = "windows"))]
         let working_directory = cwd.clone();
-        let shell_program_for_log = shell_program.clone();
-        let pty = tty::new(
-            &tty::Options {
+        let shell_program_for_log = if resume.is_some() && direct_command {String::new()} else {shell_program.clone()};
+        if let Some(verifier)=&resume {verifier.install(&mut launch.env);}
+        let mut options=tty::Options {
                 shell: Some(Shell::new(shell_program, shell_args)),
                 working_directory,
                 drain_on_exit: true,
@@ -235,10 +251,12 @@ impl LocalPtySession {
                 env_remove: local_config.remove_env,
                 #[cfg(target_os = "windows")]
                 escape_args: direct_command || shell.id.starts_with("wsl"),
-            },
-            window_size(size),
-            0,
-        )
+            };
+        let result=tty::new(&options,window_size(size),0);
+        if let Some(mut token)=options.env.remove(crate::resume::TOKEN) {
+            zeroize::Zeroize::zeroize(&mut token);
+        }
+        let pty=result
         .map_err(|error| {
             tracing::warn!(
                 shell_id = %shell.id,
@@ -258,6 +276,9 @@ impl LocalPtySession {
         let shell_pid = windows_shell_pid(&pty);
         #[cfg(not(target_os = "windows"))]
         let shell_pid = Some(pty.child().id());
+        if let Some(verifier) = resume.as_mut() {
+            verifier.shell_pid = shell_pid;
+        }
         tracing::info!(
             shell_id = %shell.id,
             program = %shell_program_for_log,
@@ -306,6 +327,7 @@ impl LocalPtySession {
             ),
         )
         .context("failed to create terminal event loop")?;
+        let published_mode = event_loop.published_mode.clone();
         let prompt_changes = event_loop.prompt_changes.clone();
         let pty_tx = event_loop.channel();
         let notifier = LocalGraphicsNotifier(pty_tx);
@@ -318,9 +340,11 @@ impl LocalPtySession {
         let io_thread = event_loop.spawn();
 
         Ok(Self {
+            resume,
             audit,
             term,
             notifier,
+            published_mode,
             prompt_changes,
             shell_release: None,
             event_rx,
@@ -362,11 +386,7 @@ impl LocalPtySession {
         let started = std::time::Instant::now();
         let mut report = TerminalDrainReport::default();
         let mut changed = false;
-        while report.events_drained < budget.max_events && !budget.time_exhausted(started) {
-            let Ok(stats) = self.stats_rx.try_recv() else {
-                break;
-            };
-            report.events_drained += 1;
+        if let Some(stats) = self.stats_rx.take() {
             report.drained_bytes = report.drained_bytes.saturating_add(stats.raw_bytes);
             report.max_data_chunk_bytes =
                 report.max_data_chunk_bytes.max(stats.max_data_chunk_bytes);
@@ -388,7 +408,7 @@ impl LocalPtySession {
         }
 
         while report.events_drained < budget.max_events && !budget.time_exhausted(started) {
-            let Ok(event) = self.graphics_rx.try_recv() else {
+            let Ok(event) = self.graphics_rx.try_recv(&self.notifier.0) else {
                 break;
             };
             report.events_drained += 1;
@@ -399,7 +419,7 @@ impl LocalPtySession {
         }
 
         while report.events_drained < budget.max_events && !budget.time_exhausted(started) {
-            let Ok(kind) = self.magic_rx.try_recv() else {
+            let Ok(kind) = self.magic_rx.try_recv(&self.notifier.0) else {
                 break;
             };
             report.events_drained += 1;
@@ -407,7 +427,7 @@ impl LocalPtySession {
         }
 
         while report.events_drained < budget.max_events && !budget.time_exhausted(started) {
-            let Ok(event) = self.terminal_event_rx.try_recv() else {
+            let Ok(event) = self.terminal_event_rx.try_recv(&self.notifier.0) else {
                 break;
             };
             report.events_drained += 1;
@@ -418,7 +438,13 @@ impl LocalPtySession {
                 self.shell_integration.take();
                 changed = true;
             }
-            self.pending_events.push(event);
+            if !crate::output::merge_trim(self.pending_events.last_mut(), &event) {
+                if matches!(&event,TerminalEvent::ShellIntegration(hook) if hook.kind==crate::shell_integration::ShellIntegrationEventKind::PromptStart)
+                {
+                    self.retire_program(false);
+                }
+                self.pending_events.push(event);
+            }
         }
 
         report.changed = changed;
@@ -431,6 +457,13 @@ impl LocalPtySession {
                 || !self.stats_rx.is_empty());
         report.drain_duration = started.elapsed();
         report
+    }
+
+    fn retire_program(&mut self, exited: bool) {
+        if let Some(update) = self.resume.as_mut().and_then(|s| s.retire(exited)) {
+            self.pending_events
+                .push(TerminalEvent::SaveResume(Arc::new(update)));
+        }
     }
 
     pub fn take_events(&mut self) -> Vec<TerminalEvent> {
@@ -464,28 +497,22 @@ impl LocalPtySession {
     }
 
     pub fn write_input(&mut self, bytes: &[u8]) -> Result<()> {
-        if let Some(commands) = self.tmux_display.input_commands(bytes) {
-            for command in commands {
-                self.write_control_bytes(command, None)?;
-            }
-            return Ok(());
-        }
-        self.write_transport_bytes(bytes)
+        self.write_transport_bytes(Cow::Borrowed(bytes), true)
     }
 
     pub fn write_protocol_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        if let Some(commands) = self.tmux_display.protocol_commands(bytes) {
-            for command in commands {
-                self.write_control_bytes(command, None)?;
-            }
-            return Ok(());
-        }
-        self.write_transport_bytes(bytes)
+        self.write_transport_bytes(Cow::Borrowed(bytes), false)
     }
 
-    fn write_transport_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+    fn write_transport_bytes(&mut self, bytes: Cow<'_, [u8]>, text: bool) -> Result<()> {
+        if let Some((commands, replies)) = self.tmux_display.observed_commands(&bytes, text) {
+            return self.write_control_batch(commands, replies);
+        }
         if self.lifecycle.is_running() && !self.shell_channel_owned() && !bytes.is_empty() {
-            self.notifier.notify(Cow::Owned(bytes.to_vec()));
+            self.notifier
+                .0
+                .send(LocalGraphicsMsg::Input(Cow::Owned(bytes.into_owned())))
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
         }
         Ok(())
     }
@@ -495,33 +522,24 @@ impl LocalPtySession {
         bytes: Vec<u8>,
         reply: Option<crate::tmux::ExternalReply>,
     ) -> Result<()> {
+        let reply = reply
+            .or_else(|| self.tmux_display.take_external_reply())
+            .unwrap_or(crate::tmux::ExternalReply::Ignore);
+        self.write_control_batch(vec![bytes], vec![reply])
+    }
+
+    fn write_control_batch(
+        &mut self,
+        commands: Vec<Vec<u8>>,
+        replies: Vec<crate::tmux::ExternalReply>,
+    ) -> Result<()> {
         use crate::local_graphics_event_loop::EventLoopSendError;
-        if !self.lifecycle.is_running() {
-            if let Some(crate::tmux::ExternalReply::Action(audit)) = reply {
-                audit.finish(
-                    oxideterm_audit::AuditOutcome::Failed,
-                    oxideterm_audit::AuditEvidence::Dispatch,
-                    None,
-                    None,
-                );
-            }
-            anyhow::bail!("local terminal session has closed");
-        }
-        if bytes.is_empty() {
+        if commands.is_empty() {
             return Ok(());
         }
-        match self
-            .notifier
-            .0
-            .send(LocalGraphicsMsg::ControlInput(Cow::Owned(bytes), reply))
-        {
-            Ok(()) => Ok(()),
-            Err(EventLoopSendError::Send(error)) => {
-                if let LocalGraphicsMsg::ControlInput(
-                    _,
-                    Some(crate::tmux::ExternalReply::Action(audit)),
-                ) = error.0
-                {
+        let fail = |replies: Vec<crate::tmux::ExternalReply>| {
+            for reply in replies {
+                if let crate::tmux::ExternalReply::Action(audit) = reply {
                     audit.finish(
                         oxideterm_audit::AuditOutcome::Failed,
                         oxideterm_audit::AuditEvidence::Dispatch,
@@ -529,7 +547,27 @@ impl LocalPtySession {
                         None,
                     );
                 }
-                anyhow::bail!("local terminal control channel closed")
+            }
+        };
+        if !self.lifecycle.is_running() {
+            fail(replies);
+            anyhow::bail!("local terminal session has closed");
+        }
+        // Admit the entire paste, including the closing bracket and all reply tags.
+        match self
+            .notifier
+            .0
+            .send(LocalGraphicsMsg::ControlInput(commands, replies))
+        {
+            Ok(()) => Ok(()),
+            Err(error @ (EventLoopSendError::Send(_) | EventLoopSendError::Full(_))) => {
+                let message = error.to_string();
+                if let EventLoopSendError::Full(error) | EventLoopSendError::Send(error) = error
+                    && let LocalGraphicsMsg::ControlInput(_, replies) = error.0
+                {
+                    fail(replies);
+                }
+                anyhow::bail!("{message}")
             }
             // A wakeup failure follows queue admission; the reader still owns the actual result.
             Err(EventLoopSendError::Io(error)) => Err(error.into()),
@@ -538,7 +576,7 @@ impl LocalPtySession {
 
     pub fn write_text(&mut self, text: &str) -> Result<()> {
         let encoded = self.input_encoder.encode_text(text);
-        self.write_input(encoded.as_ref())
+        self.write_transport_bytes(encoded, true)
     }
 
     pub fn set_encoding(&mut self, encoding: TerminalEncoding) {
@@ -567,8 +605,29 @@ impl LocalPtySession {
         self.set_output_capture(enabled.into());
     }
 
+    pub(crate) fn set_manual_recording(
+        &mut self,
+        feed: Option<oxideterm_terminal_recording::RecordingFeed>,
+    ) -> Result<()> {
+        let stopping = feed.is_none();
+        if self
+            .notifier
+            .0
+            .send(LocalGraphicsMsg::ManualRecording(feed))
+            .is_err()
+            && !stopping
+        {
+            anyhow::bail!("Local terminal is closed");
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_output_capture(&mut self, capture: crate::OutputCapture) {
         let _ = self.notifier.0.send(LocalGraphicsMsg::SetOutputCapture(capture));
+    }
+
+    pub(crate) fn set_graphics_limits(&self, limits: crate::GraphicsLimits) {
+        let _ = self.notifier.0.send(LocalGraphicsMsg::SetGraphicsLimits(limits));
     }
 
     pub fn set_palette(&mut self, palette: TerminalPalette) {
@@ -583,6 +642,15 @@ impl LocalPtySession {
         for command in self.tmux_display.palette_report_commands() {
             let _ = self.write_control_bytes(command, None);
         }
+    }
+
+    pub(crate) fn apply_legacy_keys(&mut self,keys:oxideterm_terminal_engine::attributes::LegacyKeys){
+        self.term.lock().set_legacy_keys(keys);
+        self.tmux_display.set_legacy_keys(keys);
+    }
+
+    pub fn set_emulation_mode(&mut self, mode: crate::TerminalEmulationMode) {
+        self.term.lock().set_emulation_mode(mode);
     }
 
     pub fn set_unicode_width_policy(&mut self, policy: crate::UnicodeWidthPolicy) {
@@ -657,6 +725,7 @@ impl LocalPtySession {
     }
 
     pub fn apply_process_info(&mut self, info: TerminalProcessInfo) -> bool {
+        self.retire_program(false);
         self.process.apply_probe_result(info)
     }
 
@@ -698,13 +767,12 @@ impl LocalPtySession {
         let bytes = self
             .input_encoder
             .encode_paste(text, self.mode().contains(TermMode::BRACKETED_PASTE));
-        if let Some(commands) = self.tmux_display.paste_commands(&bytes) {
-            for command in commands {
-                self.write_control_bytes(command, None)?;
-            }
-            return Ok(());
-        }
-        self.write_input(&bytes)
+        self.write_transport_bytes(Cow::Owned(bytes), false)
+    }
+
+    pub(crate) fn maintenance_mode(&self) -> TermMode {
+        if self.tmux_display.is_active() { return self.mode(); }
+        TermMode::from_bits_retain(self.published_mode.load(std::sync::atomic::Ordering::Acquire))
     }
 
     pub fn mode(&self) -> TermMode {
@@ -724,7 +792,7 @@ impl LocalPtySession {
         self.tmux_display.local_point(col, row)
     }
 
-    pub fn tmux_state(&self) -> Option<crate::TmuxUiState> {
+    pub fn tmux_state(&self) -> Option<std::sync::Arc<crate::TmuxUiState>> {
         self.tmux_display.ui_state()
     }
 
@@ -757,7 +825,7 @@ impl LocalPtySession {
         Ok(true)
     }
 
-    fn display_term(&self) -> Arc<FairMutex<Term<LocalEventListener>>> {
+    pub(crate) fn display_term(&self) -> Arc<FairMutex<Term<LocalEventListener>>> {
         self.tmux_display
             .term()
             .unwrap_or_else(|| self.term.clone())
@@ -790,6 +858,28 @@ impl LocalPtySession {
                 self.pending_events.push(TerminalEvent::TitleReset);
                 false
             }
+            AlacEvent::MimeClipboard(request) => {
+                self.pending_events
+                    .push(TerminalEvent::MimeClipboard(request));
+                false
+            }
+            AlacEvent::ProgramResume(body) => {
+                if let Some(resume) = self.resume.as_mut()
+                    && let Some(update) = resume.receive(&body)
+                {
+                    self.pending_events
+                        .push(TerminalEvent::SaveResume(Arc::new(update)));
+                }
+                false
+            }
+            AlacEvent::Activity(signals) => {
+                self.pending_events.push(TerminalEvent::Activity(signals));
+                false
+            }
+            AlacEvent::Notification(when) => {
+                self.pending_events.push(TerminalEvent::Notification(when));
+                false
+            }
             AlacEvent::Bell => {
                 self.pending_events.push(TerminalEvent::Bell);
                 false
@@ -808,6 +898,10 @@ impl LocalPtySession {
                 self.pending_events
                     .push(TerminalEvent::BlinkChanged(blinking));
                 true
+            }
+            AlacEvent::PtyWriteC1(bytes) => {
+                let _ = self.write_protocol_bytes(&bytes);
+                false
             }
             AlacEvent::PtyWrite(text) => {
                 let _ = self.write_protocol_bytes(text.as_bytes());
@@ -857,12 +951,17 @@ impl LocalPtySession {
                 // Startup files are session-owned and can be removed as soon
                 // as the shell exits, even if its closed pane remains mounted.
                 self.shell_integration.take();
+                self.retire_program(true);
                 self.pending_events.push(TerminalEvent::ChildExited(code));
                 self.join_io_thread_if_finished();
                 true
             }
             AlacEvent::Exit => false,
         }
+    }
+
+    pub(crate) fn forget_resume(&mut self)->Option<crate::resume::Update>{
+        self.resume.take()?.retire(true)
     }
 
     pub fn shutdown(&mut self) {
@@ -994,6 +1093,7 @@ impl LocalPtySession {
             .0
             .send(crate::local_graphics_event_loop::LocalGraphicsMsg::Resize(
                 window_size(next),
+                Some(resize),
                 Some((sequence, self.resize_completed.clone())),
             ))?;
         self.resize_requested = sequence;
@@ -1157,13 +1257,25 @@ impl LocalPtySession {
         Option<crate::TerminalSelectionRange>,
         TermMode,
     )> {
+        self.try_render_from(oxideterm_terminal_emulator::convert::SnapshotSource::Shared(previous), allow_defer)
+    }
+
+    pub(crate) fn try_render_from(
+        &self,
+        source: oxideterm_terminal_emulator::convert::SnapshotSource<'_>,
+        allow_defer: bool,
+    ) -> Option<(
+        TerminalSnapshot,
+        Option<crate::TerminalSelectionRange>,
+        TermMode,
+    )> {
         if self.resize_pending() {
             return None;
         }
         // The tmux compositor owns multiple grids and retains its existing snapshot contract.
         if self.tmux_display.is_active() {
             return Some((
-                self.snapshot_incremental(previous),
+                self.snapshot_incremental(source.previous()),
                 self.selection(),
                 self.mode(),
             ));
@@ -1171,14 +1283,16 @@ impl LocalPtySession {
         let mut term = if allow_defer {
             self.term.try_lock_unfair()?
         } else {
-            self.term.lock()
+            self.term.try_lock_until(
+                std::time::Instant::now() + crate::backpressure::PARSER_TURN_BUDGET,
+            )?
         };
-        let snapshot = incremental_snapshot_from_term(
+        let snapshot = oxideterm_terminal_emulator::convert::render_snapshot_from_term(
             &mut term,
             self.size,
             &self.graphics,
             &self.palette,
-            previous,
+            source,
         );
         // Selection coordinates must describe this grid revision, without a second blocking lock.
         let selection = crate::selection::term_selection(&term);

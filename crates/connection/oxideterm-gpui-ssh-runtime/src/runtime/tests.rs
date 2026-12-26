@@ -154,12 +154,81 @@ fn register_test_node_transport_attempt(
             progress: None,
             observer_cleanup: None,
             discovery_restore: None,
+            interactive_proxy_step: false,
             id: attempt_id,
             connection_id: connection_id.to_string(),
             abort_handle: task.abort_handle(),
         },
     );
     attempt_id
+}
+
+#[gpui::test]
+fn connected_node_defers_detection_for_a_pending_terminal_or_interactive_proxy(
+    cx: &mut TestAppContext,
+) {
+    let entity = test_runtime_entity(cx);
+    entity.update(cx, |runtime, cx| {
+        runtime
+            .ssh_registry
+            .set_task_runtime(runtime.task_runtime.handle().clone());
+        for (host, terminal, proxy) in [
+            ("tools.test", false, false),
+            ("terminal.test", true, false),
+            ("proxy.test", false, true),
+        ] {
+            let node = NodeId::new(host);
+            let config = SshConfig::password(host, 22, "fixture", "");
+            runtime
+                .node_router
+                .upsert_node(node.clone(), config.clone());
+            if terminal {
+                runtime.queue_ssh_terminal_open(
+                    PendingSshTerminalOpen {
+                        origin: TerminalLaunchOrigin::Other,
+                        node_id: node.clone(),
+                        title: host.into(),
+                        reconnect_session_id: None,
+                        post_connect_command: None,
+                        mark_used_connection_id: None,
+                        save_after_open: None,
+                        cleanup_node_id: None,
+                        open_sftp_on_connect: false,
+                    },
+                    cx,
+                );
+            }
+            let handle = runtime
+                .ssh_registry
+                .acquire(config, ConnectionConsumer::NodeRouter(node.0.clone()));
+            let id = handle.connection_id();
+            let attempt_id = register_test_node_transport_attempt(runtime, &node, id);
+            if proxy {
+                runtime.mark_interactive_proxy_step(&node);
+            }
+            handle.set_physical(Arc::new(()));
+            runtime.ssh_registry.mark_state(id, ConnectionState::Active);
+            let effect = runtime.reduce_reconnect_worker_result(
+                ReconnectWorkerResult::NodeConnected {
+                    node_id: node,
+                    connection_id: id.into(),
+                    attempt_id,
+                    job_id: None,
+                },
+                cx,
+            );
+            assert!(matches!(
+                effect,
+                Some(ReconnectRuntimeEffect::NodeConnected { .. })
+            ));
+            // The current-thread runtime has not polled the background job yet.
+            if terminal || proxy {
+                assert!(!handle.remote_env_detection_running(), "{host}");
+                runtime.ssh_registry.mark_visible_terminal_ready(id);
+            }
+            assert!(handle.remote_env_detection_running(), "{host}");
+        }
+    });
 }
 
 #[gpui::test]
@@ -1885,51 +1954,38 @@ fn disabling_reconnect_clears_pending_debounce_state(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn reconnect_pipeline_is_single_owner_and_requeue_is_bounded(cx: &mut TestAppContext) {
+fn reconnect_pipeline_limits_parallel_roots_and_wakes_waiters_in_order(cx: &mut TestAppContext) {
     let entity = test_runtime_entity(cx);
     entity.update(cx, |entity, cx| {
-        let active_node_id = NodeId::new("node-a");
-        let waiting_node_id = NodeId::new("node-b");
-        assert_eq!(
-            entity.claim_reconnect_pipeline(&active_node_id, Some("connection-a".to_string()), cx,),
-            ReconnectPipelineClaim::Acquired
-        );
-        assert_eq!(
-            entity
-                .claim_reconnect_pipeline(&waiting_node_id, Some("connection-b".to_string()), cx,),
-            ReconnectPipelineClaim::Requeued
-        );
-        assert!(
-            entity
-                .reconnect_requeue_tasks
-                .contains_key(&waiting_node_id)
-        );
-        entity
-            .reconnect_requeue_states
-            .get_mut(&waiting_node_id)
-            .expect("waiting reconnect state")
-            .attempt = RECONNECT_MAX_REQUEUE;
-        assert_eq!(
-            entity
-                .claim_reconnect_pipeline(&waiting_node_id, Some("connection-b".to_string()), cx,),
-            ReconnectPipelineClaim::Exhausted
-        );
-        assert!(
-            !entity
-                .reconnect_requeue_states
-                .contains_key(&waiting_node_id)
-        );
-        assert!(
-            !entity
-                .reconnect_requeue_tasks
-                .contains_key(&waiting_node_id)
-        );
-
-        entity.release_reconnect_pipeline(&active_node_id);
-        assert_eq!(
-            entity.claim_reconnect_pipeline(&waiting_node_id, None, cx),
-            ReconnectPipelineClaim::Acquired
-        );
+        entity.reconnect_enabled = true;
+        let active: Vec<_> = (0..RECONNECT_PARALLELISM)
+            .map(|n| NodeId::new(format!("root-{n}")))
+            .collect();
+        for id in &active {
+            assert_eq!(
+                entity.claim_reconnect_pipeline(id, None),
+                ReconnectPipelineClaim::Acquired
+            );
+        }
+        let first = NodeId::new("first");
+        let second = NodeId::new("second");
+        for id in [&first, &first, &second] {
+            assert_eq!(
+                entity.claim_reconnect_pipeline(id, None),
+                ReconnectPipelineClaim::Requeued
+            );
+        }
+        entity.release_reconnect_pipeline(&active[0], cx);
+        entity.release_reconnect_pipeline(&active[1], cx);
+        let resumed = entity
+            .take_runtime_effects(cx)
+            .into_iter()
+            .filter_map(|effect| match effect {
+                WorkspaceRuntimeEffect::StartReconnectPipeline { node_id } => Some(node_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(resumed, [first, second]);
     });
 }
 
@@ -1950,31 +2006,35 @@ fn reconnect_completion_fifo_and_cancellation_preserve_owned_work(cx: &mut TestA
             (0, 0)
         );
         assert_eq!(
-            entity.claim_reconnect_pipeline(&active_node_id, None, cx,),
+            entity.claim_reconnect_pipeline(&active_node_id, None),
             ReconnectPipelineClaim::Acquired
         );
-        entity.replace_reconnect_cascade(
-            &active_node_id,
-            [active_node_id.clone(), child_node_id.clone()],
-        );
+        let other = NodeId::new("other");
+        let sibling = NodeId::new("sibling");
+        entity.replace_reconnect_cascade(&active_node_id, [child_node_id.clone()]);
+        entity.replace_reconnect_cascade(&other, [sibling.clone()]);
         let generation = entity.reconnect_cascade_generation;
+        assert!(
+            entity
+                .take_next_reconnect_cascade_node(generation)
+                .is_none()
+        );
+        entity.schedule_next_reconnect_cascade(&other, cx);
         assert_eq!(
             entity
                 .take_next_reconnect_cascade_node(generation)
                 .map(|(id, _)| id),
-            Some(active_node_id.clone())
+            Some(sibling.clone())
         );
+        entity.schedule_next_reconnect_cascade(&active_node_id, cx);
         assert_eq!(
             entity
                 .take_next_reconnect_cascade_node(generation)
                 .map(|(id, _)| id),
             Some(child_node_id.clone())
         );
-        assert!(
-            entity
-                .take_next_reconnect_cascade_node(generation)
-                .is_none()
-        );
+        entity.schedule_next_reconnect_cascade(&sibling, cx);
+        entity.take_runtime_effects(cx);
         entity.replace_reconnect_cascade(
             &active_node_id,
             [active_node_id.clone(), child_node_id.clone()],
@@ -1993,9 +2053,9 @@ fn reconnect_completion_fifo_and_cancellation_preserve_owned_work(cx: &mut TestA
         entity.remember_ide_restore_transfer_count(active_node_id.clone(), 4);
         assert!(cancellation.load(Ordering::Acquire));
 
-        entity.cancel_queued_reconnects(&[active_node_id.clone(), child_node_id]);
+        entity.cancel_queued_reconnects(&[active_node_id.clone(), child_node_id], cx);
 
-        assert!(entity.reconnect_pipeline_active_node.is_none());
+        assert!(entity.reconnect_roots.is_empty());
         assert!(entity.pending_reconnect_cascade_nodes.is_empty());
         assert!(entity.runtime_effects.is_empty());
         assert!(
@@ -2050,7 +2110,7 @@ fn reconnect_cascade_holds_the_jump_until_the_remaining_child_takes_over(cx: &mu
             delivery,
             Some(ReconnectRuntimeEffect::NodeConnected { .. })
         ));
-        entity.schedule_next_reconnect_cascade(&NodeId::new("unrelated"), delay, cx);
+        entity.schedule_next_reconnect_cascade(&NodeId::new("unrelated"), cx);
         drop(delivery);
         (registry, entity.task_runtime.clone(), id.to_owned())
     });
@@ -2066,7 +2126,7 @@ fn reconnect_cascade_holds_the_jump_until_the_remaining_child_takes_over(cx: &mu
                     WorkspaceRuntimeEffect::ContinueReconnectCascade { .. }
                 ))
         );
-        entity.schedule_next_reconnect_cascade(&jump, delay, cx);
+        entity.schedule_next_reconnect_cascade(&jump, cx);
         entity.disconnect_node_runtime_subtree(&cancelled, cx);
     });
     runtime.block_on(tokio::task::yield_now());

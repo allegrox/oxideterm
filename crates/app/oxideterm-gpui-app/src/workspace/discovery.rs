@@ -61,14 +61,45 @@ impl WorkspaceApp {
     }
 
     pub(in crate::workspace) fn sync_saved_ssh_tools(&mut self, cx: &mut Context<Self>) {
+        self.sync_ssh_tool_policies(None, cx);
+    }
+
+    pub(in crate::workspace) fn sync_ssh_tool_policies(
+        &mut self,
+        only: Option<&NodeId>,
+        cx: &mut Context<Self>,
+    ) {
+        let nodes = match only {
+            Some(id) => self.node_router.node_metadata(id).into_iter().collect(),
+            None => self.node_router.node_metadata_snapshots(),
+        };
+        let profiles = only.is_none().then(|| {
+            self.connection_store
+                .connections()
+                .iter()
+                .enumerate()
+                .map(|(index, item)| (item.id.clone(), index))
+                .collect::<HashMap<_, _>>()
+        });
         let mut host_policy_changed = false;
-        for node in self.node_router.node_metadata_snapshots() {
-            let Some(tools) = node
-                .origin
-                .ssh_tools_profile_id()
-                .and_then(|id| self.connection_store.get(id))
-                .map(|profile| profile.options.ssh_tools)
-            else {
+        for node in nodes {
+            let runtime = self.node_router.runtime_store();
+            let saved = runtime
+                .host_tool_preferences(&node.id)
+                .and_then(|(id, _)| id);
+            // Prefer the node's authoritative saved-profile origin so a stale
+            // cached owner id cannot mask updated SSH tool policies.
+            let Some(id) = node.origin.ssh_tools_profile_id().or(saved.as_deref()) else {
+                continue;
+            };
+            let profile = match &profiles {
+                Some(indices) => indices
+                    .get(id)
+                    .and_then(|&index| self.connection_store.connections().get(index)),
+                None => self.connection_store.get(id),
+            };
+            host_policy_changed |= runtime.sync_host_tool_profile(&node.id, profile);
+            let Some(tools) = profile.map(|profile| profile.options.ssh_tools) else {
                 continue;
             };
             if !self.node_router.update_node_ssh_tools(&node.id, tools) {
@@ -231,12 +262,10 @@ impl WorkspaceApp {
         }
         let entries = self.discovery.visible_entries();
         let palette_rows_changed = self.command_palette.read(cx).is_open()
-            && self.connections.session_manager.read(cx).discovery_entries != entries;
-        let selected = if palette_rows_changed {
-            self.selected_palette_item_id(cx)
-        } else {
-            None
-        };
+            && !std::sync::Arc::ptr_eq(
+                &self.connections.session_manager.read(cx).discovery_entries,
+                &entries,
+            );
         let mut groups = Vec::new();
         for source in self.settings_store.settings().discovery_sources.iter() {
             let Some(snapshot) = self.discovery.snapshot(&source.id) else {
@@ -286,15 +315,18 @@ impl WorkspaceApp {
                 s.set_discovery_catalog(source.id.clone(), snapshot.refreshing, status, cx)
             });
         }
-        let sources = &self.settings_store.settings().discovery_sources;
+        let sources: std::collections::HashSet<_> = self
+            .settings_store
+            .settings()
+            .discovery_sources
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
         self.connections.session_manager.update(cx, |s, cx| {
             s.expanded_discovery
-                .retain(|key| sources.iter().any(|source| key.first() == Some(&source.id)));
-            s.update_discovery(entries, groups, cx);
+                .retain(|key| key.first().is_some_and(|id| sources.contains(id.as_str())));
+            s.update_shared_discovery(entries, groups, cx);
         });
-        if let Some(id) = selected {
-            self.restore_palette_item(&id, cx);
-        }
         if palette_rows_changed {
             App::notify(cx, self.palette_surface.entity_id());
         }

@@ -59,7 +59,7 @@ fn graphics_state_retransmission_removes_placements_but_updates_preserve_them() 
         width: 1,
         height: 1,
         rgba: Vec::from(rgba).into(),
-        frames: Vec::new(),
+        frames: Default::default(),
         animation: TerminalImageAnimationState::default(),
         name: None,
     };
@@ -114,7 +114,7 @@ fn graphics_state_uses_monotonic_versions_across_deleted_image_ids() {
         width: 1,
         height: 1,
         rgba: vec![0, 0, 0, 255].into(),
-        frames: Vec::new(),
+        frames: Default::default(),
         animation: TerminalImageAnimationState::default(),
         name: None,
     };
@@ -149,7 +149,7 @@ fn image_snapshots_share_terminal_image_data() {
         width: 1,
         height: 1,
         rgba: vec![0, 0, 0, 255].into(),
-        frames: Vec::new(),
+        frames: Default::default(),
         animation: TerminalImageAnimationState::default(),
         name: None,
     }));
@@ -220,6 +220,121 @@ fn yazi_kgp_old_sequence_anchors_image_at_moved_cursor_in_snapshot() {
     assert_eq!(image.cols, 1);
     assert_eq!(image.rows, 1);
     assert!(image.data.is_some());
+}
+
+#[test]
+fn device_queries_survive_graphics_framing_without_becoming_images() {
+    let size = TerminalSize {
+        cols: 40,
+        rows: 10,
+        cell_width: 8,
+        cell_height: 16,
+    };
+    for chunk in [1, 7, 128] {
+        let mut emulator = crate::TerminalEmulator::new(size, GraphicsOptions::default());
+        let bytes = b"\x1b[32m\x1bP$qm\x1b\\\x1bP+q544e\x1b\\\x1b[?6n";
+        let mut replies = Vec::new();
+        for piece in bytes.chunks(chunk) {
+            for event in emulator.feed_bytes(piece) {
+                if let crate::TerminalEmulatorEvent::PtyWrite(bytes) = event {
+                    replies.push(bytes.to_vec());
+                }
+            }
+        }
+        assert_eq!(
+            replies,
+            [
+                b"\x1bP1$r0;32m\x1b\\".as_slice(),
+                b"\x1bP1+r544e=787465726D2D323536636F6C6F72\x1b\\",
+                b"\x1b[?1;1R",
+            ],
+            "chunk size {chunk}"
+        );
+        assert!(emulator.snapshot().images.is_empty());
+        let before = emulator.snapshot();
+        let mut replies = Vec::new();
+        for part in b"\x1b]22;pointer\x07\x1b[?47h\x1b]22;?__current__\x07\x1b[?47l\x1b]22;>text,grab\x07\x1b]22;<\x07\x1b]22;?__current__,pointer,invalid\x07\x1b[5;53mA\x1b[6;55mB\x1b[25;51mC\x1bP$qm\x1b\\\x1b[54mD".chunks(chunk) {
+            for event in emulator.feed_bytes(part) {
+                if let crate::TerminalEmulatorEvent::PtyWrite(bytes) = event { replies.push(bytes.to_vec()); }
+            }
+        }
+        let frame = emulator.incremental_snapshot(&before);
+        assert_eq!(frame.mouse_cursor, Some("text"));
+        assert_eq!(
+            replies,
+            [
+                b"\x1b]22;0\x1b\\".as_slice(),
+                b"\x1b]22;text,1,0\x1b\\",
+                b"\x1bP1$r0;51;32m\x1b\\"
+            ]
+        );
+        assert_eq!(
+            frame.lines[0].cells[..4]
+                .iter()
+                .map(|cell| cell.style_origin.effects())
+                .collect::<Vec<_>>(),
+            [5, 2, 8, 0]
+        );
+    }
+}
+
+#[test]
+fn sized_text_survives_split_input_and_reserves_lower_rows_without_duplicate_search_hits() {
+    let size = TerminalSize {
+        cols: 12,
+        rows: 5,
+        cell_width: 8,
+        cell_height: 16,
+    };
+    let mut term = crate::TerminalEmulator::new(size, GraphicsOptions::default());
+    for part in b"\x1b]66;s=2:w=2:n=1:d=2:v=2:h=1;A;B\x1b\\Z".chunks(2) {
+        let _ = term.feed_bytes(part);
+    }
+    let before = term.snapshot();
+    assert_eq!(before.cursor_col, 5);
+    let block = before.lines[1].cells[0]
+        .extra()
+        .unwrap()
+        .sized
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        (block.text.as_ref(), block.cols, block.y, block.horizontal),
+        ("A;B", 4, 1, 1)
+    );
+    let hits = term.search_matches("A;B");
+    assert_eq!(hits.len(), 1);
+    assert_eq!((hits[0].start_col, hits[0].end_col), (0, 4));
+    let _ = term.feed_bytes(b"\x1b[2;1HX");
+    let next = term.incremental_snapshot(&before);
+    assert_eq!(next.lines[1].cells[4].ch, 'X');
+    let _ = term.feed_bytes(b"\x1b[1;3H\x1b[X");
+    let cleared = term.incremental_snapshot(&next);
+    for row in &cleared.lines[..2] {
+        assert!(
+            row.cells[..4]
+                .iter()
+                .all(|c| c.ch == ' ' && c.extra().is_none())
+        );
+    }
+    assert_eq!(cleared.lines[0].cells[4].ch, 'Z');
+    for edit in [
+        b"\x1b[1;5H\x1b[J".as_slice(),
+        b"\x1b[2;1H\x1b[1J",
+        b"\x1b[1;1H\x1b[4hX",
+    ] {
+        let _ = term.feed_bytes(b"\x1bc\x1b[1;3H\x1b]66;s=2:w=1;A\x07");
+        let _ = term.feed_bytes(edit);
+        let view = term.snapshot();
+        for row in &view.lines[..2] {
+            assert!(
+                row.cells
+                    .iter()
+                    .all(|cell| cell.extra().is_none_or(|e| e.sized.is_none()))
+            );
+        }
+        assert!(term.search_matches("A").is_empty());
+    }
 }
 
 #[test]
@@ -484,6 +599,39 @@ fn sixel_preserves_text_and_tracks_grid_lifecycle() {
         size,
     );
     assert!(graphics.view().images.is_empty());
+    feed_kitty_grid(
+        &mut ingress,
+        &term,
+        &mut parser,
+        &mut graphics,
+        b"\x1b[?47h\x1b[H\x1bP9;1q#2;2;0;100;0~\x1b\\\x1b[?47l\x1b[?1047h",
+        size,
+    );
+    assert_eq!(
+        graphics.view().visible_images(0, 6)[0]
+            .data
+            .as_ref()
+            .unwrap()
+            .rgba[..4],
+        [0, 255, 0, 255]
+    );
+    feed_kitty_grid(
+        &mut ingress,
+        &term,
+        &mut parser,
+        &mut graphics,
+        b"\x1b[?1047l\x1b[?47h",
+        size,
+    );
+    assert!(graphics.view().visible_images(0, 6).is_empty());
+    feed_kitty_grid(
+        &mut ingress,
+        &term,
+        &mut parser,
+        &mut graphics,
+        b"\x1b[?47l",
+        size,
+    );
     feed_kitty_grid(
         &mut ingress,
         &term,
@@ -874,6 +1022,12 @@ fn sixel_text_commands_update_only_the_affected_cells() {
             b"\x1b[4hX",
             &[(0, 1, 0, 8), (1, 2, 0, 2), (1, 2, 3, 8), (2, 3, 0, 8)],
             "ijXklmno",
+        ),
+        (
+            "scroll-inside-horizontal-margins",
+            b"\x1b[?69h\x1b[3;6s\x1b[S",
+            &[(0, 2, 2, 6), (0, 3, 0, 2), (0, 3, 6, 8)],
+            "ijstuvop",
         ),
         ("cursor-only", b"\t\x08\r\n", &[(0, 3, 0, 8)], "ijklmnop"),
     ];
@@ -1286,6 +1440,29 @@ fn kitty_unicode_rows_drive_virtual_parents_without_changing_text() {
         &mut parser,
         &mut graphics,
         "\x1b[2;4H\x1b[38;2;0;0;42;58;2;0;0;7m\u{10eeee}\u{305}\u{305}\x1b[0m".as_bytes(),
+        size,
+    );
+    let images = graphics.view().visible_images(0, 6);
+    let child = images.iter().find(|p| p.id == TerminalImageId(43)).unwrap();
+    assert_eq!((child.row, child.col), (2, 2));
+    // The topmost and leftmost cells need not belong to the same row.
+    feed_kitty_grid(
+        &mut ingress,
+        &term,
+        &mut parser,
+        &mut graphics,
+        format!("\x1b[4;2H{text}").as_bytes(),
+        size,
+    );
+    let images = graphics.view().visible_images(0, 6);
+    let child = images.iter().find(|p| p.id == TerminalImageId(43)).unwrap();
+    assert_eq!((child.row, child.col), (2, 0));
+    feed_kitty_grid(
+        &mut ingress,
+        &term,
+        &mut parser,
+        &mut graphics,
+        b"\x1b[4;1H\x1b[2K",
         size,
     );
     let images = graphics.view().visible_images(0, 6);

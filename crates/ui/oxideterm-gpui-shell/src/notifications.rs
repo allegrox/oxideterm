@@ -37,7 +37,7 @@ pub enum NotificationRequest {
 #[derive(Clone)]
 pub enum NotificationActions {
     Audit,
-    Objects(std::collections::HashMap<u64, &'static str>),
+    Objects(Rc<dyn Fn(u64) -> bool>),
 }
 
 impl NotificationActions {
@@ -53,7 +53,9 @@ impl NotificationActions {
                 Some("event_log.actions.audit_view")
             }
             Self::Audit => None,
-            Self::Objects(labels) => labels.get(&entry.id).copied(),
+            Self::Objects(has_target) => {
+                has_target(entry.id).then_some("event_log.actions.show_target")
+            }
         }
     }
 }
@@ -62,7 +64,7 @@ impl NotificationActions {
 pub struct NotificationFrame {
     pub tokens: ThemeTokens,
     pub i18n: I18n,
-    pub notifications: NotificationState,
+    pub notifications: NotificationSnapshot,
     pub active_view: ActivityView,
     pub has_background: bool,
     pub transition: bool,
@@ -72,6 +74,7 @@ pub struct NotificationFrame {
 pub struct NotificationCenter {
     list: gpui::ListState,
     cache: VirtualListSignatureCache,
+    visible: Option<Arc<Vec<usize>>>,
     frame: Rc<NotificationFrame>,
     audit: Option<gpui::AnyView>,
 }
@@ -89,9 +92,17 @@ impl NotificationCenter {
                 ),
             ),
             cache: Default::default(),
+            visible: None,
         }
     }
     pub fn update_frame(&mut self, frame: NotificationFrame, cx: &mut Context<Self>) {
+        if !Arc::ptr_eq(
+            &self.frame.notifications.entries,
+            &frame.notifications.entries,
+        ) || self.frame.notifications.filter != frame.notifications.filter
+        {
+            self.visible = None;
+        }
         self.frame = Rc::new(frame);
         cx.notify();
     }
@@ -99,7 +110,8 @@ impl NotificationCenter {
 impl Render for NotificationCenter {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let list = if self.frame.active_view == ActivityView::Notifications {
-            self.frame.content(&self.list, &mut self.cache)
+            self.frame
+                .content(&self.list, &mut self.cache, &mut self.visible)
         } else {
             div().into_any_element()
         };
@@ -324,31 +336,33 @@ impl NotificationFrame {
         self: &Rc<Self>,
         state: &gpui::ListState,
         cache: &mut VirtualListSignatureCache,
+        visible: &mut Option<Arc<Vec<usize>>>,
     ) -> AnyElement {
-        let filtered = self
-            .notifications
-            .entries
-            .iter()
-            .rev()
-            .filter(|entry| self.notifications.matches_filter(entry))
-            .cloned()
-            .collect::<Vec<_>>();
-        let row_count = filtered.len();
-        let signatures = notification_sidebar_row_signatures(&filtered);
         let notification_spec = TauriVirtualListSpec::new(
             px(NOTIFICATION_SIDEBAR_ROW_HEIGHT_ESTIMATE),
             NOTIFICATION_SIDEBAR_VIRTUAL_OVERSCAN,
         );
-        {
-            sync_tauri_variable_list_state_by_signatures(
-                state,
-                cache,
-                "notifications-sidebar",
-                &signatures,
-                notification_spec,
-            );
-        }
-        let notification_rows = Arc::new(filtered);
+        let notification_rows = visible
+            .get_or_insert_with(|| {
+                let mut indices = Vec::new();
+                let mut signatures = Vec::new();
+                for (i, entry) in self.notifications.entries.iter().enumerate().rev() {
+                    if self.notifications.matches_filter(entry) {
+                        indices.push(i);
+                        signatures.push(notification_signature(entry));
+                    }
+                }
+                sync_tauri_variable_list_state_by_signatures(
+                    state,
+                    cache,
+                    "notifications-sidebar",
+                    &signatures,
+                    notification_spec,
+                );
+                Arc::new(indices)
+            })
+            .clone();
+        let row_count = notification_rows.len();
         let notification_list_state = state.clone();
         let frame = self.clone();
 
@@ -376,7 +390,9 @@ impl NotificationFrame {
                             notification_list_state,
                             notification_spec,
                             move |index, _window, _cx| {
-                                frame.render_notification_row(&notification_rows[index])
+                                frame.render_notification_row(
+                                    &frame.notifications.entries[notification_rows[index]],
+                                )
                             },
                         ))
                     }),
@@ -385,28 +401,77 @@ impl NotificationFrame {
     }
 
     fn render_notifications_toolbar(&self) -> AnyElement {
+        let dnd_label = self.i18n.t(if self.notifications.dnd_enabled {
+            "event_log.dnd.disable"
+        } else {
+            "event_log.dnd.enable"
+        });
+        let status_label = format!(
+            "{}: {}",
+            self.i18n.t("event_log.filter_status"),
+            self.i18n.t(match self.notifications.filter.status {
+                NotificationStatusFilter::All => "event_log.all",
+                NotificationStatusFilter::Unread => "event_log.notification_status.unread",
+            })
+        );
+        let severity_label = format!(
+            "{}: {}",
+            self.i18n.t("event_log.filter_severity"),
+            self.i18n.t(match self.notifications.filter.severity {
+                NotificationSeverityFilter::All => "event_log.all",
+                NotificationSeverityFilter::Info => "event_log.severity.info",
+                NotificationSeverityFilter::Warning => "event_log.severity.warn",
+                NotificationSeverityFilter::Error => "event_log.severity.error",
+                NotificationSeverityFilter::Critical => "event_log.severity.critical",
+            })
+        );
+        let kind_label = format!(
+            "{}: {}",
+            self.i18n.t("event_log.filter_category"),
+            self.i18n.t(match self.notifications.filter.kind {
+                NotificationKindFilter::All => "event_log.all",
+                NotificationKindFilter::Connection => "event_log.category.connection",
+                NotificationKindFilter::Security => "event_log.category.security",
+                NotificationKindFilter::Transfer => "event_log.category.file",
+                NotificationKindFilter::Update => "event_log.notification_kind.update",
+                NotificationKindFilter::Health => "event_log.notification_kind.health",
+                NotificationKindFilter::Plugin => "event_log.notification_kind.plugin",
+                NotificationKindFilter::Agent => "event_log.notification_kind.agent",
+            })
+        );
+        let mark_all_read_label = self.i18n.t("event_log.mark_all_read");
+        let clear_label = self.i18n.t("event_log.clear");
+
         self.activity_toolbar_shell()
             .flex()
             .items_center()
             .child(
                 self.activity_toolbar_group()
                     .child(self.render_activity_icon_button(
+                        "notification-toolbar-dnd",
                         LucideIcon::Bell,
+                        dnd_label,
                         self.notifications.dnd_enabled,
                         NotificationRequest::ToggleDnd,
                     ))
                     .child(self.render_activity_icon_button(
+                        "notification-toolbar-status",
                         LucideIcon::ListTree,
+                        status_label,
                         self.notifications.filter.status != NotificationStatusFilter::All,
                         NotificationRequest::CycleStatus,
                     ))
                     .child(self.render_activity_icon_button(
+                        "notification-toolbar-severity",
                         LucideIcon::AlertCircle,
+                        severity_label,
                         self.notifications.filter.severity != NotificationSeverityFilter::All,
                         NotificationRequest::CycleSeverity,
                     ))
                     .child(self.render_activity_icon_button(
+                        "notification-toolbar-kind",
                         LucideIcon::Hash,
+                        kind_label,
                         self.notifications.filter.kind != NotificationKindFilter::All,
                         NotificationRequest::CycleKind,
                     )),
@@ -425,12 +490,16 @@ impl NotificationFrame {
             .child(
                 self.activity_toolbar_group()
                     .child(self.render_activity_icon_button(
+                        "notification-toolbar-mark-all-read",
                         LucideIcon::Check,
+                        mark_all_read_label,
                         false,
                         NotificationRequest::MarkAllRead,
                     ))
                     .child(self.render_activity_icon_button(
+                        "notification-toolbar-clear",
                         LucideIcon::Trash2,
+                        clear_label,
                         false,
                         NotificationRequest::Clear,
                     )),
@@ -440,18 +509,21 @@ impl NotificationFrame {
 
     fn render_activity_icon_button(
         &self,
+        id: &'static str,
         icon: LucideIcon,
+        tooltip: String,
         active: bool,
         request: NotificationRequest,
     ) -> AnyElement {
-        let theme = self.tokens.ui;
+        let tokens = self.tokens;
+        let theme = tokens.ui;
         let icon_color = if active {
             rgb(theme.accent)
         } else {
             rgb(theme.text_muted)
         };
         oxideterm_gpui_ui::button::icon_button(
-            &self.tokens,
+            &tokens,
             Self::render_lucide_icon(icon, ACTIVITY_TOOLBAR_ICON_SIZE, icon_color),
             oxideterm_gpui_ui::button::IconButtonOptions {
                 background: active
@@ -465,12 +537,18 @@ impl NotificationFrame {
                 )
             },
         )
+        .id(id)
+        .aria_label(tooltip.clone())
+        .tooltip(move |_, cx| {
+            oxideterm_gpui_ui::tooltip::tooltip_view(tokens, tooltip.clone(), None, cx)
+        })
         .on_mouse_down(MouseButton::Left, self.listener(request))
         .into_any_element()
     }
 
     fn activity_toolbar_shell(&self) -> gpui::Div {
         let theme = self.tokens.ui;
+        let modern = self.tokens.is_modern_shell();
         // The full-page toolbar uses compact grouped controls so icon actions
         // remain subordinate to the notification content and page switcher.
         div()
@@ -478,7 +556,11 @@ impl NotificationFrame {
             .gap(px(self.tokens.spacing.two))
             .px(px(self.tokens.spacing.three))
             .border_b_1()
-            .border_color(rgb(theme.border))
+            .border_color(if modern {
+                oxideterm_gpui_ui::hairline_divider_color(&self.tokens, self.has_background)
+            } else {
+                rgb(theme.border)
+            })
     }
 
     fn activity_toolbar_group(&self) -> gpui::Div {
@@ -515,33 +597,61 @@ impl NotificationFrame {
             NotificationSeverity::Error => (LucideIcon::AlertCircle, theme.error),
             NotificationSeverity::Critical => (LucideIcon::Shield, theme.error),
         };
-        let kind = notification_kind_label(entry.kind);
+        let kind = self.i18n.t(notification_kind_key(entry.kind));
         let status_unread = entry.status == NotificationStatus::Unread;
-        let timestamp = entry
-            .created_at
-            .duration_since(web_time::SystemTime::UNIX_EPOCH)
-            .map(|duration| duration.as_secs().to_string())
-            .unwrap_or_else(|_| "0".to_string());
+        let timestamp = format_notification_relative_time(&self.i18n, entry.created_at);
         let scope = match &entry.scope {
-            NotificationScope::Global => "global".to_string(),
-            NotificationScope::Node(node_id) => node_id.clone(),
-            NotificationScope::Connection(connection_id) => connection_id.clone(),
+            NotificationScope::Global => self.i18n.t("event_log.notification_scope.global"),
+            NotificationScope::Node(node_id) => {
+                format!(
+                    "{}: {}",
+                    self.i18n.t("event_log.category.node"),
+                    short_scope_id(node_id)
+                )
+            }
+            NotificationScope::Connection(connection_id) => {
+                format!(
+                    "{}: {}",
+                    self.i18n.t("event_log.category.connection"),
+                    short_scope_id(connection_id)
+                )
+            }
         };
 
         let action = self.actions.label(entry);
+        let modern = self.tokens.is_modern_shell();
+        let row_bg = if modern {
+            if status_unread {
+                if theme.is_light() {
+                    rgb(theme.bg_card)
+                } else {
+                    rgb(theme.bg_elevated)
+                }
+            } else {
+                oxideterm_gpui_ui::control_soft_fill_color(&self.tokens)
+            }
+        } else if status_unread {
+            rgb(theme.bg_hover)
+        } else {
+            rgb(theme.bg)
+        };
 
         div()
             .w_full()
             .mb_2()
-            .p_2()
-            .rounded(px(self.tokens.radii.md))
-            .bg(if status_unread {
-                rgb(theme.bg_hover)
+            .p(px(if modern { 10.0 } else { 8.0 }))
+            .rounded(px(if modern {
+                self.tokens.radii.lg.max(10.0)
             } else {
-                rgb(theme.bg)
-            })
+                self.tokens.radii.md
+            }))
+            .bg(row_bg)
             .border_1()
-            .border_color(rgb(theme.border))
+            .border_color(if modern {
+                oxideterm_gpui_ui::control_border_color(&self.tokens)
+            } else {
+                rgb(theme.border)
+            })
             .child(
                 div()
                     .flex()
@@ -641,48 +751,71 @@ impl NotificationFrame {
             .into_any_element()
     }
 }
-fn notification_kind_label(kind: NotificationKind) -> &'static str {
+fn notification_kind_key(kind: NotificationKind) -> &'static str {
     match kind {
-        NotificationKind::Connection => "connection",
-        NotificationKind::Security => "security",
-        NotificationKind::Transfer => "transfer",
-        NotificationKind::Update => "update",
-        NotificationKind::Health => "health",
-        NotificationKind::Plugin => "plugin",
-        NotificationKind::Agent => "agent",
+        NotificationKind::Connection => "event_log.category.connection",
+        NotificationKind::Security => "event_log.category.security",
+        NotificationKind::Transfer => "event_log.category.file",
+        NotificationKind::Update => "event_log.notification_kind.update",
+        NotificationKind::Health => "event_log.notification_kind.health",
+        NotificationKind::Plugin => "event_log.notification_kind.plugin",
+        NotificationKind::Agent => "event_log.notification_kind.agent",
     }
 }
 
-fn notification_sidebar_row_signatures(entries: &[NotificationEntry]) -> Vec<u64> {
-    entries
-        .iter()
-        .map(|entry| {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            // The variable-height list must be invalidated when visible text or
-            // read state changes, mirroring React keys plus prop updates in
-            // Tauri's NotificationsPanel.
-            std::hash::Hash::hash(&entry.id, &mut hasher);
-            std::hash::Hash::hash(&(entry.status as u8), &mut hasher);
-            std::hash::Hash::hash(&(entry.kind as u8), &mut hasher);
-            std::hash::Hash::hash(&(entry.severity as u8), &mut hasher);
-            std::hash::Hash::hash(&entry.title, &mut hasher);
-            std::hash::Hash::hash(&entry.body, &mut hasher);
-            match &entry.scope {
-                NotificationScope::Global => {
-                    std::hash::Hash::hash(&0u8, &mut hasher);
-                }
-                NotificationScope::Node(node_id) => {
-                    std::hash::Hash::hash(&1u8, &mut hasher);
-                    std::hash::Hash::hash(node_id, &mut hasher);
-                }
-                NotificationScope::Connection(connection_id) => {
-                    std::hash::Hash::hash(&2u8, &mut hasher);
-                    std::hash::Hash::hash(connection_id, &mut hasher);
-                }
-            }
-            std::hash::Hasher::finish(&hasher)
-        })
-        .collect()
+fn format_notification_relative_time(i18n: &I18n, created_at: web_time::SystemTime) -> String {
+    let elapsed_secs = web_time::SystemTime::now()
+        .duration_since(created_at)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    if elapsed_secs < 60 {
+        i18n.t("sessionManager.time.just_now")
+    } else if elapsed_secs < 3600 {
+        i18n.t("sessionManager.time.minutes_ago")
+            .replace("{{count}}", &(elapsed_secs / 60).to_string())
+    } else if elapsed_secs < 86_400 {
+        i18n.t("sessionManager.time.hours_ago")
+            .replace("{{count}}", &(elapsed_secs / 3600).to_string())
+    } else {
+        i18n.t("sessionManager.time.days_ago")
+            .replace("{{count}}", &(elapsed_secs / 86_400).to_string())
+    }
+}
+
+fn short_scope_id(id: &str) -> String {
+    let trimmed = id.trim();
+    if trimmed.len() <= 16 {
+        trimmed.to_string()
+    } else {
+        format!("{}…", &trimmed[..12])
+    }
+}
+
+fn notification_signature(entry: &NotificationEntry) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    // The variable-height list must be invalidated when visible text or
+    // read state changes, mirroring React keys plus prop updates in
+    // Tauri's NotificationsPanel.
+    std::hash::Hash::hash(&entry.id, &mut hasher);
+    std::hash::Hash::hash(&(entry.status as u8), &mut hasher);
+    std::hash::Hash::hash(&(entry.kind as u8), &mut hasher);
+    std::hash::Hash::hash(&(entry.severity as u8), &mut hasher);
+    std::hash::Hash::hash(&entry.title, &mut hasher);
+    std::hash::Hash::hash(&entry.body, &mut hasher);
+    match &entry.scope {
+        NotificationScope::Global => {
+            std::hash::Hash::hash(&0u8, &mut hasher);
+        }
+        NotificationScope::Node(node_id) => {
+            std::hash::Hash::hash(&1u8, &mut hasher);
+            std::hash::Hash::hash(node_id, &mut hasher);
+        }
+        NotificationScope::Connection(connection_id) => {
+            std::hash::Hash::hash(&2u8, &mut hasher);
+            std::hash::Hash::hash(connection_id, &mut hasher);
+        }
+    }
+    std::hash::Hasher::finish(&hasher)
 }
 
 pub fn notification_center_view_index(view: ActivityView) -> usize {

@@ -75,6 +75,8 @@ pub struct SavedConnectionLaunch {
 
 #[derive(Eq, PartialEq, Serialize, Deserialize)]
 pub struct TemporarySshLaunch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub username: String,
     pub host: String,
     pub port: u16,
@@ -82,10 +84,49 @@ pub struct TemporarySshLaunch {
     pub password: Option<Zeroizing<String>>,
 }
 
+/// Check the original input so trimming cannot hide a control character
+/// or turn an oversized label into a valid one.
+pub fn normalize_ssh_display_name(raw: &str) -> Option<String> {
+    const MAX_NAME_BYTES: usize = 512;
+    if raw.len() > MAX_NAME_BYTES || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let name = raw.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 impl TemporarySshLaunch {
     pub fn title(&self) -> String {
-        format!("{}@{}", self.username, self.host)
+        self.name
+            .as_deref()
+            .and_then(normalize_ssh_display_name)
+            .unwrap_or_else(|| format!("{}@{}", self.username, self.host))
     }
+}
+
+#[test]
+fn ssh_display_name_survives_handoff_without_changing_destination() {
+    let legacy = r#"{"username":"alice","host":"gateway.invalid","port":2222}"#;
+    let mut launch: TemporarySshLaunch = serde_json::from_str(legacy).unwrap();
+    assert_eq!(launch.title(), "alice@gateway.invalid");
+    for invalid in ["", "  ", "a\nb", "\nprod", "prod\r", "\tprod"] {
+        launch.name = Some(invalid.into());
+        assert_eq!(launch.title(), "alice@gateway.invalid");
+    }
+    let limit = format!("{}ab", "界".repeat(170));
+    launch.name = Some(limit.clone());
+    assert_eq!(launch.title(), limit);
+    launch.name = Some(format!("{limit} "));
+    assert_eq!(launch.title(), "alice@gateway.invalid");
+    launch.name = Some("界".repeat(171));
+    assert_eq!(launch.title(), "alice@gateway.invalid");
+    launch.name = Some("  root@192.0.2.1  ".into());
+    let wire = serde_json::to_vec(&launch).unwrap();
+    let received: TemporarySshLaunch = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(received.title(), "root@192.0.2.1");
+    assert_eq!(received.host, "gateway.invalid");
+    assert_eq!(received.username, "alice");
+    assert_eq!(received.port, 2222);
 }
 
 impl fmt::Debug for TemporarySshLaunch {
@@ -338,6 +379,7 @@ pub fn parse_connection_uri(
         "ssh" => {
             let username = connection_username(username, default_username)?;
             Ok(NativeConnectionLaunch::Ssh(TemporarySshLaunch {
+                name: None,
                 username,
                 host,
                 port: explicit_port.unwrap_or(DEFAULT_SSH_PORT),
@@ -772,6 +814,7 @@ pub fn parse_quick_ssh_launch(target: &str) -> Option<TemporarySshLaunch> {
     } else {
         let (username, host, port) = parse_explicit_user_host_port_target(target)?;
         return Some(TemporarySshLaunch {
+            name: None,
             username,
             host,
             port,
@@ -902,6 +945,7 @@ mod tests {
         assert!(matches!(
             ssh,
             NativeConnectionLaunch::Ssh(TemporarySshLaunch {
+                name: None,
                 username,
                 host,
                 port: 2200,
@@ -997,6 +1041,7 @@ mod tests {
         assert!(matches!(
             temporary,
             NativeConnectionLaunch::Ssh(TemporarySshLaunch {
+                name: None,
                 username,
                 host,
                 port: 22,
@@ -1063,6 +1108,7 @@ mod tests {
         assert!(matches!(
             parsed,
             NativeConnectionLaunch::Ssh(TemporarySshLaunch {
+                name: None,
                 username,
                 host,
                 port: 2222,
@@ -1112,6 +1158,7 @@ mod tests {
         assert!(matches!(
             parsed_cmd,
             NativeConnectionLaunch::Ssh(TemporarySshLaunch {
+                name: None,
                 username,
                 host,
                 port: 2202,
@@ -1147,6 +1194,7 @@ mod tests {
         assert!(matches!(
             ssh,
             NativeConnectionLaunch::Ssh(TemporarySshLaunch {
+                name: None,
                 username,
                 host,
                 port: 2222,

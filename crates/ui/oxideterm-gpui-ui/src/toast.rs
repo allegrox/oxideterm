@@ -78,11 +78,19 @@ pub(crate) struct ToastPalette {
 }
 
 pub(crate) fn toast_palette(tokens: &ThemeTokens, variant: ToastVariant) -> ToastPalette {
+    let modern = tokens.is_modern_shell();
+    let default_border = if modern && !tokens.ui.is_light() {
+        rgba(0xffffff22)
+    } else if modern {
+        crate::surface::control_border_color(tokens)
+    } else {
+        rgb(tokens.ui.border)
+    };
     match variant {
         ToastVariant::Default => ToastPalette {
             accent: tokens.ui.accent,
             surface_rgb: tokens.ui.bg_elevated,
-            border_color: rgb(tokens.ui.border),
+            border_color: default_border,
             icon_path: "lucide/info.svg",
         },
         ToastVariant::Success => ToastPalette {
@@ -260,6 +268,7 @@ pub fn toast(tokens: &ThemeTokens, view: ToastView) -> AnyElement {
         icon_path,
     } = toast_palette(tokens, view.variant);
     let surface = toast_surface_background(surface_rgb);
+    let modern = tokens.is_modern_shell();
 
     let single_line = view.description.is_none()
         && view.status_text.is_none()
@@ -269,7 +278,11 @@ pub fn toast(tokens: &ThemeTokens, view: ToastView) -> AnyElement {
         .size(px(metrics.icon_box))
         .flex_none()
         .when(!single_line, |badge| badge.mt(px(1.0)))
-        .rounded(px(tokens.radii.sm))
+        .rounded(px(if modern {
+            tokens.radii.md.max(8.0)
+        } else {
+            tokens.radii.sm
+        }))
         .bg(rgba((accent << 8) | 0x1a))
         .border_1()
         .border_color(rgba((accent << 8) | 0x38))
@@ -283,7 +296,20 @@ pub fn toast(tokens: &ThemeTokens, view: ToastView) -> AnyElement {
                 .text_color(rgb(accent)),
         );
 
+    let toast_role = match view.variant {
+        ToastVariant::Error | ToastVariant::Warning => gpui::Role::Alert,
+        ToastVariant::Default | ToastVariant::Success => gpui::Role::Status,
+    };
+    let toast_aria_label = match &view.description {
+        Some(description) if !description.trim().is_empty() => {
+            format!("{} — {}", view.title, description)
+        }
+        _ => view.title.clone(),
+    };
     let toast = surface
+        .id(gpui::ElementId::Name(format!("toast-{}", view.id).into()))
+        .role(toast_role)
+        .aria_label(toast_aria_label)
         .relative()
         .flex()
         .w_full()
@@ -292,14 +318,19 @@ pub fn toast(tokens: &ThemeTokens, view: ToastView) -> AnyElement {
         .when(!single_line, |toast| toast.items_start())
         .gap(px(metrics.gap))
         .overflow_hidden()
-        .rounded(px(tokens.radii.lg))
+        .rounded(px(if modern {
+            tokens.radii.lg.max(10.0)
+        } else {
+            tokens.radii.lg
+        }))
+        .when(modern, |toast| toast.clip_rounded())
         .border_1()
         .border_color(border_color)
         .pl(px(metrics.pad_x))
         .py(px(metrics.pad_y))
         .pr(px(metrics.pad_right))
         .text_color(rgb(tokens.ui.text))
-        .shadow_lg()
+        .shadow(crate::surface::theme_overlay_shadow(tokens))
         .child(icon_badge)
         .child(toast_content_column(
             tokens,
@@ -319,7 +350,7 @@ pub fn toast(tokens: &ThemeTokens, view: ToastView) -> AnyElement {
     crate::motion::slide_fade_x(
         tokens,
         animation_id,
-        toast,
+        div().w_full().child(toast),
         14.0,
         crate::motion::MotionDuration::Control,
         view.phase == crate::motion::ExitPhase::Visible,

@@ -1,5 +1,17 @@
 {
   "terminal": {
+    "toolbar_customize": {
+      "restore_defaults": "Khôi phục mặc định",
+      "sender_toggle": "Bật/tắt thanh lệnh",
+      "sender_expand": "Bảng gửi lệnh",
+      "directory": "Thư mục làm việc",
+      "git": "Trạng thái Git",
+      "project": "Tác vụ dự án",
+      "latency": "Độ trễ SSH",
+      "search": "Tìm kiếm"
+    },
+    "function_key_confirm": "Gửi nội dung chương trình đã gán cho phím chức năng này? Lệnh có thể chạy ngay lập tức.",
+    "function_key_send": "Gửi một lần",
     "demo_shell_welcome": "Đây là terminal mô phỏng trong trình duyệt. Nhập help để xem các lệnh.",
     "ssh_latency": {
       "measured": "Thời gian khứ hồi SSH: {{millis}} ms, gồm thời gian mạng và phản hồi máy chủ. Cập nhật {{seconds}} giây trước.",
@@ -146,7 +158,8 @@
       "clear_screen": "Xóa màn hình",
       "copy_edit_submenu": "Sao chép & chỉnh sửa",
       "commands_submenu": "Khối lệnh",
-      "session_view_submenu": "Phiên & hiển thị"
+      "session_view_submenu": "Phiên & hiển thị",
+      "encoding_submenu": "Mã hóa"
     },
     "modem": {
       "timeout": "Thiết bị bên kia không phản hồi kịp thời. Hãy khởi động chương trình truyền tệp trên thiết bị đó rồi thử lại.",
@@ -197,6 +210,11 @@
       "line_ending_none": "Thô"
     },
     "recording": {
+      "interrupted": "Đã gián đoạn hoặc không thể ghi",
+      "pending": "Bản ghi được giữ đến khi thoát ứng dụng. Hãy lưu từ menu ghi.",
+      "retry_save": "Lưu bản ghi đang chờ",
+      "discard_pending": "Bỏ bản ghi đang chờ",
+      "read_failed": "Không thể đọc bản ghi",
       "started": "Terminal recording started",
       "discarded": "Terminal recording discarded",
       "saved": "Terminal recording saved",
@@ -235,7 +253,10 @@
       "stop": "Dừng nhật ký phiên",
       "open_file": "Mở nhật ký hiện tại",
       "open_directory": "Mở thư mục nhật ký",
-      "open_failed": "Không thể mở nhật ký phiên"
+      "open_failed": "Không thể mở nhật ký phiên",
+      "save_output_to_file": "Lưu đầu ra phiên ra tệp...",
+      "output_saved": "Đã lưu đầu ra terminal",
+      "output_save_failed": "Không thể lưu đầu ra terminal"
     },
     "highlight_override": {
       "title": "Tô sáng",
@@ -533,6 +554,8 @@
       "group_staged": "Đã stage",
       "group_modified": "Chưa stage",
       "group_untracked": "Chưa theo dõi",
+      "loading_status": "Đang kiểm tra trạng thái Git…",
+      "status_failed": "Không thể đọc đầy đủ trạng thái Git.",
       "clean_title": "Cây làm việc sạch",
       "clean_description": "Kho này không có thay đổi cục bộ.",
       "path_action_stage": "Stage",
@@ -668,7 +691,9 @@
       "ssh": "SSH",
       "agent_choice_hint": "Shell thuần không cài tác nhân. Tác nhân được cài hoặc tái sử dụng tại ~/.oxideterm/oxideterm-agent trong môi trường đã chọn.",
       "sftp_unavailable": "SFTP không khả dụng. Hãy chọn SSH.",
-      "ssh_unavailable": "Không thể khởi động truy cập tệp SSH. Hãy kiểm tra môi trường. Nếu cần đăng nhập tương tác, hãy hoàn tất trong terminal, sau đó nhấp chuột phải vào terminal đó và chọn Chuyển thành IDE.",
+      "ssh_unavailable": "Không thể khởi động truy cập tệp SSH",
+      "ssh_probe_failed": "Kênh lệnh SSH không khả dụng. Vui lòng kết nối lại với máy chủ.",
+      "ssh_login_hint": "Nếu cần đăng nhập tương tác, hãy đăng nhập trong terminal, sau đó nhấp chuột phải vào terminal đó và chọn Chuyển thành IDE.",
       "ssh_shell": "SSH (kênh Shell)",
       "agent_installing": "Đang cài đặt tác nhân: {{percent}}% ({{transferred}} / {{total}} KiB)",
       "agent_starting": "Đang khởi động tác nhân…"
@@ -745,7 +770,14 @@
       "section_rules": "Quy tắc",
       "timestamps": "Dấu thời gian dòng",
       "long_line": "Xem dòng dài",
-      "back": "Quay lại"
+      "back": "Quay lại",
+      "emulation_submenu": "Chế độ thiết bị đầu cuối",
+      "emulation_live_section": "Giả lập cục bộ (tức thì)",
+      "term_reconnect_section": "TERM (khi kết nối lại)",
+      "term_reconnect_apply": "Kết nối lại để áp dụng TERM"
+    },
+    "encoding_hint": {
+      "detected": "Phát hiện đầu ra không phải UTF-8"
     }
   },
   "search": {

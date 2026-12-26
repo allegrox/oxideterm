@@ -170,7 +170,7 @@ pub fn settings_row(
                 .child(
                     div()
                         .text_size(px(tokens.metrics.ui_text_sm))
-                        .font_weight(gpui::FontWeight::NORMAL)
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(rgb(tokens.ui.text))
                         .child(label),
                 )
@@ -291,7 +291,9 @@ pub fn settings_appearance_theme_preview(
             settings_application_theme_sample(tokens, page, i18n, content_layer, window_background)
         }
     };
-    div()
+    let sidebar_alpha =
+        (tokens.metrics.sidebar_vibrancy_alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let preview_card = div()
         .relative()
         .w_full()
         .min_w_0()
@@ -313,6 +315,9 @@ pub fn settings_appearance_theme_preview(
         .child(
             div()
                 .relative()
+                .when(window_background, |header| {
+                    header.bg(rgba((ui.bg_panel << 8) | sidebar_alpha))
+                })
                 .px(px(tokens.metrics.settings_theme_preview_padding))
                 .py(px(tokens.spacing.two))
                 .border_b_1()
@@ -328,6 +333,9 @@ pub fn settings_appearance_theme_preview(
                         .w(relative(0.28))
                         .flex_none()
                         .min_w_0()
+                        .when(window_background, |sidebar| {
+                            sidebar.bg(rgba((ui.bg_panel << 8) | sidebar_alpha))
+                        })
                         .p(px(tokens.spacing.two))
                         .border_r_1()
                         .border_color(rgb(ui.border))
@@ -399,7 +407,9 @@ pub fn settings_appearance_theme_preview(
                             |body| {
                                 body.child(
                                     oxideterm_gpui_ui::tabs::tabs_list(tokens)
-                                        .when(window_background, |tabs| tabs.bg(rgba(0x00000000)))
+                                        .when(window_background, |tabs| {
+                                            tabs.bg(rgba((ui.bg_panel << 8) | sidebar_alpha))
+                                        })
                                         .rounded_none()
                                         .border_b_1()
                                         .border_color(rgb(ui.border))
@@ -418,8 +428,10 @@ pub fn settings_appearance_theme_preview(
                         )
                         .child(content),
                 ),
-        )
-        .into_any_element()
+        );
+    // Isolate the preview card from the enclosing Settings TabSurface tint budget
+    // so its own candidate theme colors render at true opacity over its preview wallpaper.
+    oxideterm_gpui_ui::surface::opaque_control_surface(preview_card)
 }
 
 fn settings_application_theme_sample(
@@ -467,8 +479,7 @@ fn settings_application_theme_sample(
             tokens.radii.md,
         )))
         .bg(if window_background {
-            // The composed window layer already supplies the preview's readability tint.
-            rgba(0x00000000)
+            oxideterm_gpui_ui::surface::tab_base_background(tokens)
         } else {
             rgb(tokens.ui.bg)
         })
@@ -570,8 +581,9 @@ fn settings_terminal_theme_sample(
             tokens.radii.md,
         )))
         .bg(if window_background {
-            // Live terminal panes let the window background provide its own readability tint.
-            rgba(0x00000000)
+            let alpha =
+                (tokens.metrics.terminal_vibrancy_alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+            rgba((terminal.background << 8) | alpha)
         } else {
             rgb(terminal.background)
         })
@@ -856,38 +868,28 @@ pub fn settings_theme_editor_label(tokens: &ThemeTokens, label: String) -> AnyEl
 }
 
 pub fn next_terminal_theme(settings: &PersistedSettings, forward: bool) -> Option<String> {
-    use crate::{OXIDE_THEME_IDS, built_in_theme_exists, is_oxide_theme};
-    use oxideterm_theme::BUILT_IN_THEMES;
-    let mut theme_ids = settings.custom_themes.keys().cloned().collect::<Vec<_>>();
-    theme_ids.sort();
-    for &theme_id in OXIDE_THEME_IDS {
-        if built_in_theme_exists(theme_id) {
-            theme_ids.push(theme_id.to_string());
-        }
-    }
-    let mut classic = BUILT_IN_THEMES
-        .iter()
-        .filter(|theme| !is_oxide_theme(theme.id))
-        .map(|theme| theme.id.to_string())
+    use crate::BUILT_IN_THEME_ORDER;
+    let mut custom = settings
+        .custom_themes
+        .keys()
+        .map(String::as_str)
         .collect::<Vec<_>>();
-    classic.sort();
-    theme_ids.extend(classic);
-    if theme_ids.is_empty() {
+    custom.sort_unstable();
+    let builtins = &*BUILT_IN_THEME_ORDER;
+    let count = custom.len() + builtins.oxide.len() + builtins.classic.len();
+    if count == 0 {
         return None;
     }
-    let current = settings.terminal.theme.clone();
-    let index = theme_ids
-        .iter()
-        .position(|candidate| candidate == &current)
+    let mut ids = custom
+        .into_iter()
+        .chain(builtins.oxide.iter().copied())
+        .chain(builtins.classic.iter().copied());
+    let index = ids
+        .clone()
+        .position(|id| id == settings.terminal.theme)
         .unwrap_or(0);
-    let next_index = if forward {
-        (index + 1) % theme_ids.len()
-    } else if index == 0 {
-        theme_ids.len() - 1
-    } else {
-        index - 1
-    };
-    Some(theme_ids[next_index].clone())
+    let offset = if forward { 1 } else { count - 1 };
+    ids.nth((index + offset) % count).map(str::to_owned)
 }
 
 pub fn settings_theme_editor_name_duplicate_row(

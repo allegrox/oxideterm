@@ -1,5 +1,17 @@
 {
   "terminal": {
+    "toolbar_customize": {
+      "restore_defaults": "Restaurar valores predeterminados",
+      "sender_toggle": "Interruptor de barra de comandos",
+      "sender_expand": "Panel de envío de comandos",
+      "directory": "Directorio de trabajo",
+      "git": "Estado de Git",
+      "project": "Tareas del proyecto",
+      "latency": "Latencia SSH",
+      "search": "Buscar"
+    },
+    "function_key_confirm": "¿Enviar la secuencia definida por el programa para esta tecla de función? Puede ejecutar comandos de inmediato.",
+    "function_key_send": "Enviar una vez",
     "demo_shell_welcome": "Terminal de demostración en el navegador. Escribe help para ver los comandos.",
     "ssh_latency": {
       "measured": "Tiempo de ida y vuelta SSH: {{millis}} ms, incluida la red y la respuesta del servidor. Actualizado hace {{seconds}} s.",
@@ -146,7 +158,8 @@
       "clear_screen": "Limpiar pantalla",
       "copy_edit_submenu": "Copiar y editar",
       "commands_submenu": "Bloques de comandos",
-      "session_view_submenu": "Sesión y vista"
+      "session_view_submenu": "Sesión y vista",
+      "encoding_submenu": "Codificación"
     },
     "modem": {
       "timeout": "El equipo remoto no respondió a tiempo. Inicie su programa de transferencia y vuelva a intentarlo.",
@@ -197,6 +210,11 @@
       "line_ending_none": "Sin cambios"
     },
     "recording": {
+      "interrupted": "Grabación interrumpida o no disponible",
+      "pending": "La grabación se conservará hasta que salgas. Guárdala desde el menú de grabación.",
+      "retry_save": "Guardar grabación pendiente",
+      "discard_pending": "Descartar grabación pendiente",
+      "read_failed": "No se pudo leer la grabación",
       "started": "Terminal recording started",
       "discarded": "Terminal recording discarded",
       "saved": "Terminal recording saved",
@@ -235,7 +253,10 @@
       "stop": "Detener registro de sesión",
       "open_file": "Abrir registro actual",
       "open_directory": "Abrir carpeta de registros",
-      "open_failed": "No se pudo abrir el registro de sesión"
+      "open_failed": "No se pudo abrir el registro de sesión",
+      "save_output_to_file": "Guardar salida de la sesión en archivo...",
+      "output_saved": "Salida del terminal guardada",
+      "output_save_failed": "No se pudo guardar la salida del terminal"
     },
     "highlight_override": {
       "title": "Resaltado",
@@ -533,6 +554,8 @@
       "group_staged": "Preparados",
       "group_modified": "Sin preparar",
       "group_untracked": "Sin seguimiento",
+      "loading_status": "Comprobando el estado de Git…",
+      "status_failed": "No se pudo obtener el estado completo de Git.",
       "clean_title": "Árbol de trabajo limpio",
       "clean_description": "Este repositorio no tiene cambios locales.",
       "path_action_stage": "Preparar",
@@ -668,7 +691,9 @@
       "ssh": "SSH",
       "agent_choice_hint": "Shell puro no instala agentes. El agente se instala o reutiliza en ~/.oxideterm/oxideterm-agent del entorno seleccionado.",
       "sftp_unavailable": "SFTP no está disponible. Elige SSH.",
-      "ssh_unavailable": "Falló el acceso a archivos SSH. Comprueba el entorno. Si se requiere un inicio de sesión interactivo, complétalo en la terminal y después haz clic derecho en ella y elige Convertir a IDE.",
+      "ssh_unavailable": "Falló el acceso a archivos por SSH",
+      "ssh_probe_failed": "El canal de comandos SSH no está disponible. Vuelve a conectarte al servidor.",
+      "ssh_login_hint": "Si se requiere un inicio de sesión interactivo, inicia sesión en una terminal, haz clic derecho en ella y elige «Convertir a IDE».",
       "ssh_shell": "SSH (canal Shell)",
       "agent_installing": "Instalando agente: {{percent}}% ({{transferred}} / {{total}} KiB)",
       "agent_starting": "Iniciando agente…"
@@ -745,7 +770,14 @@
       "section_rules": "Reglas",
       "timestamps": "Marcas de tiempo",
       "long_line": "Vista de líneas largas",
-      "back": "Volver"
+      "back": "Volver",
+      "emulation_submenu": "Modo de terminal",
+      "emulation_live_section": "Emulación local (en vivo)",
+      "term_reconnect_section": "TERM (al reconectar)",
+      "term_reconnect_apply": "Reconectar para aplicar TERM"
+    },
+    "encoding_hint": {
+      "detected": "Salida no UTF-8 detectada"
     }
   },
   "search": {

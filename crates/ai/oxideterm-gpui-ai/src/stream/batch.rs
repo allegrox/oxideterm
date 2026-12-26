@@ -78,6 +78,25 @@ impl AiChatDeliveryBatch {
         self.deliveries.extend(deliveries);
     }
 
+    pub(crate) fn text_only(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        if !self.hosted.iter().all(|d| {
+            matches!(
+                d.event,
+                PortableStreamEvent::Stream(AiStreamEvent::Content(_) | AiStreamEvent::Thinking(_))
+            )
+        }) {
+            return false;
+        }
+        self.deliveries.iter().all(|d| {
+            matches!(
+                d.event,
+                AiStreamDeliveryEvent::Stream(
+                    AiStreamEvent::Content(_) | AiStreamEvent::Thinking(_)
+                )
+            )
+        })
+    }
     pub(crate) fn has_deliveries(&self) -> bool {
         #[cfg(not(target_family = "wasm"))]
         if !self.hosted.is_empty() {
@@ -118,6 +137,20 @@ impl AiChatDeliveryBatch {
                 &delivery.assistant_id,
             ) {
                 // Dropping a stale request also drops its retained response channel.
+                continue;
+            }
+            // Only consecutive previews are replaceable. Completion, approval,
+            // and other calls act as ordering barriers.
+            if let AiStreamDeliveryEvent::Stream(AiStreamEvent::ToolCall { id, name, .. }) =
+                &delivery.event
+                && let Some(next) = self.deliveries.front()
+                && next.generation == delivery.generation
+                && next.conversation_id == delivery.conversation_id
+                && next.assistant_id == delivery.assistant_id
+                && matches!(&next.event,
+                    AiStreamDeliveryEvent::Stream(AiStreamEvent::ToolCall { id: next_id, name: next_name, .. })
+                    if id == next_id && name == next_name)
+            {
                 continue;
             }
             #[cfg(not(target_family = "wasm"))]

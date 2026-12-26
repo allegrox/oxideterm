@@ -24,9 +24,17 @@ oxideterm-terminal (会话)       oxideterm-terminal-emulator (快照 / Web)
 
 ## 输入与分派（E1）
 
-- 在持有对应网格时调用 `TerminalEngine::dispatch`。普通输入使用 `Input::Bytes`；本地 PTY 可在锁外调用 `prepare_input`。将返回的 `Prepared` 或 `Ordered` 交给同一引擎一次，后者表示预检已完成，不再重试。图形事件先更新网格光标；引擎分派文字和有序回复。
-- 文本段在回调内完成字符集转换。具有 Shell 集成的流通过 `TerminalParser::advance_shell_observed` 处理元数据、历史坐标与录制，宿主只持久化过滤后的输出。Web 与已分离的内部 ANSI 序列使用 `TerminalParser::advance`。回复由原通道按序发回。
+- 在持有对应网格时调用 `TerminalEngine::dispatch`。本地 PTY 和 `SessionDisplay` 在锁外调用 `prepare_input`，只将预检结果交给同一引擎一次。确认能直接通过的 `Prepared` 文本可以提前解码；`Ordered` 仍按图文顺序在回调中解码，不重复预检。
+- 具有 Shell 集成的流通过 `TerminalParser::advance_shell_observed` 处理元数据、历史坐标与录制，宿主只持久化过滤后的输出。Web 与已分离的内部 ANSI 序列使用 `TerminalParser::advance`。回复由原通道按序发回。
 - 宿主用 `sync_deadline` 安排唤醒。正常输入、空唤醒和明确的同步提交不同；到期或 EOF 用 `Input::Flush`，不再次执行传输过滤。短读、失焦、隐藏或线程交接均不重建解析器。SSH 重连重置流，回放重置重建引擎，tmux 每个窗格独立。
+
+## 从接收活动到画面更新
+
+Modem 和 trzsz 的 `filter_output` 返回 `None` 表示可以原样转交当前借用切片；空事件列表则表示数据已被消费。跨包前缀、协议回复和传输仍由各自的消费者负责。桌面端不订阅额外的标记通知，这不影响文件传输识别。
+
+SSH 工作任务在发布前按原顺序合并触发器结果。正则匹配期间允许读取已提交的画面，但受保护写入仍须等待提示状态发布。登录动作仍在原会话内按序推进。桌面端对串口、BLE、Telnet、Mosh、ET、容器及 SFTP 控制台串行等待每次有预算的后台处理，返回后核对会话身份和后端代次。
+
+接收字节不等于可见状态变化。`display_revision` 反映引擎显示状态，搜索另用网格内容修订判断。快照共享行数组，窄范围修改只重新转换受影响的列及宽字符边界；更新后的行仍是连续的完整单元格数组。跨屏逻辑行复用已验证的历史前缀，历史编辑、清除、淘汰、重排或切屏后重新核对。绘制复用规则见 [GPUI 补丁记录](../../gpui/gpui/OXIDETERM_PATCHES.md#paint-segment-replay)。
 
 ## 新增输入源时接在哪里
 
@@ -83,7 +91,12 @@ oxideterm-terminal (会话)       oxideterm-terminal-emulator (快照 / Web)
 
 xterm `modifyOtherKeys` 支持设置（`CSI > 4 ; Ps m`，级别 0、1、2）、查询（`CSI ? 4 m`）和关闭（`CSI > 4 m` 或 `CSI > 4 n`）。终端视图按会话模式编码，Win32 输入和 Kitty 键盘协议优先。未协商时保留传统按键序列。
 
-以下三个回调沿用空实现：`OSC 22`（鼠标指针）、`CSI Ps ; Ps SP k`（字符显示方向）、`CSI ? 5 W`（重设制表位）。识别这些序列不会启用对应功能。
+- 原点模式下，绝对定位和光标报告都相对滚动区域，水平移动不改变行号。LNM 控制 LF、VT、FF 是否同时回车；IND 保持原列。SUB 显示替换字符，`CSI ? 5 W` 恢复每八列一个制表位。
+- `?47` 保留两屏内容，`?1047` 在退出时清空副屏，`?1048` 仅保存或恢复光标，`?1049` 在进入时清空副屏并在返回时恢复主屏光标。Kitty 和 Sixel 图像遵循对应屏幕的清理时机。
+- [设备报告](core/src/screen/reports.rs)支持 DA1–3、CPR/DECXCPR、模式查询和 XTVERSION。交互会话使用宿主版本号；宿主未提供有效版本号时，仅报告引擎名称。DECMSR 和 DECCKSR 仅报告空宏存储，不读取屏幕或主机内存。
+- DCS 查询只在 ST 后回应。DECRQSS 可读取 SGR、滚动区域、光标样式和 modifyOtherKeys。XTGETTCAP 仅查询内置的颜色、名称、样式和按键能力，不访问宿主 terminfo；一条请求最多处理 64 个名称，遇未知名称即停止。查询载荷上限为 1024 字节，取消或超限时丢弃。
+
+详见[终端控制序列支持表](CONTROL_SEQUENCES.md)，包括左右边距、软复位、鼠标指针、应用数字键盘、文字装饰和桌面提醒的宿主限制。`CSI Ps ; Ps SP k`（字符显示方向）仍只识别，不改变排版方向。
 
 - 已验证的输入通过 `advance_utf8_until_terminated` 直接消费原切片。遇到同步开始序列时按精确字节数停下；跨字符边界或重放自有缓冲时用字节路径。短 SGR 仍走同一 CSI 解释器。
 - 行尾偏移从解析器借给 Handler，屏幕按偏移取行；REP 从同一组偏移反向跳过空行，保留最后一个可打印字符。只有未提供行索引的直接调用需要重新定位行尾。

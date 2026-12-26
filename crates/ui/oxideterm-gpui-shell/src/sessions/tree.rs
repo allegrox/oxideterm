@@ -25,13 +25,40 @@ fn glyph(icon: LucideIcon, size: f32, color: Rgba) -> AnyElement {
         .into_any_element()
 }
 pub fn node_height(tokens: &ThemeTokens) -> f32 {
-    28.0_f32.max((tokens.metrics.ui_text_xs + 16.0).round())
+    if tokens.is_modern_shell() {
+        30.0_f32.max((tokens.metrics.ui_text_xs + 18.0).round())
+    } else {
+        28.0_f32.max((tokens.metrics.ui_text_xs + 16.0).round())
+    }
 }
 pub fn item_height(tokens: &ThemeTokens) -> f32 {
-    24.0_f32.max((tokens.metrics.ui_text_xs + 12.0).round())
+    if tokens.is_modern_shell() {
+        28.0_f32.max((tokens.metrics.ui_text_xs + 16.0).round())
+    } else {
+        24.0_f32.max((tokens.metrics.ui_text_xs + 12.0).round())
+    }
 }
-fn session_item_surface(theme: AppUiColors, selected: bool) -> Div {
-    if selected {
+fn session_item_surface(tokens: &ThemeTokens, selected: bool) -> Div {
+    let theme = tokens.ui;
+    if tokens.is_modern_shell() {
+        if selected {
+            let surface = if theme.is_light() {
+                rgb(theme.bg_card)
+            } else {
+                rgb(theme.bg_elevated)
+            };
+            let border =
+                rgba((theme.border_strong << 8) | if theme.is_light() { 0x88 } else { 0x78 });
+            div()
+                .bg(surface)
+                .border_1()
+                .border_color(border)
+                .shadow(oxideterm_gpui_ui::surface::modern_pill_shadow(tokens))
+        } else {
+            let hover_bg = oxideterm_gpui_ui::control_soft_hover_color(tokens);
+            div().hover(move |style| style.bg(hover_bg))
+        }
+    } else if selected {
         div().bg(rgba((theme.accent << 8) | SESSION_ROW_SELECTED_BG_ALPHA))
     } else {
         div().hover(move |style| style.bg(rgb(theme.bg_hover)))
@@ -53,7 +80,30 @@ pub fn session_row_accent_bar(theme: AppUiColors) -> Div {
 
 pub fn node_row(tokens: &ThemeTokens, selected: bool, accent_bar: bool, height: f32) -> Div {
     let theme = tokens.ui;
-    session_item_surface(theme, selected)
+    let modern = tokens.is_modern_shell();
+    let radius = if modern {
+        tokens.radii.md.max(8.0)
+    } else {
+        tokens.radii.sm
+    };
+    let surface = if modern {
+        // Reserve the bright elevated pill for the active child page; host headers
+        // stay calm with a soft tint so parent and active child never compete.
+        let hover_bg = oxideterm_gpui_ui::control_soft_hover_color(tokens);
+        if accent_bar {
+            div().bg(rgba((theme.accent << 8) | SESSION_ROW_SELECTED_BG_ALPHA))
+        } else if selected {
+            div()
+                .bg(oxideterm_gpui_ui::control_soft_fill_color(tokens))
+                .hover(move |style| style.bg(hover_bg))
+        } else {
+            div().hover(move |style| style.bg(hover_bg))
+        }
+    } else {
+        session_item_surface(tokens, selected)
+    };
+    surface
+        .group("session-node-row")
         .relative()
         .w_full()
         .min_w_0()
@@ -61,9 +111,77 @@ pub fn node_row(tokens: &ThemeTokens, selected: bool, accent_bar: bool, height: 
         .px_2()
         .flex()
         .items_center()
-        .rounded(px(tokens.radii.sm))
+        .rounded(px(radius))
         .cursor_pointer()
         .when(accent_bar, |row| row.child(session_row_accent_bar(theme)))
+}
+
+/// Right-aligned hover action capsule overlaid on a Modern session host row.
+/// Anchoring absolutely keeps the hostname at full width while idle.
+pub fn node_hover_actions(tokens: &ThemeTokens, buttons: Vec<AnyElement>) -> AnyElement {
+    let theme = tokens.ui;
+    let capsule_bg = if theme.is_light() {
+        rgb(theme.bg_card)
+    } else {
+        rgb(theme.bg_elevated)
+    };
+    let capsule_border = oxideterm_gpui_ui::control_border_color(tokens);
+    div()
+        .absolute()
+        .right(px(4.0))
+        .top_0()
+        .bottom_0()
+        .flex()
+        .items_center()
+        .opacity(0.0)
+        .group_hover("session-node-row", |el| el.opacity(1.0))
+        .child(
+            div()
+                .h(px(22.0))
+                .px(px(2.0))
+                .flex()
+                .items_center()
+                .gap(px(1.0))
+                .rounded(px(6.0))
+                .bg(capsule_bg)
+                .border_1()
+                .border_color(capsule_border)
+                .children(buttons),
+        )
+        .into_any_element()
+}
+
+pub fn node_hover_action_button(
+    tokens: &ThemeTokens,
+    id: impl Into<ElementId>,
+    icon: LucideIcon,
+    label: String,
+    on_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let theme = tokens.ui;
+    let hover_bg = oxideterm_gpui_ui::control_soft_hover_color(tokens);
+    div()
+        .id(id)
+        .size(px(18.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.0))
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .cursor_pointer()
+        .text_color(rgb(theme.text_muted))
+        .hover(move |style| style.bg(hover_bg).text_color(rgb(theme.text_heading)))
+        .child(
+            svg()
+                .path(icon.path())
+                .size(px(12.0))
+                .text_color(rgb(theme.text_muted)),
+        )
+        .on_mouse_down(MouseButton::Left, on_press)
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .into_any_element()
 }
 
 pub fn status_dot(color: u32) -> AnyElement {
@@ -89,6 +207,8 @@ pub struct NodeHeader<'a> {
     pub show_ssh_badge: bool,
     pub dot_color: u32,
     pub reorder_hint: bool,
+    pub dim_chevron: bool,
+    pub trailing_actions: Option<AnyElement>,
 }
 impl NodeHeader<'_> {
     pub fn render(
@@ -110,14 +230,25 @@ impl NodeHeader<'_> {
             show_ssh_badge,
             dot_color,
             reorder_hint,
+            dim_chevron,
+            trailing_actions,
         } = self;
         let theme = tokens.ui;
+        let modern = tokens.is_modern_shell();
         let text_size = tokens.metrics.ui_text_xs;
         let meta_text_size = tokens.metrics.ui_text_2xs;
         let muted_text = rgb(theme.text_muted);
-        let row_text = rgb(theme.text);
+        let row_text = rgb(theme.text_heading);
         let icon_selector = format!("session-header-icon-{id}");
         let title_selector = format!("session-header-title-{id}");
+        let focus_ring = oxideterm_gpui_ui::button::tauri_focus_visible_ring(tokens);
+        // In Modern mode show the count only while collapsed as a clean digit so
+        // the hostname keeps maximum width and expanded rows stay visually quiet.
+        let show_count = if modern {
+            !expanded && terminal_count > 0
+        } else {
+            terminal_count > 0
+        };
         row.child(
             div()
                 .id(gpui::SharedString::from(format!(
@@ -130,11 +261,13 @@ impl NodeHeader<'_> {
                 .flex()
                 .items_center()
                 .justify_center()
+                .rounded(px(tokens.radii.sm))
+                .when(modern && dim_chevron, |el| el.opacity(0.35))
                 .role(gpui::Role::Button)
                 .aria_label(chevron_label)
                 .focusable()
                 .tab_stop(true)
-                .focus_visible(move |style| style.border_1().border_color(rgb(theme.accent)))
+                .focus_visible(move |style| style.shadow(focus_ring))
                 .child(oxideterm_gpui_ui::motion::animated_chevron(
                     tokens,
                     (
@@ -167,7 +300,11 @@ impl NodeHeader<'_> {
                 .flex_1()
                 .truncate()
                 .text_size(px(text_size))
-                .font_weight(gpui::FontWeight::MEDIUM)
+                .font_weight(if modern {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
                 .text_color(row_text)
                 .debug_selector(move || title_selector)
                 .child(display_node_title),
@@ -188,7 +325,7 @@ impl NodeHeader<'_> {
                     )),
             )
         })
-        .when(terminal_count > 0, |row| {
+        .when(show_count, |row| {
             row.child(
                 div()
                     .ml_2()
@@ -197,7 +334,7 @@ impl NodeHeader<'_> {
                     .flex_row()
                     .items_center()
                     .gap(px(3.0))
-                    .when(!local_group, |count| {
+                    .when(!local_group && !modern, |count| {
                         count.child(glyph(
                             LucideIcon::Terminal,
                             SESSION_TREE_CHILD_ICON_SIZE,
@@ -215,7 +352,7 @@ impl NodeHeader<'_> {
                     )),
             )
         })
-        .when(show_ssh_badge, |row| {
+        .when(!modern && show_ssh_badge, |row| {
             row.child(
                 div()
                     .ml(px(6.0))
@@ -228,13 +365,14 @@ impl NodeHeader<'_> {
             )
         })
         .child(status_dot(dot_color))
-        .when(reorder_hint, |row| {
+        .when(!modern && reorder_hint, |row| {
             row.child(div().ml(px(4.0)).flex_none().child(glyph(
                 LucideIcon::ArrowUpDown,
                 12.0,
                 muted_text,
             )))
         })
+        .when_some(trailing_actions, |row, actions| row.child(actions))
     }
 }
 
@@ -249,14 +387,22 @@ pub fn node(
         .w_full()
         .flex()
         .flex_col()
+        .when(tokens.is_modern_shell(), |el| el.pb(px(4.0)))
         .child(header)
         .when(!children.is_empty(), |row| {
-            row.child(motions.render(
-                key,
-                tokens,
-                div().w_full().flex().flex_col().children(children),
-                None,
-            ))
+            row.child(
+                motions.render(
+                    key,
+                    tokens,
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .when(tokens.is_modern_shell(), |list| list.gap(px(2.0)))
+                        .children(children),
+                    None,
+                ),
+            )
         })
         .into_any_element()
 }
@@ -275,7 +421,8 @@ pub fn terminal(
     let text_size = tokens.metrics.ui_text_xs;
     let icon_selector = format!("session-terminal-icon-{}", session_id.0);
     let label_selector = format!("session-terminal-label-{}", session_id.0);
-    session_item_surface(theme, active)
+    let modern = tokens.is_modern_shell();
+    session_item_surface(tokens, active)
         .id(SharedString::from(format!(
             "session-terminal-row-{}",
             session_id.0
@@ -284,13 +431,17 @@ pub fn terminal(
         .relative()
         .w_full()
         .h(px(item_height))
-        .pl(px(6.0))
-        .pr(px(8.0))
+        .pl(px(if modern { 8.0 } else { 6.0 }))
+        .pr(px(if modern { 6.0 } else { 8.0 }))
         .gap(px(6.0))
         .flex()
         .flex_row()
         .items_center()
-        .rounded(px(tokens.radii.sm))
+        .rounded(px(if modern {
+            tokens.radii.md.max(8.0)
+        } else {
+            tokens.radii.sm
+        }))
         .cursor_pointer()
         .child(
             div()
@@ -313,7 +464,11 @@ pub fn terminal(
                 } else {
                     gpui::FontWeight::NORMAL
                 })
-                .text_color(rgb(theme.text))
+                .text_color(rgb(if active {
+                    theme.text_heading
+                } else {
+                    theme.text_secondary
+                }))
                 .debug_selector(move || label_selector)
                 .child(text),
         )
@@ -342,6 +497,129 @@ pub fn terminal(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn open_page(
+    tokens: &ThemeTokens,
+    id_suffix: &str,
+    active: bool,
+    text: String,
+    icon: LucideIcon,
+    close: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    focus: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let theme = tokens.ui;
+    let item_height = item_height(tokens);
+    let text_size = tokens.metrics.ui_text_xs;
+    let modern = tokens.is_modern_shell();
+    let icon_color = if active {
+        rgb(theme.accent)
+    } else {
+        rgb(theme.text_muted)
+    };
+    session_item_surface(tokens, active)
+        .id(SharedString::from(format!("session-page-row-{id_suffix}")))
+        .group("session-page-item")
+        .relative()
+        .w_full()
+        .h(px(item_height))
+        .pl(px(if modern { 8.0 } else { 6.0 }))
+        .pr(px(if modern { 6.0 } else { 8.0 }))
+        .gap(px(6.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .rounded(px(if modern {
+            tokens.radii.md.max(8.0)
+        } else {
+            tokens.radii.sm
+        }))
+        .cursor_pointer()
+        .child(
+            div()
+                .w(px(14.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(glyph(icon, SESSION_TREE_CHILD_ICON_SIZE, icon_color)),
+        )
+        .child(
+            div()
+                .min_w(px(0.0))
+                .flex_1()
+                .truncate()
+                .text_size(px(text_size))
+                .font_weight(if active {
+                    gpui::FontWeight::MEDIUM
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .text_color(rgb(if active {
+                    theme.text_heading
+                } else {
+                    theme.text_secondary
+                }))
+                .child(text),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!(
+                    "session-page-close-{id_suffix}"
+                )))
+                .size(px(20.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(tokens.radii.sm))
+                .opacity(0.0)
+                .group_hover("session-page-item", |button| button.opacity(0.75))
+                .hover(move |button| button.opacity(1.0).bg(rgb(theme.bg_hover)))
+                .child(glyph(LucideIcon::X, 12.0, rgb(theme.text_muted)))
+                .on_mouse_down(MouseButton::Left, close)
+                .on_click(|_, _, cx| cx.stop_propagation()),
+        )
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Left, focus)
+        .into_any_element()
+}
+
+/// Renders only live terminal and open page rows under a Modern session node,
+/// keeping tree guides accurate when jump-host children continue below.
+#[allow(clippy::too_many_arguments)]
+pub fn active_page_segments<T, P>(
+    tokens: &ThemeTokens,
+    depth: usize,
+    ancestor_continues: &[bool],
+    continues: bool,
+    terminals: &[T],
+    pages: &[P],
+    mut terminal: impl FnMut(&T, usize) -> AnyElement,
+    mut page: impl FnMut(&P) -> AnyElement,
+) -> Vec<AnyElement> {
+    let mut remaining = terminals.len() + pages.len();
+    let mut children = Vec::with_capacity(remaining);
+    let guide = |last, child| {
+        tree_guide_child(
+            tokens,
+            TreeGuideMetrics::session_tree(),
+            depth,
+            ancestor_continues,
+            last,
+            child,
+        )
+    };
+    for (index, id) in terminals.iter().enumerate() {
+        remaining -= 1;
+        children.push(guide(!continues && remaining == 0, terminal(id, index + 1)));
+    }
+    for entry in pages {
+        remaining -= 1;
+        children.push(guide(!continues && remaining == 0, page(entry)));
+    }
+    children
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn action(
     tokens: &ThemeTokens,
     owner_key: &str,
@@ -357,9 +635,33 @@ pub fn action(
     let text_size = tokens.metrics.ui_text_xs;
     let idle_label_color = mix_rgb(theme.text, theme.text_muted, 0.42);
     let idle_icon_color = theme.text_muted;
+    let modern = tokens.is_modern_shell();
     let (hover_bg, hover_fg) = match variant {
-        SessionActionVariant::Primary => (theme.bg_hover, theme.text),
-        SessionActionVariant::Danger => (mix_rgb(theme.bg_hover, theme.error, 0.14), theme.error),
+        SessionActionVariant::Primary => (
+            if modern {
+                oxideterm_gpui_ui::control_soft_hover_color(tokens)
+            } else {
+                rgb(theme.bg_hover)
+            },
+            if modern {
+                theme.text_heading
+            } else {
+                theme.text
+            },
+        ),
+        SessionActionVariant::Danger => (
+            if modern {
+                rgba((theme.error << 8) | if theme.is_light() { 0x18 } else { 0x24 })
+            } else {
+                rgb(mix_rgb(theme.bg_hover, theme.error, 0.14))
+            },
+            theme.error,
+        ),
+    };
+    let active_surface = if theme.is_light() {
+        rgb(theme.bg_card)
+    } else {
+        rgb(theme.bg_elevated)
     };
     let row_selector = format!("session-action-row-{debug_key}");
     let icon_selector = format!("session-action-icon-{debug_key}");
@@ -373,24 +675,46 @@ pub fn action(
         .group("session-action-row")
         .h(px(item_height))
         .w_full()
-        .pl(px(6.0))
+        .pl(px(if modern { 8.0 } else { 6.0 }))
         .pr(px(8.0))
         .gap(px(6.0))
         .flex()
         .flex_row()
         .items_center()
         .relative()
-        .rounded(px(tokens.radii.sm))
+        .rounded(px(if modern {
+            tokens.radii.md.max(8.0)
+        } else {
+            tokens.radii.sm
+        }))
         .text_size(px(text_size))
-        .text_color(rgb(if active { theme.text } else { idle_label_color }))
+        .when(modern && active, |row| {
+            row.font_weight(gpui::FontWeight::MEDIUM)
+        })
+        .text_color(rgb(if active {
+            if modern {
+                theme.text_heading
+            } else {
+                theme.text
+            }
+        } else {
+            idle_label_color
+        }))
         .cursor_pointer()
-        // The active SFTP/IDE/forwards row keeps the selected
-        // background and accent icon; the rail is reserved for row
-        // selection.
-        .when(active, |row| {
+        .when(active && modern, |row| {
+            row.bg(active_surface)
+                .border_1()
+                .border_color(rgba(
+                    (theme.border_strong << 8) | if theme.is_light() { 0x88 } else { 0x78 },
+                ))
+                .shadow(oxideterm_gpui_ui::surface::modern_pill_shadow(tokens))
+        })
+        .when(active && !modern, |row| {
             row.bg(rgba((theme.accent << 8) | SESSION_ROW_SELECTED_BG_ALPHA))
         })
-        .hover(move |row| row.bg(rgb(hover_bg)).text_color(rgb(hover_fg)))
+        .when(!active || !modern, |row| {
+            row.hover(move |row| row.bg(hover_bg).text_color(rgb(hover_fg)))
+        })
         .debug_selector(move || row_selector)
         .child(
             div()

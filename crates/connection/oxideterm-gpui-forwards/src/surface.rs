@@ -1,22 +1,20 @@
 use gpui::prelude::*;
 
 use super::helpers::{
-    ForwardButtonVariant, ForwardRowCorners, forward_addresses, forwards_palette_alpha,
-    forwards_palette_color, forwards_theme_border, forwards_theme_border_half,
-    forwards_theme_card_bg, forwards_theme_card_surface, forwards_theme_hover_bg,
-    forwards_theme_panel_bg, forwards_theme_sunken_bg, forwards_theme_with_alpha,
-    forwards_transparent,
+    ForwardButtonVariant, ForwardRowCorners, forward_addresses, forwards_palette_color,
+    forwards_theme_border, forwards_theme_border_half, forwards_theme_card_bg,
+    forwards_theme_card_surface, forwards_theme_hover_bg, forwards_theme_panel_bg,
+    forwards_theme_sunken_bg, forwards_theme_with_alpha, forwards_transparent,
 };
 use super::{
     AnyElement, App, ButtonOptions, ButtonRadius, ButtonSize, ClipboardItem, Context,
     DefaultHasher, Duration, FORWARDS_PAGE_PADDING, FORWARDS_SECTION_GAP,
     FORWARDS_SECTION_LIST_ESTIMATED_HEIGHT, FORWARDS_SECTION_LIST_OVERSCAN,
     FORWARDS_TABLE_HEADER_H, FORWARDS_TABLE_ROW_H, FORWARDS_TABLE_ROW_LIST_OVERSCAN,
-    FORWARDS_TW_ALPHA_30, FORWARDS_TW_ALPHA_50, ForwardRule, ForwardStats, ForwardStatus,
-    ForwardType, ForwardingQuickAction, ForwardingRuntimeOperation, ForwardsView, Hash, HashMap,
-    Hasher, LucideIcon, MouseButton, NodeId, TW_BLUE_500, TW_CYAN_500, TW_GREEN_400, TW_ORANGE_400,
-    TW_ORANGE_500, TabId, TauriVirtualListSpec, ToolbarButtonOptions, UiButtonVariant, div, px,
-    rgb, rounded_shell_child_radius, sync_tauri_variable_list_state_by_signatures,
+    FORWARDS_TW_ALPHA_30, ForwardRule, ForwardStats, ForwardStatus, ForwardType,
+    ForwardingQuickAction, ForwardingRuntimeOperation, ForwardsView, Hash, Hasher, LucideIcon,
+    MouseButton, NodeId, TabId, TauriVirtualListSpec, ToolbarButtonOptions, UiButtonVariant, div,
+    px, rgb, rounded_shell_child_radius, sync_tauri_variable_list_state_by_signatures,
     tauri_virtual_list,
 };
 
@@ -134,7 +132,9 @@ impl ForwardsView {
         if forwarding_view.show_new_form {
             sections.push(ForwardsSection::CreateForm);
         }
-        if forwarding_view.error.is_some() {
+        // The create form already embeds `render_forwards_error` when open;
+        // avoid mounting a duplicate page-level error banner right underneath it.
+        if forwarding_view.error.is_some() && !forwarding_view.show_new_form {
             sections.push(ForwardsSection::Error);
         }
         if self.preview_focus.is_none() {
@@ -174,9 +174,15 @@ impl ForwardsView {
                 self.frame().node_ready.hash(&mut hasher);
             }
             ForwardsSection::Table | ForwardsSection::RemotePorts => {
+                if matches!(section, ForwardsSection::RemotePorts) {
+                    let ports = &self.frame().ports;
+                    ports.scan_unavailable.hash(&mut hasher);
+                    ports.port_scan_failed.hash(&mut hasher);
+                    ports.detected_ports.len().hash(&mut hasher);
+                }
                 let snapshot = &self.frame().runtime;
                 snapshot.rules.len().hash(&mut hasher);
-                for rule in &snapshot.rules {
+                for rule in snapshot.rules.iter() {
                     rule.id.hash(&mut hasher);
                     format!("{:?}", rule.status).hash(&mut hasher);
                 }
@@ -252,7 +258,7 @@ impl ForwardsView {
             ForwardsSection::PortDetection => self.render_port_detection_banner(
                 node_id,
                 tab_id,
-                self.frame().ports.new_ports.clone(),
+                &self.frame().ports.new_ports,
                 has_background,
                 cx,
             ),
@@ -263,15 +269,7 @@ impl ForwardsView {
             ForwardsSection::Separator => self.render_forwards_separator(has_background),
             ForwardsSection::Table => {
                 let snapshot = self.frame().runtime.clone();
-                self.render_forwards_table(
-                    node_id,
-                    tab_id,
-                    snapshot.rules,
-                    snapshot.stats_by_forward_id,
-                    snapshot.names,
-                    has_background,
-                    cx,
-                )
+                self.render_forwards_table(node_id, tab_id, snapshot, has_background, cx)
             }
             ForwardsSection::CreateForm => {
                 self.render_forward_create_form(node_id, tab_id, has_background, cx)
@@ -285,8 +283,8 @@ impl ForwardsView {
                 .map(|error| self.render_forwards_error(error))
                 .unwrap_or_else(|| div().into_any_element()),
             ForwardsSection::RemotePorts => {
-                let forwards = self.frame().runtime.clone().rules;
-                self.render_remote_ports_section(node_id, tab_id, &forwards, has_background, cx)
+                let forwards = &self.frame().runtime.rules;
+                self.render_remote_ports_section(node_id, tab_id, forwards, has_background, cx)
             }
         }
     }
@@ -299,6 +297,7 @@ impl ForwardsView {
         has_background: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = self.tokens.ui;
         div()
             .flex()
             .flex_col()
@@ -311,7 +310,7 @@ impl ForwardsView {
                     .gap(px(8.0))
                     .child(self.render_forwards_quick_button(
                         "forwards.quick.jupyter",
-                        TW_ORANGE_500,
+                        theme.warning,
                         node_id.clone(),
                         tab_id,
                         8888,
@@ -321,7 +320,7 @@ impl ForwardsView {
                     ))
                     .child(self.render_forwards_quick_button(
                         "forwards.quick.tensorboard",
-                        TW_BLUE_500,
+                        theme.info,
                         node_id.clone(),
                         tab_id,
                         6006,
@@ -331,7 +330,7 @@ impl ForwardsView {
                     ))
                     .child(self.render_forwards_quick_button(
                         "forwards.quick.vscode",
-                        TW_CYAN_500,
+                        theme.accent,
                         node_id,
                         tab_id,
                         8080,
@@ -410,23 +409,18 @@ impl ForwardsView {
         &self,
         node_id: NodeId,
         tab_id: TabId,
-        forwards: Vec<ForwardRule>,
-        stats_by_forward_id: HashMap<String, ForwardStats>,
-        names: HashMap<String, String>,
+        snapshot: crate::ForwardingViewSnapshot,
         has_background: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.tokens.ui;
-        let forward_count = forwards.len();
+        let forward_count = snapshot.rules.len();
         let show_new_form = self.state.read(cx).view.show_new_form;
-        self.sync_forwards_table_row_list_state(&forwards, cx);
+        self.sync_forwards_table_row_list_state(&snapshot.rules, cx);
         let table_row_state = self.state.read(cx).table_row_list_state.clone();
         let table_row_spec = self.forwards_table_row_list_spec();
         let workspace = cx.entity();
         let row_node_id = node_id;
-        let row_stats_by_forward_id = stats_by_forward_id;
-
-        let row_forwards = forwards.clone();
         let row_has_background = has_background;
         div()
             .flex()
@@ -444,8 +438,11 @@ impl ForwardsView {
                             .gap(px(8.0))
                             .when(self.preview_focus.is_none(), |bar| {
                                 bar.child(self.render_forward_icon_button(
+                                    "forward-refresh-list",
                                     LucideIcon::RefreshCcw,
                                     theme.text_muted,
+                                    self.i18n.t("fileManager.refresh"),
+                                    None,
                                     has_background,
                                     move |this, _event, _window, cx| {
                                         this.request(crate::ForwardsRequest::Refresh, None, cx);
@@ -487,73 +484,88 @@ impl ForwardsView {
                             ),
                     ),
             )
-            .child(
-                forwards_theme_card_surface(
-                    div()
-                        .min_h(px(100.0))
-                        .w_full()
-                        .overflow_hidden()
-                        .rounded(px(self.tokens.radii.lg))
-                        .border_1()
-                        .border_color(forwards_theme_border(theme.border, has_background))
-                        .bg(forwards_theme_card_bg(theme.bg_card, has_background)),
-                    theme.bg_card,
-                )
-                .child(self.render_forward_table_header(has_background))
-                .when(forwards.is_empty(), |table| {
-                    table.child(
-                        div()
-                            .h(px(120.0))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(12.0))
-                            .rounded_b(px(rounded_shell_child_radius(self.tokens.radii.lg)))
-                            .text_size(px(self.tokens.metrics.ui_text_sm))
-                            .text_color(rgb(theme.text_muted))
-                            .child(Self::render_lucide_icon(
-                                LucideIcon::ArrowUpDown,
-                                40.0,
-                                forwards_theme_with_alpha(theme.text_muted, FORWARDS_TW_ALPHA_30),
-                            ))
-                            .child(
-                                self.render_forward_ui_text(
+            .child({
+                let modern = self.tokens.is_modern_shell();
+                let card_radius = if modern {
+                    self.tokens.radii.lg.max(10.0)
+                } else {
+                    self.tokens.radii.lg
+                };
+                let card = div()
+                    .min_h(px(100.0))
+                    .w_full()
+                    .overflow_hidden()
+                    .rounded(px(card_radius))
+                    .when(modern, |el| el.clip_rounded())
+                    .border_1()
+                    .border_color(if modern {
+                        oxideterm_gpui_ui::control_border_color(&self.tokens)
+                    } else {
+                        forwards_theme_border(theme.border, has_background)
+                    })
+                    .bg(forwards_theme_card_bg(theme.bg_card, has_background));
+                let card = if modern {
+                    card
+                } else {
+                    forwards_theme_card_surface(card, theme.bg_card)
+                };
+                card.child(self.render_forward_table_header(has_background))
+                    .when(forward_count == 0, |table| {
+                        table.child(
+                            div()
+                                .h(px(120.0))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(12.0))
+                                .rounded_b(px(rounded_shell_child_radius(card_radius)))
+                                .text_size(px(self.tokens.metrics.ui_text_sm))
+                                .text_color(rgb(theme.text_muted))
+                                .child(Self::render_lucide_icon(
+                                    LucideIcon::ArrowUpDown,
+                                    40.0,
+                                    forwards_theme_with_alpha(
+                                        theme.text_muted,
+                                        FORWARDS_TW_ALPHA_30,
+                                    ),
+                                ))
+                                .child(self.render_forward_ui_text(
                                     self.i18n.t("forwards.table.no_forwards"),
-                                ),
-                            ),
-                    )
-                })
-                .when(!row_forwards.is_empty(), |table| {
-                    table.child(
-                        div()
-                            .h(px(forward_count as f32 * FORWARDS_TABLE_ROW_H))
-                            .child(tauri_virtual_list(
-                                table_row_state,
-                                table_row_spec,
-                                move |index, _window, cx| {
-                                    let Some(rule) = row_forwards.get(index).cloned() else {
-                                        return div().into_any_element();
-                                    };
-                                    let node_id = row_node_id.clone();
-                                    let stats = row_stats_by_forward_id.get(&rule.id).cloned();
-                                    workspace.update(cx, |this, cx| {
-                                        this.render_forward_row(
-                                            node_id,
-                                            tab_id,
-                                            names.get(&rule.id).cloned(),
-                                            rule,
-                                            stats,
-                                            index + 1 == forward_count,
-                                            row_has_background,
-                                            cx,
-                                        )
-                                    })
-                                },
-                            )),
-                    )
-                }),
-            )
+                                )),
+                        )
+                    })
+                    .when(forward_count != 0, |table| {
+                        table.child(
+                            div()
+                                .h(px(forward_count as f32 * FORWARDS_TABLE_ROW_H))
+                                .child(tauri_virtual_list(
+                                    table_row_state,
+                                    table_row_spec,
+                                    move |index, _window, cx| {
+                                        let Some(rule) = snapshot.rules.get(index).cloned() else {
+                                            return div().into_any_element();
+                                        };
+                                        let node_id = row_node_id.clone();
+                                        let stats =
+                                            snapshot.stats_by_forward_id.get(&rule.id).cloned();
+                                        workspace.update(cx, |this, cx| {
+                                            this.render_forward_row(
+                                                node_id,
+                                                tab_id,
+                                                snapshot.names.get(&rule.id).cloned(),
+                                                rule,
+                                                stats,
+                                                index + 1 == forward_count,
+                                                row_has_background,
+                                                cx,
+                                            )
+                                        })
+                                    },
+                                )),
+                        )
+                    })
+            })
             .into_any_element()
     }
 
@@ -580,28 +592,34 @@ impl ForwardsView {
 
     fn render_forward_table_header(&self, has_background: bool) -> AnyElement {
         let theme = self.tokens.ui;
-        self.forward_row_base(
-            FORWARDS_TABLE_HEADER_H,
-            forwards_theme_panel_bg(theme.bg_panel, has_background),
-            ForwardRowCorners::Top,
-        )
-        .border_b_1()
-        .border_color(forwards_theme_border(theme.border, has_background))
-        .text_size(px(self.tokens.metrics.ui_text_sm))
-        .text_color(rgb(theme.text_muted))
-        .child(self.forward_cell(1.2, self.i18n.t("ssh_tunnel.name")))
-        .child(self.forward_cell(0.9, self.i18n.t("forwards.table.type")))
-        .child(self.forward_cell(1.35, self.i18n.t("forwards.table.local_address")))
-        .child(self.forward_cell(1.35, self.i18n.t("forwards.table.remote_address")))
-        .child(self.forward_cell(1.6, self.i18n.t("forwards.table.status")))
-        .child(
-            div()
-                .w(px(128.0))
-                .pr(px(16.0))
-                .text_align(gpui::TextAlign::Right)
-                .child(self.render_forward_ui_text(self.i18n.t("forwards.table.actions"))),
-        )
-        .into_any_element()
+        let modern = self.tokens.is_modern_shell();
+        let header_bg = if modern && !has_background && theme.is_light() {
+            rgb(theme.bg_secondary)
+        } else {
+            forwards_theme_panel_bg(theme.bg_panel, has_background)
+        };
+        self.forward_row_base(FORWARDS_TABLE_HEADER_H, header_bg, ForwardRowCorners::Top)
+            .border_b_1()
+            .border_color(if modern {
+                oxideterm_gpui_ui::hairline_divider_color(&self.tokens, has_background)
+            } else {
+                forwards_theme_border(theme.border, has_background)
+            })
+            .text_size(px(self.tokens.metrics.ui_text_sm))
+            .text_color(rgb(theme.text_muted))
+            .child(self.forward_cell(1.2, self.i18n.t("ssh_tunnel.name")))
+            .child(self.forward_cell(0.9, self.i18n.t("forwards.table.type")))
+            .child(self.forward_cell(1.35, self.i18n.t("forwards.table.local_address")))
+            .child(self.forward_cell(1.35, self.i18n.t("forwards.table.remote_address")))
+            .child(self.forward_cell(1.6, self.i18n.t("forwards.table.status")))
+            .child(
+                div()
+                    .w(px(128.0))
+                    .pr(px(16.0))
+                    .text_align(gpui::TextAlign::Right)
+                    .child(self.render_forward_ui_text(self.i18n.t("forwards.table.actions"))),
+            )
+            .into_any_element()
     }
 
     fn render_forward_row(
@@ -654,8 +672,14 @@ impl ForwardsView {
                 .gap(px(4.0))
                 .when(active, |actions| {
                     actions.child(self.render_forward_icon_button(
+                        (
+                            gpui::ElementId::from("forward-stop"),
+                            rule_for_stop.id.clone(),
+                        ),
                         LucideIcon::Square,
                         theme.text_muted,
+                        self.i18n.t("forwards.actions.stop"),
+                        None,
                         has_background,
                         {
                             let node_id = node_id.clone();
@@ -679,8 +703,14 @@ impl ForwardsView {
                     actions
                         .when(self.preview_focus.is_none(), |actions| {
                             actions.child(self.render_forward_icon_button(
+                                (
+                                    gpui::ElementId::from("forward-restart"),
+                                    rule_for_restart.id.clone(),
+                                ),
                                 LucideIcon::Play,
                                 theme.text_muted,
+                                self.i18n.t("forwards.actions.restart"),
+                                None,
                                 has_background,
                                 {
                                     let node_id = node_id.clone();
@@ -701,8 +731,14 @@ impl ForwardsView {
                             ))
                         })
                         .child(self.render_forward_icon_button(
+                            (
+                                gpui::ElementId::from("forward-edit"),
+                                rule_for_edit.id.clone(),
+                            ),
                             LucideIcon::Pencil,
                             theme.text_muted,
+                            self.i18n.t("forwards.actions.edit"),
+                            None,
                             has_background,
                             move |this, _event, _window, cx| {
                                 this.open_forward_edit_form(rule_for_edit.clone(), cx);
@@ -716,15 +752,21 @@ impl ForwardsView {
                         div()
                             .px_2()
                             .text_size(px(self.tokens.metrics.ui_text_xs))
-                            .text_color(forwards_palette_alpha(TW_ORANGE_400, FORWARDS_TW_ALPHA_50))
+                            .text_color(rgb(theme.warning))
                             .child(self.render_forward_ui_text(
                                 self.i18n.t("forwards.actions.will_recover"),
                             )),
                     )
                 })
                 .child(self.render_forward_icon_button(
+                    (
+                        gpui::ElementId::from("forward-delete"),
+                        rule_for_delete.id.clone(),
+                    ),
                     LucideIcon::Trash2,
-                    theme.text_muted,
+                    theme.error,
+                    self.i18n.t("forwards.actions.delete"),
+                    Some(gpui::rgba((theme.error << 8) | 0x1f)),
                     has_background,
                     move |this, _event, _window, cx| {
                         this.state.update(cx, |forwarding, cx| {
@@ -777,7 +819,7 @@ impl ForwardsView {
                     },
                     12.0,
                     if copied {
-                        forwards_palette_color(TW_GREEN_400)
+                        rgb(self.tokens.ui.success)
                     } else {
                         rgb(self.tokens.ui.text_muted)
                     },

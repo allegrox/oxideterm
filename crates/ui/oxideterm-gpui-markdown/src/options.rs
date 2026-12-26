@@ -12,6 +12,7 @@ pub const MARKDOWN_IMAGE_CACHE_ID: &str = "oxideterm-markdown-images";
 /// Options that control markdown rendering behaviour.
 #[derive(Clone, Debug)]
 pub struct MarkdownOptions {
+    pub code_windows: Option<crate::highlight::CodeWindows>,
     pub scroll_sync: Option<crate::scroll_sync::MarkdownScrollSync>,
     pub(crate) code_source: Option<crate::model::SourceSpan>,
     pub(crate) list_depth: usize,
@@ -107,6 +108,9 @@ pub struct MarkdownOptions {
     pub mermaid_expand_label: String,
     pub mermaid_loading_label: String,
     pub code_action_label: String,
+    pub code_copy_label: String,
+    pub code_copied_label: String,
+    pub callout_labels: [String; 5],
 }
 
 impl Default for MarkdownOptions {
@@ -124,6 +128,7 @@ impl MarkdownOptions {
     /// Build markdown renderer options from UI metrics.
     pub fn from_metrics(metrics: UiMetrics) -> Self {
         Self {
+            code_windows: None,
             scroll_sync: None,
             code_source: None,
             list_depth: 0,
@@ -166,6 +171,15 @@ impl MarkdownOptions {
             math_stroke_width: 1.5,
             mermaid_error_prefix: "Unsupported Mermaid diagram".to_string(),
             code_action_label: "RUN".into(),
+            code_copy_label: "COPY".into(),
+            code_copied_label: "COPIED".into(),
+            callout_labels: [
+                "NOTE".into(),
+                "TIP".into(),
+                "IMPORTANT".into(),
+                "WARNING".into(),
+                "CAUTION".into(),
+            ],
             mermaid_expand_label: "EXPAND".to_string(),
             mermaid_loading_label: "Rendering diagram…".to_string(),
         }

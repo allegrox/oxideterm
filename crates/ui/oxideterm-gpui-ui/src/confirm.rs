@@ -1,6 +1,6 @@
 use gpui::{
-    AnyElement, App, BoxShadow, MouseButton, MouseDownEvent, ParentElement, Styled, Window, div,
-    point, prelude::*, px, rgb, rgba, svg,
+    AnyElement, App, MouseButton, MouseDownEvent, ParentElement, Styled, Window, div, point,
+    prelude::*, px, rgb, rgba, svg,
 };
 use oxideterm_theme::ThemeTokens;
 
@@ -167,7 +167,6 @@ use crate::modal::{
 const CONFIRM_DIALOG_WIDTH: f32 = 384.0; // Tauri useConfirm max-w-sm
 const CONFIRM_BORDER_ALPHA: u32 = 0x99; // Tauri border-theme-border/60
 const CONFIRM_DIVIDER_ALPHA: u32 = 0x66; // Tauri border-theme-border/40
-const CONFIRM_SHADOW_ALPHA: u32 = 0x66; // Tauri shadow-black/40
 const CONFIRM_ICON_BG_ALPHA: u32 = 0x1a; // Tauri bg-*-500/10
 const CONFIRM_ICON_RING_ALPHA: u32 = 0x33; // Tauri ring-*-500/20
 const CONFIRM_ACTION_HOVER_ALPHA: u32 = 0x1a; // Tauri hover:bg-*-500/10
@@ -256,20 +255,35 @@ pub fn confirm_dialog_with_focus_motion(
 
     let id = id.into();
     let visible = phase == crate::motion::ExitPhase::Visible;
+    let modern = tokens.is_modern_shell();
+    let dialog_radius = if modern {
+        tokens.radii.lg.max(12.0)
+    } else {
+        tokens.radii.lg
+    };
+    let dialog_border = if modern {
+        if theme.is_light() {
+            rgba((theme.border_strong << 8) | 0xb8)
+        } else {
+            rgba(0xffffff22)
+        }
+    } else {
+        rgba((theme.border << 8) | CONFIRM_BORDER_ALPHA)
+    };
     let card =
         crate::surface::material_surface(tokens, div(), crate::surface::MaterialRole::Dialog)
+            .id(gpui::ElementId::NamedChild(
+                std::sync::Arc::new(id.clone()),
+                "dialog".into(),
+            ))
+            .role(gpui::Role::Dialog)
             .w(px(CONFIRM_DIALOG_WIDTH))
-            .rounded(px(tokens.radii.lg))
+            .rounded(px(dialog_radius))
             .overflow_hidden()
+            .when(modern, |card| card.clip_rounded())
             .border_1()
-            .border_color(rgba((theme.border << 8) | CONFIRM_BORDER_ALPHA))
-            .shadow(vec![BoxShadow {
-                color: rgba((TW_BLACK << 8) | CONFIRM_SHADOW_ALPHA).into(),
-                offset: point(px(0.0), px(16.0)),
-                blur_radius: px(32.0),
-                spread_radius: px(0.0),
-                inset: false,
-            }])
+            .border_color(dialog_border)
+            .shadow(crate::surface::theme_overlay_shadow(tokens))
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
@@ -352,6 +366,11 @@ pub fn confirm_dialog_with_focus_motion(
                                 edge: SplitFooterButtonEdge::Left,
                             },
                         )
+                        .id(gpui::ElementId::NamedChild(
+                            std::sync::Arc::new(id.clone()),
+                            "cancel".into(),
+                        ))
+                        .role(gpui::Role::Button)
                         .debug_selector({
                             let id = id.clone();
                             move || format!("{id}-cancel")
@@ -383,6 +402,11 @@ pub fn confirm_dialog_with_focus_motion(
                                 edge: SplitFooterButtonEdge::Right,
                             },
                         )
+                        .id(gpui::ElementId::NamedChild(
+                            std::sync::Arc::new(id.clone()),
+                            "confirm".into(),
+                        ))
+                        .role(gpui::Role::Button)
                         .debug_selector({
                             let id = id.clone();
                             move || format!("{id}-confirm")

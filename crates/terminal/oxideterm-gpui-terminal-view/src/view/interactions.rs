@@ -50,7 +50,8 @@ impl TerminalView {
         // Let the platform finish a composition (including Enter/Escape) before
         // interpreting keys as terminal input. AltGr can arrive as Control+Alt.
         if !self.composition.text.is_empty()
-            || event.prefer_character_input
+            || (event.prefer_character_input
+                && crate::input::application_keypad(key, self.mode()).is_none())
             || (m.control && m.alt && key.key_char.is_some())
         {
             return false;
@@ -204,6 +205,28 @@ impl TerminalView {
         }
     }
 
+    fn report_point(
+        &self,
+        position: Point<Pixels>,
+        point: TerminalPoint,
+        mode: TermMode,
+    ) -> TerminalPoint {
+        if !mode.contains(TermMode::PIXEL_MOUSE) {
+            return point;
+        }
+        let Some((bounds, scale)) = self.viewport else {
+            return point;
+        };
+        let local = position - bounds.origin;
+        crate::input::pixel_mouse_point(
+            f32::from(local.x) - TERMINAL_CONTENT_PADDING,
+            f32::from(local.y) - TERMINAL_CONTENT_PADDING,
+            scale,
+            self.metrics.cell_width_f32() * self.size.cols as f32,
+            self.metrics.line_height_f32() * self.size.rows as f32,
+        )
+    }
+
     fn point_at(&self, position: Point<Pixels>) -> Option<TerminalPoint> {
         let (bounds, _) = self.viewport?;
         let local = position
@@ -211,6 +234,12 @@ impl TerminalView {
             - point(px(TERMINAL_CONTENT_PADDING), px(TERMINAL_CONTENT_PADDING));
         let row = ((local.y / self.metrics.line_height) as usize).min(self.size.rows - 1);
         let visual = ((local.x / self.metrics.cell_width) as usize).min(self.size.cols - 1);
+        let visual = visual
+            / self
+                .snapshot
+                .lines
+                .get(row)
+                .map_or(1, |r| r.hints.column_scale());
         let col = self
             .snapshot
             .lines
@@ -275,6 +304,7 @@ impl TerminalView {
         {
             cx.emit(TerminalViewEvent::OpenUrl(link.target.to_string()));
         } else if mouse_mode(mode, m.shift) {
+            let point = self.report_point(event.position, point, mode);
             if let Some(bytes) = mouse_button_report(point, event.button, m, true, mode) {
                 self.pointer.reported_button = Some(event.button);
                 self.pointer.last_report = Some(point);
@@ -343,6 +373,7 @@ impl TerminalView {
         if self.pointer.selecting && event.pressed_button == Some(MouseButton::Left) {
             self.drag_to(point, cx);
         } else if mouse_mode(mode, event.modifiers.shift) {
+            let point = self.report_point(event.position, point, mode);
             if self.pointer.last_report != Some(point)
                 && let Some(bytes) =
                     mouse_moved_report(point, event.pressed_button, event.modifiers, mode)
@@ -372,6 +403,7 @@ impl TerminalView {
             return;
         };
         if self.pointer.reported_button == Some(event.button) {
+            let point = self.report_point(event.position, point, self.mode());
             self.pointer.reported_button = None;
             self.pointer.last_report = None;
             if let Some(bytes) =
@@ -400,24 +432,31 @@ impl TerminalView {
             TouchPhase::Started | TouchPhase::Moved => {}
         }
         let height = self.metrics.line_height;
-        self.pointer.scroll_remainder += event.delta.pixel_delta(height).y;
+        let mode = self.mode();
+        let report_mouse = mouse_mode(mode, event.modifiers.shift);
+        let alternate = mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
+            && !event.modifiers.shift;
+        self.pointer.scroll_remainder += match event.delta {
+            gpui::ScrollDelta::Pages(pages) if !report_mouse && !alternate => {
+                height * (pages.y * self.size.rows.saturating_sub(1).max(1) as f32)
+            }
+            _ => event.delta.pixel_delta(height).y,
+        };
         let rows = (self.pointer.scroll_remainder / height) as i32;
         if rows == 0 {
             return;
         }
         self.pointer.scroll_remainder -= height * rows as f32;
-        let mode = self.mode();
-        if mouse_mode(mode, event.modifiers.shift) {
+        if report_mouse {
             if let Some(point) = self.point_at(event.position)
-                && let Some(bytes) = mouse_scroll_report(point, event, mode)
+                && let Some(bytes) =
+                    mouse_scroll_report(self.report_point(event.position, point, mode), event, mode)
             {
                 cx.emit(TerminalViewEvent::SendBytes(
                     bytes.repeat(rows.unsigned_abs() as usize),
                 ));
             }
-        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
-            && !event.modifiers.shift
-        {
+        } else if alternate {
             cx.emit(TerminalViewEvent::SendBytes(alt_scroll(rows)));
         } else {
             self.scroll_grid(rows, cx);

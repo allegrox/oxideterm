@@ -71,6 +71,10 @@ impl WorkspaceRuntimeEntity {
             .collect()
     }
 
+    pub fn has_ssh_terminal_for_node(&self, node_id: &NodeId) -> bool {
+        self.terminal_ssh_nodes.values().any(|id| id == node_id)
+    }
+
     pub fn ssh_terminal_session_ids_for_node(&self, node_id: &NodeId) -> Vec<TerminalSessionId> {
         let mut session_ids = self
             .terminal_ssh_nodes
@@ -246,7 +250,8 @@ impl WorkspaceRuntimeEntity {
                 .pending_reconnect_cascade_nodes
                 .iter()
                 .any(|step| step.node_id == *id)
-            || self.reconnect_pipeline_active_node.as_ref() == Some(id)
-            || self.reconnect_requeue_tasks.contains_key(id)
+            || self.reconnect_roots.contains(id)
+            || self.reconnect_cascade_in_flight.contains_key(id)
+            || self.reconnect_waiting_connections.contains_key(id)
     }
 }

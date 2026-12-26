@@ -13,24 +13,91 @@ pub(in crate::workspace) use oxideterm_gpui_connections::saved_auth::{
 };
 
 impl WorkspaceApp {
-    pub(in crate::workspace) fn mark_saved_connection_used_for_node(
+    pub(in crate::workspace) fn queue_ssh_open_writes(
         &mut self,
-        node_id: &NodeId,
-        connection_id: &str,
+        used: Vec<(NodeId, String)>,
+        tree: bool,
+        cx: &mut Context<Self>,
     ) {
-        let refresh_consent = self
-            .ssh_nodes
-            .get(node_id)
-            .and_then(|node| node.pending_auth_save_target.as_ref())
-            .zip(self.connection_store.get(connection_id))
-            .is_some_and(|(target, connection)| target.is_current(connection));
-        if matches!(self.connection_store.mark_used(connection_id), Ok(true))
-            && refresh_consent
-            && let Some(connection) = self.connection_store.get(connection_id)
-            && let Some(node) = self.ssh_nodes.get_mut(node_id)
-        {
-            // Recency touches change updated_at; preserve consent only after checking the previous record.
-            node.pending_auth_save_target = Some(SavedAuthSaveTarget::new(connection));
+        if used.is_empty() && !tree {
+            return;
+        }
+        let scheduled = self.tab_host.update(cx, |host, _| {
+            host.ssh_usage.extend(used);
+            host.ssh_tree_dirty |= tree;
+            host.ssh_flush_task.is_some()
+        });
+        if scheduled {
+            return;
+        }
+        // Use one fixed, bounded window for a burst of opens and closes. Structural
+        // edits remain durable immediately; shutdown drains the last usage batch.
+        let task = cx.spawn(async move |weak, cx| {
+            gpui::Timer::after(std::time::Duration::from_millis(120)).await;
+            let _ = weak.update(cx, |workspace, cx| {
+                if workspace.drain_ssh_writes(cx) {
+                    let writer = workspace.session_retention.tree_writer.clone();
+                    cx.background_executor()
+                        .spawn(async move { writer.flush() })
+                        .detach();
+                }
+            });
+        });
+        self.tab_host
+            .update(cx, |host, _| host.ssh_flush_task = Some(task));
+    }
+
+    pub(in crate::workspace) fn flush_ssh_open_writes(&mut self, cx: &mut gpui::App) {
+        self.drain_ssh_writes(cx);
+        self.session_retention.tree_writer.flush();
+    }
+
+    fn drain_ssh_writes(&mut self, cx: &mut gpui::App) -> bool {
+        let (used, tree) = self.tab_host.update(cx, |host, _| {
+            host.ssh_flush_task = None;
+            (
+                std::mem::take(&mut host.ssh_usage),
+                std::mem::take(&mut host.ssh_tree_dirty),
+            )
+        });
+        self.mark_saved_connections_used(&used);
+        tree && self.enqueue_session_tree_snapshot()
+    }
+
+    pub(in crate::workspace) fn mark_saved_connections_used(
+        &mut self,
+        opened: &[(NodeId, String)],
+    ) {
+        if opened.is_empty() {
+            return;
+        }
+        // Only carry existing consent across our own timestamp changes.
+        let refresh = opened
+            .iter()
+            .filter(|(node_id, id)| {
+                self.ssh_nodes
+                    .get(node_id)
+                    .and_then(|node| node.pending_auth_save_target.as_ref())
+                    .is_some_and(|target| {
+                        self.connection_store
+                            .get(id)
+                            .is_some_and(|connection| target.is_current(connection))
+                    })
+            })
+            .collect::<Vec<_>>();
+        if !matches!(
+            self.connection_store
+                .mark_used_batch(opened.iter().map(|(_, id)| id.as_str())),
+            Ok(true)
+        ) {
+            return;
+        }
+        for (node_id, id) in refresh {
+            if let Some(connection) = self.connection_store.get(id)
+                && let Some(node) = self.ssh_nodes.get_mut(node_id)
+            {
+                node.pending_auth_save_target = Some(SavedAuthSaveTarget::new(connection));
+            }
         }
     }
 

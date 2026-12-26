@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="../../docs/media/readme-header/de.png" alt="OxideTerm — Ein kostenloser, nativer SSH-Client für die Arbeit auf entfernten Servern." width="920">
+<img src="../../docs/media/readme-header/en.png" alt="OxideTerm — Ein kostenloser, nativer SSH-Client für die Arbeit auf entfernten Servern." width="920">
 
 ---
 
@@ -15,6 +15,7 @@
 [**Herunterladen**](https://github.com/AnalyseDeCircuit/oxideterm/releases/latest) ·
 [**Dokumentation**](https://oxideterm.app) ·
 [**Änderungsprotokoll**](../../.github/release-notes/stable-changelog.md) ·
+[**FAQ**](#faq) ·
 [**Problem melden**](https://github.com/AnalyseDeCircuit/oxideterm/issues)
 
 [English](../../README.md) | [简体中文](README.zh-Hans.md) | [繁體中文](README.zh-Hant.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Français](README.fr.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Italiano](README.it.md) | [Português](README.pt-BR.md) | [Tiếng Việt](README.vi.md)
@@ -34,7 +35,7 @@ OxideTerm ist ein kostenloser, quelloffener nativer SSH-Client für macOS, Windo
 - **Hosts einfach mitnehmen.** Import aus `~/.ssh/config` sowie aus SecureCRT, Xshell, Termius, MobaXterm, WindTerm, Electerm, FinalShell und XTerminal, mit Vorschau vor dem Speichern.
 - **Läuft überall, verbindet sich mit allem.** macOS, Windows und Linux (x64, ARM64, RISC-V, LoongArch64) sowie [iOS & Android](https://github.com/AnalyseDeCircuit/OxideTerm-mobile). SSH, SFTP, RDP/VNC/SPICE, Mosh, Eternal Terminal, Docker, seriell, Telnet und BLE, von älteren OpenSSH-Servern bis zu Post-Quantum-KEX und SM2/SM3/SM4 (GMSSL).
 - **Aktiv gepflegt und regelmäßig aktualisiert.**
-- **Sparsam beim Arbeitsspeicher.** Auf der GPU gezeichnet mit [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), dem Framework hinter Zed. Kein Electron, kein WebView, kein GC. Etwa 81 MB im Leerlauf auf macOS und 24 MB auf Windows, mit komprimiertem Scrollback.
+- **Sparsam beim Arbeitsspeicher.** Auf der GPU gezeichnet mit [GPUI](https://gpui.rs/), dem Framework hinter Zed. Kein Electron, kein WebView, kein GC. Etwa 81 MB im Leerlauf auf macOS und 24 MB auf Windows, mit komprimiertem Scrollback.
 - **Ganz nach Wunsch.** Getrennte App- und Terminal-Themes, integrierter Theme-Editor, Milchglas, Bild- und Videohintergründe und bis zu 16 Split-Bereiche pro Tab.
 - **Offline-tauglich, KI optional.** Ein Schalter oder das Flag `--offline` deaktiviert Update-Prüfungen, Versionsverlauf und Anfragen an den Plugin-Marktplatz, während lokale und Intranet-Verbindungen weiter funktionieren, passend für abgeschottete Netze. KI bleibt aus, bis Sie sie einschalten. Kein Konto und keine Telemetrie, so oder so.
 - **Gemacht für Coding-Agenten.** Claude Code und Codex verbinden sich über ACP, andere Agent-CLIs starten mit einem Klick, und über MCP können Agenten offene Terminals lesen und sich mit Hosts verbinden, mit widerrufbaren Berechtigungen. Dazu `SKILL.md`-Skills und eine integrierte Remote-IDE.
@@ -401,6 +402,23 @@ Die [Dokumentation](https://oxideterm.app) erläutert weitere Funktionen. Zum Se
 
 ---
 
+<a id="faq"></a>
+
+## Häufige Fragen (FAQ)
+
+- **Erfordert OxideTerm ein Konto, Telemetrie oder KI?**
+  Nein. Es gibt weder Konten noch Telemetrie, und OxideSens AI ist standardmäßig deaktiviert. Mit `--offline` (oder dem Offline-Modus in den Einstellungen) werden Update-Prüfungen, Versionshistorie und Plugin-Marktplatz-Anfragen abgeschaltet, während lokale und Intranet-Verbindungen weiterlaufen.
+- **Wo werden Passwörter und private Schlüssel gespeichert?**
+  Zugangsdaten landen im System-Schlüsselbund (macOS Keychain, Windows Credential Manager oder Linux libsecret), und Geheimnisse im Arbeitsspeicher werden beim Freigeben genullt. Normale Einstellungsdateien enthalten nur unkritische Metadaten und sichere Referenzen.
+- **Kann ich bestehende Hosts importieren?**
+  Ja. Importieren Sie direkt aus `~/.ssh/config`, SecureCRT, Xshell, Termius, MobaXterm, WindTerm, Electerm, FinalShell, XTerminal, PuTTY und `.oxide`-Paketen mit Vorschau vor dem Speichern.
+- **Was tun, wenn das Fenster nicht gerendert wird oder leer bleibt?**
+  Starten Sie OxideTerm mit `OXIDETERM_RENDER_PROFILE=compatibility` und prüfen Sie die [Fehlerbehebung](../user-guide/en/troubleshooting.md) für GPU-, Wayland/X11- und IME-Hinweise.
+- **Wo finde ich CLI-, Plugin-API- und MCP-Dokumentation?**
+  Siehe [CLI-Referenz](../user-guide/en/cli.md), [Plugin-Entwicklung & API-Leitfaden](../user-guide/en/plugin-development.md), [KI- & MCP-Leitfaden](../user-guide/en/ai-and-mcp.md) sowie das vollständige [Benutzerhandbuch](../user-guide/en/README.md).
+
+---
+
 <a id="build-from-source"></a>
 
 ## Aus dem Quellcode bauen
@@ -478,7 +496,7 @@ Vielen Dank an alle, die OxideTerm verbessern.
 OxideTerm baut auf folgenden Open-Source-Projekten auf:
 
 - [russh](https://github.com/warp-tech/russh) und [aws-lc-rs](https://github.com/aws/aws-lc-rs): SSH und Kryptografie
-- [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui): GPU-Oberflächenframework des Zed-Editors
+- [GPUI](https://gpui.rs/): GPU-Oberflächenframework des Zed-Editors
 - [Alacritty](https://github.com/alacritty/alacritty): Grundlage für die Bildschirmverwaltung, das native PTY und die Referenztests der [OxideTerm-Terminal-Engine](../../crates/terminal/oxideterm-terminal-engine/UPSTREAM.md)
 - [portable-pty](https://github.com/wez/wezterm/tree/main/pty): lokale Shells, unter Windows mit ConPTY
 - [Tokio](https://tokio.rs): asynchrone Laufzeit

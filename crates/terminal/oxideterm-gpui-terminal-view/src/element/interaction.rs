@@ -5,7 +5,9 @@ use std::ops::Range;
 // Weak identities prevent an allocator address from masquerading as a cache hit.
 #[derive(Default)]
 pub(super) struct PanePaintCache {
+    pub blink: [Option<TextBlink>; 2],
     pub base: Weak<TerminalElementLayout>,
+    pub frame_key: Option<u64>,
     pub interaction: InteractionLayers,
     pub rows: Vec<Weak<TerminalRowLayout>>,
     pub geometry: Option<(
@@ -20,7 +22,112 @@ pub(super) struct PanePaintCache {
     pub timestamps: gpui::PaintSegments,
     pub timestamp_origin: Option<gpui::Point<Pixels>>,
     pub backgrounds: gpui::PaintSegments,
-    pub edges: Vec<Vec<bool>>,
+    pub highlights: gpui::PaintSegments,
+    pub edges: EdgeMask,
+    pub spare_edges: EdgeMask,
+}
+
+// Dropping the pane cache or its last affected row cancels the clock.
+pub(super) struct TextBlink {
+    pub visibility: gpui::PaintVisibility,
+    _task: gpui::Task<()>,
+}
+
+impl TextBlink {
+    pub(super) fn new(window: &gpui::Window, cx: &gpui::App, millis: u64) -> Self {
+        let visibility = gpui::PaintVisibility::new(window, true);
+        let layer = visibility.clone();
+        let task = cx.spawn(async move |cx| {
+            let mut shown = true;
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(millis))
+                    .await;
+                shown = !shown;
+                cx.update(|cx| layer.set_visible(shown, cx));
+            }
+        });
+        Self {
+            visibility,
+            _task: task,
+        }
+    }
+}
+
+// One flat bitmap per buffer, without a viewport-width limit. An empty
+// buffer means the solid backdrop permits enhancement everywhere.
+#[derive(Default)]
+pub(crate) struct EdgeMask {
+    cols: usize,
+    words: Vec<u64>,
+}
+
+impl EdgeMask {
+    pub(super) fn reset(&mut self, rows: usize, cols: usize) {
+        self.cols = cols;
+        self.words.clear();
+        self.words.resize(rows * cols.div_ceil(64), 0);
+    }
+
+    pub(super) fn matches(&self, rows: usize, cols: usize) -> bool {
+        self.cols == cols && self.words.len() == rows * cols.div_ceil(64)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    pub(super) fn row(&self, row: usize) -> &[u64] {
+        let stride = self.cols.div_ceil(64);
+        let start = row * stride;
+        self.words.get(start..start + stride).unwrap_or_default()
+    }
+
+    pub(super) fn clear_row(&mut self, row: usize) {
+        let stride = self.cols.div_ceil(64);
+        let start = row * stride;
+        self.words[start..start + stride].fill(0);
+    }
+
+    #[inline]
+    fn masks(cols: usize, col: usize, cells: usize) -> impl Iterator<Item = (usize, u64)> {
+        let end = col.saturating_add(cells).min(cols);
+        let start = col.min(end);
+        (start / 64..end.div_ceil(64)).map(move |i| {
+            let left = start.saturating_sub(i * 64);
+            let right = (i * 64 + 64).saturating_sub(end);
+            (i, (u64::MAX << left) & (u64::MAX >> right))
+        })
+    }
+
+    pub(super) fn exclude(&mut self, row: usize, col: usize, cells: usize) {
+        let base = row * self.cols.div_ceil(64);
+        if base >= self.words.len() {
+            return;
+        }
+        for (i, mask) in Self::masks(self.cols, col, cells) {
+            self.words[base + i] |= mask;
+        }
+    }
+
+    // Report both excluded and clear cells for mixed word/selection runs.
+    #[inline]
+    pub(super) fn coverage(&self, row: usize, col: usize, cells: usize) -> (bool, bool) {
+        let words = self.row(row);
+        if words.is_empty() {
+            return (false, true);
+        }
+        let mut excluded = false;
+        let mut clear = false;
+        for (i, mask) in Self::masks(self.cols, col, cells) {
+            excluded |= words[i] & mask != 0;
+            clear |= !words[i] & mask != 0;
+            if excluded && clear {
+                break;
+            }
+        }
+        (excluded, clear)
+    }
 }
 
 #[derive(Default)]
@@ -220,7 +327,13 @@ impl<H: 'static> TerminalElement<H> {
         {
             return vec![];
         }
-        let persistent = persistent_link_ranges_for_rows(&self.snapshot, link.row..link.row + 1);
+        let persistent = if let Some(cache) = &self.layout_cache {
+            cache
+                .borrow_mut()
+                .persistent_at_row(&self.snapshot, link.row)
+        } else {
+            persistent_link_ranges_for_rows(&self.snapshot, link.row..link.row + 1)
+        };
         let visual = self
             .bidi_enabled
             .then(|| visual_line_for_row_if_bidi(row))

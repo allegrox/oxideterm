@@ -385,18 +385,32 @@ fn text_input_with_content_align_and_viewport(
             && !ghost.is_empty()
     });
 
+    let modern = tokens.is_modern_shell();
+    let unfocused_border = if modern {
+        if theme.is_light() {
+            crate::surface::color_with_alpha(theme.border_strong, 0x52)
+        } else {
+            rgba(0xffffff1a)
+        }
+    } else {
+        crate::surface::control_border_color(tokens)
+    };
     div()
         .h(px(tokens.metrics.ui_control_height))
         .px(px(tokens.metrics.ui_control_padding_x))
         .flex()
         .items_center()
-        .rounded(px(tokens.radii.md))
-        .bg(rgba((theme.bg_sunken << 8) | 0xd9))
+        .rounded(px(if modern {
+            tokens.radii.md.max(8.0)
+        } else {
+            tokens.radii.md
+        }))
+        .bg(crate::surface::control_field_fill_color(tokens))
         .border_1()
         .border_color(if view.focused {
             rgba((theme.accent << 8) | 0xff)
         } else {
-            rgba((theme.border << 8) | 0x80)
+            unfocused_border
         })
         .text_size(px(tokens.metrics.ui_text_sm))
         .text_color(if visually_empty {

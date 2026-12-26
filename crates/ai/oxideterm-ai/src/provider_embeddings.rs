@@ -203,6 +203,7 @@ pub fn resolve_chat_embedding_api_key<'a>(
 pub async fn embed_texts(
     provider: &AiProviderView,
     api_key: Option<&SharedAiProviderKey>,
+    custom_headers: Option<&crate::SharedAiProviderHeaders>,
     model: &str,
     texts: Vec<String>,
 ) -> Result<Vec<Vec<f32>>> {
@@ -212,38 +213,56 @@ pub async fn embed_texts(
     // This is the single outbound boundary for document chunks and search
     // queries. Consume and clear each raw allocation before provider dispatch.
     let texts = sanitize_embedding_texts(texts);
-    dispatch_sanitized_embeddings(provider, api_key, model, texts).await
+    dispatch_sanitized_embeddings(provider, api_key, custom_headers, model, texts).await
 }
 
 #[cfg(not(target_family = "wasm"))]
 pub async fn embed_query_text(
     provider: &AiProviderView,
     api_key: Option<&SharedAiProviderKey>,
+    custom_headers: Option<&crate::SharedAiProviderHeaders>,
     model: &str,
     query: &str,
 ) -> Result<Vec<Vec<f32>>> {
     // A query remains borrowed by the local keyword search, so sanitize it
     // directly at this boundary without first cloning the raw query.
     let texts = sanitize_embedding_query(query);
-    dispatch_sanitized_embeddings(provider, api_key, model, texts).await
+    dispatch_sanitized_embeddings(provider, api_key, custom_headers, model, texts).await
 }
 
 #[cfg(not(target_family = "wasm"))]
 async fn dispatch_sanitized_embeddings(
     provider: &AiProviderView,
     api_key: Option<&SharedAiProviderKey>,
+    custom_headers: Option<&crate::SharedAiProviderHeaders>,
     model: &str,
     texts: Vec<String>,
 ) -> Result<Vec<Vec<f32>>> {
-    match provider.provider_type.as_str() {
+    let expected = texts.len();
+    let vectors = match provider.provider_type.as_str() {
         "openai" | "openai_compatible" => {
-            embed_openai_compatible(provider, api_key, model, texts).await
+            embed_openai_compatible(provider, api_key, custom_headers, model, texts).await
         }
-        "ollama" => embed_ollama(provider, api_key, model, texts).await,
+        "ollama" => embed_ollama(provider, api_key, custom_headers, model, texts).await,
         provider_type => Err(anyhow!(
             "unsupported embedding provider type: {provider_type}"
         )),
+    }?;
+    validate_embeddings(&vectors, expected)?;
+    Ok(vectors)
+}
+#[cfg(not(target_family = "wasm"))]
+fn validate_embeddings(vectors: &[Vec<f32>], expected: usize) -> Result<()> {
+    let dim = vectors.first().map_or(0, Vec::len);
+    if vectors.len() != expected
+        || dim == 0
+        || vectors
+            .iter()
+            .any(|v| v.len() != dim || !v.iter().all(|n| n.is_finite()))
+    {
+        return Err(anyhow!("Unexpected embedding count or dimensions"));
     }
+    Ok(())
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -299,10 +318,11 @@ fn ai_embedding_reason(
 async fn embed_openai_compatible(
     provider: &AiProviderView,
     api_key: Option<&SharedAiProviderKey>,
+    custom_headers: Option<&crate::SharedAiProviderHeaders>,
     model: &str,
     texts: Vec<String>,
 ) -> Result<Vec<Vec<f32>>> {
-    let client = crate::provider_proxy::client(Some(&provider.id)).await?;
+    let client = crate::provider_proxy::client(Some(&provider.id), custom_headers).await?;
     let base_url = &provider.base_url;
     let url = format!("{}/embeddings", base_url.trim_end_matches('/'));
     let mut request = client
@@ -313,6 +333,7 @@ async fn embed_openai_compatible(
     if let Some(api_key) = api_key.as_ref().filter(|key| !key.is_empty()) {
         request = request.bearer_auth(api_key.as_str());
     }
+    let request = crate::provider_headers::apply_custom_headers(request, custom_headers)?;
     let response = request.send().await.map_err(|error| {
         anyhow!(
             "failed to connect to embedding provider: {}",
@@ -326,8 +347,15 @@ async fn embed_openai_compatible(
     }
     let parsed: OpenAiEmbeddingResponse =
         serde_json::from_str(&body).context("Invalid embedding response")?;
+    ordered_vectors(parsed)
+}
+#[cfg(not(target_family = "wasm"))]
+fn ordered_vectors(parsed: OpenAiEmbeddingResponse) -> Result<Vec<Vec<f32>>> {
     let mut data = parsed.data;
-    data.sort_by_key(|item| item.index);
+    data.sort_unstable_by_key(|item| item.index);
+    if data.iter().enumerate().any(|(i, item)| item.index != i) {
+        return Err(anyhow!("Invalid embedding response indices"));
+    }
     Ok(data.into_iter().map(|item| item.embedding).collect())
 }
 
@@ -335,10 +363,11 @@ async fn embed_openai_compatible(
 async fn embed_ollama(
     provider: &AiProviderView,
     api_key: Option<&SharedAiProviderKey>,
+    custom_headers: Option<&crate::SharedAiProviderHeaders>,
     model: &str,
     texts: Vec<String>,
 ) -> Result<Vec<Vec<f32>>> {
-    let client = crate::provider_proxy::client(Some(&provider.id)).await?;
+    let client = crate::provider_proxy::client(Some(&provider.id), custom_headers).await?;
     let base_url = &provider.base_url;
     let url = format!("{}/api/embed", base_url.trim_end_matches('/'));
     let mut request = client
@@ -349,6 +378,7 @@ async fn embed_ollama(
     if let Some(api_key) = api_key.as_ref().filter(|key| !key.is_empty()) {
         request = request.bearer_auth(api_key.as_str());
     }
+    let request = crate::provider_headers::apply_custom_headers(request, custom_headers)?;
     let response = request.send().await.map_err(|error| {
         anyhow!(
             "failed to connect to Ollama embedding endpoint: {}",
@@ -390,6 +420,30 @@ struct OllamaEmbeddingResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn embedding_rows_must_correspond_to_each_input_once() {
+        let response = |indices: &[usize]| OpenAiEmbeddingResponse {
+            data: indices
+                .iter()
+                .map(|&index| OpenAiEmbeddingItem {
+                    index,
+                    embedding: vec![index as f32],
+                })
+                .collect(),
+        };
+        assert_eq!(
+            ordered_vectors(response(&[1, 0])).unwrap(),
+            vec![vec![0.0], vec![1.0]]
+        );
+        for bad in [[0, 0], [0, 2]] {
+            assert!(ordered_vectors(response(&bad)).is_err());
+        }
+        assert!(validate_embeddings(&[vec![1.]], 2).is_err());
+        assert!(validate_embeddings(&[vec![1.], vec![2., 3.]], 2).is_err());
+        assert!(validate_embeddings(&[vec![]], 1).is_err());
+    }
 
     #[test]
     fn embedding_boundary_redacts_chunks_and_queries_before_provider_dispatch() {

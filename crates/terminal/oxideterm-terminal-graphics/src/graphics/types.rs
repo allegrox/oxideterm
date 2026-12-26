@@ -156,6 +156,14 @@ impl PartialEq for KittyFileTransmissionControl {
 
 impl Eq for KittyFileTransmissionControl {}
 
+/// Live resource limits are independent of transport capabilities and file grants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphicsLimits {
+    pub pixel_limit: u32,
+    /// Zero consumes the protocols without decoding payloads.
+    pub storage_limit_mb: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct GraphicsOptions {
     pub enabled: bool,
@@ -166,6 +174,13 @@ pub struct GraphicsOptions {
     pub storage_limit_mb: u32,
     pub show_placeholder: bool,
     pub kitty_file_transmission: KittyFileTransmissionControl,
+}
+
+impl GraphicsOptions {
+    pub fn set_limits(&mut self, limits: GraphicsLimits) {
+        self.pixel_limit = limits.pixel_limit;
+        self.storage_limit_mb = limits.storage_limit_mb;
+    }
 }
 
 impl PartialEq for GraphicsOptions {
@@ -218,7 +233,7 @@ pub struct TerminalImageData {
     pub rgba: Arc<[u8]>,
     /// Shares the admission with every snapshot and renderer retaining these pixels.
     pub memory: Option<ImageMemoryLease>,
-    pub frames: Vec<TerminalImageFrame>,
+    pub frames: TerminalImageFrames,
     pub animation: TerminalImageAnimationState,
     pub name: Option<String>,
 }
@@ -238,6 +253,38 @@ impl PartialEq for TerminalImageData {
     }
 }
 impl Eq for TerminalImageData {}
+
+/// Metadata-only updates can share the frame table with prior snapshots.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TerminalImageFrames(Arc<Vec<TerminalImageFrame>>);
+impl std::ops::Deref for TerminalImageFrames {
+    type Target = Vec<TerminalImageFrame>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for TerminalImageFrames {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+impl From<Vec<TerminalImageFrame>> for TerminalImageFrames {
+    fn from(v: Vec<TerminalImageFrame>) -> Self {
+        Self(Arc::new(v))
+    }
+}
+impl FromIterator<TerminalImageFrame> for TerminalImageFrames {
+    fn from_iter<I: IntoIterator<Item = TerminalImageFrame>>(it: I) -> Self {
+        Vec::from_iter(it).into()
+    }
+}
+impl<'a> IntoIterator for &'a TerminalImageFrames {
+    type Item = &'a TerminalImageFrame;
+    type IntoIter = std::slice::Iter<'a, TerminalImageFrame>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct TerminalImageFrame {
@@ -435,23 +482,30 @@ pub struct GraphicsIngress {
     options: GraphicsOptions,
     state: ParserState,
     utf8_remaining: u8,
+    opaque_osc: bool,
     next_image_id: u64,
     // Continuations have no stream ID; only one transfer can be pending.
     kitty_chunks: Option<Box<KittyChunkAssembly>>,
     kitty_images: HashMap<TerminalImageId, TerminalImageData>,
     kitty_numbers: HashMap<(bool, u32), Vec<TerminalImageId>>,
     kitty_wire_ids: HashMap<(bool, u32), TerminalImageId>,
-    kitty_placements: Vec<TerminalImagePlacement>,
+    kitty_placements: KittyPlacements,
+    wire_by_image: HashMap<TerminalImageId, (bool, u32)>,
+    next_wire: [u32; 2],
+    number_by_image: HashMap<TerminalImageId, (bool, u32)>,
+    placeholder_count: usize,
+    dirty_rows: std::collections::HashSet<(bool, i32)>,
+    sixel_spare: Vec<TerminalImagePlacement>,
     sixel_placements: Vec<TerminalImagePlacement>,
     sixel_state: Option<Box<SixelState>>,
     next_placement_serial: u64,
     grid_events: Option<oxideterm_terminal_engine_core::screen::graphics::GraphicsGridEvents>,
     alternate_screen: bool,
     placeholder_rows: HashMap<(bool, i32), Vec<IndexedPlaceholder>>,
-    placeholder_rendered: HashMap<u64, TerminalImagePlacement>,
+    placeholder_rendered: RenderedPlaceholders,
     placeholders_changed: bool,
     placeholder_index_incomplete: bool,
-    image_order: VecDeque<(TerminalImageId, usize)>,
+    image_order: ImageOrder,
     storage_bytes: usize,
     sync_buffer: Option<Zeroizing<Vec<u8>>>,
     sync_deadline: Option<web_time::Instant>,

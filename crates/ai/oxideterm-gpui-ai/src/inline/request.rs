@@ -40,7 +40,7 @@ impl AiWorkspaceEntity {
         let has_response = !panel.response.trim().is_empty();
         match keystroke.key.as_str() {
             "escape" => Close,
-            "enter" if composing => Handled,
+            _ if composing && (submit || insert) => Handled,
             _ if submit && !panel.loading => {
                 if has_response {
                     Execute
@@ -163,6 +163,8 @@ pub fn resolve_terminal_ai_inline_config(
         base_url: provider.base_url,
         model: model.clone(),
         api_key: None,
+        custom_header_names: provider.custom_header_names,
+        custom_headers: None,
         max_response_tokens: None,
         reasoning_effort: Some(reasoning_effort),
         safety_mode: AiPolicySafetyMode::Default,

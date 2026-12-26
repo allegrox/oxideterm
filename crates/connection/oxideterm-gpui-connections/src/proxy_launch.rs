@@ -171,6 +171,7 @@ impl ConnectionFlowEntity {
 
     pub fn next_proxy_chain_request(
         &mut self,
+        runtime: tokio::runtime::Handle,
         router: &NodeRouter,
         store: &ConnectionStore,
         i18n: &I18n,
@@ -183,6 +184,7 @@ impl ConnectionFlowEntity {
                     let inline = self.set_form_feedback(Some(true), Some(message.clone()), cx);
                     if let Some(context) = self.take_proxy_connect_preflight_context(cx) {
                         crate::workers::preflight_tree_step(
+                            runtime,
                             router.clone(),
                             step,
                             context,
@@ -233,7 +235,7 @@ impl ConnectionFlowEntity {
                                             preflight_attempt_id: None,
                                             ssh_tools: connection.options.ssh_tools,
                                             origin,
-                                            terminal: connection.options.terminal.clone(),
+                                            terminal: connection.options.ssh_terminal(),
                                             dedicated_new_terminal_connection: connection
                                                 .options
                                                 .dedicated_new_terminal_connection,

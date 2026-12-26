@@ -228,7 +228,6 @@ impl WorkspaceApp {
         }
 
         self.register_terminal_pane(pane_id, detached.session_id, pane.clone(), window, cx);
-        self.refresh_native_plugin_terminal_hooks(cx);
         self.insert_tab(
             Tab {
                 id: tab_id,
@@ -247,6 +246,7 @@ impl WorkspaceApp {
         if self.detached_local_terminals.is_empty() {
             self.detached_local_terminals_popover_open = false;
         }
+        self.dismiss_sidebar_overlay(cx);
         pane.update(cx, |pane, cx| pane.focus(window, cx));
         self.reveal_active_tab(window, cx);
         self.push_command_palette_toast(
@@ -279,7 +279,18 @@ impl WorkspaceApp {
         if let Some(detached) = self.detached_local_terminals.remove(&session_id) {
             self.release_public_mcp_terminal_for_closed_session(session_id, cx);
             self.close_plugin_connection_terminal(&detached.session, cx);
-            detached.session.lock().shutdown();
+            let mut terminal = detached.session.lock();
+            if let Some(clear) = terminal.forget_resume() {
+                cx.background_executor()
+                    .spawn(async move {
+                        if clear.save().is_err() {
+                            tracing::warn!("Could not remove protected program resume data");
+                        }
+                    })
+                    .detach();
+            }
+            terminal.shutdown();
+            drop(terminal);
         }
         self.ai.authority.update(cx, |runtime, _cx| {
             runtime.revoke_terminal_session(session_id);
@@ -340,7 +351,9 @@ impl WorkspaceApp {
         .bg(rgba(
             (theme.bg_elevated << 8) | DETACHED_TERMINAL_POPOVER_ALPHA,
         ))
-        .shadow_lg()
+        .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(
+            &self.tokens,
+        ))
         .child(
             div()
                 .flex()
@@ -387,7 +400,12 @@ impl WorkspaceApp {
         )
         .child(list);
 
-        Some(popover.into_any_element())
+        // Keep the footer anchor but paint and hit-test above the adjacent workspace panes.
+        Some(
+            deferred(oxideterm_gpui_ui::modal::overlay_content_boundary(popover))
+                .with_priority(oxideterm_gpui_ui::modal::TAURI_POPOVER_LAYER_PRIORITY)
+                .into_any_element(),
+        )
     }
 
     fn sync_detached_local_terminal_order(&mut self) {
@@ -519,6 +537,7 @@ impl WorkspaceApp {
                             .rounded(px(self.tokens.radii.sm))
                             .cursor_pointer()
                             .hover(|button| button.bg(rgba((theme.accent << 8) | 0x33)))
+                            .debug_selector(|| "restore-local-terminal".into())
                             .child(Self::render_lucide_icon(
                                 LucideIcon::Play,
                                 12.0,

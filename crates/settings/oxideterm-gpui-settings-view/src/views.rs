@@ -119,6 +119,8 @@ impl SettingsViews {
                 | SettingsInput::AiProviderName(_)
                 | SettingsInput::AiProviderBaseUrl(_)
                 | SettingsInput::AiProviderNewModel(_)
+                | SettingsInput::AiProviderNewHeaderKey(_)
+                | SettingsInput::AiProviderNewHeaderValue(_)
         ) {
             self.ai_providers.update(cx, |_, cx| cx.notify());
         } else if crate::terminal_triggers::is_terminal_trigger_input(input) {
@@ -165,7 +167,7 @@ impl SettingsViews {
                     return gpui::div().into_any_element();
                 };
                 let section = oxideterm_settings_model::SettingsSectionId::AppearanceBackground;
-                let prepared = prepare(section, cx);
+                let prepared = prepare(section, &Default::default(), cx);
                 page(section, prepared, cx)
                     .map(|frame| frame.render(&state, section, cx))
                     .unwrap_or_else(|| gpui::div().into_any_element())

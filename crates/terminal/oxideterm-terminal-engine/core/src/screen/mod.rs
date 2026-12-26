@@ -28,12 +28,16 @@ use crate::ansi::{
 };
 
 pub mod cell;
+mod dec;
+pub use dec::{TERMINAL_EMULATION_MODES, TerminalEmulationMode};
 pub mod color;
 pub mod graphics;
 pub mod search;
 mod batch;
 pub mod damage;
 mod handler;
+mod sizing;
+mod reports;
 mod input;
 #[cfg(test)]
 mod tests;
@@ -71,7 +75,12 @@ const INITIAL_TABSTOPS: usize = 8;
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    pub struct TermMode: u32 {
+    pub struct TermMode: u64 {
+        const VT52 = 1 << 32;
+        const X10_MOUSE = 1 << 36;
+        const REVERSE_VIDEO = 1 << 33;
+        const REVERSE_WRAP = 1 << 34;
+        const BACKARROW = 1 << 35;
         const NONE                    = 0;
         const SHOW_CURSOR             = 1;
         const APP_CURSOR              = 1 << 1;
@@ -101,13 +110,17 @@ bitflags! {
         const GRAPHEME_CLUSTER        = 1 << 25;
         const MODIFY_OTHER_KEYS       = 1 << 26;
         const MODIFY_OTHER_KEYS_ALL   = 1 << 27;
-        const MOUSE_MODE              = Self::MOUSE_REPORT_CLICK.bits() | Self::MOUSE_MOTION.bits() | Self::MOUSE_DRAG.bits();
+        const LR_MARGIN              = 1 << 28;
+        const PIXEL_MOUSE            = 1 << 29;
+        const IN_BAND_RESIZE         = 1 << 30;
+        const MIME_PASTE            = 1 << 31;
+        const MOUSE_MODE              = Self::MOUSE_REPORT_CLICK.bits() | Self::MOUSE_MOTION.bits() | Self::MOUSE_DRAG.bits() | Self::X10_MOUSE.bits();
         const KITTY_KEYBOARD_PROTOCOL = Self::DISAMBIGUATE_ESC_CODES.bits()
                                       | Self::REPORT_EVENT_TYPES.bits()
                                       | Self::REPORT_ALTERNATE_KEYS.bits()
                                       | Self::REPORT_ALL_KEYS_AS_ESC.bits()
                                       | Self::REPORT_ASSOCIATED_TEXT.bits();
-         const ANY                    = u32::MAX;
+         const ANY                    = u64::MAX;
     }
 }
 
@@ -168,6 +181,16 @@ pub struct BatchStats {
 }
 
 pub struct Term<T> {
+    cell_pixels: (u16, u16),
+    area_pixels: Option<(u32, u32)>,
+    dec: dec::State,
+    legacy_keys: crate::attributes::LegacyKeys,
+    terminal_name: Option<Box<str>>,
+    sized_bottom: [usize; 2],
+    // An off-screen block can return to the viewport on vertical growth.
+    sized_used: bool,
+    signals: Option<crate::signals::Signals>,
+    mime: Option<Box<crate::clipboard::Transfer>>,
     #[cfg(feature = "bench")]
     pub batch_stats: BatchStats,
 
@@ -190,8 +213,12 @@ pub struct Term<T> {
     /// Opposite of the active grid. While the alternate screen buffer is active, this will be the
     /// primary grid. Otherwise it is the alternate screen buffer.
     inactive_grid: Grid<Cell>,
+    // Cursor positions and templates live in their respective grids. DECSC
+    // also saves the selected charset, origin and wrap modes for each grid.
+    saved_modes: [Option<(CharsetIndex, TermMode)>; 2],
     history_identity: u64,
     history_switches: u64,
+    full_damage_revision: u64,
     pub(crate) saved_history_clears: usize,
 
     /// Index into `charsets`, pointing to what ASCII is currently being mapped to.
@@ -207,6 +234,10 @@ pub struct Term<T> {
     ///
     /// Range going from top to bottom of the terminal, indexed from the top of the viewport.
     scroll_region: Range<Line>,
+    horizontal: Range<usize>,
+    mouse_shapes: [Vec<&'static str>; 2],
+    last_notification: Option<web_time::Instant>,
+    pending_notifications: Vec<(zeroize::Zeroizing<Vec<u8>>, crate::event::NotificationWhen)>,
 
     /// Modified terminal colors.
     colors: Colors,
@@ -248,6 +279,9 @@ pub struct Term<T> {
 /// Configuration options for the [`Term`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
+    /// The host supplies its release version; the engine crate is versioned separately.
+    pub program_version: Option<&'static str>,
+
     /// The maximum amount of scrolling history.
     pub scrolling_history: usize,
 
@@ -267,6 +301,7 @@ pub struct Config {
 
     /// OSC52 support mode.
     pub osc52: Osc52,
+    pub local_resume: bool,
 
     /// Unicode grapheme width policy for DEC Mode 2027.
     pub unicode_width_policy: UnicodeWidthPolicy,
@@ -276,11 +311,13 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             scrolling_history: 10000,
+            program_version: None,
             semantic_escape_chars: SEMANTIC_ESCAPE_CHARS.to_owned(),
             default_cursor_style: Default::default(),
             vi_mode_cursor_style: Default::default(),
             kitty_keyboard: Default::default(),
             osc52: Default::default(),
+            local_resume: false,
             unicode_width_policy: Default::default(),
         }
     }
@@ -305,6 +342,56 @@ pub enum Osc52 {
 }
 
 impl<T> Term<T> {
+    #[inline]
+    fn partial_width(&self) -> bool {
+        self.horizontal.start != 0 || self.horizontal.end != self.columns()
+    }
+
+    #[inline]
+    fn left_limit(&self) -> usize {
+        if self.grid.cursor.point.column.0 < self.horizontal.start { 0 } else { self.horizontal.start }
+    }
+
+    #[inline]
+    fn write_limit(&self) -> usize {
+        if self.dec.line_modes {return self.line_columns(self.grid.cursor.point.line);}
+        if self.grid.cursor.point.column.0 >= self.horizontal.end { self.columns() } else { self.horizontal.end }
+    }
+
+    fn scroll_rectangle(&mut self, origin: Line, count: usize, down: bool) where T: EventListener {
+        let height = (self.scroll_region.end - origin).0 as usize;
+        let count = count.min(height);
+        if count == 0 { return; }
+        let cols = self.horizontal.clone();
+        let blank = Cell::from(self.grid.cursor.template.bg);
+        // Whole-row rotation would move the side columns and publish bogus
+        // history. Split any wide pairs crossing the cuts before moving cells.
+        for i in 0..height {
+            let line = origin + i;
+            self.split_wide_at(line, cols.start);
+            self.split_wide_at(line, cols.end);
+        }
+        for i in 0..height {
+            let dest = origin + if down { height - i - 1 } else { i };
+            let source = if down { dest - count } else { dest + count };
+            if i + count < height {
+                for col in cols.clone() {
+                    let cell = mem::take(self.grid[source].cell_mut(Column(col)));
+                    *self.grid[dest].cell_mut(Column(col)) = cell;
+                }
+            } else {
+                self.grid[dest].cells_mut(cols.clone()).fill(blank.clone());
+            }
+            self.damage.damage_line(dest.0 as usize, cols.start.saturating_sub(1), cols.end.min(self.columns() - 1));
+        }
+        self.record_graphics_change(graphics::GraphicsGridChange::ScrollRect {
+            alternate: self.mode.contains(TermMode::ALT_SCREEN),
+            top: origin.0, bottom: self.scroll_region.end.0, left: cols.start, right: cols.end,
+            delta: if down { count as i32 } else { -(count as i32) },
+        });
+        self.selection = None;
+    }
+
     pub fn graphics_events(&mut self) -> graphics::GraphicsGridEvents {
         let events = self.graphics_events.get_or_insert_with(Default::default).clone();
         events
@@ -344,7 +431,7 @@ impl<T> Term<T> {
     fn shift_sixel_columns(&self, line: i32, start: usize, count: usize, insert: bool) {
         if let Some(events) = &self.graphics_events {
             let delta = if insert { count as i32 } else { -(count as i32) };
-            events.shift_sixel(self.mode.contains(TermMode::ALT_SCREEN), line, start, self.columns(), delta);
+            events.shift_sixel(self.mode.contains(TermMode::ALT_SCREEN), line, start, self.write_limit(), delta);
         }
     }
     #[inline]
@@ -393,13 +480,28 @@ impl<T> Term<T> {
             #[cfg(feature = "bench")]
             batch_stats: BatchStats::default(),
             inactive_grid,
+            saved_modes: [None; 2],
             history_identity: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             },
             history_switches: 0,
+            full_damage_revision: 0,
             saved_history_clears: 0,
             scroll_region,
+            horizontal: 0..num_cols,
+            mouse_shapes: Default::default(),
+            cell_pixels: dimensions.cell_pixels(),
+            area_pixels: None,
+            dec: dec::State::default(),
+            legacy_keys: Default::default(),
+            terminal_name:None,
+            sized_bottom: [0; 2],
+            sized_used: false,
+            signals: None,
+            mime: None,
+            last_notification: None,
+            pending_notifications: Vec::new(),
             event_proxy,
             damage,
             resize_generation: 0,
@@ -488,12 +590,31 @@ impl<T> Term<T> {
 
     /// Resets the terminal damage information.
     pub fn reset_damage(&mut self) {
+        // A full snapshot may reset damage without first calling damage().
+        // The next batched write starts at this cursor, not the last queried one.
+        self.damage.last_cursor = self.grid.cursor.point;
         self.damage.reset(self.columns());
+    }
+
+    /// Swap a temporary display row without invalidating scrollback revisions.
+    pub fn swap_preview_row(&mut self, line: Line, row: &mut crate::grid::Row<Cell>) {
+        assert!(line.0 >= 0 && (line.0 as usize) < self.screen_lines() && row.len() == self.columns());
+        self.grid.swap_visible_row(line, row);
+    }
+
+    /// A speculative row changed without writing to the authoritative grid.
+    pub fn damage_preview_row(&mut self, line: Line) {
+        if let Ok(row) = usize::try_from(line.0)
+            && row < self.screen_lines()
+        {
+            self.damage.damage_line(row, 0, self.columns() - 1);
+        }
     }
 
     /// Forces the next damage query to report the full viewport, e.g. after palette changes.
     #[inline]
     pub fn mark_fully_damaged(&mut self) {
+        self.full_damage_revision = self.full_damage_revision.wrapping_add(1);
         self.damage.full = true;
         if let Some(events) = &self.graphics_events
             && events.has_placeholders()
@@ -658,7 +779,9 @@ impl<T> Term<T> {
                 tab_mode = true;
             }
 
-            if !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+            if !cell.flags.intersects(
+                Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER | Flags::MULTI_SPACER,
+            ) {
                 // Push cells primary character.
                 text.push(cell.c);
 
@@ -699,7 +822,7 @@ impl<T> Term<T> {
 
     /// Access to the raw grid data structure.
     pub fn grid(&self) -> &Grid<Cell> {
-        &self.grid
+        self.visible_page()
     }
 
     pub fn history_identity(&self) -> u64 {
@@ -710,13 +833,44 @@ impl<T> Term<T> {
         self.history_switches
     }
 
+    /// A dispatch may consume only a partial control, a protocol reply or
+    /// synchronized bytes. None require a new frame until display state moves.
+    pub fn display_stamp(&self) -> impl PartialEq + use<T> {
+        (
+            self.history_switches, self.grid.history_revision(), self.full_damage_revision,
+            self.grid.display_offset(), self.grid.cursor.point, self.cursor_style(), self.mode,
+            self.mouse_cursor(),
+        )
+    }
+
+    pub fn mouse_cursor(&self) -> Option<&'static str> {
+        self.mouse_shapes[usize::from(self.mode.contains(TermMode::ALT_SCREEN))].last().copied()
+    }
+
     /// Primary-screen annotations survive a resize while an alternate screen is active.
     pub fn primary_grid(&self) -> &Grid<Cell> {
         if self.mode.contains(TermMode::ALT_SCREEN) {
-            &self.inactive_grid
+            self.dec.inactive.first(&self.inactive_grid)
         } else {
-            &self.grid
+            self.dec.pages.first(&self.grid)
         }
+    }
+
+    pub fn clipboard_deadline(&self) -> Option<web_time::Instant> {
+        self.mime.as_ref()?.deadline()
+    }
+
+    pub fn expire_clipboard(&mut self) where T: EventListener {
+        if let Some(mime)=self.mime.as_mut(){mime.expire(&self.event_proxy);}
+    }
+
+    /// Forget peer-owned capabilities before reusing a terminal for a different stream.
+    pub fn finish_peer(&mut self) {
+        self.clear_downloads();
+        self.mime = None;
+        self.signals = None;
+        self.mode
+            .remove(TermMode::IN_BAND_RESIZE | TermMode::MIME_PASTE | TermMode::PIXEL_MOUSE);
     }
 
     pub fn resize_generation(&self) -> u64 {
@@ -725,11 +879,7 @@ impl<T> Term<T> {
 
     /// Alternate-screen scrolling must not move primary-screen annotations.
     pub fn primary_scrolled_out_lines(&self) -> usize {
-        if self.mode.contains(TermMode::ALT_SCREEN) {
-            self.inactive_grid.scrolled_out_lines()
-        } else {
-            self.grid.scrolled_out_lines()
-        }
+        self.primary_grid().scrolled_out_lines()
     }
 
     /// Mutable access to the raw grid data structure.
@@ -742,6 +892,7 @@ impl<T> Term<T> {
         mem::size_of::<Self>()
             .saturating_add(self.grid.memory_bytes())
             .saturating_add(self.inactive_grid.memory_bytes())
+            .saturating_add(self.page_memory_bytes())
     }
 
     /// Start a new shell's modes without erasing the preceding session's output.
@@ -752,6 +903,10 @@ impl<T> Term<T> {
         if self.mode.contains(TermMode::ALT_SCREEN) {
             self.swap_alt();
         }
+        if let Some(signals) = self.signals.take() {
+            signals.reset(&self.event_proxy, true);
+        }
+        self.restore_first_page();
         let empty = Grid::new(self.screen_lines(), self.columns(), 0);
         let mut grid = mem::replace(&mut self.grid, empty);
         self.reset_state();
@@ -768,20 +923,57 @@ impl<T> Term<T> {
     }
 
     /// Resize terminal to new dimensions.
-    pub fn resize<S: Dimensions>(&mut self, size: S) {
+    fn report_geometry(&self)
+    where
+        T: EventListener,
+    {
+        if !self.mode.contains(TermMode::IN_BAND_RESIZE) {
+            return;
+        }
+        let (width, height) = self.cell_pixels;
+        let (rows, cols) = (self.screen_lines(), self.columns());
+        let (w,h)=self.area_pixels.unwrap_or_else(||(
+            (cols as u32).saturating_mul(u32::from(width)), (rows as u32).saturating_mul(u32::from(height))));
+        self.send_dec_reply(format!("\x1b[48;{rows};{cols};{h};{w}t"));
+    }
+
+    pub fn resize<S: Dimensions>(&mut self, size: S)
+    where
+        T: EventListener,
+    {
+        self.resize_with_area(size,None);
+    }
+
+    pub fn resize_with_area<S: Dimensions>(&mut self, size:S, area:Option<(u32,u32)>)
+    where T:EventListener {
+        let old_area=mem::replace(&mut self.area_pixels,area);
         let old_cols = self.columns();
         let old_lines = self.screen_lines();
 
         let num_cols = size.columns();
         let num_lines = size.screen_lines();
 
+        let old_pixels = mem::replace(&mut self.cell_pixels, size.cell_pixels());
         if old_cols == num_cols && old_lines == num_lines {
+            if old_pixels != self.cell_pixels || old_area != self.area_pixels {
+                self.report_geometry();
+            }
             debug!("Term::resize dimensions unchanged");
             return;
         }
         self.clear_grapheme_state();
 
         debug!("New num_cols is {num_cols} and num_lines is {num_lines}");
+        let status = self.dec.status;
+        let writing_status = self.dec.writing_status;
+        let status_cells = if status == 2 && num_lines >= 2 {
+            let y=self.bottommost_line();
+            Some(self.grid[y].cells_mut(0..old_cols.min(num_cols)).to_vec())
+        } else { None };
+        self.address_status(false);
+        let status_cursor = self.dec.status_cursor.take();
+        if status != 0 { self.status_display(0); }
+        self.resize_pages(num_lines, num_cols);
         self.resize_generation = self.resize_generation.wrapping_add(1);
 
         // Move vi mode cursor with the content.
@@ -833,30 +1025,89 @@ impl<T> Term<T> {
 
         // Reset scrolling region.
         self.scroll_region = Line(0)..Line(self.screen_lines() as i32);
+        self.horizontal = 0..self.columns();
 
         // Resize damage information.
         self.damage.resize(num_cols, num_lines);
+        if self.sized_used {
+            self.repair_sizing();
+        }
+        self.refresh_line_modes();
+        if status != 0 {
+            self.status_display(status);
+            if let Some(mut cells)=status_cells {
+                let y=self.bottommost_line();
+                if let Some(cell)=cells.last_mut() && cell.flags.contains(Flags::WIDE_CHAR) {
+                    *cell=Cell::default();
+                }
+                self.grid[y].cells_mut(0..cells.len()).clone_from_slice(&cells);
+                self.dec.status_cursor=status_cursor;
+            }
+            self.address_status(writing_status);
+        }
+        self.report_geometry();
     }
 
     /// Active terminal modes.
     #[inline]
+    pub fn set_legacy_keys(&mut self, keys:crate::attributes::LegacyKeys) {
+        self.legacy_keys=keys;
+    }
+
+    pub fn set_terminal_name(&mut self, name:Option<&str>) {
+        self.terminal_name=name.map(str::trim).filter(|s| !s.is_empty() && s.len()<=128
+            && s.bytes().all(|b| b.is_ascii_alphanumeric()||b"+._-".contains(&b))).map(Into::into);
+    }
+
     pub fn mode(&self) -> &TermMode {
         &self.mode
     }
 
     /// Swap primary and alternate screen buffer.
     pub fn swap_alt(&mut self) {
+        self.switch_screen(NamedPrivateMode::SwapScreenAndSetRestoreCursor);
+    }
+
+    fn save_cursor_modes(&mut self) {
+        let index = usize::from(self.mode.contains(TermMode::ALT_SCREEN));
+        self.saved_modes[index] = Some((self.active_charset, self.mode));
+    }
+
+    fn restore_cursor_modes(&mut self) {
+        let index = usize::from(self.mode.contains(TermMode::ALT_SCREEN));
+        if let Some((charset, modes)) = self.saved_modes[index] {
+            self.active_charset = charset;
+            let mask = TermMode::ORIGIN | TermMode::LINE_WRAP;
+            self.mode = (self.mode & !mask) | (modes & mask);
+        }
+        // Margins may have changed while the cursor was saved, including
+        // during an alternate-screen session.
+        if self.mode.contains(TermMode::ORIGIN) {
+            let point = &mut self.grid.cursor.point;
+            point.line = point.line.clamp(self.scroll_region.start, self.scroll_region.end - 1);
+            point.column.0 = point.column.0.clamp(self.horizontal.start, self.horizontal.end - 1);
+        }
+    }
+
+    fn switch_screen(&mut self, request: NamedPrivateMode) {
+        self.address_status(false);
+        mem::swap(&mut self.dec.pages, &mut self.dec.inactive);
         self.clear_grapheme_state();
         self.history_switches = self.history_switches.wrapping_add(1);
-        if !self.mode.contains(TermMode::ALT_SCREEN) {
-            // Set alt screen cursor to the current primary screen cursor.
+        let alternate = !self.mode.contains(TermMode::ALT_SCREEN);
+        let save = request == NamedPrivateMode::SwapScreenAndSetRestoreCursor;
+        let clear_alternate = if alternate { save } else { request == NamedPrivateMode::AlternateScreenClear };
+        // 47 and 1047 switch buffers without saving/restoring the cursor.
+        if alternate || !save {
             self.inactive_grid.cursor = self.grid.cursor.clone();
-
-            // Drop information about the primary screens saved cursor.
+        }
+        if alternate && save {
+            self.save_cursor_modes();
             self.grid.saved_cursor = self.grid.cursor.clone();
-
-            // Reset alternate screen contents.
-            self.inactive_grid.reset_region(..);
+        }
+        if clear_alternate {
+            let alt = if alternate { &mut self.inactive_grid } else { &mut self.grid };
+            alt.reset_region(..);
         }
 
         mem::swap(&mut self.keyboard_mode_stack, &mut self.inactive_keyboard_mode_stack);
@@ -865,8 +1116,12 @@ impl<T> Term<T> {
         self.set_keyboard_mode(keyboard_mode, KeyboardModesApplyBehavior::Replace);
 
         mem::swap(&mut self.grid, &mut self.inactive_grid);
+        self.refresh_line_modes();
         self.mode ^= TermMode::ALT_SCREEN;
-        self.record_graphics_change(graphics::GraphicsGridChange::Screen { alternate: self.mode.contains(TermMode::ALT_SCREEN) });
+        if !alternate && save {
+            self.restore_cursor_modes();
+        }
+        self.record_graphics_change(graphics::GraphicsGridChange::Screen { alternate, clear_alternate });
         self.selection = None;
         self.mark_fully_damaged();
     }
@@ -876,12 +1131,17 @@ impl<T> Term<T> {
     /// Text moves down; clear at bottom
     /// Expects origin to be in scroll range.
     #[inline]
-    fn scroll_down_relative(&mut self, origin: Line, mut lines: usize) {
+    fn scroll_down_relative(&mut self, origin: Line, mut lines: usize) where T: EventListener {
+        if self.has_sizing(){self.scroll_sizing(origin,lines,true);}
         self.clear_grapheme_state();
         trace!("Scrolling down relative: origin={origin}, lines={lines}");
 
         lines = cmp::min(lines, (self.scroll_region.end - self.scroll_region.start).0 as usize);
         lines = cmp::min(lines, (self.scroll_region.end - origin).0 as usize);
+        if self.partial_width() {
+            self.scroll_rectangle(origin, lines, true);
+            return;
+        }
 
         let region = origin..self.scroll_region.end;
 
@@ -897,6 +1157,7 @@ impl<T> Term<T> {
 
         // Scroll between origin and bottom
         self.grid.scroll_down(&region, lines);
+        if self.dec.line_modes {self.refresh_line_modes();}
         self.record_graphics_change(graphics::GraphicsGridChange::Scroll { alternate: self.mode.contains(TermMode::ALT_SCREEN), start: origin.0, end: self.scroll_region.end.0, delta: lines as i32, topmost: self.grid.topmost_line().0, history: false });
         self.mark_fully_damaged();
     }
@@ -906,15 +1167,23 @@ impl<T> Term<T> {
     /// Text moves up; clear at top
     /// Expects origin to be in scroll range.
     #[inline]
-    fn scroll_up_relative(&mut self, origin: Line, mut lines: usize) {
+    fn scroll_up_relative(&mut self, origin: Line, mut lines: usize) where T: EventListener {
+        if self.has_sizing(){self.scroll_sizing(origin,lines,false);}
         self.clear_grapheme_state();
         trace!("Scrolling up relative: origin={origin}, lines={lines}");
+        if self.partial_width() {
+            self.scroll_rectangle(origin, lines, false);
+            return;
+        }
 
         lines = cmp::min(lines, (self.scroll_region.end - self.scroll_region.start).0 as usize);
 
         let region = origin..self.scroll_region.end;
 
         self.grid.scroll_up(&region, lines);
+        if self.dec.line_modes {
+            self.refresh_line_modes();
+        }
         self.finish_scroll_up(region, lines);
     }
 
@@ -947,6 +1216,8 @@ impl<T> Term<T> {
     {
         // Setting 132 column font makes no sense, but run the other side effects.
         // Clear scrolling region.
+        self.horizontal = 0..self.columns();
+        self.mode.remove(TermMode::LR_MARGIN);
         self.set_scrolling_region(1, None);
 
         // Clear grid.
@@ -1126,6 +1397,16 @@ impl<T> Term<T> {
 
         trace!("Wrapping input");
 
+        // A rectangular scroll must not join unrelated side columns during reflow.
+        if self.partial_width() {
+            let left = self.left_limit();
+            self.linefeed();
+            self.grid.cursor.point.column = Column(left);
+            self.grid.cursor.input_needs_wrap = false;
+            self.damage_cursor();
+            return None;
+        }
+
         let before_line = self.grid.cursor.point.line;
         let column = self.grid.cursor.point.column;
         let next = before_line + 1;
@@ -1146,7 +1427,7 @@ impl<T> Term<T> {
                     self.linefeed();
                     None
                 }
-            } else if next < self.screen_lines() {
+            } else if next < self.page_lines() {
                 self.grid[before_line].mark_wrapped(column);
                 self.linefeed();
                 Some(before_line)
@@ -1385,7 +1666,8 @@ impl RenderableCursor {
         }
 
         // Cursor shape.
-        let shape = if !vi_mode && !term.mode().contains(TermMode::SHOW_CURSOR) {
+        let shape = if !vi_mode && (!term.mode().contains(TermMode::SHOW_CURSOR)
+            || term.dec.pages.visible != term.dec.pages.active) {
             CursorShape::Hidden
         } else {
             term.cursor_style().shape
