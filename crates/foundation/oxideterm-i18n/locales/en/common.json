@@ -245,7 +245,13 @@
     "status_connecting": "Connecting",
     "probe": {
       "rising_title": "Title",
-      "rising_description": "Description"
+      "rising_description": "Description",
+      "rising_status": "Status",
+      "rising_progress": "Progress",
+      "rising_action": "Action button",
+      "rising_oxide_import": "Simulate .oxide import",
+      "rising_oxide_export": "Simulate .oxide export",
+      "rising_oxide_preview": "Simulate .oxide preview"
     }
   },
   "topology": {

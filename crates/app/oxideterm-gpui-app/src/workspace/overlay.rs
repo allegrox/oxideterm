@@ -5,6 +5,7 @@ use super::*;
 use gpui::{Task, WeakEntity};
 use oxideterm_gpui_settings_view::{SettingsSelectAnchorExt, settings_slider_anchor_id};
 use oxideterm_gpui_shell::overlays::transients::*;
+use oxideterm_gpui_ui::motion::ExitPhase;
 use oxideterm_gpui_ui::rising_notice::{
     RisingNoticeKind, RisingNoticeView, rising_notice_close, rising_notice_foreground,
     rising_notice_stack,
@@ -138,7 +139,7 @@ impl WorkspaceApp {
     pub(in crate::workspace) fn render_rising_notices(
         &self,
         tokens: &ThemeTokens,
-        window_height: f32,
+        _window_height: f32,
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -147,11 +148,9 @@ impl WorkspaceApp {
             return None;
         }
         let now = std::time::Instant::now();
+        let notice_motion_enabled = tokens.motion.enabled && !cx.reduce_motion();
         let mut copy_flash_active = false;
-        // Copy confirmation is decorative: with motion disabled (theme or OS
-        // accessibility) the span keeps its steady selection tint instead of
-        // animating, matching every other notice animation.
-        let copy_flash_allowed = tokens.motion.enabled && !cx.reduce_motion();
+        let copy_flash_allowed = notice_motion_enabled;
         let owner = cx.weak_entity();
         let notices = views
             .into_iter()
@@ -161,27 +160,20 @@ impl WorkspaceApp {
                     phase,
                     count,
                     generation,
-                    phase_generation,
                     title,
                     description,
+                    status_text,
+                    progress,
                     kind,
                     foreground,
                     hovered,
-                    in_pile,
                     persistent,
                     flash,
-                    dock_evicted,
+                    action,
                 } = view;
                 let color = foreground.unwrap_or_else(|| rising_notice_foreground(tokens, kind));
-                // Each aggregated instance selects inside its own group: a
-                // re-aggregated notice reuses its entry (same `id`) and text,
-                // so a shared group would reattach the selection the user
-                // left on the previous pill.
                 let notice_key = (id, generation);
                 let group_id = Self::rising_notice_group_id(id, generation);
-                // Copy confirmation strength for this group: full inversion at
-                // the copy instant, eased back to zero. Only the copied group
-                // matches, everything else keeps the steady selection tint.
                 let copy_flash = if copy_flash_allowed {
                     self.rising_notice_copy_pulse
                         .and_then(|(copied_group, started)| {
@@ -189,11 +181,6 @@ impl WorkspaceApp {
                                 let elapsed = now.saturating_duration_since(started).as_secs_f32();
                                 let progress = (elapsed / RISING_NOTICE_COPY_FLASH.as_secs_f32())
                                     .clamp(0.0, 1.0);
-                                // Hold the inversion through the first frames,
-                                // then settle: a front-loaded ease-out erases
-                                // it before the eye registers the confirmation,
-                                // while this curve leaves both ends with zero
-                                // slope so the hand-off has no visible pop.
                                 1.0 - oxideterm_gpui_ui::motion::ease_in_out_cubic(progress)
                             })
                         })
@@ -222,14 +209,30 @@ impl WorkspaceApp {
                         cx,
                     )
                 });
-                // A row being squeezed out carries no interaction: hovering it
-                // would freeze the queue's removal deadline over the gliding
-                // pile, and its dock callbacks describe arrivals, not exits.
-                let (close, on_hover, on_dock_complete, on_reach_pile) = if dock_evicted {
-                    (None, None, None, None)
-                } else {
+                let close_hovered = self.overlay.read(cx).rising_close_hovered(id);
+                let close = if phase == ExitPhase::Visible {
                     let close_owner = owner.clone();
-                    let close = rising_notice_close(tokens)
+                    let close_hover_owner = owner.clone();
+                    Some(
+                        rising_notice_close(
+                            tokens,
+                            id,
+                            persistent,
+                            if persistent { close_hovered } else { hovered },
+                            notice_motion_enabled,
+                            window,
+                            cx,
+                        )
+                        .id(gpui::ElementId::Name(
+                            format!("rising-notice-close-{id}").into(),
+                        ))
+                        .on_hover(move |hovered: &bool, _window, cx| {
+                            let _ = close_hover_owner.update(cx, |this, cx| {
+                                this.overlay.update(cx, |overlay, cx| {
+                                    overlay.set_rising_close_hovered(id, *hovered, cx);
+                                });
+                            });
+                        })
                         .on_mouse_down(gpui::MouseButton::Left, move |_, _window, cx| {
                             let _ = close_owner.update(cx, |this, cx| {
                                 this.overlay.update(cx, |overlay, cx| {
@@ -238,9 +241,14 @@ impl WorkspaceApp {
                             });
                             cx.stop_propagation();
                         })
-                        .into_any_element();
-                    let hover_owner = owner.clone();
-                    let on_hover = Some(Box::new(
+                        .into_any_element(),
+                    )
+                } else {
+                    None
+                };
+                let hover_owner = owner.clone();
+                let on_hover = (phase == ExitPhase::Visible).then(|| {
+                    Box::new(
                         move |hovered: &bool, _window: &mut gpui::Window, cx: &mut gpui::App| {
                             let _ = hover_owner.update(cx, |this, cx| {
                                 this.overlay.update(cx, |overlay, cx| {
@@ -248,101 +256,58 @@ impl WorkspaceApp {
                                 });
                             });
                         },
+                    ) as Box<dyn Fn(&bool, &mut gpui::Window, &mut gpui::App)>
+                });
+                let actions = action.map(|action| {
+                    let workspace = action.workspace.clone();
+                    let click_action = action.clone();
+                    oxideterm_gpui_ui::button::button_with(
+                        tokens,
+                        action.label,
+                        oxideterm_gpui_ui::button::ButtonOptions {
+                            variant: oxideterm_gpui_ui::button::ButtonVariant::Outline,
+                            size: oxideterm_gpui_ui::button::ButtonSize::Sm,
+                            ..Default::default()
+                        },
                     )
-                        as Box<dyn Fn(&bool, &mut gpui::Window, &mut gpui::App)>);
-                    // The dock pile squeezes out its overflow row only after
-                    // the arriving notice lands, so the shift never interrupts
-                    // a rise; only persistent rows carry dock callbacks.
-                    let (on_dock_complete, on_reach_pile) = if persistent {
-                        let dock_owner = owner.clone();
-                        let on_dock_complete: Option<std::rc::Rc<dyn Fn(&mut gpui::App)>> =
-                            Some(std::rc::Rc::new(move |cx: &mut gpui::App| {
-                                let _ = dock_owner.update(cx, |this, cx| {
-                                    this.overlay.update(cx, |overlay, cx| {
-                                        // Mark the row docked so the arrival-time
-                                        // eviction always prefers settled pile rows.
-                                        // No release runs here: a row docking into a
-                                        // free slot never overflows the pile, and
-                                        // counting mid-flight rows would evict the
-                                        // row the moment it lands.
-                                        overlay.transients.mark_rising_docked(id);
-                                        cx.notify();
-                                    });
-                                });
-                            }));
-                        let reach_owner = owner.clone();
-                        let on_reach_pile: Option<std::rc::Rc<dyn Fn(&mut gpui::App)>> =
-                            Some(std::rc::Rc::new(move |cx: &mut gpui::App| {
-                                let _ = reach_owner.update(cx, |this, cx| {
-                                    this.overlay.update(cx, |overlay, cx| {
-                                        if overlay
-                                            .transients
-                                            .finish_dock_rise(std::time::Instant::now())
-                                        {
-                                            overlay.schedule_next_deadline(cx);
-                                        }
-                                        cx.notify();
-                                    });
-                                });
-                            }));
-                        (on_dock_complete, on_reach_pile)
-                    } else {
-                        (None, None)
-                    };
-                    (Some(close), on_hover, on_dock_complete, on_reach_pile)
-                };
+                    .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                        let _ = workspace.update(cx, |workspace, cx| {
+                            workspace.overlay.update(cx, |overlay, cx| {
+                                overlay.dismiss_rising_notice(id, cx);
+                            });
+                        });
+                        invoke_notice_action(click_action.clone(), window, cx);
+                        cx.stop_propagation();
+                    })
+                    .into_any_element()
+                });
                 RisingNoticeView {
                     id,
                     phase,
                     count,
                     generation,
-                    phase_generation,
                     kind,
                     foreground,
                     hovered,
-                    in_pile,
+                    close_hovered,
                     title,
                     description,
+                    status_text,
+                    progress,
+                    actions,
                     close,
                     persistent,
                     flash,
-                    dock_evicted,
-                    on_dock_complete,
-                    on_reach_pile,
                     on_hover,
                 }
             })
             .collect::<Vec<_>>();
         if copy_flash_active {
-            // Drive the inversion decay; the next frame stops requesting once
-            // the strength reaches zero.
             window.request_animation_frame();
         }
-        // The pile rests at the UI crate's shared rest-row line, so an exit
-        // needs to cover the rest of the way to the top edge. Persistent
-        // notices move into the top dock stack when their dwell ends; the dock
-        // rise measures its own slot at render time, so no offset is needed.
-        let resting_top = oxideterm_gpui_ui::rest_row(window_height);
-        let exit_offset = -(resting_top + oxideterm_gpui_ui::EXIT_HEADROOM);
         let motion = self.overlay.read(cx).rising_notice_motion.clone();
-        self.overlay
-            .update(cx, |entity, _| entity.viewport_height = window_height);
-        let element = rising_notice_stack(tokens, notices, exit_offset, &motion).into_any_element();
-        // Stage transitions reset the UI hover gate and queue the matching
-        // release together; clear the shell's hover authority after this
-        // render so an old mount can never leave `hovered_at` set.
-        let hover_releases = motion.drain_hover_releases();
-        if !hover_releases.is_empty() {
-            let release_owner = owner.clone();
-            window.defer(cx, move |_window, cx| {
-                let _ = release_owner.update(cx, |this, cx| {
-                    this.overlay.update(cx, |overlay, cx| {
-                        overlay.release_rising_hovers(hover_releases, cx);
-                    });
-                });
-            });
-        }
-        Some(element)
+        let animate = notice_motion_enabled;
+        Some(rising_notice_stack(tokens, notices, &motion, animate).into_any_element())
     }
 }
 
@@ -464,6 +429,9 @@ pub(in crate::workspace) enum WorkspaceOverlayIntent {
     RisingNotice {
         title: String,
         description: Option<String>,
+        status_text: Option<String>,
+        progress: Option<f32>,
+        action: Option<NoticeAction>,
         /// Severity drives the leading icon and the default text color
         /// (error is red, info follows the theme accent).
         kind: RisingNoticeKind,
@@ -500,6 +468,13 @@ pub(in crate::workspace) enum WorkspaceOverlayIntent {
         ttl: Duration,
     },
     DismissPluginProgress {
+        key: String,
+    },
+    RisingProgress {
+        key: String,
+        notice: TerminalNotice,
+    },
+    DismissRisingProgress {
         key: String,
     },
     ConnectionTraceEvents(Vec<ConnectionTraceEvent>),
@@ -576,17 +551,19 @@ pub(in crate::workspace) struct WorkspaceOverlayConfirmOwnerSnapshot {
 }
 
 #[derive(Clone, Debug)]
-struct NoticeAction {
-    target: NoticeActionTarget,
-    label: String,
-    workspace: WeakEntity<WorkspaceApp>,
+pub(in crate::workspace) struct NoticeAction {
+    pub(in crate::workspace) target: NoticeActionTarget,
+    pub(in crate::workspace) label: String,
+    pub(in crate::workspace) workspace: WeakEntity<WorkspaceApp>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum NoticeActionTarget {
+pub(in crate::workspace) enum NoticeActionTarget {
     Plugin(String),
     SshTerminal(NodeId),
     AppearanceSettings(Option<bool>),
+    #[cfg(debug_assertions)]
+    Probe,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -621,11 +598,7 @@ pub(in crate::workspace) struct WorkspaceOverlayEntity {
     /// because both the render path (stack construction) and the lifecycle
     /// path (landed-report removal) run against it.
     pub(in crate::workspace) rising_notice_motion: oxideterm_gpui_ui::RisingNoticeMotion,
-    /// Viewport height from the last notice render, so intent application can
-    /// classify a duplicate's recall window without a window handle. Zero until
-    /// the first render: an unknown height classifies every duplicate as
-    /// `CountOnly`, which only bumps the counter and never moves a row.
-    viewport_height: f32,
+    rising_close_hover: Option<u64>,
     confirm_focused_action: Option<ConfirmDialogAction>,
     confirm_exit_task: Option<Task<()>>,
 }
@@ -688,7 +661,7 @@ impl WorkspaceOverlayEntity {
             confirm: None,
             confirm_presence: oxideterm_gpui_ui::motion::ExitPresence::visible(),
             rising_notice_motion: Default::default(),
-            viewport_height: 0.0,
+            rising_close_hover: None,
             confirm_focused_action: None,
             confirm_exit_task: None,
         }
@@ -715,6 +688,9 @@ impl WorkspaceOverlayEntity {
             WorkspaceOverlayIntent::RisingNotice {
                 title,
                 description,
+                status_text,
+                progress,
+                action,
                 kind,
                 ttl,
                 foreground,
@@ -724,25 +700,15 @@ impl WorkspaceOverlayEntity {
                 let content = RisingNoticeContent {
                     title: title.into(),
                     description: description.map(Into::into),
+                    status_text,
+                    progress,
                     kind,
                 };
                 let key = rising_notice_key(&content, persistent);
-                // The recall window needs the tail row's live painted position,
-                // measured against the last rendered viewport height.
                 let now = cx.background_executor().now();
-                let recall = self.transients.rising_recall_window(
-                    &key,
-                    &self.rising_notice_motion,
-                    oxideterm_gpui_ui::rest_row(self.viewport_height),
-                );
                 self.transients.push_rising_notice(
-                    key, content, foreground, persistent, flash, ttl, recall, now,
+                    key, content, foreground, action, persistent, flash, ttl, now,
                 );
-                // A recall resurrects a row from the dock stage, where it
-                // contributed no deadline and the timer chain may already be
-                // dead. Re-arm here so the freshly set expiry is processed;
-                // for non-persistent rows this only recomputes the existing
-                // schedule.
                 self.schedule_next_deadline(cx);
                 true
             }
@@ -821,6 +787,44 @@ impl WorkspaceOverlayEntity {
             WorkspaceOverlayIntent::DismissPluginProgress { key } => self
                 .transients
                 .dismiss_plugin_progress(&key, cx.background_executor().now()),
+            WorkspaceOverlayIntent::RisingProgress { key, notice } => {
+                if matches!(
+                    notice.variant,
+                    TerminalNoticeVariant::Error | TerminalNoticeVariant::Warning
+                ) {
+                    log_ui_notice(&notice, "plugin_progress");
+                }
+                let content = RisingNoticeContent {
+                    title: notice.title,
+                    description: notice.description,
+                    status_text: notice.status_text,
+                    progress: notice.progress,
+                    kind: if notice.variant == TerminalNoticeVariant::Error {
+                        RisingNoticeKind::Error
+                    } else {
+                        RisingNoticeKind::Info
+                    },
+                };
+                self.transients.upsert_rising_notice(
+                    key,
+                    content,
+                    None,
+                    None,
+                    true,
+                    Duration::ZERO,
+                    cx.background_executor().now(),
+                );
+                self.schedule_next_deadline(cx);
+                true
+            }
+            WorkspaceOverlayIntent::DismissRisingProgress { key } => {
+                let now = cx.background_executor().now();
+                let changed = self.transients.begin_rising_exit_by_key(&key, now);
+                if changed {
+                    self.schedule_next_deadline(cx);
+                }
+                changed
+            }
             WorkspaceOverlayIntent::ConnectionTraceEvents(events) => {
                 self.apply_connection_trace_events(events, cx.background_executor().now())
             }
@@ -866,26 +870,31 @@ impl WorkspaceOverlayEntity {
         cx: &mut Context<Self>,
     ) {
         let now = cx.background_executor().now();
-        if self.transients.set_rising_hovered(id, hovered, now) {
+        let mut changed = self.transients.set_rising_hovered(id, hovered, now);
+        if !hovered && self.rising_close_hover == Some(id) {
+            self.rising_close_hover = None;
+            changed = true;
+        }
+        if changed {
             self.schedule_next_deadline(cx);
             cx.notify();
         }
     }
 
-    /// Clears shell hover authority for rows whose element mount was replaced;
-    /// pairs with the UI hover lifecycle's drained remount releases.
-    pub(in crate::workspace) fn release_rising_hovers(
+    /// Whether the pointer is over this notice's close affordance.
+    pub(in crate::workspace) fn rising_close_hovered(&self, id: u64) -> bool {
+        self.rising_close_hover == Some(id)
+    }
+
+    pub(in crate::workspace) fn set_rising_close_hovered(
         &mut self,
-        ids: impl IntoIterator<Item = u64>,
+        id: u64,
+        hovered: bool,
         cx: &mut Context<Self>,
     ) {
-        let now = cx.background_executor().now();
-        let mut changed = false;
-        for id in ids {
-            changed |= self.transients.set_rising_hovered(id, false, now);
-        }
-        if changed {
-            self.schedule_next_deadline(cx);
+        let next = hovered.then_some(id);
+        if self.rising_close_hover != next {
+            self.rising_close_hover = next;
             cx.notify();
         }
     }
@@ -896,7 +905,11 @@ impl WorkspaceOverlayEntity {
         id: u64,
         cx: &mut Context<Self>,
     ) -> bool {
-        let changed = self.transients.remove_rising_notice(id);
+        let now = cx.background_executor().now();
+        let changed = self.transients.begin_rising_exit(id, now);
+        if self.rising_close_hover == Some(id) {
+            self.rising_close_hover = None;
+        }
         if changed {
             self.schedule_next_deadline(cx);
             cx.notify();
@@ -908,13 +921,6 @@ impl WorkspaceOverlayEntity {
     /// removal deadline comes from the drift tier instead of the toast exit.
     pub(in crate::workspace) fn set_rising_exit_duration(&mut self, duration: Duration) {
         self.transients.set_rising_exit_duration(duration);
-    }
-
-    /// A recalled row descends on the control tier's enter spring; its reading
-    /// clock starts once that descent settles, so the recall compensation uses
-    /// the spring's settle window rather than the toast exit duration.
-    pub(in crate::workspace) fn set_rising_enter_duration(&mut self, duration: Duration) {
-        self.transients.set_rising_enter_duration(duration);
     }
 
     pub(in crate::workspace) fn set_control_exit_duration(
@@ -1229,38 +1235,6 @@ impl WorkspaceOverlayEntity {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         self.mark_rising_presented(cx);
-        let now = cx.background_executor().now();
-        // Must match the render's own `animate` gate: with motion off there is
-        // no landed report, so the wall-clock deadline has to own removal.
-        let animate_rising =
-            tokens.motion.enabled && tokens.motion.spatial_enabled && !cx.reduce_motion();
-        // Unmount every transient row whose exit flight painted its fade
-        // endpoint: the pill is fully transparent there, so the removal is
-        // invisible. This replaces the wall-clock deadline for rows that are
-        // actually painting — a deep row follows the queue before its ease-out
-        // zone, so its flight outlasts one zone duration and a deadline would
-        // remove it while it is still visibly rising.
-        let finished = {
-            let motion = &self.rising_notice_motion;
-            self.transients
-                .rising_exiting_rows()
-                .filter(|(id, generation)| motion.is_finished(*id, *generation))
-                .map(|(id, _)| id)
-                .collect::<Vec<_>>()
-        };
-        let mut removed = false;
-        for id in finished {
-            removed |= self.transients.remove_rising_notice(id);
-        }
-        // Hold the lifecycle clocks of hovered rows and of every row still
-        // animating its exit; release them once the flight lands.
-        if self.transients.sync_rising_holds(animate_rising, now) {
-            self.schedule_next_deadline(cx);
-            removed = true;
-        }
-        if removed {
-            cx.notify();
-        }
         let mut layers = Vec::new();
         layers.extend(self.transients.render_tooltip(tokens));
         if let Some(hint) = &self.zen_hint
@@ -1330,20 +1304,7 @@ impl WorkspaceOverlayEntity {
                         .ok()
                         .flatten();
                     if let Some(action) = action {
-                        let _ = action
-                            .workspace
-                            .update(cx, |workspace, cx| match action.target {
-                                NoticeActionTarget::Plugin(id) => {
-                                    workspace.open_required_plugin(&id, window, cx)
-                                }
-                                NoticeActionTarget::SshTerminal(node) => {
-                                    let _ = workspace
-                                        .queue_ssh_terminal_tab_for_sidebar_node(node, window, cx);
-                                }
-                                NoticeActionTarget::AppearanceSettings(scheme) => {
-                                    workspace.open_appearance_settings(scheme, window, cx)
-                                }
-                            });
+                        invoke_notice_action(action, window, cx);
                     }
                 }),
             )
@@ -1527,6 +1488,21 @@ pub(in crate::workspace) fn toast_variant_from_terminal(
         TerminalNoticeVariant::Error => ToastVariant::Error,
         TerminalNoticeVariant::Warning => ToastVariant::Warning,
     }
+}
+
+fn invoke_notice_action(action: NoticeAction, window: &mut gpui::Window, cx: &mut gpui::App) {
+    let target = action.target;
+    let _ = action.workspace.update(cx, |workspace, cx| match target {
+        NoticeActionTarget::Plugin(id) => workspace.open_required_plugin(&id, window, cx),
+        NoticeActionTarget::SshTerminal(node) => {
+            let _ = workspace.queue_ssh_terminal_tab_for_sidebar_node(node, window, cx);
+        }
+        NoticeActionTarget::AppearanceSettings(scheme) => {
+            workspace.open_appearance_settings(scheme, window, cx)
+        }
+        #[cfg(debug_assertions)]
+        NoticeActionTarget::Probe => workspace.send_rising_notice_probe(cx),
+    });
 }
 
 /// Rising notices aggregate consecutive duplicates, so the key covers the
@@ -2600,13 +2576,89 @@ mod tests {
     }
 
     #[gpui::test]
-    fn remount_hover_release_clears_shell_hover_authority(cx: &mut TestAppContext) {
-        let overlay = cx.new(|cx| WorkspaceOverlayEntity::new(Duration::from_millis(300), cx));
+    fn keyed_progress_upserts_a_persistent_rising_notice_by_key(cx: &mut TestAppContext) {
+        let overlay = cx.new(|cx| WorkspaceOverlayEntity::new(Duration::ZERO, cx));
+        let notice = |progress: f32| TerminalNotice {
+            title: "Importing .oxide (plugin.test)".to_string(),
+            description: Some("connections".to_string()),
+            status_text: Some(format!("{progress:.0}%")),
+            progress: Some(progress),
+            variant: TerminalNoticeVariant::Default,
+        };
+        let first_id = overlay.update(cx, |overlay, cx| {
+            overlay.apply_intent(
+                WorkspaceOverlayIntent::RisingProgress {
+                    key: "plugin.test:import".to_string(),
+                    notice: notice(25.0),
+                },
+                cx,
+            );
+            let views = overlay.transients.rising_notice_views();
+            assert_eq!(views.len(), 1);
+            assert!(views[0].persistent);
+            assert_eq!(views[0].progress, Some(25.0));
+            assert_eq!(views[0].status_text.as_deref(), Some("25%"));
+            assert_eq!(views[0].count, 1);
+            views[0].id
+        });
+        let same_id = overlay.update(cx, |overlay, cx| {
+            overlay.apply_intent(
+                WorkspaceOverlayIntent::RisingProgress {
+                    key: "plugin.test:import".to_string(),
+                    notice: notice(60.0),
+                },
+                cx,
+            );
+            let views = overlay.transients.rising_notice_views();
+            assert_eq!(views.len(), 1);
+            assert_eq!(views[0].id, first_id);
+            assert_eq!(views[0].count, 1);
+            assert!(!views[0].flash);
+            assert_eq!(views[0].progress, Some(60.0));
+            views[0].id
+        });
+        assert_eq!(same_id, first_id);
+        overlay.update(cx, |overlay, cx| {
+            overlay.apply_intent(
+                WorkspaceOverlayIntent::DismissRisingProgress {
+                    key: "plugin.test:import".to_string(),
+                },
+                cx,
+            );
+            assert!(overlay.transients.rising_notice_views().is_empty());
+            overlay.apply_intent(
+                WorkspaceOverlayIntent::RisingProgress {
+                    key: "plugin.test:import".to_string(),
+                    notice: notice(80.0),
+                },
+                cx,
+            );
+            let views = overlay.transients.rising_notice_views();
+            assert_eq!(views.len(), 1);
+            assert_ne!(views[0].id, first_id);
+            assert_eq!(views[0].progress, Some(80.0));
+            assert_eq!(views[0].count, 1);
+            assert!(!views[0].flash);
+        });
+    }
+
+    #[gpui::test]
+    fn closing_a_notice_keeps_it_as_an_exit_ghost_until_the_transition_ends(
+        cx: &mut TestAppContext,
+    ) {
+        let overlay = cx.new(|cx| {
+            let mut overlay = WorkspaceOverlayEntity::new(Duration::from_millis(300), cx);
+            overlay.set_rising_exit_duration(Duration::from_millis(400));
+            overlay
+        });
         overlay.update(cx, |overlay, cx| {
             overlay.apply_intent(
                 WorkspaceOverlayIntent::RisingNotice {
                     title: "Persistent notice".to_string(),
-                    description: None,
+                    description: Some("Detail".to_string()),
+                    status_text: Some("Working".to_string()),
+                    progress: Some(40.0),
+                    action: None,
                     kind: RisingNoticeKind::Info,
                     ttl: Duration::from_secs(60),
                     foreground: None,
@@ -2616,18 +2668,13 @@ mod tests {
                 cx,
             );
             let id = overlay.transients.rising_notice_views()[0].id;
-            overlay.set_rising_hovered(id, true, cx);
-            assert!(
-                overlay.transients.rising_notice_views()[0].hovered,
-                "hover authority must be armed before the release"
-            );
-            // A flow/dock remount disarms the UI gate and drains the id here;
-            // the shell's hovered flag must clear or the frozen row stays dead.
-            overlay.release_rising_hovers([id], cx);
-            assert!(
-                !overlay.transients.rising_notice_views()[0].hovered,
-                "remount hover release must clear the shell hovered flag"
-            );
+            let view = &overlay.transients.rising_notice_views()[0];
+            assert_eq!(view.status_text.as_deref(), Some("Working"));
+            assert_eq!(view.progress, Some(40.0));
+            overlay.dismiss_rising_notice(id, cx);
+            let views = overlay.transients.rising_notice_views();
+            assert_eq!(views.len(), 1);
+            assert_eq!(views[0].phase, ExitPhase::Exiting);
         });
     }
 

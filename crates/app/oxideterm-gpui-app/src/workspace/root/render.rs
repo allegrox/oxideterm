@@ -496,19 +496,15 @@ impl WorkspaceApp {
                 &tokens,
                 oxideterm_gpui_ui::motion::MotionDuration::Control,
             );
-            let rising_exit_duration = oxideterm_gpui_ui::motion::exit_duration(
-                &tokens,
-                oxideterm_gpui_ui::motion::MotionDuration::Drift,
-            );
-            let rising_enter_duration = oxideterm_gpui_ui::motion::settle_duration(
-                &tokens,
-                oxideterm_gpui_ui::motion::MotionDuration::Control,
-            );
+            let rising_exit_duration = if tokens.motion.enabled && !cx.reduce_motion() {
+                std::time::Duration::from_millis(oxideterm_gpui_ui::RISING_NOTICE_TRANSLATE_MS)
+            } else {
+                std::time::Duration::ZERO
+            };
             let owner = cx.weak_entity();
             self.overlay.update(cx, |overlay, cx| {
                 overlay.set_control_exit_duration(control_exit_duration, cx);
                 overlay.set_rising_exit_duration(rising_exit_duration);
-                overlay.set_rising_enter_duration(rising_enter_duration);
                 overlay.render_layers(
                     &tokens,
                     i18n,

@@ -135,6 +135,8 @@ pub(super) enum WorkspaceImeTarget {
     RisingNoticeProbeTitle,
     #[cfg(debug_assertions)]
     RisingNoticeProbeDescription,
+    #[cfg(debug_assertions)]
+    RisingNoticeProbeStatus,
 }
 
 /// Read-only caret projection shared with render code without exposing timer writes.
@@ -455,6 +457,8 @@ impl WorkspaceImeTarget {
             Self::RisingNoticeProbeTitle => 3_100,
             #[cfg(debug_assertions)]
             Self::RisingNoticeProbeDescription => 3_101,
+            #[cfg(debug_assertions)]
+            Self::RisingNoticeProbeStatus => 3_102,
         };
         TextInputAnchorId(id)
     }
@@ -1296,6 +1300,9 @@ impl WorkspaceApp {
             }
             if self.ime_target_selected(WorkspaceImeTarget::RisingNoticeProbeDescription) {
                 return Some(WorkspaceImeTarget::RisingNoticeProbeDescription);
+            }
+            if self.ime_target_selected(WorkspaceImeTarget::RisingNoticeProbeStatus) {
+                return Some(WorkspaceImeTarget::RisingNoticeProbeStatus);
             }
         }
         if let Some(focused_prompt) = self
@@ -2715,6 +2722,10 @@ impl WorkspaceApp {
             WorkspaceImeTarget::RisingNoticeProbeDescription => {
                 Some(self.rising_notice_probe.description.clone())
             }
+            #[cfg(debug_assertions)]
+            WorkspaceImeTarget::RisingNoticeProbeStatus => {
+                Some(self.rising_notice_probe.status_text.clone())
+            }
         }
     }
 
@@ -3653,6 +3664,16 @@ impl WorkspaceApp {
             WorkspaceImeTarget::RisingNoticeProbeDescription => {
                 replace_utf16(
                     &mut self.rising_notice_probe.description,
+                    replacement_range,
+                    text,
+                );
+                self.show_active_input_caret(cx);
+                cx.notify();
+            }
+            #[cfg(debug_assertions)]
+            WorkspaceImeTarget::RisingNoticeProbeStatus => {
+                replace_utf16(
+                    &mut self.rising_notice_probe.status_text,
                     replacement_range,
                     text,
                 );

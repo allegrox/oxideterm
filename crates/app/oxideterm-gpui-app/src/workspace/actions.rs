@@ -1789,6 +1789,7 @@ impl WorkspaceApp {
             Some(
                 ime::WorkspaceImeTarget::RisingNoticeProbeTitle
                     | ime::WorkspaceImeTarget::RisingNoticeProbeDescription
+                    | ime::WorkspaceImeTarget::RisingNoticeProbeStatus
             )
         ) {
             if event.keystroke.key == "enter"

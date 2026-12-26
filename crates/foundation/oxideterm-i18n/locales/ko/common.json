@@ -238,7 +238,13 @@
     "status_connecting": "연결 중",
     "probe": {
       "rising_title": "제목",
-      "rising_description": "설명"
+      "rising_description": "설명",
+      "rising_status": "상태",
+      "rising_progress": "진행률",
+      "rising_action": "작업 버튼",
+      "rising_oxide_import": ".oxide 가져오기 시뮬레이션",
+      "rising_oxide_export": ".oxide 내보내기 시뮬레이션",
+      "rising_oxide_preview": ".oxide 가져오기 미리보기 시뮬레이션"
     }
   },
   "topology": {

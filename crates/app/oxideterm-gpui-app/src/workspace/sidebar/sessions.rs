@@ -192,6 +192,9 @@ impl WorkspaceApp {
             WorkspaceOverlayIntent::RisingNotice {
                 title,
                 description: detail,
+                status_text: None,
+                progress: None,
+                action: None,
                 kind,
                 ttl: SESSION_NOTICE_TTL,
                 foreground: None,

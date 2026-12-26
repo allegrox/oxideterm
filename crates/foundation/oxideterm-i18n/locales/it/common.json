@@ -238,7 +238,13 @@
     "status_connecting": "Connessione",
     "probe": {
       "rising_title": "Titolo",
-      "rising_description": "Descrizione"
+      "rising_description": "Descrizione",
+      "rising_status": "Stato",
+      "rising_progress": "Avanzamento",
+      "rising_action": "Pulsante azione",
+      "rising_oxide_import": "Simula importazione .oxide",
+      "rising_oxide_export": "Simula esportazione .oxide",
+      "rising_oxide_preview": "Simula anteprima importazione .oxide"
     }
   },
   "topology": {

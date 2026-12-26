@@ -238,7 +238,13 @@
     "status_connecting": "連線中",
     "probe": {
       "rising_title": "標題",
-      "rising_description": "描述"
+      "rising_description": "描述",
+      "rising_status": "狀態",
+      "rising_progress": "進度條",
+      "rising_action": "操作按鈕",
+      "rising_oxide_import": "模擬 .oxide 匯入",
+      "rising_oxide_export": "模擬 .oxide 匯出",
+      "rising_oxide_preview": "模擬 .oxide 匯入預覽"
     }
   },
   "topology": {

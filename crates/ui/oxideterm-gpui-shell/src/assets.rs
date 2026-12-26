@@ -173,6 +173,10 @@ impl AssetSource for PortableAssets {
             // 24px tile.
             "status/error-x.svg" => Some(STATUS_ERROR_X.as_bytes()),
             "status/info-i.svg" => Some(STATUS_INFO_I.as_bytes()),
+            // Rising notices render the same marks larger; thinner strokes
+            // keep the 20px glyph balanced beside the message text.
+            "status/error-x-thin.svg" => Some(STATUS_ERROR_X_THIN.as_bytes()),
+            "status/info-i-thin.svg" => Some(STATUS_INFO_I_THIN.as_bytes()),
             _ => lucide(path)
                 .map(str::as_bytes)
                 .or_else(|| oxideterm_gpui_ui::file_icons::load_asset(path)),
@@ -350,6 +354,8 @@ const STATUS_ERROR_X: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2
 /// keeps at least the cross stroke weight, and the dot-to-stem span sums to
 /// ~13.6 units so the mark's total length matches the cross's diagonal.
 const STATUS_INFO_I: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 7v5.5"/><path d="M12 16h.01"/></svg>"#;
+const STATUS_ERROR_X_THIN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></svg>"#;
+const STATUS_INFO_I_THIN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 7v5.5"/><path d="M12 16h.01"/></svg>"#;
 const X: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"#;
 const ZAP: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>"#;
 const ARCHIVE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>"#;

@@ -56,17 +56,6 @@ fn toast_layout_metrics(tokens: &ThemeTokens) -> ToastLayoutMetrics {
     }
 }
 
-fn toast_text(content_width: f32, font_size: f32, line_height: f32, text: String) -> Div {
-    div()
-        .w_full()
-        .max_w(px(content_width))
-        .min_w_0()
-        .whitespace_normal()
-        .text_size(px(font_size))
-        .line_height(px(line_height))
-        .child(text)
-}
-
 const TOAST_SEMANTIC_TINT_MIX: f32 = 0.06;
 const TOAST_ERROR_TINT_MIX: f32 = 0.07;
 
@@ -81,47 +70,67 @@ fn mix_rgb(base: u32, toward: u32, amount: f32) -> u32 {
     (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 
-pub fn toast(tokens: &ThemeTokens, view: ToastView) -> AnyElement {
-    let animation_id = gpui::ElementId::Name(format!("toast-motion-{}", view.id).into());
-    let metrics = toast_layout_metrics(tokens);
-    let (accent, surface_rgb, border_color, icon_path) = match view.variant {
-        ToastVariant::Default => (
-            tokens.ui.accent,
-            tokens.ui.bg_elevated,
-            rgb(tokens.ui.border),
-            "lucide/info.svg",
-        ),
-        ToastVariant::Success => (
-            tokens.ui.success,
-            mix_rgb(
+pub(crate) struct ToastPalette {
+    pub accent: u32,
+    pub surface_rgb: u32,
+    pub border_color: gpui::Rgba,
+    pub icon_path: &'static str,
+}
+
+pub(crate) fn toast_palette(tokens: &ThemeTokens, variant: ToastVariant) -> ToastPalette {
+    match variant {
+        ToastVariant::Default => ToastPalette {
+            accent: tokens.ui.accent,
+            surface_rgb: tokens.ui.bg_elevated,
+            border_color: rgb(tokens.ui.border),
+            icon_path: "lucide/info.svg",
+        },
+        ToastVariant::Success => ToastPalette {
+            accent: tokens.ui.success,
+            surface_rgb: mix_rgb(
                 tokens.ui.bg_elevated,
                 tokens.ui.success,
                 TOAST_SEMANTIC_TINT_MIX,
             ),
-            rgba((tokens.ui.success << 8) | 0x5c),
-            "lucide/check-circle.svg",
-        ),
-        ToastVariant::Error => (
-            tokens.ui.error,
-            mix_rgb(tokens.ui.bg_elevated, tokens.ui.error, TOAST_ERROR_TINT_MIX),
-            rgba((tokens.ui.error << 8) | 0x66),
-            "lucide/alert-circle.svg",
-        ),
-        ToastVariant::Warning => (
-            tokens.ui.warning,
-            mix_rgb(
+            border_color: rgba((tokens.ui.success << 8) | 0x5c),
+            icon_path: "lucide/check-circle.svg",
+        },
+        ToastVariant::Error => ToastPalette {
+            accent: tokens.ui.error,
+            surface_rgb: mix_rgb(tokens.ui.bg_elevated, tokens.ui.error, TOAST_ERROR_TINT_MIX),
+            border_color: rgba((tokens.ui.error << 8) | 0x66),
+            icon_path: "lucide/alert-circle.svg",
+        },
+        ToastVariant::Warning => ToastPalette {
+            accent: tokens.ui.warning,
+            surface_rgb: mix_rgb(
                 tokens.ui.bg_elevated,
                 tokens.ui.warning,
                 TOAST_SEMANTIC_TINT_MIX,
             ),
-            rgba((tokens.ui.warning << 8) | 0x5c),
-            "lucide/alert-triangle.svg",
-        ),
+            border_color: rgba((tokens.ui.warning << 8) | 0x5c),
+            icon_path: "lucide/alert-triangle.svg",
+        },
+    }
+}
+
+/// Only run GPU backdrop blur when in-app frosted glass is explicitly enabled.
+/// Outside frosted glass mode, a crisp opaque card avoids per-frame blur cost
+/// over high-throughput terminal redraws while keeping text legibility high.
+/// Border composed by mixing 6% (Success/Warning) or 7% (Error) of the
+/// semantic accent into the theme border color.
+pub(crate) fn toast_tinted_border(tokens: &ThemeTokens, variant: ToastVariant) -> gpui::Rgba {
+    let (accent, amount) = match variant {
+        ToastVariant::Default => (tokens.ui.accent, TOAST_SEMANTIC_TINT_MIX),
+        ToastVariant::Success => (tokens.ui.success, TOAST_SEMANTIC_TINT_MIX),
+        ToastVariant::Error => (tokens.ui.error, TOAST_ERROR_TINT_MIX),
+        ToastVariant::Warning => (tokens.ui.warning, TOAST_SEMANTIC_TINT_MIX),
     };
-    // Only run GPU backdrop blur when in-app frosted glass is explicitly enabled.
-    // Outside frosted glass mode, a crisp opaque card avoids per-frame blur cost
-    // over high-throughput terminal redraws while keeping text legibility high.
-    let surface = if crate::modal::in_app_frosted_glass_enabled() {
+    rgb(mix_rgb(tokens.ui.border, accent, amount))
+}
+
+pub(crate) fn toast_surface_background(surface_rgb: u32) -> Div {
+    if crate::modal::in_app_frosted_glass_enabled() {
         let alpha = ((crate::modal::in_app_frosted_glass_opacity() + 0.12).clamp(0.12, 1.0) * 255.0)
             .round() as u32;
         if let Some(radius) = crate::modal::in_app_frosted_glass_blur(14.0) {
@@ -135,16 +144,127 @@ pub fn toast(tokens: &ThemeTokens, view: ToastView) -> AnyElement {
         }
     } else {
         div().bg(rgb(surface_rgb))
-    };
+    }
+}
+
+pub(crate) struct ToastContentParts {
+    pub title: AnyElement,
+    pub description: Option<AnyElement>,
+    pub status_text: Option<String>,
+    pub progress: Option<f32>,
+    pub actions: Option<AnyElement>,
+}
+
+fn toast_text_texture(
+    content_width: f32,
+    font_size: f32,
+    line_height: f32,
+    color: u32,
+    content: AnyElement,
+) -> Div {
+    div()
+        .w_full()
+        .max_w(px(content_width))
+        .min_w_0()
+        .whitespace_normal()
+        .text_size(px(font_size))
+        .line_height(px(line_height))
+        .text_color(rgb(color))
+        .child(content)
+}
+
+pub(crate) fn toast_content_column(
+    tokens: &ThemeTokens,
+    content_width: f32,
+    accent: u32,
+    parts: ToastContentParts,
+) -> Div {
+    let title_size = tokens.metrics.ui_text_sm;
+    let body_size = (title_size - 1.0).max(11.0);
+    let status_size = (title_size - 1.5).max(11.0);
+    div()
+        .grid()
+        .w_full()
+        .max_w(px(content_width))
+        .min_w_0()
+        .flex_1()
+        .gap(px(tokens.spacing.one))
+        .child(
+            toast_text_texture(
+                content_width,
+                title_size,
+                title_size + 5.0,
+                tokens.ui.text_heading,
+                parts.title,
+            )
+            .font_weight(FontWeight::SEMIBOLD),
+        )
+        .when_some(parts.description, |content, description| {
+            content.child(toast_text_texture(
+                content_width,
+                body_size,
+                body_size + 5.0,
+                tokens.ui.text_secondary,
+                description,
+            ))
+        })
+        .when_some(parts.status_text, |content, status_text| {
+            content.child(toast_text_texture(
+                content_width,
+                status_size,
+                status_size + 4.5,
+                tokens.ui.text_muted,
+                div().child(status_text).into_any_element(),
+            ))
+        })
+        .when_some(parts.progress, |content, progress| {
+            content.child(
+                div()
+                    .mt(px(tokens.spacing.one + 2.0))
+                    .h(px(tokens.spacing.one))
+                    .w_full()
+                    .overflow_hidden()
+                    .rounded_full()
+                    .bg(rgba((tokens.ui.border << 8) | 0x60))
+                    .child(div().h_full().rounded_full().bg(rgb(accent)).with_spring(
+                        "toast-progress",
+                        crate::motion::spatial_spring(
+                            tokens,
+                            crate::motion::MotionDuration::Control,
+                            (progress / 100.0).clamp(0.0, 1.0),
+                        ),
+                        |bar, value| bar.w(gpui::relative(value.clamp(0.0, 1.0))),
+                    )),
+            )
+        })
+        .when_some(parts.actions, |content, actions| {
+            content.child(
+                div()
+                    .mt(px(tokens.spacing.two))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(tokens.spacing.two))
+                    .child(actions),
+            )
+        })
+}
+
+pub fn toast(tokens: &ThemeTokens, view: ToastView) -> AnyElement {
+    let animation_id = gpui::ElementId::Name(format!("toast-motion-{}", view.id).into());
+    let metrics = toast_layout_metrics(tokens);
+    let ToastPalette {
+        accent,
+        surface_rgb,
+        border_color,
+        icon_path,
+    } = toast_palette(tokens, view.variant);
+    let surface = toast_surface_background(surface_rgb);
 
     let single_line = view.description.is_none()
         && view.status_text.is_none()
         && view.progress.is_none()
         && view.actions.is_none();
-    let title_size = tokens.metrics.ui_text_sm;
-    let body_size = (tokens.metrics.ui_text_sm - 1.0).max(11.0);
-    let status_size = (tokens.metrics.ui_text_sm - 1.5).max(11.0);
-
     let icon_badge = div()
         .size(px(metrics.icon_box))
         .flex_none()
@@ -181,78 +301,20 @@ pub fn toast(tokens: &ThemeTokens, view: ToastView) -> AnyElement {
         .text_color(rgb(tokens.ui.text))
         .shadow_lg()
         .child(icon_badge)
-        .child(
-            div()
-                .grid()
-                .w_full()
-                .max_w(px(metrics.content_width))
-                .min_w_0()
-                .flex_1()
-                .gap(px(tokens.spacing.one))
-                .child(
-                    toast_text(
-                        metrics.content_width,
-                        title_size,
-                        title_size + 5.0,
-                        view.title,
-                    )
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(tokens.ui.text_heading)),
-                )
-                .when_some(view.description, |content, description| {
-                    content.child(
-                        toast_text(
-                            metrics.content_width,
-                            body_size,
-                            body_size + 5.0,
-                            description,
-                        )
-                        .text_color(rgb(tokens.ui.text_secondary)),
-                    )
-                })
-                .when_some(view.status_text, |content, status_text| {
-                    content.child(
-                        toast_text(
-                            metrics.content_width,
-                            status_size,
-                            status_size + 4.5,
-                            status_text,
-                        )
-                        .text_color(rgb(tokens.ui.text_muted)),
-                    )
-                })
-                .when_some(view.progress, |content, progress| {
-                    content.child(
-                        div()
-                            .mt(px(tokens.spacing.one + 2.0))
-                            .h(px(tokens.spacing.one))
-                            .w_full()
-                            .overflow_hidden()
-                            .rounded_full()
-                            .bg(rgba((tokens.ui.border << 8) | 0x60))
-                            .child(div().h_full().rounded_full().bg(rgb(accent)).with_spring(
-                                "toast-progress",
-                                crate::motion::spatial_spring(
-                                    tokens,
-                                    crate::motion::MotionDuration::Control,
-                                    (progress / 100.0).clamp(0.0, 1.0),
-                                ),
-                                |bar, value| bar.w(gpui::relative(value.clamp(0.0, 1.0))),
-                            )),
-                    )
-                })
-                .when_some(view.actions, |content, actions| {
-                    content.child(
-                        div()
-                            .mt(px(tokens.spacing.two))
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(tokens.spacing.two))
-                            .child(actions),
-                    )
-                }),
-        )
+        .child(toast_content_column(
+            tokens,
+            metrics.content_width,
+            accent,
+            ToastContentParts {
+                title: div().child(view.title).into_any_element(),
+                description: view
+                    .description
+                    .map(|description| div().child(description).into_any_element()),
+                status_text: view.status_text,
+                progress: view.progress,
+                actions: view.actions,
+            },
+        ))
         .when_some(view.close, |toast, close| toast.child(close));
     crate::motion::slide_fade_x(
         tokens,
