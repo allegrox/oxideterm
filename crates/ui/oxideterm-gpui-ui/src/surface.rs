@@ -427,7 +427,7 @@ pub fn semantic_surface(tokens: &ThemeTokens, options: SurfaceOptions) -> Div {
     // Semantic surfaces keep old Tauri shadows available, but the caller now
     // chooses by native surface kind instead of by migration history.
     // Flat in-plane cards rely on surface stepping and hairline borders rather
-    // than drop shadows (matching Open Vetta / MyPlayerGO).
+    // than drop shadows.
     match options.kind {
         SurfaceKind::ElevatedPopover | SurfaceKind::TerminalOverlay => {
             let overlay = material_surface(tokens, surface, MaterialRole::Popover);
@@ -447,12 +447,12 @@ pub fn surface_chrome(tokens: &ThemeTokens, options: SurfaceOptions) -> SurfaceC
     let elevation = theme_elevation_spec(tokens);
     let modern = tokens.is_modern_shell();
     let card_radius = if modern {
-        tokens.radii.lg.max(10.0)
+        tokens.radii.lg
     } else {
         tokens.radii.lg
     };
     let row_radius = if modern {
-        tokens.radii.md.max(8.0)
+        tokens.radii.md
     } else {
         tokens.radii.md
     };
@@ -654,17 +654,14 @@ pub fn theme_card_shadow(tokens: &ThemeTokens) -> Vec<BoxShadow> {
     )
 }
 
-/// Crisp corner radius for the Modern inset workspace sheet (aligned with
-/// MyPlayerGO / Open Vetta) so corners stay refined without biting into dense
-/// terminal, SFTP, or IDE edge content.
+/// Crisp corner radius for the Modern inset workspace sheet so corners stay
+/// refined without biting into dense terminal, SFTP, or IDE edge content.
 pub const MODERN_WORKSPACE_SHEET_RADIUS: f32 = 12.0;
 
 pub fn modern_workspace_sheet_radius(tokens: &ThemeTokens) -> f32 {
-    if tokens.radii.md <= 0.0 {
-        0.0
-    } else {
-        tokens.radii.lg.max(MODERN_WORKSPACE_SHEET_RADIUS)
-    }
+    tokens
+        .radii
+        .modern_scaled(MODERN_WORKSPACE_SHEET_RADIUS, 20.0)
 }
 
 /// Tight, airy elevation for the Modern workspace sheet whose blur footprint

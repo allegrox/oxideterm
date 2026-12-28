@@ -60,6 +60,7 @@ impl RemoteDesktopFakeBackend {
                 password_available: _,
                 username_available: _,
                 host_audio_routing: _,
+                frame_channel: _,
             } => self.connect(protocol, endpoint, size, read_only),
             RemoteDesktopHelperRequest::Connect {
                 protocol,
@@ -138,6 +139,7 @@ impl RemoteDesktopFakeBackend {
             | RemoteDesktopHelperRequest::SpiceUploadLocalFiles { .. }
             | RemoteDesktopHelperRequest::SpiceCancelFileTransfer { .. }
             | RemoteDesktopHelperRequest::SpiceSetDisplayTuning { .. }
+            | RemoteDesktopHelperRequest::SetVideoDecodePreference { .. }
             | RemoteDesktopHelperRequest::UpdateDisplayLayout { .. }
             | RemoteDesktopHelperRequest::Authenticate { .. }
             | RemoteDesktopHelperRequest::SynchronizeLockKeys { .. }

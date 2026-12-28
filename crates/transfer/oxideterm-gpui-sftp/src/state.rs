@@ -217,11 +217,6 @@ pub enum SftpWorkerResult {
         result: Result<(), String>,
         destination: Option<SftpDirectoryChange>,
     },
-    ResumeIncompleteTransferLoaded {
-        remote_id: SftpRemoteId,
-        transfer_id: String,
-        result: Result<StoredTransferProgress, String>,
-    },
     RemoteMutationComplete {
         result: Result<(), String>,
         changes: Vec<SftpDirectoryChange>,
@@ -349,6 +344,7 @@ pub enum SftpWorkspaceEffect {
         path: String,
     },
     TransferFinishedForReconnect {
+        id: u64,
         remote_id: SftpRemoteId,
         transfer_id: String,
         success: bool,
@@ -1010,6 +1006,16 @@ impl SftpWorkspaceEntity {
     pub fn worker_sender(&self) -> delivery::ActiveDeliverySender<SftpWorkerResult> {
         // Background operations receive only the shallow delivery endpoint.
         self.worker_tx.clone()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn stop_workspace_delivery(&mut self) {
+        for browse in &mut self.browse {
+            browse.stop();
+        }
+        self.remote_load_retry_task = None;
+        self.stop_preview_media();
+        self.worker_tx.wake().stop();
     }
 
     pub(crate) fn schedule_worker_delivery(&self, cx: &mut Context<Self>) {

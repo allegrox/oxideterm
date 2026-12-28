@@ -146,6 +146,7 @@ enum SuggestionPopup {
 // Copy; the workspace consumes it by value in one place.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TerminalPaneEvent {
+    StandaloneConnected,
     InputActivity,
     LocalHistoryFile(oxideterm_terminal::LocalShellHistoryFile),
     X11ForwardingStatus(oxideterm_ssh::X11ForwardingStatus),
@@ -546,6 +547,7 @@ pub struct TerminalPane {
     serial_session_config: Option<SerialSessionConfig>,
     ble_session_config: Option<BleSessionConfig>,
     serial_port_available: Option<bool>,
+    serial_presence_scan: Option<gpui::Task<()>>,
     control_bar_expanded: bool,
     focus_handle: FocusHandle,
     recording_playback: bool,
@@ -574,6 +576,7 @@ pub struct TerminalPane {
     session_selection_highlighting_override: Option<bool>,
     selection_highlight_cache: Option<SelectionHighlightCache>,
     preferences: TerminalUiPreferences,
+    sheet_corners: oxideterm_gpui_terminal_view::surface::TerminalSheetCorners,
     settings: TerminalUiSettings,
     theme: TerminalUiTheme,
     theme_transition: Option<TerminalThemeTransition>,
@@ -593,6 +596,7 @@ pub struct TerminalPane {
     // Visual-only metadata keyed by stable snapshot line identity; never write this
     // into the PTY buffer, copied text, or search/indexed terminal content.
     row_timestamps: TerminalRowTimestampStore,
+    awaiting_transport: bool,
     visible_timestamps: Option<(u64, Arc<TerminalRowTimestampStore>)>,
     metrics: TerminalMetrics,
     metrics_dirty: bool,
@@ -737,6 +741,7 @@ pub struct TerminalPane {
     cursor_blink_terminal_enabled: bool,
     last_cursor_blink: Instant,
     last_terminal_input: Instant,
+    last_transport_warning: Option<Instant>,
     last_terminal_activity: Instant,
     terminal_output_generation: u64,
     /// Paths dropped from the OS onto an SSH pane. The workspace drains this
@@ -789,7 +794,7 @@ pub struct TerminalPane {
     modem_transfer_generation: u64,
     modem_progress: Option<ModemProgressState>,
     modem_transfer: Option<oxideterm_modem_transfer::ModemTransfer>,
-    modem_worker: Option<std::thread::JoinHandle<()>>,
+    modem_worker_running: bool,
     drop_fallback_prompt: Option<DropFallbackPrompt>,
     pending_drop_upload: Option<PendingDropUpload>,
     drop_upload_generation: u64,
@@ -1185,18 +1190,18 @@ impl TerminalPane {
     }
 
     pub fn prepare_local_session(
-        mut config: LocalPtyConfig,
         preferences: &TerminalUiPreferences,
         grid: Option<(usize, usize)>,
-    ) -> impl FnOnce() -> Result<SharedTerminalSession> + Send + 'static {
-        config.current_directory_shell_integration =
-            preferences.current_directory_awareness_enabled;
-        config.unicode_width_policy = preferences.unicode_width_policy;
+    ) -> impl FnOnce(LocalPtyConfig) -> Result<SharedTerminalSession> + Send + 'static {
+        let awareness = preferences.current_directory_awareness_enabled;
+        let width = preferences.unicode_width_policy;
         let graphics = graphics_options_from_preferences(preferences);
         let encoding = preferences.terminal_encoding;
         let scrollback = preferences.scrollback_lines;
         let (cols, rows) = grid.unwrap_or((DEFAULT_COLS, DEFAULT_ROWS));
-        move || {
+        move |mut config| {
+            config.current_directory_shell_integration = awareness;
+            config.unicode_width_policy = width;
             Ok(Arc::new(Mutex::new(
                 TerminalSession::local_with_previous_pty(
                     cols, rows, config, graphics, encoding, scrollback, None,
@@ -1248,7 +1253,7 @@ impl TerminalPane {
         cx: &mut Context<Self>,
     ) -> Result<Self> {
         let terminal = Self::ssh_shared_session(config, &preferences);
-        Self::from_session(terminal, preferences, window, cx)
+        Self::from_fresh_ssh(terminal, preferences, window, cx)
     }
 
     pub fn ssh_shared_session(
@@ -1399,18 +1404,21 @@ impl TerminalPane {
         config: SerialSessionConfig,
         preferences: &TerminalUiPreferences,
     ) -> Result<SharedTerminalSession> {
-        // Opening the device is fallible and must happen before GPUI allocates
-        // the pane entity so callers can surface missing or busy ports.
-        Ok(Arc::new(Mutex::new(
-            TerminalSession::serial_with_graphics_and_encoding(
-                config,
-                DEFAULT_COLS,
-                DEFAULT_ROWS,
-                graphics_options_from_preferences(preferences),
-                preferences.terminal_encoding,
-                preferences.scrollback_lines,
-            )?,
-        )))
+        Self::open_checked_serial_session(config.check_port()?, preferences)
+    }
+
+    pub fn open_checked_serial_session(
+        config: oxideterm_terminal::CheckedSerialConfig,
+        preferences: &TerminalUiPreferences,
+    ) -> Result<SharedTerminalSession> {
+        Ok(Arc::new(Mutex::new(TerminalSession::serial_checked(
+            config,
+            DEFAULT_COLS,
+            DEFAULT_ROWS,
+            graphics_options_from_preferences(preferences),
+            preferences.terminal_encoding,
+            preferences.scrollback_lines,
+        )?)))
     }
 
     pub fn from_shared_session(
@@ -1448,14 +1456,33 @@ impl TerminalPane {
         Ok(pane)
     }
 
+    pub fn from_fresh_ssh(
+        terminal: SharedTerminalSession,
+        preferences: TerminalUiPreferences,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Self> {
+        Self::attach_session(terminal, preferences, true, window, cx)
+    }
+
     fn from_session(
         terminal: SharedTerminalSession,
+        preferences: TerminalUiPreferences,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Self> {
+        Self::attach_session(terminal, preferences, false, window, cx)
+    }
+
+    fn attach_session(
+        terminal: SharedTerminalSession,
         mut preferences: TerminalUiPreferences,
+        initialized: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Self> {
         let (
-            mut snapshot,
+            (mut snapshot, deferred),
             session_kind,
             cwd_integration_launch_state,
             render_mode,
@@ -1463,9 +1490,12 @@ impl TerminalPane {
             audit_context,
         ) = {
             let mut terminal = terminal.lock();
-            // The pane owns the visible theme; apply it before the first snapshot is taken.
-            terminal.set_palette(preferences.theme.palette());
-            terminal.set_unicode_width_policy(preferences.unicode_width_policy);
+            // Fresh SSH workers were seeded before scheduling. Reattached panes
+            // still own the current theme and Unicode policy.
+            if !initialized {
+                terminal.set_palette(preferences.theme.palette());
+                terminal.set_unicode_width_policy(preferences.unicode_width_policy);
+            }
             terminal.set_legacy_keys(oxideterm_gpui_terminal_view::input::legacy_keys(
                 preferences.backspace_sequence,
                 preferences.delete_sequence,
@@ -1474,7 +1504,7 @@ impl TerminalPane {
                 terminal.set_emulation_mode(preferences.emulation_mode);
             }
             (
-                terminal.snapshot().with_generation(1),
+                terminal.initial_frame(&preferences.theme.palette(), DEFAULT_COLS, DEFAULT_ROWS),
                 terminal.kind(),
                 terminal.cwd_integration_launch_state(),
                 terminal.mode(),
@@ -1482,6 +1512,7 @@ impl TerminalPane {
                 terminal.audit_context(),
             )
         };
+        snapshot.generation = 1;
         let mut next_snapshot_line_id = 1;
         assign_initial_snapshot_line_ids(&mut snapshot, &mut next_snapshot_line_id);
         let cwd_shell_integration_status = initial_cwd_shell_integration_status(
@@ -1549,8 +1580,19 @@ impl TerminalPane {
                     Either::Left((wake, _)) => wake,
                     Either::Right(((), _)) => TerminalSchedulerWake::Maintenance,
                 };
-                let delay =
+                let mut delay =
                     terminal_output_coalescing_delay(session_kind, wake, last_tick.elapsed());
+                if !delay.is_zero()
+                    && weak
+                        .update(cx, |pane, _| {
+                            pane.is_presented()
+                                && pane.last_terminal_input.elapsed()
+                                    <= RECENT_TERMINAL_INPUT_WINDOW
+                        })
+                        .unwrap_or(false)
+                {
+                    delay = Duration::ZERO;
+                }
                 if !delay.is_zero() {
                     // Keep serial bytes in the bounded backend queue until the next
                     // frame. User input and pane closure interrupt this wait.
@@ -1660,6 +1702,7 @@ impl TerminalPane {
             serial_session_config: None,
             ble_session_config: None,
             serial_port_available: None,
+            serial_presence_scan: None,
             control_bar_expanded: true,
             focus_handle,
             recording_playback: false,
@@ -1685,7 +1728,7 @@ impl TerminalPane {
             render_mode,
             render_transport: Default::default(),
             render_retry: Default::default(),
-            snapshot_dirty: false,
+            snapshot_dirty: deferred,
             render_cache_visible: true,
             snapshot_deferred_since: None,
             snapshot_generation: 1,
@@ -1693,6 +1736,13 @@ impl TerminalPane {
             next_snapshot_line_id,
             terminal_timestamps_enabled: false,
             row_timestamps: TerminalRowTimestampStore::default(),
+            awaiting_transport: matches!(
+                session_kind,
+                TerminalSessionKind::Telnet
+                    | TerminalSessionKind::Serial
+                    | TerminalSessionKind::Mosh
+                    | TerminalSessionKind::Et
+            ),
             visible_timestamps: None,
             metrics,
             metrics_dirty: false,
@@ -1831,6 +1881,7 @@ impl TerminalPane {
             cursor_blink_terminal_enabled: false,
             last_cursor_blink: Instant::now(),
             last_terminal_input: initialized,
+            last_transport_warning: None,
             last_terminal_activity: Instant::now(),
             terminal_output_generation: 0,
             dropped_external_paths: Vec::new(),
@@ -1889,7 +1940,7 @@ impl TerminalPane {
             modem_transfer_generation: 0,
             modem_progress: None,
             modem_transfer: None,
-            modem_worker: None,
+            modem_worker_running: false,
             drop_fallback_prompt: None,
             pending_drop_upload: None,
             drop_upload_generation: 0,
@@ -1897,6 +1948,7 @@ impl TerminalPane {
             observed_window: window.window_handle().window_id(),
             window_subscriptions,
             preferences,
+            sheet_corners: Default::default(),
         };
         pane.sync_terminal_output_events_enabled();
         cx.on_release(|pane, cx| {
@@ -3517,12 +3569,20 @@ impl TerminalPane {
             return;
         };
         let expected = config.port_path.trim().to_ascii_lowercase();
-        self.serial_port_available = serial_list_ports().ok().map(|ports| {
-            ports
-                .iter()
-                .any(|port| port.port_path.trim().to_ascii_lowercase() == expected)
+        let scan = cx.background_executor().spawn(async move {
+            serial_list_ports().ok().map(|ports| {
+                ports
+                    .iter()
+                    .any(|port| port.port_path.trim().eq_ignore_ascii_case(&expected))
+            })
         });
-        cx.notify();
+        self.serial_presence_scan = Some(cx.spawn(async move |weak, cx| {
+            let result = scan.await;
+            let _ = weak.update(cx, |pane, cx| {
+                pane.serial_port_available = result;
+                cx.notify();
+            });
+        }));
     }
 
     fn set_serial_control_line(
@@ -4007,7 +4067,7 @@ impl TerminalPane {
                 this.selected_search_match = if matches.is_empty() {
                     None
                 } else if this.pending_search_reveal {
-                    let snapshot = this.terminal.lock().snapshot();
+                    let snapshot = this.terminal.lock().snapshot_consuming_damage();
                     this.snapshot = this.stamp_snapshot(snapshot);
                     this.nearest_search_match(&matches)
                 } else {
@@ -4090,7 +4150,9 @@ impl TerminalPane {
             Ok(text) => self.terminal.lock().paste_text(text),
             Err(_) => self.terminal.lock().write_protocol_bytes(&bytes),
         };
-        if result.is_ok() {
+        if let Err(error) = &result {
+            self.report_transport_pressure(error);
+        } else {
             self.restore_live_output_after_user_input();
             cx.emit(TerminalPaneEvent::InputActivity);
             if privilege_observation == PrivilegeInputObservation::SecretEntry {
@@ -4224,7 +4286,8 @@ impl TerminalPane {
             }
             terminal.write_text(&input)
         };
-        if write_result.is_err() {
+        if let Err(error) = &write_result {
+            self.report_transport_pressure(error);
             return false;
         }
 
@@ -4277,7 +4340,8 @@ impl TerminalPane {
                 terminal.write_protocol_bytes(&bytes)
             }
         };
-        if write_result.is_err() {
+        if let Err(error) = &write_result {
+            self.report_transport_pressure(error);
             if !secret_reply {
                 self.audit_terminal_data_send("binary", bytes.len(), false);
             }
@@ -4328,7 +4392,8 @@ impl TerminalPane {
                 Err(_) => terminal.write_protocol_bytes(&bytes),
             }
         };
-        if write_result.is_err() {
+        if let Err(error) = &write_result {
+            self.report_transport_pressure(error);
             if whole_line {
                 self.command_fact_ledger
                     .set_audit_context(self.terminal.lock().audit_context());
@@ -4643,7 +4708,7 @@ impl TerminalPane {
         let snapshot = {
             let mut terminal = self.terminal.lock();
             terminal.clear_buffer();
-            terminal.snapshot()
+            terminal.snapshot_consuming_damage()
         };
         self.clear_smooth_scroll_remainder();
         self.snapshot = self.stamp_snapshot(snapshot);
@@ -4812,6 +4877,10 @@ impl TerminalPane {
                 && let Some(file) = terminal.take_local_history_file()
             {
                 cx.emit(TerminalPaneEvent::LocalHistoryFile(file));
+            }
+            if self.awaiting_transport && terminal.standalone_transport_ready() {
+                self.awaiting_transport = false;
+                cx.emit(TerminalPaneEvent::StandaloneConnected);
             }
             let (events, more) = terminal.take_frame_events(budget);
             let mode = terminal.maintenance_mode();
@@ -5218,6 +5287,8 @@ impl TerminalPane {
         }
         Some(
             backend_bytes
+                .saturating_add(self.command_fact_ledger.fact_storage_bytes())
+                .saturating_add(self.row_timestamps.storage_bytes())
                 .saturating_add(snapshot_bytes)
                 .saturating_add(retained_image_bytes),
         )
@@ -5849,6 +5920,28 @@ impl TerminalPane {
         self.send_terminal_bytes(bytes, false, None, cx).is_some()
     }
 
+    fn report_transport_pressure(&mut self, error: &anyhow::Error) {
+        if matches!(
+            self.session_kind,
+            TerminalSessionKind::Serial | TerminalSessionKind::Telnet
+        ) && error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::InvalidInput
+            )
+        }) && self
+            .last_transport_warning
+            .is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
+        {
+            self.last_transport_warning = Some(Instant::now());
+            self.emit_trzsz_notice(
+                self.preferences.transport_input_full.clone(),
+                None,
+                TerminalNoticeVariant::Warning,
+            );
+        }
+    }
+
     fn send_terminal_bytes(
         &mut self,
         bytes: &[u8],
@@ -5862,27 +5955,51 @@ impl TerminalPane {
                 return None;
             }
             let mode = terminal.mode();
-            // Apply an explicit transport newline policy once, never to mouse
-            // reports, negotiated key envelopes, or binary serial input.
-            if let Some(text) = text
-                && matches!(
-                    terminal.kind(),
-                    TerminalSessionKind::SshPty | TerminalSessionKind::LocalPty
-                )
-            {
+            // A complete HEX submission is parsed by the sender/paste path.
+            // Individual keys, protocol frames and plugin bytes stay literal.
+            let serial = if terminal.kind() == TerminalSessionKind::Serial {
+                terminal
+                    .serial_runtime_options()
+                    .filter(|opts| opts.send_mode == SerialSendMode::Text)
+            } else {
+                None
+            };
+            let encode = text.is_some()
+                && (serial.is_some()
+                    || matches!(
+                        terminal.kind(),
+                        TerminalSessionKind::SshPty
+                            | TerminalSessionKind::LocalPty
+                            | TerminalSessionKind::Telnet
+                    ));
+            let enter = user_input
+                && matches!(bytes, b"\r" | b"\r\n")
+                && (serial.is_some() || terminal.kind() == TerminalSessionKind::Telnet);
+            let result = if let Some(text) = text.filter(|_| encode) {
                 terminal.write_text(text)
-            } else if user_input
-                && (terminal.kind() == TerminalSessionKind::Telnet
-                    || (matches!(bytes, b"\r" | b"\r\n")
-                        && terminal
-                            .serial_runtime_options()
-                            .is_some_and(|opts| opts.send_mode == SerialSendMode::Text)))
+            } else if enter
+                || (user_input
+                    && matches!(bytes, b"\r" | b"\r\n")
+                    && terminal.kind() == TerminalSessionKind::Ble
+                    && terminal
+                        .serial_runtime_options()
+                        .is_some_and(|opts| opts.send_mode == SerialSendMode::Text))
             {
                 terminal.write_input(bytes)
             } else {
                 terminal.write_protocol_bytes(bytes)
+            };
+            drop(terminal);
+            if let Err(error) = result {
+                if user_input {
+                    self.report_transport_pressure(&error);
+                }
+                return None;
             }
-            .ok()?;
+            if (encode || enter) && serial.is_some_and(|opts| opts.local_echo) {
+                self.snapshot_dirty = true;
+                cx.notify();
+            }
             mode
         };
 
@@ -5938,7 +6055,7 @@ impl TerminalPane {
         } else {
             &bytes
         };
-        if let Some(mode) = self.send_terminal_bytes(wire_bytes, true, None, cx) {
+        if let Some(mode) = self.send_terminal_bytes(wire_bytes, unchanged, None, cx) {
             if unchanged && let Some((key, _)) = encoded_key {
                 // Only delivered Win32 presses own a future release, including repeats.
                 self.win32_pressed_keys.insert(key.to_owned());
@@ -5996,7 +6113,7 @@ impl TerminalPane {
         let snapshot = {
             let mut terminal = self.terminal.lock();
             terminal.scroll_to_bottom();
-            terminal.snapshot()
+            terminal.snapshot_consuming_damage()
         };
         self.clear_smooth_scroll_remainder();
         self.snapshot = self.stamp_snapshot(snapshot);
@@ -6261,7 +6378,7 @@ impl TerminalPane {
         // Plugin substitutions are already wire bytes; only unchanged committed
         // text is encoded according to the receiving terminal's character set.
         let original = (&*bytes == text.as_bytes()).then_some(text);
-        if let Some(mode) = self.send_terminal_bytes(&bytes, true, original, cx) {
+        if let Some(mode) = self.send_terminal_bytes(&bytes, original.is_some(), original, cx) {
             self.observe_user_input("text", &bytes, mode, cx);
             self.restore_live_output_after_user_input();
             return true;
@@ -6641,6 +6758,27 @@ impl TerminalPane {
         }
     }
 
+    pub fn set_sheet_corners(
+        &mut self,
+        corners: oxideterm_gpui_terminal_view::surface::TerminalSheetCorners,
+    ) -> bool {
+        if self.sheet_corners == corners {
+            return false;
+        }
+        self.sheet_corners = corners;
+        true
+    }
+
+    pub(super) fn effective_padding_insets(
+        &self,
+    ) -> oxideterm_gpui_terminal_view::surface::TerminalEdgeInsets {
+        self.sheet_corners.resolve(
+            self.preferences.padding_horizontal,
+            self.preferences.padding_vertical,
+            self.terminal_chrome_height() > 0.0,
+        )
+    }
+
     pub fn cursor_anchor(&self) -> Option<TerminalCursorAnchor> {
         let bounds = self.bounds?;
         let cursor_bounds = self.layout_cache.borrow_mut().ime_bounds(
@@ -6648,24 +6786,19 @@ impl TerminalPane {
             &self.metrics,
             self.settings.bidi_enabled,
         )?;
+        let insets = self.effective_padding_insets();
         // The app layer owns overlays such as inline AI chat, but only the
         // terminal pane knows the bidi-aware cursor visual column and measured
         // cell metrics. Expose pane-local facts rather than making workspace
         // code duplicate terminal layout math.
         Some(TerminalCursorAnchor {
-            x: self.preferences.padding_horizontal
-                + f32::from(cursor_bounds.origin.x)
-                + self.terminal_content_padding_x()
+            x: insets.left + f32::from(cursor_bounds.origin.x) + self.terminal_content_padding_x()
                 - f32::from(self.pinned_horizontal_offset()),
-            y: self.preferences.padding_vertical
-                + f32::from(cursor_bounds.origin.y)
-                + TERMINAL_CONTENT_PADDING,
+            y: insets.top + f32::from(cursor_bounds.origin.y) + TERMINAL_CONTENT_PADDING,
             line_height: self.metrics.line_height_f32(),
             char_width: self.metrics.cell_width_f32(),
-            container_width: f32::from(bounds.size.width)
-                + self.preferences.padding_horizontal * 2.0,
-            container_height: f32::from(bounds.size.height)
-                + self.preferences.padding_vertical * 2.0,
+            container_width: f32::from(bounds.size.width) + insets.left + insets.right,
+            container_height: f32::from(bounds.size.height) + insets.top + insets.bottom,
         })
     }
 }
@@ -8868,6 +9001,7 @@ mod tests {
             Some(36_001_000)
         );
 
+        assert_eq!(store.storage_bytes(), 28);
         let mut unchanged_snapshot =
             timestamp_test_snapshot(timestamp_test_row_with_input(42, "ls", true));
         unchanged_snapshot.cursor_col = 1;

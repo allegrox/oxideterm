@@ -107,11 +107,13 @@ impl SessionManagerState {
         &mut self,
         store: &mut oxideterm_connections::ConnectionStore,
         alias: &str,
+        use_agent: bool,
         i18n: &oxideterm_i18n::I18n,
         cx: &mut Context<Self>,
     ) -> bool {
-        let (imported, status) = match oxideterm_connections::import_ssh_config_alias(store, alias)
-        {
+        let (imported, status) = match oxideterm_connections::import_ssh_config_alias_with_policy(
+            store, alias, use_agent,
+        ) {
             Ok(true) => {
                 self.remove_ssh_config_host_alias(alias, cx);
                 (
@@ -122,8 +124,10 @@ impl SessionManagerState {
             }
             Ok(false) => (
                 false,
-                i18n.t("settings_view.connections.ssh_config.batch_import_skipped")
-                    .replace("{{count}}", "1"),
+                i18n.t_count(
+                    "settings_view.connections.ssh_config.batch_import_skipped",
+                    1,
+                ),
             ),
             Err(error) => (
                 false,

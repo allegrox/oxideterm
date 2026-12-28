@@ -112,7 +112,13 @@ impl WorkspaceApp {
                             .position_mode(gpui::AnchoredPositionMode::Window)
                             .position(position)
                             .snap_to_window_with_margin(px(8.))
-                            .child(menu),
+                            .child(oxideterm_gpui_ui::motion::popover_zoom_enter(
+                                &self.tokens,
+                                "workspace-chrome-context-menu-motion",
+                                menu,
+                                -4.0,
+                                gpui::point(0.0, 0.0),
+                            )),
                     )
                     .with_priority(oxideterm_gpui_ui::modal::TAURI_SELECT_LAYER_PRIORITY),
                 )
@@ -325,16 +331,18 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) -> ShellContent {
         self.advance_theme_transition(window, cx);
-        self.rails
-            .fit(window.viewport_size().width.into(), &self.tokens);
-        self.rails.remember_focus(window, cx);
         let window_id = window.window_handle().window_id();
-        let previous_tab = self.active_tab_id(cx);
-        self.sync_tab_scope(cx);
-        self.sync_visible_main_tabs(cx);
-        if previous_tab != self.active_tab_id(cx) {
-            self.sync_active_tab_surface(cx);
-            self.needs_active_pane_focus = true;
+        if !self.app_lock.locked {
+            self.rails
+                .fit(window.viewport_size().width.into(), &self.tokens);
+            self.rails.remember_focus(window, cx);
+            let previous_tab = self.active_tab_id(cx);
+            self.sync_tab_scope(cx);
+            self.sync_visible_main_tabs(cx);
+            if previous_tab != self.active_tab_id(cx) {
+                self.sync_active_tab_surface(cx);
+                self.needs_active_pane_focus = true;
+            }
         }
         let mut active_ime_target = self.active_ime_target_for_window(window_id, cx);
         // Shared fields can take focus without changing GPUI's FocusHandle. An
@@ -353,15 +361,16 @@ impl WorkspaceApp {
         });
         self.begin_selectable_text_frame();
         self.schedule_pending_auto_close_terminal_sessions(window, cx);
+        if self.app_lock.locked {
+            let title = self.i18n.t("settings_view.general.app_lock_window_title");
+            if !cfg!(target_os = "macos") || window.window_title() != title {
+                window.set_window_title(&title);
+            }
+            return ShellContent::Exclusive(self.render_app_lock_screen(window, cx));
+        }
         self.sync_ai_workspace_visibility(cx);
         self.sync_knowledge_cache_visibility(cx);
         self.sync_terminal_render_caches(cx);
-        if self.app_lock.locked {
-            window.set_window_title(&SharedString::from(
-                self.i18n.t("settings_view.general.app_lock_window_title"),
-            ));
-            return ShellContent::Exclusive(self.render_app_lock_screen(window, cx));
-        }
         // Confirmation snapshots are immutable frame inputs. Sampling each
         // owner once avoids repeatedly cloning typed payloads during render.
         let ai_chat_confirm_snapshot = self.ai.state.read(cx).chat_confirm_snapshot();
@@ -1165,6 +1174,11 @@ impl WorkspaceApp {
         .on_action(cx.listener(|this, _: &SwitchLocaleFrench, _window, cx| {
             this.switch_locale(Locale::FrFr, cx);
         }))
+        .on_action(
+            cx.listener(|this, _: &SwitchLocaleIndonesian, _window, cx| {
+                this.switch_locale(Locale::Id, cx);
+            }),
+        )
         .on_action(cx.listener(|this, _: &SwitchLocaleItalian, _window, cx| {
             this.switch_locale(Locale::It, cx);
         }))
@@ -1174,11 +1188,23 @@ impl WorkspaceApp {
         .on_action(cx.listener(|this, _: &SwitchLocaleKorean, _window, cx| {
             this.switch_locale(Locale::Ko, cx);
         }))
+        .on_action(cx.listener(|this, _: &SwitchLocalePolish, _window, cx| {
+            this.switch_locale(Locale::Pl, cx);
+        }))
         .on_action(
             cx.listener(|this, _: &SwitchLocalePortugueseBrazil, _window, cx| {
                 this.switch_locale(Locale::PtBr, cx);
             }),
         )
+        .on_action(cx.listener(|this, _: &SwitchLocaleRussian, _window, cx| {
+            this.switch_locale(Locale::Ru, cx);
+        }))
+        .on_action(cx.listener(|this, _: &SwitchLocaleTurkish, _window, cx| {
+            this.switch_locale(Locale::Tr, cx);
+        }))
+        .on_action(cx.listener(|this, _: &SwitchLocaleUkrainian, _window, cx| {
+            this.switch_locale(Locale::Uk, cx);
+        }))
         .on_action(
             cx.listener(|this, _: &SwitchLocaleVietnamese, _window, cx| {
                 this.switch_locale(Locale::Vi, cx);
@@ -1418,9 +1444,25 @@ impl WorkspaceApp {
                 .then(|| tab_bar.take())
                 .flatten();
         let tabs_in_titlebar = merged_tabs.is_some();
-        let title_row = environment
-            .titlebar_visible
-            .then(|| self.render_title_bar(window, &environment, merged_tabs, cx));
+        let (title_row, leading_tabs_aligned) = if environment.titlebar_visible {
+            let (row, aligned) = self.render_title_bar(window, &environment, merged_tabs, cx);
+            (Some(row), aligned)
+        } else {
+            (None, false)
+        };
+        let first_tab_active = {
+            let host = self.tab_host.read(cx);
+            let active = host.group_selection(false);
+            active.is_some()
+                && host
+                    .group_tabs(false)
+                    .next()
+                    .is_some_and(|(_, tab)| Some(tab.id) == active)
+        };
+        let flush_active_leading_tab = tabs_in_titlebar
+            && leading_tabs_aligned
+            && first_tab_active
+            && self.main_window_tabs.read(cx).leading_edge_settled();
         let left_rail = self
             .rails
             .left
@@ -1493,8 +1535,19 @@ impl WorkspaceApp {
         let right_rail = right_rail.map(rail);
         use super::modal_owner::DesktopPortal;
         let frame = ShellFrameSlots {
-            root, environment, background: window_background_layer, title_row, left_rail, left_panel,
-            tab_bar, center: content, right_panel, right_rail, overlays: Default::default(),
+            root,
+            environment,
+            background: window_background_layer,
+            title_row,
+            left_rail,
+            left_panel,
+            tab_bar,
+            tabs_in_titlebar,
+            flush_active_leading_tab,
+            center: content,
+            right_panel,
+            right_rail,
+            overlays: Default::default(),
         }
             .when(embedded_sftp_resize_cursor_active, |root| {
                 root.child(
@@ -1705,6 +1758,14 @@ impl WorkspaceApp {
             .when_some(self.render_terminal_cast_player(cx), |root, player| {
                 root.child(player)
             })
+            .at(DesktopPortal::TerminalSessionLogs as u16)
+            .when_some(
+                self.terminal
+                    .read(cx)
+                    .session_log_viewer()
+                    .filter(|view| view.read(cx).is_open()),
+                |root, viewer| root.child(viewer),
+            )
             .at(DesktopPortal::ThemeEditor as u16)
             .when(self.settings_views.window_chrome.read(cx).state.theme_editor.is_some(), |root| {
                 // Theme editing is a workspace modal, not a settings-pane overlay.
@@ -1764,6 +1825,10 @@ impl WorkspaceApp {
             .at(DesktopPortal::VersionMigration as u16)
             .when(self.version_migration.open, |root| {
                 root.child(self.render_version_migration_modal(window, cx))
+            })
+            .at(DesktopPortal::ModernUiPrompt as u16)
+            .when(self.modern_ui_prompt_visible(), |root| {
+                root.child(self.render_modern_ui_prompt_modal(cx))
             })
             .at(DesktopPortal::LegalNotice as u16)
             .when(

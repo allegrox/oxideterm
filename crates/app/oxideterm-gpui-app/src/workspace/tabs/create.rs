@@ -16,7 +16,9 @@ use oxideterm_gpui_ssh_runtime::nodes::reusable_indexed_saved_node_for_config;
 use oxideterm_gpui_ssh_runtime::nodes::{
     SavedNodeIndex, indexed_saved_node_matches_saved_connection,
 };
-use oxideterm_session_adapter::routes::{refresh_saved_node_for_connect, ssh_config_from_proxy_hop};
+use oxideterm_session_adapter::routes::{
+    refresh_saved_node_for_connect, ssh_config_from_proxy_hop,
+};
 
 enum DuplicateTerminalTarget {
     Local {
@@ -67,6 +69,12 @@ impl WorkspaceApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        if self.app_lock.locked {
+            self.defer_locked_launch(
+                crate::workspace::window_intent::WindowIntentAction::OpenNativeConnection(handoff),
+            );
+            return Ok(());
+        }
         let Some(parent_id) = handoff.audit_parent_id else {
             return self.open_native_connection_launch(handoff.launch, window, cx);
         };
@@ -210,37 +218,15 @@ impl WorkspaceApp {
             &config,
             self.local_terminal_tab_title(),
         );
-        let overrides = self.terminal_preference_overrides_for_local_shell(config.shell.as_ref());
-        let mut preferences =
-            self.prepare_terminal_preferences_for_tab_kind(&TabKind::LocalTerminal, cx);
-        overrides.apply_to(&mut preferences);
-        // A split or a different group is not a reliable initial viewport.
-        let grid = self
-            .active_tab(cx)
-            .filter(|tab| {
-                group.is_none_or(|right| right == self.tab_host.read(cx).right_focused())
-                    && tab
-                        .root_pane
-                        .as_ref()
-                        .is_some_and(|root| root.pane_count() == 1)
-            })
-            .and_then(|_| self.active_pane(cx))
-            .and_then(|pane| pane.read(cx).measured_grid());
-        let launch = TerminalPane::prepare_local_session(config, &preferences, grid);
-        let audit = oxideterm_audit::AuditContext::current_request();
-        let session = cx.background_executor().spawn(async move {
-            oxideterm_audit::AuditContext::with_sync_request(audit.as_ref(), launch)
-        });
-        let task = cx.spawn_in(window, async move |weak, cx| {
-            let result = session.await;
-            let _ = weak.update_in(cx, |workspace, window, cx| {
-                if workspace.app_lock.locked || workspace.onboarding_disclaimer_locked() {
-                    return;
-                }
-                let Ok(session) = result else {
-                    tracing::warn!("Could not start local terminal");
-                    return;
-                };
+        self.start_local_build(
+            config,
+            instance,
+            None,
+            None,
+            group,
+            window,
+            cx,
+            move |workspace, instance, session, preferences, overrides, window, cx| {
                 let (id, _) = workspace.mount_local_session(
                     instance,
                     group,
@@ -255,12 +241,104 @@ impl WorkspaceApp {
                     workspace.insert_ai_code_block_command(command, cx);
                 }
                 workspace.offer_previous_program(window, cx);
+            },
+        );
+    }
+
+    pub(in crate::workspace) fn start_local_build(
+        &mut self,
+        mut config: LocalPtyConfig,
+        mut instance: super::super::local_sessions::LocalTerminalInstance,
+        options: Option<oxideterm_connections::ConnectionTerminalOptions>,
+        duplicate: Option<
+            Option<(
+                std::path::PathBuf,
+                oxideterm_environment::CurrentDirectorySource,
+            )>,
+        >,
+        group: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        mount: impl FnOnce(
+            &mut Self,
+            super::super::local_sessions::LocalTerminalInstance,
+            SharedTerminalSession,
+            TerminalUiPreferences,
+            TerminalUiPreferenceOverrides,
+            &mut Window,
+            &mut Context<Self>,
+        ) + 'static,
+    ) {
+        let epoch = self.app_lock.lock_enter_gen;
+        if !self.accepts_launch(epoch, cx) {
+            return;
+        }
+        let (preferences, overrides) = self.local_pane_preferences(&config, options, cx);
+        // A split or a different group is not a reliable initial viewport.
+        let grid = self
+            .active_tab(cx)
+            .filter(|tab| {
+                group.is_none_or(|right| right == self.tab_host.read(cx).right_focused())
+                    && tab
+                        .root_pane
+                        .as_ref()
+                        .is_some_and(|root| root.pane_count() == 1)
+            })
+            .and_then(|_| self.active_pane(cx))
+            .and_then(|pane| pane.read(cx).measured_grid());
+        let launch = TerminalPane::prepare_local_session(&preferences, grid);
+        let profile_id = instance.profile_id.clone();
+        let audit = oxideterm_audit::AuditContext::current_request();
+        let session = cx.background_executor().spawn(async move {
+            if let Some(live) = duplicate {
+                let is_wsl = config
+                    .shell
+                    .as_ref()
+                    .is_some_and(|s| s.id.starts_with("wsl"));
+                config.cwd =
+                    resolve_duplicated_local_cwd(is_wsl, live, config.cwd.take(), |path| {
+                        path.is_dir()
+                    });
+            }
+            let cwd = config.cwd.clone();
+            oxideterm_audit::AuditContext::with_sync_request(audit.as_ref(), || launch(config))
+                .map(|session| (session, cwd))
+        });
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            let result = session.await;
+            let _ = weak.update_in(cx, |workspace, window, cx| {
+                if !workspace.accepts_launch(epoch, cx)
+                    || instance.profile_id.as_ref().is_some_and(|id| {
+                        !workspace
+                            .connection_store
+                            .local_terminal_profiles()
+                            .iter()
+                            .any(|profile| &profile.id == id)
+                    })
+                {
+                    if let Ok((session, _)) = result {
+                        session.lock().shutdown();
+                    }
+                    return;
+                }
+                match result {
+                    Ok((session, cwd)) => {
+                        instance.cwd = cwd;
+                        mount(
+                            workspace,
+                            instance,
+                            session,
+                            preferences,
+                            overrides,
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(error) => workspace.report_local_start_error(error, cx),
+                }
             });
         });
-        self.tab_host.update(cx, |host, _| {
-            host.local_starts.retain(|task| !task.is_ready());
-            host.local_starts.push(task);
-        });
+        self.track_local_start(profile_id, task, cx);
     }
 
     fn offer_previous_program(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -489,24 +567,27 @@ impl WorkspaceApp {
                 session_id,
                 group,
             } => {
-                let (local_config, instance) =
+                let (config, instance, live) =
                     self.duplicated_local_terminal_launch(pane_id, session_id, cx);
-                if let Some(profile_id) = instance.profile_id.as_deref() {
-                    let _ = self
-                        .connection_store
-                        .mark_local_terminal_profile_used(profile_id);
-                }
-                match self.create_terminal_tab_for_pty(local_config, instance, group, window, cx) {
-                    Ok((new_session_id, _)) => {
-                        self.mark_manual_terminal_created(new_session_id, cx);
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "could not duplicate local terminal");
-                        self.connections.session_manager.update(cx, |manager, cx| {
-                            manager.set_status(Some(error.to_string()), cx)
-                        });
-                    }
-                }
+                self.start_local_build(
+                    config,
+                    instance,
+                    None,
+                    Some(live),
+                    group,
+                    window,
+                    cx,
+                    move |ws, instance, session, prefs, overrides, window, cx| {
+                        let profile = instance.profile_id.clone();
+                        let (id, _) = ws.mount_local_session(
+                            instance, group, session, prefs, overrides, window, cx,
+                        );
+                        ws.mark_manual_terminal_created(id, cx);
+                        if let Some(profile) = profile {
+                            ws.bind_local_profile(id, Some(profile), cx);
+                        }
+                    },
+                );
             }
             DuplicateTerminalTarget::Ssh {
                 pane_id,
@@ -601,7 +682,7 @@ impl WorkspaceApp {
         }
     }
 
-    fn duplicated_local_terminal_launch(
+    pub(in crate::workspace) fn duplicated_local_terminal_launch(
         &self,
         pane_id: PaneId,
         session_id: TerminalSessionId,
@@ -609,6 +690,10 @@ impl WorkspaceApp {
     ) -> (
         LocalPtyConfig,
         super::super::local_sessions::LocalTerminalInstance,
+        Option<(
+            std::path::PathBuf,
+            oxideterm_environment::CurrentDirectorySource,
+        )>,
     ) {
         let host = self.tab_host.read(cx);
         let source_instance = host.local_sessions.get(&session_id).cloned();
@@ -618,10 +703,6 @@ impl WorkspaceApp {
             local_config.cwd = instance.cwd.clone();
             local_config.remove_env = instance.remove_env.clone();
         }
-        let is_wsl = local_config
-            .shell
-            .as_ref()
-            .is_some_and(|shell| shell.id.starts_with("wsl"));
         let live_cwd = host.panes().get(&pane_id).and_then(|pane| {
             super::super::terminal_cwd::terminal_cwd_snapshot_from_pane(
                 oxideterm_environment::CurrentDirectoryScope::Local,
@@ -629,21 +710,13 @@ impl WorkspaceApp {
             )
             .map(|snapshot| (std::path::PathBuf::from(snapshot.path()), snapshot.source()))
         });
-        local_config.cwd =
-            resolve_duplicated_local_cwd(is_wsl, live_cwd, local_config.cwd.take(), |path| {
-                path.is_dir()
-            });
-        let instance = match source_instance {
-            Some(mut instance) => {
-                instance.cwd = local_config.cwd.clone();
-                instance
-            }
-            None => super::super::local_sessions::LocalTerminalInstance::new(
+        let instance = source_instance.unwrap_or_else(|| {
+            super::super::local_sessions::LocalTerminalInstance::new(
                 &local_config,
                 self.local_terminal_tab_title(),
-            ),
-        };
-        (local_config, instance)
+            )
+        });
+        (local_config, instance, live_cwd)
     }
 
     fn create_terminal_tab_for_pty(
@@ -664,17 +737,12 @@ impl WorkspaceApp {
         )
     }
 
-    fn create_terminal_tab_for_pty_with_options(
-        &mut self,
-        terminal_config: LocalPtyConfig,
-        instance: super::super::local_sessions::LocalTerminalInstance,
+    fn local_pane_preferences(
+        &self,
+        terminal_config: &LocalPtyConfig,
         terminal_options: Option<oxideterm_connections::ConnectionTerminalOptions>,
-        group: Option<bool>,
-        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<(TerminalSessionId, SharedTerminalSession)> {
-        // Shell Launcher selections must use the same tab and pane lifecycle as
-        // the default-shell shortcut; only the PTY configuration differs.
+    ) -> (TerminalUiPreferences, TerminalUiPreferenceOverrides) {
         let shell_overrides =
             self.terminal_preference_overrides_for_local_shell(terminal_config.shell.as_ref());
         let preference_overrides = if let Some(options) = terminal_options {
@@ -696,6 +764,23 @@ impl WorkspaceApp {
         let mut preferences =
             self.prepare_terminal_preferences_for_tab_kind(&TabKind::LocalTerminal, cx);
         preference_overrides.apply_to(&mut preferences);
+
+        (preferences, preference_overrides)
+    }
+
+    fn create_terminal_tab_for_pty_with_options(
+        &mut self,
+        terminal_config: LocalPtyConfig,
+        instance: super::super::local_sessions::LocalTerminalInstance,
+        terminal_options: Option<oxideterm_connections::ConnectionTerminalOptions>,
+        group: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(TerminalSessionId, SharedTerminalSession)> {
+        // Shell Launcher selections must use the same tab and pane lifecycle as
+        // the default-shell shortcut; only the PTY configuration differs.
+        let (preferences, preference_overrides) =
+            self.local_pane_preferences(&terminal_config, terminal_options, cx);
         let shared_session = TerminalPane::local_shared_session(terminal_config, &preferences)?;
         Ok(self.mount_local_session(
             instance,
@@ -708,7 +793,7 @@ impl WorkspaceApp {
         ))
     }
 
-    fn mount_local_session(
+    pub(in crate::workspace) fn mount_local_session(
         &mut self,
         instance: super::super::local_sessions::LocalTerminalInstance,
         group: Option<bool>,
@@ -973,10 +1058,33 @@ impl WorkspaceApp {
         // Reopening an identical container target focuses the live session
         // instead of stacking a duplicate tab and active-session row, matching
         // the SSH saved-connection reuse behavior.
-        if let Some(session_id) = self
-            .tab_host
-            .read(cx)
-            .container_session_id_matching(&config, cx)
+        let matching = self
+            .standalone_connections
+            .records()
+            .iter()
+            .find_map(|record| {
+                use standalone_connections::{
+                    StandaloneConnectionLaunch as Launch, StandaloneConnectionSurface as Surface,
+                };
+                let Surface::Terminal(id) = record.surface? else {
+                    return None;
+                };
+                let existing = match &record.launch {
+                    Launch::Container { config, .. } | Launch::SavedContainer { config, .. } => {
+                        config
+                    }
+                    _ => return None,
+                };
+                if existing.launch_identity() != config.launch_identity() {
+                    return None;
+                }
+                self.terminal_pane_for_session(id, cx)?
+                    .read(cx)
+                    .lifecycle()
+                    .is_running()
+                    .then_some(id)
+            });
+        if let Some(session_id) = matching
             && self.focus_terminal_session(session_id, window, cx)
         {
             if let Some(attempt_id) = &connection_attempt_id {
@@ -1072,16 +1180,52 @@ impl WorkspaceApp {
         }
     }
 
-    pub(in crate::workspace) fn create_serial_terminal_tab(
+    pub(in crate::workspace) fn preflight_serial(
         &mut self,
         config: SerialSessionConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        finish: impl FnOnce(
+            &mut Self,
+            Result<oxideterm_terminal::CheckedSerialConfig>,
+            &mut Window,
+            &mut Context<Self>,
+        ) + 'static,
+    ) {
+        let epoch = self.app_lock.lock_enter_gen;
+        let audit = oxideterm_audit::AuditContext::current_request();
+        let request = audit.clone();
+        let check = cx.background_executor().spawn(async move {
+            oxideterm_audit::AuditContext::with_sync_request(request.as_ref(), || {
+                config.check_port()
+            })
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = check.await;
+            let _ = weak.update_in(cx, |app, window, cx| {
+                let result = if app.accepts_launch(epoch, cx) {
+                    result.map_err(anyhow::Error::new)
+                } else {
+                    Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into())
+                };
+                oxideterm_audit::AuditContext::with_sync_request(audit.as_ref(), || {
+                    finish(app, result, window, cx)
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::workspace) fn create_serial_terminal_tab(
+        &mut self,
+        config: oxideterm_terminal::CheckedSerialConfig,
         name: &str,
         terminal_options: ConnectionTerminalOptions,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<TerminalSessionId> {
         let title = if name.trim().is_empty() {
-            format!("Serial {}", config.port_path)
+            format!("Serial {}", config.config().port_path)
         } else {
             name.trim().to_owned()
         };
@@ -1090,7 +1234,7 @@ impl WorkspaceApp {
 
     pub(in crate::workspace) fn create_serial_terminal_tab_with_title(
         &mut self,
-        config: SerialSessionConfig,
+        config: oxideterm_terminal::CheckedSerialConfig,
         terminal_options: ConnectionTerminalOptions,
         title: String,
         window: &mut Window,
@@ -1108,7 +1252,7 @@ impl WorkspaceApp {
 
     pub(in crate::workspace) fn create_serial_terminal_tab_for_connection(
         &mut self,
-        config: SerialSessionConfig,
+        checked: oxideterm_terminal::CheckedSerialConfig,
         terminal_options: ConnectionTerminalOptions,
         title: String,
         connection_attempt_id: Option<String>,
@@ -1118,6 +1262,7 @@ impl WorkspaceApp {
         let tab_id = self.alloc_tab_id(cx);
         let pane_id = self.alloc_pane_id(cx);
         let session_id = self.alloc_session_id(cx);
+        let config = checked.config().clone();
         let reconnect_config = config.clone();
         let reconnect_terminal_options = terminal_options.clone();
         let connection_attempt_id = connection_attempt_id.unwrap_or_else(|| {
@@ -1141,10 +1286,8 @@ impl WorkspaceApp {
             base,
         );
         let pane_config = config.clone();
-        let serial_session = match TerminalPane::open_serial_session_with_preferences(
-            config.clone(),
-            &preferences,
-        ) {
+        let serial_session = match TerminalPane::open_checked_serial_session(checked, &preferences)
+        {
             Ok(session) => session,
             Err(error) => {
                 self.standalone_connections
@@ -1448,11 +1591,11 @@ impl WorkspaceApp {
         }
         .associate(node_id, saved_connection_id);
         if changed {
-            self.persist_session_tree_snapshot();
+            self.schedule_tree_write();
         }
     }
 
-    fn saved_terminal_for_node(
+    pub(in crate::workspace) fn saved_terminal_for_node(
         &self,
         node_id: &NodeId,
         cx: &App,
@@ -1479,32 +1622,42 @@ impl WorkspaceApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some((node_id, session_id)) = self.ssh_nodes.iter().find_map(|(node_id, node)| {
-            // Missing credentials may focus only the terminal already owned by
-            // this exact saved route; endpoint equality cannot establish ownership.
-            let matching_saved_node = indexed_saved_node_matches_saved_connection(
-                &self.node_router,
-                &self.connection_store,
-                node_id,
-                node,
-                connection,
-                saved_connection_id,
-            );
-            if !matching_saved_node || !self.node_is_ready_for_terminal(node_id) {
-                return None;
-            }
-            let (session, pane) = self.saved_terminal_for_node(node_id, cx)?;
-            let pane = pane.read(cx);
-            (pane.lifecycle().is_running() || pane.ssh_reconnect_starting())
-                .then(|| (node_id.clone(), session))
-        }) else {
+        let indexed = self.saved_ssh_nodes.get(saved_connection_id);
+        let Some((node_id, session_id)) = indexed
+            .into_iter()
+            .filter_map(|id| self.ssh_nodes.get_key_value(id))
+            .chain(self.ssh_nodes.iter().filter(|(id, _)| Some(*id) != indexed))
+            .find_map(|(node_id, node)| {
+                // Missing credentials may focus only the terminal already owned by
+                // this exact saved route; endpoint equality cannot establish ownership.
+                let matching_saved_node = indexed_saved_node_matches_saved_connection(
+                    &self.node_router,
+                    &self.connection_store,
+                    node_id,
+                    node,
+                    connection,
+                    saved_connection_id,
+                );
+                if !matching_saved_node || !self.node_is_ready_for_terminal(node_id) {
+                    return None;
+                }
+                let (session, pane) = self.saved_terminal_for_node(node_id, cx)?;
+                let pane = pane.read(cx);
+                (pane.lifecycle().is_running() || pane.ssh_reconnect_starting())
+                    .then(|| (node_id.clone(), session))
+            })
+        else {
             return false;
         };
 
         if !self.focus_terminal_session(session_id, window, cx) {
             return false;
         }
-        let _ = self.connection_store.mark_used(saved_connection_id);
+        self.queue_ssh_open_writes(
+            vec![(node_id.clone(), saved_connection_id.to_owned())],
+            false,
+            cx,
+        );
         self.maybe_open_sftp_after_terminal_open(
             self.manual_sidebar_origin(),
             &node_id,
@@ -1552,7 +1705,7 @@ impl WorkspaceApp {
             saved_connection_id,
         );
         if changed {
-            self.persist_session_tree_snapshot();
+            self.schedule_tree_write();
         }
         node_id
     }
@@ -1764,7 +1917,7 @@ impl WorkspaceApp {
             None => self.node_router.expand_temporary_chain(hops, config)?,
         };
         self.register_expanded_tree_nodes(saved_connection_id, &expansion, target_title);
-        self.persist_session_tree_snapshot();
+        self.schedule_tree_write();
         Ok(expansion)
     }
 
@@ -1795,7 +1948,7 @@ impl WorkspaceApp {
         // A saved next hop is scoped to its current parent node. Keep the
         // per-node saved id, but do not replace the root saved-connection
         // reuse index with a context-specific child path.
-        self.persist_session_tree_snapshot();
+        self.schedule_tree_write();
         Ok(expansion)
     }
 
@@ -1980,7 +2133,7 @@ impl WorkspaceApp {
         let shared_session = TerminalPane::ssh_shared_session(session_config, &preferences);
         self.register_terminal_endpoint_session(node_id, session_id, shared_session.clone(), cx);
         let pane = cx.new(|cx| {
-            TerminalPane::from_shared_session(shared_session, preferences, window, cx)
+            TerminalPane::from_fresh_ssh(shared_session, preferences, window, cx)
                 .expect("failed to remount ssh terminal pane")
                 .with_preference_overrides(preference_overrides)
         });

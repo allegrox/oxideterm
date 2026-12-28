@@ -317,7 +317,16 @@ impl WorkspaceApp {
             &self.i18n,
             group,
             &known_hosts,
-            &|id| self.standalone_sftp_sessions.contains_key(id),
+            &|id| {
+                self.standalone_sftp_sessions.get(id).is_some_and(|s| {
+                    s.handle.has_open_transport()
+                        && matches!(
+                            s.handle.state(),
+                            oxideterm_ssh::ConnectionState::Active
+                                | oxideterm_ssh::ConnectionState::Idle
+                        )
+                })
+            },
         );
         let mut skipped: Vec<String> = Vec::new();
         for decision in decisions {
@@ -351,10 +360,9 @@ impl WorkspaceApp {
         if skipped.is_empty() {
             return;
         }
-        let count = skipped.len().to_string();
-        let title = self.i18n.t_with(
+        let title = self.i18n.t_count(
             "sessionManager.toast.connect_group_skipped",
-            &[("count", count.as_str())],
+            skipped.len() as u64,
         );
         // Bound the name list: a wide group would overflow the toast.
         let shown = skipped.len().min(5);
@@ -424,7 +432,6 @@ impl WorkspaceApp {
                 self.start_ssh_preflight(config, title, SshConnectionIntent::Et(options), cx);
             }
             GroupConnectLaunch::Desktop { profile, password } => {
-                let profile_id = profile.id.clone();
                 let secret =
                     password.map(|secret| RemoteDesktopSecret::from(secret.into_zeroizing()));
                 if let Some(tab_id) = self.open_remote_desktop_connection_for_connection(
@@ -439,10 +446,6 @@ impl WorkspaceApp {
                         });
                     }
                 }
-                let _ = self
-                    .connection_store
-                    .mark_remote_desktop_profile_used(&profile_id);
-                self.queue_cloud_sync_dirty_refresh(cx);
             }
             GroupConnectLaunch::SftpExisting { id, title, path } => {
                 self.open_standalone_sftp_tab_surface(id, title, path, cx);

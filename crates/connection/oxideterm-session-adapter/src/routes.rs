@@ -83,6 +83,14 @@ fn saved_node_matches_transport_policy(
         // This logical node will run a fresh handshake under the user's current trust policy.
         copy_host_key_policy(&mut node.config, requested);
         node.config.shell_login.clone_from(&requested.shell_login);
+        // Compare the handshake the offline node would actually run. A bound transport
+        // or shared credential must still match its original authentication owner.
+        if node.connection_id.is_none()
+            && node.config.auth.shared_login_credential().is_none()
+            && requested.auth.shared_login_credential().is_none()
+        {
+            node.config.auth.clone_from(&requested.auth);
+        }
     }
     // ProxyExpansion applies the upstream proxy only to the root transport.
     // Restored routes may also carry it on descendants.
@@ -232,6 +240,7 @@ fn refresh_saved_node_credentials(
         .clone_from(&requested.pre_connect_command);
     config.disable_remote_env_detection = requested.disable_remote_env_detection;
     config.pre_connect_completed = requested.pre_connect_completed;
+    config.saved_open_identity = requested.saved_open_identity;
     config
         .direct_preflight
         .clone_from(&requested.direct_preflight);

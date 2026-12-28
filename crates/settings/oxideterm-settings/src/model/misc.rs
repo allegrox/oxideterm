@@ -449,7 +449,7 @@ impl Default for ExperimentalSettings {
 
 pub use oxideterm_remote_desktop::{
     RemoteDesktopKeyMappingRule, RemoteDesktopKeyboardSettings, RemoteDesktopLocalShortcut,
-    RemoteDesktopModifierPreset, remote_desktop_code_keycap,
+    RemoteDesktopModifierPreset, VideoDecodePreference, remote_desktop_code_keycap,
 };
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -482,6 +482,8 @@ pub struct NewConnectionSettings {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshConfigSettings {
+    #[serde(default)]
+    pub use_ssh_agent: bool,
     pub auto_load_hosts: bool,
     #[serde(default)]
     pub auto_sync_hosts: bool,
@@ -493,6 +495,7 @@ impl Default for SshConfigSettings {
     fn default() -> Self {
         Self {
             auto_load_hosts: true,
+            use_ssh_agent: false,
             auto_sync_hosts: false,
             allow_proxy_command: false,
         }
@@ -936,6 +939,10 @@ pub struct PersistedSettings {
     #[serde(default)]
     pub onboarding_disclaimer_accepted: bool,
     pub onboarding_completed: bool,
+    // One-time notice for completed legacy profiles that predate the Modern UI style.
+    // Fresh installs default to `true`; legacy files missing `uiStyle` flip this to `false` during normalization.
+    #[serde(default)]
+    pub modern_ui_prompt_dismissed: bool,
     #[serde(default)]
     pub command_palette_mru: Vec<String>,
     #[serde(default)]
@@ -986,6 +993,7 @@ impl Default for PersistedSettings {
             experimental: ExperimentalSettings::default(),
             onboarding_disclaimer_accepted: false,
             onboarding_completed: false,
+            modern_ui_prompt_dismissed: true,
             command_palette_mru: Vec::new(),
             plugin_marketplace_sort: PluginMarketplaceSort::Name,
             keybindings: KeybindingSettings::default(),

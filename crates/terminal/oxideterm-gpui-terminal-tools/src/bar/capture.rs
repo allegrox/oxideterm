@@ -27,6 +27,7 @@ pub enum CaptureAction {
     ResumeLog,
     StopLog,
     SaveOutput,
+    BrowseLogs,
     OpenLog,
     OpenFolder,
 }
@@ -46,6 +47,7 @@ pub fn capture_menu(
     let start_label = i18n.t("terminal.recording.start");
     let open_label = i18n.t("terminal.recording.open_cast");
     let save_output_label = i18n.t("terminal.session_log.save_output_to_file");
+    let browse_logs_label = i18n.t("terminal.session_log.browse_logs");
     let log_labels = match session_log_status.state {
         TerminalSessionLogState::Idle => vec![(i18n.t("terminal.session_log.start"), StartLog)],
         TerminalSessionLogState::Logging => vec![
@@ -66,6 +68,7 @@ pub fn capture_menu(
             start_label.as_str(),
             open_label.as_str(),
             save_output_label.as_str(),
+            browse_logs_label.as_str(),
         ]
         .into_iter()
         .chain(save_pending.iter().map(String::as_str))
@@ -105,12 +108,19 @@ pub fn capture_menu(
         menu = menu.child(row(label, action));
     }
     menu = menu.child(row(save_output_label, SaveOutput));
+    menu = menu.child(row(browse_logs_label, BrowseLogs));
     if session_log_status.path.is_some() {
         menu = menu.child(row(i18n.t("terminal.session_log.open_file"), OpenLog));
     }
-    menu.child(row(
+    let menu = menu.child(row(
         i18n.t("terminal.session_log.open_directory"),
         OpenFolder,
-    ))
-    .into_any_element()
+    ));
+    oxideterm_gpui_ui::motion::popover_zoom_enter(
+        tokens,
+        "terminal-capture-menu-motion",
+        gpui::div().child(menu),
+        -6.0,
+        gpui::point(1.0, 0.0),
+    )
 }

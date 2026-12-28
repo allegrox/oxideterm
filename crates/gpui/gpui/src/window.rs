@@ -6936,6 +6936,20 @@ impl Window {
         }
     }
 
+    /// Edit existing pixels in submission order. The caller must restore a base on failure.
+    pub fn draw_dynamic_texture(
+        &mut self,
+        data: &DynamicTexture,
+        bounds: Bounds<DevicePixels>,
+        draw: crate::TextureDraw,
+    ) -> Result<()> {
+        let key = DynamicTextureParams {
+            texture_id: data.id,
+        }
+        .into();
+        self.sprite_atlas.draw_texture(&key, bounds, draw)
+    }
+
     /// Upload a full streaming frame and track the actual renderer submission.
     pub fn update_stream_texture(
         &mut self,
@@ -7049,6 +7063,19 @@ impl Window {
         rotation: u32,
         sample_size: Size<DevicePixels>,
     ) {
+        self.paint_leased_video_surface(bounds, image_buffer, rotation, sample_size, None);
+    }
+
+    /// Retain an external producer ticket through scene replay and GPU completion.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub fn paint_leased_video_surface(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_buffer: CFRetained<CVPixelBuffer>,
+        rotation: u32,
+        sample_size: Size<DevicePixels>,
+        surface_lease: Option<std::sync::Arc<dyn crate::SurfaceLease>>,
+    ) {
         use crate::PaintSurface;
 
         self.invalidator.debug_assert_paint();
@@ -7060,6 +7087,7 @@ impl Window {
             bounds,
             content_mask,
             image_buffer,
+            surface_lease,
             opacity: self.element_opacity(),
             rotation,
             sample_size,
@@ -7169,8 +7197,9 @@ impl Window {
         self.image_atlas_cache.max_inactive_bytes = max_bytes;
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_atlas_key(&self, key: &AtlasKey) -> bool {
+    /// Checks whether this window's renderer still owns an atlas entry.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_atlas_key(&self, key: &AtlasKey) -> bool {
         self.sprite_atlas.contains(key)
     }
 

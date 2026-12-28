@@ -54,6 +54,13 @@ pub struct SshPreflightPlan {
 }
 
 impl SshConnectionIntent {
+    pub fn standalone_attempt(&self) -> Option<&str> {
+        match self {
+            Self::Mosh(o) => o.runtime_connection_attempt_id.as_deref(),
+            Self::Et(o) => o.runtime_connection_attempt_id.as_deref(),
+            _ => None,
+        }
+    }
     pub fn saved_preflight_target(&self) -> Option<NodeId> {
         match self {
             Self::ConnectSaved { id, .. } => Some(NodeId::new(format!("ssh-preflight-saved-{id}"))),
@@ -152,6 +159,9 @@ impl ConnectionFlowEntity {
         };
         let attempt_id = uuid::Uuid::new_v4().to_string();
         *slot = Some(attempt_id.clone());
+        if let Some(generation) = draft {
+            self.form_attempt = Some((attempt_id.clone(), generation));
+        }
         let target = target.unwrap_or_else(|| NodeId::new(format!("ssh-preflight-{attempt_id}")));
         self.terminal_preflights
             .retain(|_, previous| previous.target != target);
@@ -249,10 +259,12 @@ impl crate::views::ConnectionsViews {
         SshTestRoute::HostKeyPreflight
     }
 
-    pub fn finish_verified_saved_form(&self, cx: &mut gpui::App) {
+    pub fn finish_verified_saved_form(&self, attempt: Option<&str>, cx: &mut gpui::App) {
         self.flow.update(cx, |flow, cx| {
-            flow.clear_host_key_challenge(cx);
-            if flow.form.form.is_some() {
+            if flow.form_attempt.as_ref().is_some_and(|(id, generation)| {
+                Some(id.as_str()) == attempt && flow.owns_open_draft(Some(*generation))
+            }) {
+                flow.form_attempt = None;
                 flow.clear_connected_form(cx);
             }
         });
@@ -274,6 +286,42 @@ pub struct ExistingSftpSurface {
 }
 
 impl ConnectionFlowEntity {
+    pub fn own_transport_form(&mut self, attempt: &str) {
+        self.form_attempt = Some((attempt.to_owned(), self.form.draft_generation));
+    }
+    pub(crate) fn owns_open_draft(&self, draft: Option<u64>) -> bool {
+        draft.is_some_and(|id| {
+            self.form.form.is_some()
+                && self.form.draft_generation == id
+                && self.form.presence.phase() == oxideterm_gpui_ui::motion::ExitPhase::Visible
+        })
+    }
+
+    pub(crate) fn sftp_cancellation(
+        &self,
+        owner: &std::sync::Arc<Option<u64>>,
+    ) -> tokio_util::sync::CancellationToken {
+        self.sftp_opens
+            .values()
+            .find(|open| open.ticket.ptr_eq(&std::sync::Arc::downgrade(owner)))
+            .map(|open| open.lifetime.0.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn accepts_sftp_open(
+        &self,
+        owner: &std::sync::Arc<Option<u64>>,
+        profile: Option<&str>,
+    ) -> bool {
+        (owner.is_none() || self.owns_open_draft(**owner))
+            && profile.is_none_or(|id| {
+                self.sftp_opens
+                    .get(id)
+                    .and_then(|open| open.ticket.upgrade())
+                    .is_some_and(|active| std::sync::Arc::ptr_eq(&active, owner))
+            })
+    }
+
     pub(crate) fn preflight_owns_form(
         &self,
         origin: Option<&oxideterm_discovery::DiscoveryOrigin>,
@@ -346,18 +394,20 @@ impl ConnectionFlowEntity {
         i18n: &I18n,
         cx: &mut Context<Self>,
     ) -> Option<ExistingSftpSurface> {
-        self.clear_host_key_challenge(cx);
         match intent {
             SshConnectionIntent::StandaloneSftp {
+                owner,
                 pair_launch_token: Some(token),
                 ..
             } => {
                 if let Some(config) = self.accept_sftp_pair_primary(&token, config) {
                     crate::workers::preflight(
                         runtime.handle().clone(),
+                        self.sftp_cancellation(&owner),
                         config,
                         title,
                         SshConnectionIntent::StandaloneSftpSecondary {
+                            owner,
                             pair_launch_token: token,
                         },
                         self.ssh_worker_sender(),
@@ -374,6 +424,7 @@ impl ConnectionFlowEntity {
                 }
             }
             SshConnectionIntent::StandaloneSftp {
+                owner,
                 saved_profile_id,
                 initial_remote_path,
                 pair_launch_token: None,
@@ -381,8 +432,13 @@ impl ConnectionFlowEntity {
                 let endpoint_id = saved_profile_id
                     .clone()
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                if !self.accepts_sftp_open(&owner, saved_profile_id.as_deref()) {
+                    return None;
+                }
                 if existing_endpoint(&endpoint_id) {
-                    self.clear_form_after_submit(cx);
+                    if self.owns_open_draft(*owner) {
+                        self.clear_form_after_submit(cx);
+                    }
                     return Some(ExistingSftpSurface {
                         endpoint_id,
                         title,
@@ -390,6 +446,8 @@ impl ConnectionFlowEntity {
                     });
                 }
                 crate::workers::connect_standalone_sftp(
+                    self.sftp_cancellation(&owner),
+                    owner,
                     config,
                     endpoint_id,
                     saved_profile_id,
@@ -401,10 +459,18 @@ impl ConnectionFlowEntity {
                     runtime,
                 );
             }
-            SshConnectionIntent::StandaloneSftpSecondary { pair_launch_token } => {
+            SshConnectionIntent::StandaloneSftpSecondary {
+                pair_launch_token,
+                owner,
+            } => {
                 let mut launch = self.take_sftp_pair_launch(&pair_launch_token)?;
+                if !self.accepts_sftp_open(&owner, Some(&launch.saved_profile_id)) {
+                    return None;
+                }
                 let primary = launch.primary_config.take()?;
                 crate::workers::connect_standalone_sftp_pair(
+                    self.sftp_cancellation(&owner),
+                    owner,
                     primary,
                     config,
                     launch,
@@ -474,6 +540,30 @@ impl ConnectionFlowEntity {
         cx: &mut Context<Self>,
     ) -> Result<SshPreflightPlan, (String, bool)> {
         let title = ssh_connection_display_title(&title);
+        if let SshConnectionIntent::StandaloneSftp {
+            saved_profile_id: Some(id),
+            owner,
+            ..
+        } = &intent
+        {
+            self.sftp_opens
+                .retain(|_, open| open.ticket.strong_count() > 0);
+            let ticket = std::sync::Arc::downgrade(owner);
+            if self
+                .sftp_opens
+                .get(id)
+                .is_none_or(|open| !open.ticket.ptr_eq(&ticket))
+            {
+                self.sftp_opens.insert(
+                    id.clone(),
+                    crate::entity::SftpOpen {
+                        ticket,
+                        console: false,
+                        lifetime: Default::default(),
+                    },
+                );
+            }
+        }
         let route = if intent == SshConnectionIntent::Test {
             RoutePreflight::Test
         } else {
@@ -532,7 +622,31 @@ impl ConnectionFlowEntity {
         status: HostKeyStatus,
         cx: &mut Context<Self>,
     ) -> PreflightOutcome {
-        let owns_form = self.preflight_owns_form(config.discovery_origin.as_ref());
+        let owns_form = match &intent {
+            SshConnectionIntent::StandaloneSftp { owner, .. }
+            | SshConnectionIntent::StandaloneSftpSecondary { owner, .. } => {
+                self.owns_open_draft(**owner)
+            }
+            SshConnectionIntent::ConnectSaved {
+                preflight_attempt_id,
+                ..
+            } => self.form_attempt.as_ref().is_some_and(|(id, generation)| {
+                Some(id) == preflight_attempt_id.as_ref() && self.owns_open_draft(Some(*generation))
+            }),
+            SshConnectionIntent::Mosh(options) => {
+                self.form_attempt.as_ref().is_some_and(|(id, generation)| {
+                    Some(id) == options.runtime_connection_attempt_id.as_ref()
+                        && self.owns_open_draft(Some(*generation))
+                })
+            }
+            SshConnectionIntent::Et(options) => {
+                self.form_attempt.as_ref().is_some_and(|(id, generation)| {
+                    Some(id) == options.runtime_connection_attempt_id.as_ref()
+                        && self.owns_open_draft(Some(*generation))
+                })
+            }
+            _ => self.preflight_owns_form(config.discovery_origin.as_ref()),
+        };
         if owns_form {
             self.set_form_feedback(Some(false), None, cx);
         }

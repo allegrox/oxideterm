@@ -75,10 +75,12 @@ impl IdeSurface {
                 self.runtime_settings.background_active,
             )
         };
-        let mut scroll_viewport = tab_scroll_viewport(&self.tab_scroll_handle)
-            .when(modern, |vp| vp.px(px(6.0)).gap(px(4.0)));
-
         let tab_count = tabs.len();
+        // GPUI treats an empty scroll container's `content_size` as `bounds.size`,
+        // so adding horizontal padding on an empty viewport creates a phantom
+        // `max_offset.x` equal to the padding width and shows a full-width scrollbar.
+        let mut scroll_viewport = tab_scroll_viewport(&self.tab_scroll_handle)
+            .when(modern && tab_count > 0, |vp| vp.px(px(6.0)).gap(px(4.0)));
         let next_is_active: Vec<bool> = tabs
             .iter()
             .enumerate()
@@ -104,14 +106,7 @@ impl IdeSurface {
             } else {
                 rgb(self.tokens.ui.bg_elevated)
             };
-            let modern_active_border = rgba(
-                (self.tokens.ui.border_strong << 8)
-                    | if self.tokens.ui.is_light() {
-                        0x88
-                    } else {
-                        0x78
-                    },
-            );
+            let modern_active_border = oxideterm_gpui_ui::control_border_color(&self.tokens);
             scroll_viewport = scroll_viewport.child(
                 oxideterm_gpui_ui::tab_a11y(
                     div().id(gpui::SharedString::from(format!("ide-tab-{}", tab_id.0))),
@@ -128,7 +123,7 @@ impl IdeSurface {
                 })
                 .when(modern, |tab| {
                     tab.h(px((IDE_WORKSPACE_HEADER_HEIGHT - 8.0).max(24.0)))
-                        .rounded(px(8.0))
+                        .rounded(px(self.tokens.radii.modern_row()))
                         .when(active, |tab| {
                             tab.border_1().border_color(modern_active_border).shadow(
                                 oxideterm_gpui_ui::surface::modern_pill_shadow(&self.tokens),
@@ -179,7 +174,11 @@ impl IdeSurface {
                     this.shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(
                         &self.tokens,
                     ))
-                    .rounded(px(self.tokens.radii.sm))
+                    .rounded(px(if modern {
+                        self.tokens.radii.modern_row()
+                    } else {
+                        self.tokens.radii.sm
+                    }))
                 })
                 .cursor_pointer()
                 .on_mouse_down(
@@ -247,7 +246,10 @@ impl IdeSurface {
                     this.child(
                         div()
                             .size(px(6.0))
-                            .rounded(px(self.tokens.radii.active_indicator))
+                            .when(modern, |dot| dot.rounded_full())
+                            .when(!modern, |dot| {
+                                dot.rounded(px(self.tokens.radii.active_indicator))
+                            })
                             .bg(rgb(self.tokens.ui.accent)),
                     )
                 })
@@ -309,7 +311,14 @@ impl IdeSurface {
             .flex_none()
             .h(px(IDE_WORKSPACE_HEADER_HEIGHT))
             .overflow_hidden()
-            .bg(self.ide_bg(self.tokens.ui.shell_bg(), 0xff))
+            .bg(self.ide_bg(
+                if modern {
+                    self.tokens.ui.bg
+                } else {
+                    self.tokens.ui.shell_bg()
+                },
+                0xff,
+            ))
             .flex()
             .items_center()
             // Paint the bottom chrome seam beneath the tab viewport so the
@@ -331,11 +340,13 @@ impl IdeSurface {
                     .h_full()
                     .overflow_hidden()
                     .child(scroll_viewport)
-                    .child(
-                        Scrollbar::new(&self.tab_scroll_handle)
-                            .id("ide-tabs-horizontal-scrollbar")
-                            .axis(ScrollbarAxis::Horizontal),
-                    ),
+                    .when(tab_count > 0, |bar| {
+                        bar.child(
+                            Scrollbar::new(&self.tab_scroll_handle)
+                                .id("ide-tabs-horizontal-scrollbar")
+                                .axis(ScrollbarAxis::Horizontal),
+                        )
+                    }),
             )
             .when(
                 self.active_markdown_tab().is_some() && self.active_editor().is_some(),

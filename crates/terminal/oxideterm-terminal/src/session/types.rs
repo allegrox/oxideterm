@@ -174,6 +174,9 @@ pub trait TerminalSessionBackend: Send {
     }
     fn title(&self) -> Option<String>;
     fn lifecycle(&self) -> TerminalLifecycle;
+    fn console_connected(&self) -> bool {
+        false
+    }
     fn is_interactive(&self) -> bool {
         self.lifecycle().is_running()
     }
@@ -351,6 +354,7 @@ pub trait TerminalSessionBackend: Send {
     fn set_telnet_line_endings(&mut self, _options: TelnetLineEndings) -> Result<()> {
         bail!("Telnet line endings are only supported by Telnet sessions")
     }
+    fn network_resumed(&mut self) {}
     fn mosh_connection_status(&self) -> Option<MoshConnectionStatus> {
         None
     }
@@ -488,6 +492,10 @@ pub trait TerminalSessionBackend: Send {
     }
     fn command_output_text(&self, _mark: &TerminalCommandMark) -> String {
         String::new()
+    }
+    /// A successful attachment establishes the pane's first render baseline.
+    fn try_initial_snapshot(&self) -> Option<TerminalSnapshot> {
+        Some(self.snapshot_consuming_damage())
     }
     fn snapshot(&self) -> TerminalSnapshot;
     /// Takes a full snapshot and resets grid damage while still holding the

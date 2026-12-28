@@ -358,8 +358,8 @@ impl HostToolsDialogs {
                             IconButtonOptions {
                                 size: 24.0,
                                 has_background: true,
-                                background: Some(rgb(theme.bg_hover)),
-                                hover_background: Some(rgb(theme.bg_panel)),
+                                background: Some(crate::helpers::host_tools_icon_bg(tokens)),
+                                hover_background: Some(crate::helpers::host_tools_hover_bg(tokens)),
                                 idle_opacity: 1.0,
                                 ..IconButtonOptions::compact(24.0)
                             },
@@ -383,8 +383,8 @@ impl HostToolsDialogs {
                         IconButtonOptions {
                             size: 24.0,
                             has_background: true,
-                            background: Some(rgb(theme.bg_hover)),
-                            hover_background: Some(rgb(theme.bg_panel)),
+                            background: Some(crate::helpers::host_tools_icon_bg(tokens)),
+                            hover_background: Some(crate::helpers::host_tools_hover_bg(tokens)),
                             idle_opacity: 1.0,
                             ..IconButtonOptions::compact(24.0)
                         },
@@ -407,8 +407,8 @@ impl HostToolsDialogs {
                         IconButtonOptions {
                             size: 24.0,
                             has_background: true,
-                            background: Some(rgb(theme.bg_hover)),
-                            hover_background: Some(rgb(theme.bg_panel)),
+                            background: Some(crate::helpers::host_tools_icon_bg(tokens)),
+                            hover_background: Some(crate::helpers::host_tools_hover_bg(tokens)),
                             idle_opacity: 1.0,
                             ..IconButtonOptions::compact(24.0)
                         },
@@ -431,8 +431,8 @@ impl HostToolsDialogs {
                         IconButtonOptions {
                             size: 24.0,
                             has_background: true,
-                            background: Some(rgb(theme.bg_hover)),
-                            hover_background: Some(rgb(theme.bg_panel)),
+                            background: Some(crate::helpers::host_tools_icon_bg(tokens)),
+                            hover_background: Some(crate::helpers::host_tools_hover_bg(tokens)),
                             idle_opacity: 1.0,
                             ..IconButtonOptions::compact(24.0)
                         },
@@ -456,8 +456,8 @@ impl HostToolsDialogs {
                             size: 24.0,
                             disabled: refresh_disabled,
                             has_background: true,
-                            background: Some(rgb(theme.bg_hover)),
-                            hover_background: Some(rgb(theme.bg_panel)),
+                            background: Some(crate::helpers::host_tools_icon_bg(tokens)),
+                            hover_background: Some(crate::helpers::host_tools_hover_bg(tokens)),
                             idle_opacity: 1.0,
                             ..IconButtonOptions::compact(24.0)
                         },
@@ -598,12 +598,14 @@ impl HostToolsDialogs {
                         .px_3()
                         .flex()
                         .items_center()
-                        .rounded(px(self.tokens.radii.md))
+                        .rounded(px(crate::helpers::host_tools_chip_radius(&self.tokens)))
                         .cursor_pointer()
                         .text_size(px(self.tokens.metrics.ui_text_2xs))
                         .text_color(rgb(theme.text))
-                        .bg(rgb(theme.bg_hover))
-                        .hover(|button| button.bg(rgb(theme.bg_panel)))
+                        .bg(crate::helpers::host_tools_icon_bg(&self.tokens))
+                        .hover(|button| {
+                            button.bg(crate::helpers::host_tools_hover_bg(&self.tokens))
+                        })
                         .child(i18n.t("sidebar.host_redis.create_key.add_entry"))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -738,8 +740,8 @@ impl HostToolsDialogs {
                         size: 24.0,
                         disabled: loading || edit_unsupported || unchanged,
                         has_background: true,
-                        background: Some(rgb(theme.bg_hover)),
-                        hover_background: Some(rgb(theme.bg_panel)),
+                        background: Some(crate::helpers::host_tools_icon_bg(&self.tokens)),
+                        hover_background: Some(crate::helpers::host_tools_hover_bg(&self.tokens)),
                         idle_opacity: 1.0,
                         ..IconButtonOptions::compact(24.0)
                     },
@@ -906,93 +908,99 @@ impl HostToolsDialogs {
                         });
                     }),
                 )
-                .child(oxideterm_gpui_ui::modal::overlay_content_boundary(
-                    oxideterm_gpui_ui::modal::dialog_content(&self.tokens)
-                        .relative()
-                        .w(px(dialog_width))
-                        .child(self.render_redis_value_header(
-                            &dialog,
-                            editor_open,
-                            &self.tokens,
-                            i18n,
-                            mono_font_family,
-                            cx,
-                        ))
-                        .child(body)
-                        .when(dialog.omitted_rows > 0, |panel| {
-                            panel.child(
+                .child(oxideterm_gpui_ui::modal::dialog_enter(
+                    &self.tokens,
+                    "host-redis-value-dialog",
+                    oxideterm_gpui_ui::modal::overlay_content_boundary(
+                        oxideterm_gpui_ui::modal::dialog_content(&self.tokens)
+                            .relative()
+                            .w(px(dialog_width))
+                            .child(self.render_redis_value_header(
+                                &dialog,
+                                editor_open,
+                                &self.tokens,
+                                i18n,
+                                mono_font_family,
+                                cx,
+                            ))
+                            .child(body)
+                            .when(dialog.omitted_rows > 0, |panel| {
+                                panel.child(
+                                    div()
+                                        .px_4()
+                                        .pb_3()
+                                        .text_size(px(self.tokens.metrics.ui_text_2xs))
+                                        .text_color(rgb(theme.text_muted))
+                                        .child(i18n.t_count(
+                                            "sidebar.host_redis.value.truncated",
+                                            dialog.rows.len() as u64,
+                                        )),
+                                )
+                            })
+                            .child(
                                 div()
                                     .px_4()
-                                    .pb_3()
-                                    .text_size(px(self.tokens.metrics.ui_text_2xs))
-                                    .text_color(rgb(theme.text_muted))
+                                    .py_3()
+                                    .border_t_1()
+                                    .border_color(rgb(theme.border))
+                                    .flex()
+                                    .justify_end()
                                     .child(
-                                        i18n.t("sidebar.host_redis.value.truncated")
-                                            .replace("{{count}}", &dialog.rows.len().to_string()),
+                                        div()
+                                            .id("host-redis-value-close")
+                                            .cursor_pointer()
+                                            .px_3()
+                                            .py_1()
+                                            .rounded(px(self.tokens.radii.md))
+                                            .hover(|button| button.bg(rgb(theme.bg_hover)))
+                                            .text_size(px(self.tokens.metrics.ui_text_2xs))
+                                            .text_color(rgb(theme.text))
+                                            .child(i18n.t("sidebar.host_redis.actions.close"))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _event, _window, cx| {
+                                                    this.host_tools.update(cx, |host_tools, cx| {
+                                                        host_tools.dismiss_redis_value(cx);
+                                                    });
+                                                    this.window.clear_composition(cx);
+                                                    cx.stop_propagation();
+                                                }),
+                                            ),
                                     ),
                             )
-                        })
-                        .child(
-                            div()
-                                .px_4()
-                                .py_3()
-                                .border_t_1()
-                                .border_color(rgb(theme.border))
-                                .flex()
-                                .justify_end()
-                                .child(
-                                    div()
-                                        .id("host-redis-value-close")
-                                        .cursor_pointer()
-                                        .px_3()
-                                        .py_1()
-                                        .rounded(px(self.tokens.radii.md))
-                                        .hover(|button| button.bg(rgb(theme.bg_hover)))
-                                        .text_size(px(self.tokens.metrics.ui_text_2xs))
-                                        .text_color(rgb(theme.text))
-                                        .child(i18n.t("sidebar.host_redis.actions.close"))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _event, _window, cx| {
-                                                this.host_tools.update(cx, |host_tools, cx| {
-                                                    host_tools.dismiss_redis_value(cx);
-                                                });
-                                                this.window.clear_composition(cx);
-                                                cx.stop_propagation();
-                                            }),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            // Invisible corner hotzone: drag resizes, double
-                            // click restores the default size.
-                            div()
-                                .id("host-redis-value-resize")
-                                .absolute()
-                                .right(px(2.0))
-                                .bottom(px(2.0))
-                                .w(px(14.0))
-                                .h(px(14.0))
-                                .border_r_2()
-                                .border_b_2()
-                                .border_color(rgba((theme.text_muted << 8) | 0x66))
-                                .cursor(CursorStyle::ResizeUpLeftDownRight)
-                                .occlude()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                        let viewport = window.viewport_size();
-                                        let viewport =
-                                            (f32::from(viewport.width), f32::from(viewport.height));
-                                        this.host_tools.update(cx, |host_tools, cx| {
-                                            host_tools.start_redis_value_dialog_resize(
-                                                event, viewport, cx,
+                            .child(
+                                // Invisible corner hotzone: drag resizes, double
+                                // click restores the default size.
+                                div()
+                                    .id("host-redis-value-resize")
+                                    .absolute()
+                                    .right(px(2.0))
+                                    .bottom(px(2.0))
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .border_r_2()
+                                    .border_b_2()
+                                    .border_color(rgba((theme.text_muted << 8) | 0x66))
+                                    .cursor(CursorStyle::ResizeUpLeftDownRight)
+                                    .occlude()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                            let viewport = window.viewport_size();
+                                            let viewport = (
+                                                f32::from(viewport.width),
+                                                f32::from(viewport.height),
                                             );
-                                        });
-                                        cx.stop_propagation();
-                                    }),
-                                ),
-                        ),
+                                            this.host_tools.update(cx, |host_tools, cx| {
+                                                host_tools.start_redis_value_dialog_resize(
+                                                    event, viewport, cx,
+                                                );
+                                            });
+                                            cx.stop_propagation();
+                                        }),
+                                    ),
+                            ),
+                    ),
                 ))
                 .into_any_element(),
         )
@@ -1012,6 +1020,7 @@ impl HostToolsDialogs {
             (true, "sidebar.host_redis.value.view_json"),
         ] {
             let active = json == json_view;
+            let modern = tokens.is_modern_shell();
             row = row.child(
                 div()
                     .id(("host-redis-view-toggle", usize::from(json)))
@@ -1019,14 +1028,35 @@ impl HostToolsDialogs {
                     .h(px(22.0))
                     .flex()
                     .items_center()
-                    .rounded(px(tokens.radii.md))
+                    .rounded(px(if modern {
+                        tokens.radii.modern_row()
+                    } else {
+                        tokens.radii.md
+                    }))
                     .cursor_pointer()
                     .text_size(px(tokens.metrics.ui_text_2xs))
-                    .when(active, |tab| {
-                        tab.bg(rgb(theme.bg_panel)).text_color(rgb(theme.text))
+                    .when(modern, |tab| {
+                        tab.border_1()
+                            .border_color(if active {
+                                rgba((theme.accent << 8) | 0x45)
+                            } else {
+                                oxideterm_gpui_ui::control_border_color(tokens)
+                            })
+                            .bg(crate::helpers::host_tools_chip_bg(tokens, active))
+                            .text_color(rgb(crate::helpers::host_tools_chip_text(tokens, active)))
+                            .when(!active, |tab| {
+                                tab.hover(|tab| {
+                                    tab.bg(crate::helpers::host_tools_soft_hover_bg(tokens))
+                                })
+                            })
                     })
-                    .when(!active, |tab| tab.text_color(rgb(theme.text_muted)))
-                    .hover(|tab| tab.bg(rgb(theme.bg_hover)))
+                    .when(!modern, |tab| {
+                        tab.when(active, |tab| {
+                            tab.bg(rgb(theme.bg_panel)).text_color(rgb(theme.text))
+                        })
+                        .when(!active, |tab| tab.text_color(rgb(theme.text_muted)))
+                        .hover(|tab| tab.bg(rgb(theme.bg_hover)))
+                    })
                     .child(i18n.t(label_key))
                     .on_mouse_down(
                         MouseButton::Left,

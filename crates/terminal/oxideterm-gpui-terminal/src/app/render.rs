@@ -1088,11 +1088,10 @@ impl Render for TerminalPane {
             .when_some(background_layer, |pane, background| pane.child(background))
             .when_some(background_scrim, |pane, scrim| pane.child(scrim))
             .child(
-                TerminalSurface::content(
+                TerminalSurface::content_with_insets(
                     terminal_element,
                     terminal_top,
-                    self.preferences.padding_horizontal,
-                    self.preferences.padding_vertical,
+                    self.effective_padding_insets(),
                 )
                 .when_some(cursor_bell_layer, |inner, pulse| inner.child(pulse))
                 .children(self.render_command_gutter_controls(cx))
@@ -1519,9 +1518,9 @@ impl TerminalPane {
                     .text_color(rgb(tokens.ui.text_muted))
                     .child(labels.history_source.clone())
                     .child(
-                        labels
-                            .matches
-                            .replace("{{count}}", &candidates.len().to_string()),
+                        self.preferences
+                            .i18n
+                            .t_count("terminal.autosuggest.matches", candidates.len() as u64),
                     ),
             )
             .child(
@@ -1877,6 +1876,13 @@ impl TerminalPane {
             _ => !prompt.value.is_empty(),
         };
 
+        let tokens = &self.theme.tokens;
+        let modern = tokens.is_modern_shell();
+        let dialog_radius = if modern {
+            tokens.radii.modern_modal()
+        } else {
+            tokens.radii.lg
+        };
         div()
             .absolute()
             .top_0()
@@ -1893,7 +1899,8 @@ impl TerminalPane {
             .child(
                 div()
                     .w(px(480.0))
-                    .rounded(px(8.0))
+                    .rounded(px(dialog_radius))
+                    .when(modern, |dialog| dialog.clip_rounded())
                     .border_1()
                     .border_color(rgba(serial_color_alpha(self.theme.foreground, 0x44)))
                     .bg(rgba(serial_color_alpha(self.theme.background, 0xfa)))
@@ -1914,7 +1921,7 @@ impl TerminalPane {
                             .px(px(10.0))
                             .flex()
                             .items_center()
-                            .rounded(px(4.0))
+                            .rounded(px(tokens.radii.sm))
                             .border_1()
                             .border_color(rgba(serial_color_alpha(self.theme.foreground, 0x55)))
                             .bg(rgba(serial_color_alpha(self.theme.background, 0xff)))
@@ -1966,12 +1973,19 @@ impl TerminalPane {
         (generation, message): (u64, String),
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let modern = self.theme.tokens.is_modern_shell();
+        let message_radius = if modern {
+            self.theme.tokens.radii.modern_toast()
+        } else {
+            self.theme.tokens.radii.md
+        };
         div()
             .absolute()
             .top(px(self.terminal_control_bar_height() + 8.0))
             .right(px(8.0))
             .max_w(px(520.0))
-            .rounded(px(6.0))
+            .rounded(px(message_radius))
+            .when(modern, |banner| banner.clip_rounded())
             .border_1()
             .border_color(rgba(serial_color_alpha(self.theme.foreground, 0x44)))
             .bg(rgba(serial_color_alpha(self.theme.background, 0xf5)))
@@ -2015,10 +2029,17 @@ impl TerminalPane {
             .take(2)
             .collect();
 
+        let modern = tokens.is_modern_shell();
+        let banner_radius = if modern {
+            tokens.radii.modern_toast()
+        } else {
+            tokens.radii.md
+        };
         div()
             .id("terminal-encoding-hint-banner")
             .max_w(px(520.0))
-            .rounded(px(6.0))
+            .rounded(px(banner_radius))
+            .when(modern, |banner| banner.clip_rounded())
             .border_1()
             .border_color(rgba(serial_color_alpha(self.theme.foreground, 0x44)))
             .bg(rgba(serial_color_alpha(self.theme.background, 0xf5)))
@@ -3794,6 +3815,7 @@ edit:Some(self.render_terminal_context_submenu_trigger(
     ) -> AnyElement {
         use oxideterm_gpui_ui::button::{ButtonTone, button};
         let tokens = &self.theme.tokens;
+        let modern = tokens.is_modern_shell();
         let id = notice.id;
         let mut bar = div()
             .max_w(relative(1.0))
@@ -3801,12 +3823,22 @@ edit:Some(self.render_terminal_context_submenu_trigger(
             .flex_wrap()
             .items_center()
             .gap_2()
-            .rounded(px(tokens.radii.md))
+            .rounded(px(if modern {
+                tokens.radii.modern_toast()
+            } else {
+                tokens.radii.md
+            }))
+            .when(modern, |bar| bar.clip_rounded())
             .border_1()
-            .border_color(rgb(tokens.ui.border))
+            .border_color(if modern {
+                oxideterm_gpui_ui::surface::modern_popover_border_color(tokens)
+            } else {
+                rgb(tokens.ui.border)
+            })
             .bg(rgb(tokens.ui.bg_elevated))
             .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(tokens))
-            .p_2()
+            .px(px(if modern { 12.0 } else { 8.0 }))
+            .py(px(if modern { 8.0 } else { 8.0 }))
             .text_size(px(tokens.metrics.ui_text_sm))
             .text_color(rgb(tokens.ui.text))
             .child(notice.message.clone());
@@ -3856,22 +3888,37 @@ edit:Some(self.render_terminal_context_submenu_trigger(
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = &self.theme.tokens;
+        let modern = tokens.is_modern_shell();
         let status_text = transfer
             .total_text
             .as_ref()
             .map(|total| format!("{} / {}", transfer.transferred_text, total))
             .unwrap_or_else(|| transfer.transferred_text.clone());
+        let cancel_hover_bg = if modern {
+            oxideterm_gpui_ui::control_soft_hover_color(tokens)
+        } else {
+            rgb(tokens.ui.bg_hover)
+        };
 
         div()
             .absolute()
             .right(px(tokens.spacing.three))
             .bottom(px(tokens.spacing.three))
             .w(px(320.0))
-            .rounded(px(tokens.radii.md))
+            .rounded(px(if modern {
+                tokens.radii.modern_toast()
+            } else {
+                tokens.radii.md
+            }))
+            .when(modern, |card| card.clip_rounded())
             .border_1()
-            .border_color(rgb(tokens.ui.border))
+            .border_color(if modern {
+                oxideterm_gpui_ui::surface::modern_popover_border_color(tokens)
+            } else {
+                rgb(tokens.ui.border)
+            })
             .bg(rgba((tokens.ui.bg_elevated << 8) | 0xf2))
-            .p(px(tokens.spacing.three))
+            .p(px(if modern { 14.0 } else { tokens.spacing.three }))
             .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(tokens))
             .child(
                 div()
@@ -3903,6 +3950,7 @@ edit:Some(self.render_terminal_context_submenu_trigger(
                             .child(
                                 div()
                                     .mt(px(tokens.spacing.one))
+                                    .font_features(oxideterm_gpui_ui::tabular_nums_features())
                                     .text_size(px(tokens.metrics.ui_text_xs))
                                     .text_color(rgb(tokens.ui.text_muted))
                                     .child(status_text),
@@ -3912,17 +3960,31 @@ edit:Some(self.render_terminal_context_submenu_trigger(
                         div()
                             .flex_none()
                             .cursor_pointer()
-                            .rounded(px(tokens.radii.sm))
+                            .rounded(px(if modern {
+                                tokens
+                                    .radii
+                                    .modern_capsule(tokens.metrics.ui_button_sm_height)
+                            } else {
+                                tokens.radii.sm
+                            }))
                             .border_1()
-                            .border_color(rgb(tokens.ui.border))
+                            .border_color(if modern {
+                                oxideterm_gpui_ui::control_border_color(tokens)
+                            } else {
+                                rgb(tokens.ui.border)
+                            })
+                            .when(modern, |btn| {
+                                btn.bg(oxideterm_gpui_ui::control_soft_fill_color(tokens))
+                            })
                             .px(px(tokens.metrics.ui_button_sm_padding_x))
                             .h(px(tokens.metrics.ui_button_sm_height))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(tokens.metrics.ui_text_sm))
+                            .text_size(px(tokens.metrics.ui_text_xs))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(tokens.ui.text))
-                            .hover(|button| button.bg(rgb(tokens.ui.bg_hover)))
+                            .hover(move |button| button.bg(cancel_hover_bg))
                             .child(self.preferences.paste_labels.cancel.clone())
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -4892,7 +4954,7 @@ edit:Some(self.render_terminal_context_submenu_trigger(
         } else {
             overlay_bottom + gap
         };
-        self.preferences.padding_vertical
+        self.effective_padding_insets().top
             + self.terminal_chrome_height()
             + top.clamp(0.0, (viewport_height - actions_height).max(0.0))
     }

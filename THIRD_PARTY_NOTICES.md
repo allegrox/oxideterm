@@ -2,12 +2,12 @@
 
 This file lists third-party Rust crates and detected licenses, including transitive dependencies.
 It is generated from `cargo deny list -f json -l crate`.
-Generated: 2026-12-22T18:18:21.245315Z
+Generated: 2026-12-27T07:09:06.839425Z
 
 ## Summary
 
-- MIT: 1040
-- Apache-2.0: 831
+- MIT: 1047
+- Apache-2.0: 832
 - Apache-2.0 WITH LLVM-exception: 58
 - Zlib: 45
 - BSD-3-Clause: 22
@@ -46,12 +46,12 @@ This section is a review prompt for binary distribution; it does not replace leg
 |---|---:|---|---|
 | ab_glyph | 0.2.32 | Apache-2.0 | https://crates.io/crates/ab_glyph |
 | ab_glyph_rasterizer | 0.1.10 | Apache-2.0 | https://crates.io/crates/ab_glyph_rasterizer |
-| accesskit | 0.24.1 | MIT, Apache-2.0 | https://crates.io/crates/accesskit |
-| accesskit_atspi_common | 0.19.1 | MIT, Apache-2.0 | https://crates.io/crates/accesskit_atspi_common |
-| accesskit_consumer | 0.38.0 | MIT, Apache-2.0 | https://crates.io/crates/accesskit_consumer |
-| accesskit_macos | 0.26.3 | MIT, Apache-2.0 | https://crates.io/crates/accesskit_macos |
-| accesskit_unix | 0.22.1 | MIT, Apache-2.0 | https://crates.io/crates/accesskit_unix |
-| accesskit_windows | 0.34.0 | MIT, Apache-2.0 | https://crates.io/crates/accesskit_windows |
+| accesskit | 0.25.2 | MIT, Apache-2.0 | https://crates.io/crates/accesskit |
+| accesskit_atspi_common | 0.21.2 | MIT, Apache-2.0 | https://crates.io/crates/accesskit_atspi_common |
+| accesskit_consumer | 0.39.3 | MIT, Apache-2.0 | https://crates.io/crates/accesskit_consumer |
+| accesskit_macos | 0.27.3 | MIT, Apache-2.0 | https://crates.io/crates/accesskit_macos |
+| accesskit_unix | 0.24.2 | MIT, Apache-2.0 | https://crates.io/crates/accesskit_unix |
+| accesskit_windows | 0.35.3 | MIT, Apache-2.0 | https://crates.io/crates/accesskit_windows |
 | addr2line | 0.25.1 | Apache-2.0, MIT | https://crates.io/crates/addr2line |
 | adler2 | 2.0.1 | 0BSD, MIT, Apache-2.0 | https://crates.io/crates/adler2 |
 | aead | 0.5.2 | MIT, Apache-2.0 | https://crates.io/crates/aead |
@@ -569,6 +569,7 @@ This section is a review prompt for binary distribution; it does not replace leg
 | minisign-verify | 0.2.5 | MIT | https://crates.io/crates/minisign-verify |
 | miniz_oxide | 0.8.9 | MIT, Zlib, Apache-2.0 | https://crates.io/crates/miniz_oxide |
 | mio | 1.2.0 | MIT | https://crates.io/crates/mio |
+| mio-serial | 5.0.7 | MIT | https://crates.io/crates/mio-serial |
 | miow | 0.6.1 | MIT, Apache-2.0 | https://crates.io/crates/miow |
 | ml-dsa | 0.1.2 | Apache-2.0, MIT | https://crates.io/crates/ml-dsa |
 | ml-kem | 0.3.2 | Apache-2.0, MIT | https://crates.io/crates/ml-kem |
@@ -582,7 +583,7 @@ This section is a review prompt for binary distribution; it does not replace leg
 | ndk-sys | 0.6.0+11769913 | MIT, Apache-2.0 | https://crates.io/crates/ndk-sys |
 | new_debug_unreachable | 1.0.6 | MIT | https://crates.io/crates/new_debug_unreachable |
 | nix | 0.26.4 | MIT | https://github.com/AnalyseDeCircuit/nix?rev=429ae9ae96ddecfca671848dc73207835801b067 |
-| nix | 0.31.2 | MIT | https://crates.io/crates/nix |
+| nix | 0.31.4 | MIT | https://crates.io/crates/nix |
 | no_std_io2 | 0.9.3 | Apache-2.0, MIT | https://crates.io/crates/no_std_io2 |
 | nohash-hasher | 0.2.0 | Apache-2.0, MIT | https://crates.io/crates/nohash-hasher |
 | nom | 7.1.3 | MIT | https://crates.io/crates/nom |
@@ -688,13 +689,17 @@ This section is a review prompt for binary distribution; it does not replace leg
 | pest_meta | 2.9.2 | MIT, Apache-2.0 | https://crates.io/crates/pest_meta |
 | phf | 0.11.3 | MIT | https://crates.io/crates/phf |
 | phf | 0.13.1 | MIT | https://crates.io/crates/phf |
+| phf | 0.14.0 | MIT | https://crates.io/crates/phf |
 | phf_codegen | 0.13.1 | MIT | https://crates.io/crates/phf_codegen |
 | phf_generator | 0.11.3 | MIT | https://crates.io/crates/phf_generator |
 | phf_generator | 0.13.1 | MIT | https://crates.io/crates/phf_generator |
+| phf_generator | 0.14.0 | MIT | https://crates.io/crates/phf_generator |
 | phf_macros | 0.11.3 | MIT | https://crates.io/crates/phf_macros |
 | phf_macros | 0.13.1 | MIT | https://crates.io/crates/phf_macros |
+| phf_macros | 0.14.0 | MIT | https://crates.io/crates/phf_macros |
 | phf_shared | 0.11.3 | MIT | https://crates.io/crates/phf_shared |
 | phf_shared | 0.13.1 | MIT | https://crates.io/crates/phf_shared |
+| phf_shared | 0.14.0 | MIT | https://crates.io/crates/phf_shared |
 | pico-args | 0.5.0 | MIT | https://crates.io/crates/pico-args |
 | pin-project | 1.1.11 | Apache-2.0, MIT | https://crates.io/crates/pin-project |
 | pin-project-internal | 1.1.11 | Apache-2.0, MIT | https://crates.io/crates/pin-project-internal |
@@ -804,8 +809,8 @@ This section is a review prompt for binary distribution; it does not replace leg
 | roxmltree | 0.21.1 | MIT, Apache-2.0 | https://crates.io/crates/roxmltree |
 | rsa | 0.10.0 | MIT, Apache-2.0 | https://crates.io/crates/rsa |
 | rusqlite | 0.37.0 | MIT | https://crates.io/crates/rusqlite |
-| russh | 0.66.1 | Apache-2.0 | https://github.com/AnalyseDeCircuit/russh?rev=d35ab25f6e4123347cfc47fd8fd1a19dde4a0f61 |
-| russh-cryptovec | 0.66.0 | Apache-2.0 | https://crates.io/crates/russh-cryptovec |
+| russh | 0.67.1 | Apache-2.0 | https://github.com/AnalyseDeCircuit/russh?rev=68669581a10da08221fb4790c7b55ae2a0ae52b4 |
+| russh-cryptovec | 0.66.2 | Apache-2.0 | https://crates.io/crates/russh-cryptovec |
 | russh-util | 0.66.0 | Apache-2.0 | https://crates.io/crates/russh-util |
 | rust-embed | 8.11.0 | MIT | https://crates.io/crates/rust-embed |
 | rust-embed-impl | 8.11.0 | MIT | https://crates.io/crates/rust-embed-impl |
@@ -905,9 +910,10 @@ This section is a review prompt for binary distribution; it does not replace leg
 | spki | 0.8.1 | Apache-2.0, MIT | https://crates.io/crates/spki |
 | sponge-cursor | 0.1.0 | MIT, Apache-2.0 | https://crates.io/crates/sponge-cursor |
 | sse-stream | 0.2.5 | MIT, Apache-2.0 | https://crates.io/crates/sse-stream |
-| ssh-cipher | 0.4.0-rc.0 | Apache-2.0, MIT | https://crates.io/crates/ssh-cipher |
-| ssh-encoding | 0.4.0-rc.2 | Apache-2.0, MIT | https://crates.io/crates/ssh-encoding |
-| ssh-key | 0.7.0-rc.13 | Apache-2.0, MIT | https://github.com/AnalyseDeCircuit/SSH?rev=b75c7a5de65e6a974af7cf06980266fce9d494b9 |
+| ssh-cipher | 0.4.0 | Apache-2.0, MIT | https://crates.io/crates/ssh-cipher |
+| ssh-derive | 0.4.2 | Apache-2.0, MIT | https://crates.io/crates/ssh-derive |
+| ssh-encoding | 0.4.3 | Apache-2.0, MIT | https://crates.io/crates/ssh-encoding |
+| ssh-key | 0.7.0 | Apache-2.0, MIT | https://github.com/AnalyseDeCircuit/SSH?rev=269739ab40786ec2333a337ecc59b5ad4c215128 |
 | stable_deref_trait | 1.2.1 | MIT, Apache-2.0 | https://crates.io/crates/stable_deref_trait |
 | static_assertions | 1.1.0 | MIT, Apache-2.0 | https://crates.io/crates/static_assertions |
 | streaming-iterator | 0.1.9 | MIT, Apache-2.0 | https://crates.io/crates/streaming-iterator |
@@ -973,6 +979,7 @@ This section is a review prompt for binary distribution; it does not replace leg
 | tokio | 1.54.1 | MIT | https://crates.io/crates/tokio |
 | tokio-macros | 2.7.0 | MIT | https://crates.io/crates/tokio-macros |
 | tokio-rustls | 0.26.4 | MIT, Apache-2.0 | https://crates.io/crates/tokio-rustls |
+| tokio-serial | 5.5.0 | MIT | https://crates.io/crates/tokio-serial |
 | tokio-stream | 0.1.19 | MIT | https://crates.io/crates/tokio-stream |
 | tokio-tungstenite | 0.30.0 | MIT | https://crates.io/crates/tokio-tungstenite |
 | tokio-util | 0.7.19 | MIT | https://crates.io/crates/tokio-util |

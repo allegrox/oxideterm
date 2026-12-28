@@ -24,12 +24,65 @@ impl WorkspaceRuntimeEntity {
         // Bound the batch window even if the network keeps flapping.
         self.reconnect_debounce_generation = self.reconnect_debounce_generation.wrapping_add(1);
         let generation = self.reconnect_debounce_generation;
+        self.sync_network_watch();
+        let mut availability = self.network_epoch.subscribe();
         self.reconnect_debounce_task = Some(cx.spawn(async move |entity, cx| {
             Timer::after(RECONNECT_DEBOUNCE_DELAY).await;
+            if availability.wait_for(|up| *up).await.is_err() {
+                return;
+            }
             let _ = entity.update(cx, |entity, cx| {
                 entity.flush_reconnect_roots(generation, cx);
             });
         }));
+    }
+
+    pub fn clear_reconnect_queue(&mut self) {
+        self.pending_reconnect_node_ids.clear();
+        self.reconnect_waiters.clear();
+        self.reconnect_waiting_connections.clear();
+        self.reconnect_debounce_generation = self.reconnect_debounce_generation.wrapping_add(1);
+        self.reconnect_debounce_task = None;
+        if let Some(chain) = &mut self.active_connection_chain {
+            chain.waiting_reconnect.clear();
+        }
+        self.clear_reconnect_cascade();
+        self.reconnect_schedule_tasks.retain(|task| !task.retry);
+        self.runtime_effects.retain(|e| {
+            !matches!(
+                e,
+                WorkspaceRuntimeEffect::StartReconnectRoot { .. }
+                    | WorkspaceRuntimeEffect::ResumeReconnectAfterChain { .. }
+                    | WorkspaceRuntimeEffect::StartReconnectPipeline { .. }
+                    | WorkspaceRuntimeEffect::RetryNodeConnect { .. }
+                    | WorkspaceRuntimeEffect::ReconnectRecoveredBeforeRetry { .. }
+                    | WorkspaceRuntimeEffect::ContinueReconnectCascade { .. }
+            )
+        });
+    }
+
+    pub fn enter_recovered_node(&mut self, node: &NodeId, cx: &mut Context<Self>) {
+        if let Some(id) = self.node_router.connection_id_for_node(node)
+            && let Some(identity) = self
+                .ssh_registry
+                .get(&id)
+                .and_then(|h| h.transport_identity())
+        {
+            self.restoring_routes.insert(node.clone(), (id, identity));
+        }
+        self.grace_routes.remove(node);
+        // Transport capacity must not depend on the size of a resumed file.
+        self.release_reconnect_pipeline(node, cx);
+        self.schedule_next_reconnect_cascade(node, cx);
+        self.reconnect_orchestrator
+            .update_snapshot(&node.0, |snapshot| *snapshot = snapshot.for_node(&node.0));
+        if !self
+            .reconnect_active_progress(node)
+            .is_some_and(|p| p.status == ReconnectPhase::AwaitTerminal)
+        {
+            self.reconnect_orchestrator
+                .advance(&node.0, ReconnectPhase::AwaitTerminal);
+        }
     }
 
     pub(super) fn cancel_queued_reconnects(&mut self, node_ids: &[NodeId], cx: &mut Context<Self>) {
@@ -107,6 +160,16 @@ impl WorkspaceRuntimeEntity {
         root: &NodeId,
         node_ids: impl IntoIterator<Item = NodeId>,
     ) {
+        // A child retry is already covered by its parent's queue.
+        if self
+            .reconnect_cascade_in_flight
+            .get(root)
+            .is_some_and(|owner| owner != root)
+        {
+            return;
+        }
+        let job = self.recovery_job(root);
+        let reader = self.forward_snapshot_reader(root);
         self.pending_reconnect_cascade_nodes
             .retain(|step| &step.root != root);
         self.reconnect_cascade_in_flight
@@ -126,6 +189,9 @@ impl WorkspaceRuntimeEntity {
                             .lease_connection_handoff(&parent.connection_id)
                     });
                 QueuedCascadeNode {
+                    recovery: job
+                        .as_ref()
+                        .map(|job| (job.snapshot.for_node(&node_id.0), reader.clone())),
                     root: root.clone(),
                     node_id,
                     parent_id,
@@ -196,6 +262,34 @@ impl WorkspaceRuntimeEntity {
         }
         let position = position?;
         let step = self.pending_reconnect_cascade_nodes.remove(position)?;
+        if let Some((snapshot, reader)) = step.recovery
+            && !self.has_active_reconnect_job(&step.node_id)
+            && !self.node_has_in_flight_connection(&step.node_id)
+            && self
+                .node_router
+                .runtime_store()
+                .discovery_origin(&step.node_id)
+                .is_none()
+            && step
+                .parent_id
+                .as_ref()
+                .is_some_and(|parent| self.node_ready(parent))
+        {
+            if let Some(reader) = reader.filter(|_| !snapshot.forward_rules.is_empty()) {
+                self.reconnect_forward_snapshot_readers
+                    .insert(step.node_id.clone(), reader);
+            }
+            let title = self
+                .node_router
+                .node_metadata(&step.node_id)
+                .map(|node| node.host)
+                .unwrap_or_default();
+            self.start_reconnect_job(&step.node_id, title, snapshot);
+            self.reconnect_orchestrator
+                .advance(&step.node_id.0, ReconnectPhase::SshConnect);
+            self.reconnect_orchestrator
+                .begin_ssh_attempt(&step.node_id.0);
+        }
         self.reconnect_cascade_in_flight
             .insert(step.node_id.clone(), step.root);
         Some((step.node_id, step.parent_handoff))
@@ -210,15 +304,36 @@ impl WorkspaceRuntimeEntity {
         self.reconnect_schedule_tasks
             .retain(|scheduled| !scheduled.task.is_ready());
         let node_id = reconnect_schedule_action_node_id(&action);
+        let retry = matches!(
+            &action,
+            ReconnectScheduleAction::StartReconnectPipeline { .. }
+                | ReconnectScheduleAction::RetryNodeConnect { .. }
+        );
+        let mut availability = self.network_epoch.subscribe();
         let task = cx.spawn(async move |entity, cx| {
-            Timer::after(delay).await;
+            if retry {
+                if *availability.borrow() {
+                    tokio::select! {
+                        _ = availability.changed() => {},
+                        _ = Timer::after(delay) => {}
+                    }
+                }
+                if availability.wait_for(|up| *up).await.is_err() {
+                    return;
+                }
+            } else {
+                Timer::after(delay).await;
+            }
             let _ = entity.update(cx, |entity, cx| {
                 entity.push_reconnect_schedule_action(action, cx);
             });
         });
         // Delayed actions remain cancellable by node and runtime shutdown.
-        self.reconnect_schedule_tasks
-            .push(ScheduledReconnectTask { node_id, task });
+        self.reconnect_schedule_tasks.push(ScheduledReconnectTask {
+            node_id,
+            retry,
+            task,
+        });
     }
 
     fn cancel_reconnect_scheduler_nodes(&mut self, node_ids: &[NodeId]) {
@@ -269,7 +384,11 @@ impl WorkspaceRuntimeEntity {
                 }
             }
             ReconnectScheduleAction::RetryNodeConnect { node_id, job_id } => {
-                if !self.reconnect_job_is_current(&node_id, &job_id) {
+                if !self.reconnect_job_is_current(&node_id, &job_id)
+                    || !self
+                        .reconnect_active_progress(&node_id)
+                        .is_some_and(|job| job.status == ReconnectPhase::Queued)
+                {
                     return None;
                 }
                 let (attempt, max_attempts) =
@@ -284,7 +403,9 @@ impl WorkspaceRuntimeEntity {
                         PhaseResult::Ok,
                         Some("node recovered before retry".to_string()),
                     );
-                    Some(WorkspaceRuntimeEffect::ReconnectRecoveredBeforeRetry { node_id })
+                    self.reconnect_orchestrator
+                        .advance(&node_id.0, ReconnectPhase::SshConnect);
+                    Some(WorkspaceRuntimeEffect::ReconnectRecoveredBeforeRetry { node_id, job_id })
                 } else {
                     let detail = format!("starting retry {attempt}/{max_attempts}");
                     let _ = self.reconnect_orchestrator.complete_phase(
@@ -298,6 +419,7 @@ impl WorkspaceRuntimeEntity {
                     let _ = self.reconnect_orchestrator.begin_ssh_attempt(&node_id.0);
                     Some(WorkspaceRuntimeEffect::RetryNodeConnect {
                         node_id,
+                        job_id,
                         attempt,
                         max_attempts,
                     })
@@ -332,7 +454,21 @@ impl WorkspaceRuntimeEntity {
         }
     }
 
+    pub fn restore_transport_current(&self, node: &NodeId) -> bool {
+        self.restoring_routes
+            .get(node)
+            .is_none_or(|(id, identity)| {
+                self.node_router.connection_id_for_node(node).as_ref() == Some(id)
+                    && self.ssh_registry.get(id).is_some_and(|h| {
+                        h.has_open_transport()
+                            && h.transport_identity().as_ref() == Some(identity)
+                            && matches!(h.state(), ConnectionState::Active | ConnectionState::Idle)
+                    })
+            })
+    }
+
     pub fn schedule_grace_reconnect(&mut self, node_id: &NodeId, cx: &mut Context<Self>) {
+        self.cancel_stale_restoration(node_id, cx);
         if self
             .node_router
             .runtime_store()
@@ -341,6 +477,14 @@ impl WorkspaceRuntimeEntity {
             && !self.has_active_reconnect_job(node_id)
         {
             self.queue_reconnect_root(node_id.clone(), cx);
+        }
+    }
+
+    pub fn cancel_stale_restoration(&mut self, node_id: &NodeId, cx: &mut Context<Self>) {
+        if !self.restore_transport_current(node_id) {
+            self.reconnect_orchestrator.cancel(&node_id.0);
+            self.clear_reconnect_restore_state(node_id);
+            self.release_reconnect_pipeline(node_id, cx);
         }
     }
 
@@ -361,6 +505,13 @@ impl WorkspaceRuntimeEntity {
         let Some(connection_id) = self.node_router.connection_id_for_node(node_id) else {
             return GraceClaim::Skip;
         };
+        if !self
+            .ssh_registry
+            .get(&connection_id)
+            .is_some_and(|h| matches!(h.state(), ConnectionState::LinkDown))
+        {
+            return GraceClaim::Skip;
+        }
         if self.has_active_reconnect_job(node_id)
             || self.has_active_reconnect_job_for_ancestor(node_id)
         {
@@ -385,7 +536,9 @@ impl WorkspaceRuntimeEntity {
             .node_metadata(node_id)
             .and_then(|snapshot| snapshot.parent_id);
         while let Some(parent_id) = cursor {
-            if self.has_active_reconnect_job(&parent_id) {
+            if !self.restoring_routes.contains_key(&parent_id)
+                && self.has_active_reconnect_job(&parent_id)
+            {
                 return true;
             }
             cursor = self
@@ -397,7 +550,8 @@ impl WorkspaceRuntimeEntity {
     }
 
     pub fn plan_reconnect_cascade(&mut self, root_node_id: &NodeId) -> Option<Vec<NodeId>> {
-        if self.defer_reconnect_until_chain_release(root_node_id) {
+        if !self.node_ready(root_node_id) && self.defer_reconnect_until_chain_release(root_node_id)
+        {
             return None;
         }
         let mut affected_nodes = self.node_router.subtree_postorder(root_node_id);
@@ -406,11 +560,19 @@ impl WorkspaceRuntimeEntity {
             affected_nodes.push(root_node_id.clone());
         }
 
+        let recovery = self.recovery_job(root_node_id);
         let cascade_node_ids = affected_nodes
             .iter()
             .filter(|affected_node_id| *affected_node_id != root_node_id)
             .filter(|affected_node_id| {
-                self.node_router
+                recovery.as_ref().is_some_and(|job| {
+                    job.snapshot
+                        .old_connections_by_node
+                        .iter()
+                        .any(|old| old.node_id == affected_node_id.0)
+                        && self.node_ready(affected_node_id)
+                }) || self
+                    .node_router
                     .node_state(affected_node_id)
                     .is_ok_and(|snapshot| {
                         matches!(
@@ -430,8 +592,23 @@ impl WorkspaceRuntimeEntity {
         generation: u64,
     ) -> Option<(NodeId, Option<ConnectionConsumerLease>)> {
         while let Some((node_id, handoff)) = self.take_next_reconnect_cascade_node(generation) {
-            // An independently recovered child will not deliver a second connection completion.
             if self.node_ready(&node_id)
+                && self
+                    .reconnect_active_progress(&node_id)
+                    .is_some_and(|p| p.status == ReconnectPhase::SshConnect)
+            {
+                return Some((node_id, handoff));
+            }
+            if self.has_active_reconnect_job(&node_id)
+                && !self
+                    .reconnect_active_progress(&node_id)
+                    .is_some_and(|job| job.status == ReconnectPhase::SshConnect)
+            {
+                self.reconnect_cascade_in_flight.remove(&node_id);
+                continue;
+            }
+            if self.node_ready(&node_id)
+                || self.node_has_in_flight_connection(&node_id)
                 || self
                     .node_router
                     .runtime_store()

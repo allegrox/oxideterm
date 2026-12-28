@@ -88,6 +88,7 @@ struct RemoteDesktopTunnelState {
 }
 
 struct RemoteDesktopTunnelBinding {
+    ready: tokio::sync::watch::Sender<bool>,
     node_id: NodeId,
     forward_id: String,
     audit: Option<oxideterm_audit::AuditContext>,
@@ -133,6 +134,7 @@ impl ForwardStopRequest {
 #[derive(Default)]
 struct ForwardRestoreState {
     revision: u64,
+    sessions: HashSet<(NodeId, String)>,
     readers: BTreeSet<u64>,
     blocked: HashMap<String, ForwardIntent>,
     // Queued desktop requests suppress restoration immediately, but only an applied stop is durable intent.
@@ -244,6 +246,15 @@ impl ForwardingRuntimeService {
 
     pub fn registry(&self) -> &ForwardingRegistry {
         &self.registry
+    }
+
+    pub fn should_restore_rule(&self, rule: &oxideterm_ssh::ReconnectForwardRule) -> bool {
+        rule.status != "stopped"
+            && self.restore_block(&rule.id).is_none()
+            && rule
+                .description
+                .strip_prefix(REMOTE_DESKTOP_TUNNEL_DESCRIPTION_PREFIX)
+                .is_none_or(|lease| self.remote_desktop_tunnel_lease_is_active(lease))
     }
 
     pub fn track_forward_restore(&self) -> Arc<ForwardRestoreReader> {
@@ -616,6 +627,7 @@ impl ForwardingRuntimeService {
         lease_id: String,
         node_id: &NodeId,
         owner_connection_id: &str,
+        ready: tokio::sync::watch::Sender<bool>,
         target_host: String,
         target_port: u16,
     ) -> Result<(String, u16), String> {
@@ -628,9 +640,11 @@ impl ForwardingRuntimeService {
             .create_forward_with_health_check(rule, true)
             .await
             .map_err(|error| error.to_string())?;
+        ready.send_replace(true);
         self.remote_desktop_tunnel_state().leases.insert(
             lease_id,
             RemoteDesktopTunnelBinding {
+                ready,
                 node_id: node_id.clone(),
                 forward_id: rule.id.clone(),
                 audit: oxideterm_audit::AuditContext::current_request(),
@@ -1164,6 +1178,7 @@ impl ForwardingRuntimeService {
         };
         binding.node_id = node_id;
         binding.forward_id = forward_id;
+        binding.ready.send_replace(true);
         true
     }
 

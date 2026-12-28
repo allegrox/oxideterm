@@ -211,14 +211,38 @@ impl PackedHistory {
         text
     }
 
+    #[cold]
+    fn fill_blank(&mut self, columns: u32, blank: &Cell) {
+        self.0 = History::Core {
+            cells: vec![CellCore::plain(blank); columns as usize].into_boxed_slice(),
+            plain_ascii: false,
+        };
+    }
+
+    #[inline]
     pub(crate) fn cores_mut(&mut self) -> &mut [CellCore] {
-        let History::Core(cells) = &mut self.0 else { unreachable!("expected screen cells") };
+        if let History::Blank(columns) = self.0 {
+            self.fill_blank(columns, &Cell::default());
+        }
+        let History::Core { cells, plain_ascii } = &mut self.0 else { unreachable!("expected screen cells") };
+        // Any subsequent edit, even a flag-only change, requires the general encoder.
+        *plain_ascii = false;
         cells
+    }
+
+    // The caller has replaced the prefix of an empty row with default ASCII.
+    // A previous erase can still have left a colored tail.
+    #[inline]
+    pub(crate) fn note_plain_ascii(&mut self, written: usize) {
+        if let History::Core { cells, plain_ascii } = &mut self.0 {
+            *plain_ascii = written == cells.len()
+                || cells.last() == Some(&CellCore::plain(&Cell::default()));
+        }
     }
 
     pub(crate) fn cores(&self) -> Option<&[CellCore]> {
         match &self.0 {
-            History::Core(cells) => Some(cells),
+            History::Core { cells, .. } => Some(cells),
             _ => None,
         }
     }
@@ -593,16 +617,33 @@ impl PageWriter {
         Self { page, text, rows }
     }
 
+    #[inline]
     fn append(&mut self, cols: usize, utf8: bool, write: impl FnOnce(&mut String) -> bool) -> Option<PackedHistory> {
         let start = self.text.len();
+        if start == 0 {
+            // Reserve once before writing the first prefix and its padding. A failed
+            // style probe must not preallocate a page for a run of non-text rows.
+            let rows = if utf8 { 1 } else { self.rows };
+            self.text.reserve_exact(cols.saturating_mul(rows).min(256 * 1024));
+        }
         if !write(&mut self.text) || self.text.len() > u32::MAX as usize {
             self.text.truncate(start);
             return None;
         }
-        if start == 0 && self.rows > 1 {
-            // Use the first record as a bounded hint, not the viewport width.
-            let extra = self.text.len().saturating_mul(self.rows - 1).min(256 * 1024);
-            self.text.reserve_exact(extra);
+        // A one-row scroll has no second reader to amortize an Arc and a OnceLock.
+        if self.rows == 1 {
+            let text = std::mem::take(&mut self.text).into_boxed_str();
+            return Some(PackedHistory(if utf8 && text.len() != cols {
+                History::Utf8 { text, cols: cols.try_into().ok()? }
+            } else {
+                History::Ascii {
+                    text, fg: Color::Named(NamedColor::Foreground),
+                    flags: Flags::empty(), padded: false,
+                }
+            }));
+        }
+        if utf8 && start == 0 {
+            self.text.reserve_exact(self.text.len().saturating_mul(self.rows - 1).min(256 * 1024));
         }
         let bytes = self.page.get_or_insert_with(Default::default).clone();
         let utf8 = utf8 && self.text.len() - start != cols;
@@ -633,7 +674,8 @@ impl PageText {
 
 #[derive(Clone, Debug)]
 enum History {
-    Blank,
+    // Screen blanks carry the writable width; packed history only needs one repeated cell.
+    Blank(u32),
     // Keep the column count and UTF-8 tag beside the discriminant to avoid padding the row.
     Page(PageText, u32, bool),
     Ascii { text: Box<str>, fg: Color, flags: Flags, padded: bool },
@@ -641,7 +683,7 @@ enum History {
     Utf8 { text: Box<str>, cols: u32 },
     Colors { bytes: Box<[u8]>, stride: ColorStride, flags: Flags, padded: bool },
     Bands(Box<BandedAscii>),
-    Core(Box<[CellCore]>),
+    Core { cells: Box<[CellCore]>, plain_ascii: bool },
     Rich(Box<RichCores>),
     Text(Box<TextHistory>),
     Indexed(Box<IndexedHistory>),
@@ -920,31 +962,46 @@ impl HistoryStorage<Cell> for PackedHistory {
         })
     }
 
-    fn spare() -> Option<Self> { Some(Self(History::Blank)) }
+    fn spare() -> Option<Self> { Some(Self(History::Blank(1))) }
 
     fn screen(columns: usize) -> Option<Self> {
-        Some(Self(History::Core(vec![CellCore::plain(&Cell::default()); columns].into_boxed_slice())))
+        Some(Self(History::Blank(u32::try_from(columns).ok()?)))
     }
 
     fn screen_from_cells(cells: &[Cell]) -> Option<Self> {
+        if cells.iter().all(|cell| *cell == Cell::default()) {
+            return Self::screen(cells.len());
+        }
         cells.iter().all(|cell| cell.extra.is_none()).then(|| {
-            Self(History::Core(cells.iter().map(CellCore::plain).collect()))
+            Self(History::Core { cells: cells.iter().map(CellCore::plain).collect(), plain_ascii: false })
         })
     }
 
+    #[inline]
     fn reset_screen(&mut self, occ: usize, template: &Cell) {
+        if let History::Blank(width) = self.0 {
+            if template.bg != Cell::default().bg {
+                self.fill_blank(width, &Cell::from(template.bg));
+            }
+            return;
+        }
         let cells = self.cores_mut();
         let dirty = if cells.last().is_some_and(|cell| cell.bg != template.bg) { cells.len() } else { occ };
-        cells[..dirty].fill(CellCore::plain(&Cell::from(template.bg)));
+        if dirty != 0 {
+            cells[..dirty].fill(CellCore::plain(&Cell::from(template.bg)));
+        }
     }
 
     fn pack_screen(&self, occ: usize, reuse: Option<Self>) -> Option<Self> {
+        if matches!(self.0, History::Blank(_)) {
+            return Self::spare();
+        }
         let cells = self.cores()?;
         let tail = cells.last()?;
         let keep = cells[..occ.min(cells.len() - 1)].iter()
             .rposition(|cell| cell != tail).map_or(1, |i| i + 2);
         Self::encode_source(&cells[..keep], reuse).or_else(|| {
-            (keep < cells.len()).then(|| Self(History::Core(cells[..keep].into())))
+            (keep < cells.len()).then(|| Self(History::Core { cells: cells[..keep].into(), plain_ascii: false }))
         })
     }
 
@@ -958,6 +1015,22 @@ impl HistoryStorage<Cell> for PackedHistory {
         let tail = cells.last()?;
         let keep = cells[..occ.min(cells.len() - 1)].iter()
             .rposition(|cell| cell != tail).map_or(1, |i| i + 2);
+        // Gather just the character lane of untouched plain rows. The fixed-size
+        // buffer keeps wide terminals off the heap and bounds stack usage.
+        if matches!(self.0, History::Core { plain_ascii: true, .. }) {
+            return out.append(keep, false, |buf| {
+                let mut bytes = [0; 128];
+                for chunk in cells[..keep].chunks(bytes.len()) {
+                    let dst = &mut bytes[..chunk.len()];
+                    for (byte, cell) in dst.iter_mut().zip(chunk) {
+                        *byte = cell.c as u8;
+                    }
+                    let Ok(text) = std::str::from_utf8(dst) else { return false };
+                    buf.push_str(text);
+                }
+                true
+            });
+        }
         out.append(keep, true, |buf| Self::append_unstyled(&cells[..keep], buf))
     }
 
@@ -989,14 +1062,14 @@ impl HistoryStorage<Cell> for PackedHistory {
         }
         let cells = cells.into_boxed_slice();
         Some(if extras.is_empty() {
-            Self(History::Core(cells))
+            Self(History::Core { cells, plain_ascii: false })
         } else {
             Self(History::Rich(Box::new(RichCores { cells, extras: extras.into_boxed_slice() })))
         })
     }
 
     fn is_dense_fallback(&self) -> bool {
-        matches!(self.0, History::Core(_) | History::Rich(_) | History::Colors { .. } | History::Bands(_))
+        matches!(self.0, History::Core { .. } | History::Rich(_) | History::Colors { .. } | History::Bands(_))
     }
 
     fn encode(source: &[Cell], reuse: Option<Self>) -> Option<Self> {
@@ -1004,13 +1077,13 @@ impl HistoryStorage<Cell> for PackedHistory {
     }
     fn len(&self) -> usize {
         match &self.0 {
-            History::Blank => 1,
+            History::Blank(width) => *width as usize,
             History::Page(_, cols, _) => *cols as usize,
             History::Utf8 { cols, .. } => *cols as usize,
             History::Ascii { text, .. } => text.len(),
             History::Bands(line) => line.text.len(),
             History::Colors { bytes, stride, padded, .. } => bytes.len() / *stride as usize + usize::from(*padded),
-            History::Core(cells) => cells.len(),
+            History::Core { cells, .. } => cells.len(),
             History::Rich(row) => row.cells.len(),
             History::Text(text) => text.len(),
             History::Indexed(cells) => cells.len(),
@@ -1019,12 +1092,18 @@ impl HistoryStorage<Cell> for PackedHistory {
     fn bytes(&self) -> usize {
         (match &self.0 {
             History::Ascii { text, .. } | History::Utf8 { text, .. } => text.len(),
-            History::Blank => 0,
-            History::Page(row, ..) => (row.end - row.start) as usize,
+            History::Blank(_) => 0,
+            History::Page(row, ..) => {
+                // Charge the segment header once, even when the rows span two archive pages.
+                let header = if row.start == 0 {
+                    std::mem::size_of::<std::sync::OnceLock<String>>() + 2 * std::mem::size_of::<usize>()
+                } else { 0 };
+                (row.end - row.start) as usize + header
+            },
             History::Bands(line) => std::mem::size_of::<BandedAscii>() + line.text.len()
                 + std::mem::size_of_val(&*line.runs),
             History::Colors { bytes, .. } => bytes.len(),
-            History::Core(cells) => std::mem::size_of_val(&**cells),
+            History::Core { cells, .. } => std::mem::size_of_val(&**cells),
             History::Rich(row) => std::mem::size_of::<RichCores>()
                 + std::mem::size_of_val(&*row.cells) + std::mem::size_of_val(&*row.extras),
             History::Text(text) => text.bytes(),
@@ -1043,7 +1122,7 @@ impl HistoryStorage<Cell> for PackedHistory {
                 c: char::from(row.text().as_bytes()[index]), fg: Color::Named(NamedColor::Foreground),
                 bg: Color::Named(NamedColor::Background), flags: Flags::empty(), extra: None,
             },
-            History::Blank => CellRef {
+            History::Blank(_) => CellRef {
                 c: ' ', fg: Color::Named(NamedColor::Foreground),
                 bg: Color::Named(NamedColor::Background), flags: Flags::empty(), extra: None,
             },
@@ -1069,7 +1148,7 @@ impl HistoryStorage<Cell> for PackedHistory {
                 let last = (index + 1) * *stride as usize == bytes.len();
                 stride.cell(bytes, index, if last { *flags } else { *flags - Flags::WRAPLINE })
             },
-            History::Core(cells) => cells[index].read(),
+            History::Core { cells, .. } => cells[index].read(),
             History::Rich(row) => row.cells[index].resolve(&row.extras),
             History::Text(text) => text.view().cell(index, cursor),
             History::Utf8 { text, cols } => TextView::unstyled(text, *cols).cell(index, cursor),
@@ -1097,7 +1176,7 @@ impl HistoryStorage<Cell> for PackedHistory {
         self.detach_page();
         match &mut self.0 {
             History::Page(..) => unreachable!(),
-            History::Blank => {},
+            History::Blank(width) => *width = (*width).min(len as u32),
             History::Utf8 { text, cols } => {
                 if len >= *cols as usize { return; }
                 let byte = TextView::unstyled(text, *cols).byte_at(len, &mut HistoryCursor::default());
@@ -1140,7 +1219,7 @@ impl HistoryStorage<Cell> for PackedHistory {
                 value.truncate(len);
                 *text = value.into_boxed_str();
             },
-            History::Core(cells) => {
+            History::Core { cells, .. } => {
                 let mut owned = Vec::from(std::mem::take(cells));
                 owned.truncate(len);
                 *cells = owned.into_boxed_slice();
@@ -1183,8 +1262,8 @@ impl HistoryStorage<Cell> for PackedHistory {
                 value.extend(std::iter::repeat_n(tail, len - value.len()));
                 *text = value.into_boxed_str();
             },
-            History::Blank | History::Bands(_) | History::Ascii { .. } | History::Colors { .. } => {},
-            History::Core(cells) => extend_cores(cells, len),
+            History::Blank(_) | History::Bands(_) | History::Ascii { .. } | History::Colors { .. } => {},
+            History::Core { cells, .. } => extend_cores(cells, len),
             History::Rich(row) => extend_cores(&mut row.cells, len),
             History::Text(text) => text.extend_tail(len),
             History::Indexed(cells) => cells.extend_tail(len),
@@ -1210,7 +1289,7 @@ impl HistoryStorage<Cell> for PackedHistory {
                 *text = string.into_boxed_str();
                 true
             },
-            History::Blank | History::Bands(_) | History::Ascii { .. } | History::Colors { .. } | History::Core(_) | History::Rich(_) => false,
+            History::Blank(_) | History::Bands(_) | History::Ascii { .. } | History::Colors { .. } | History::Core { .. } | History::Rich(_) => false,
             History::Text(text) => text.push(value),
             History::Indexed(cells) => cells.push(value),
         }

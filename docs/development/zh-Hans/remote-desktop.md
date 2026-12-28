@@ -33,6 +33,71 @@
 2. **检查下一张基准帧。** [帧队列](../../../crates/desktop/oxideterm-remote-desktop/src/frame_queue.rs)跟踪帧的世代以及完整帧和增量帧。重置或增量链断裂后，保留最后一张完整画面，直到新的基准帧到达。隐藏的查看器不能无限累积增量链；可见的查看器或活动的 Public MCP 观察者可以消费当前帧。如果来宾报告了新分辨率但画面冻结，先检查辅助程序的协议重新激活过程及下一张基准帧，再调试 GPUI。RDP 辅助程序可能在收到 xrdp 最后一条 Font Map 消息前就收到新尺寸的图形数据。
 3. **检查绘制与输入定位。** [状态逻辑](../../../crates/desktop/oxideterm-gpui-remote-desktop/src/state.rs)将增量应用到 CPU 缓冲区，[绘制逻辑](../../../crates/desktop/oxideterm-gpui-remote-desktop/src/view.rs)把变化区域上传到可复用的动态纹理。帧缓冲区尺寸变化时，重新创建对应纹理；渲染器重置时需要完整上传。常规帧更新只使面板失效，不刷新整个工作区。绝对坐标输入应按实际绘制范围映射，拉伸时也一样。相对指针捕获遵循报告的模式；按 Escape、失焦或销毁时，解除捕获并释放仍按住的按钮。
 
+## 共享内存传输（P1）
+
+[图形通道](../../../crates/desktop/oxideterm-remote-desktop/src/graphics/stream.rs)由本机宿主和辅助程序协商，与远端服务器无关，解码仍在辅助程序内完成。保留 `protocolVersion: 1` 和 `binaryFrames: true`。只有声明 `sharedFrames: true` 的插件才会收到宿主通过 `StartConnect.frameChannel` 传入的私有回传通道。任一端为旧版时不等待协商，沿用 L0 二进制传输。
+
+1. 首张完整画面产生后，辅助程序按实际尺寸、格式和画面代际申请新池。宿主校验后创建映射，不打开插件提供的任意路径。分配失败、布局不支持或映射超时均使用 L0。输入线程不等待槽位归还。
+2. [系统资源层](../../../crates/desktop/oxideterm-remote-surface/src/lib.rs)：Linux 使用禁止变更大小的 memfd，macOS 使用创建后立即移除名称的 POSIX 共享内存，二者通过私有 Unix 套接字传递文件描述符。Windows 将匿名映射句柄复制到子进程，通过私有管道传递。单池像素预算 256 MiB，宿主跨会话合计 512 MiB。通常使用双缓冲，大画面使用单槽，另有 64 字节原子同步头。
+3. 协商后仍由原写线程按顺序发送画面描述、重置和控制事件。扩展记录以 0x1e 开头，JSON 含换行最多 64 KiB。每次最多 256 个紧密排列的 BGRA8 或 RGBA8 矩形。宿主自行推导偏移。写线程出队时才分配帧序号，取消未发布的预留不产生断号。槽位用完时在同一有序流中发送普通二进制帧。重置、尺寸或格式变化时停用旧池。
+4. 辅助程序以 Release 发布序号。宿主校验整批矩形，以 Acquire 确认可读，在复制到自有回收缓冲区时同步转换为不透明 BGRA，入队前就归还槽位。GPU 上传、隐藏窗口及 MCP 截图不持有插件可写的内存。增量断链时请求一次新基准帧，非法控制消息按传输错误处理。
+
+## 有序绘图（P2）
+
+继续使用协议版本 1。只有同时声明共享帧和 `graphicsCommands` 的插件才会收到
+`frameChannel.commands: true`，否则继续发送像素帧。绘图批次包含连接内序号、画面代际、尺寸和标有执行位置的复制、纯色填充命令。混合批次后紧接一个共享内存或二进制像素包，按顺序填入其余位置。不能用最终画面的像素替换中途曾被复制的内容。
+
+宿主校验整批数据后再交付。Metal、D3D11 和 WGPU 通过独立的可复用临时纹理处理重叠复制，纯色填充则先清除临时纹理再复制指定区域。CPU 副本用于同步 MCP 截图、渲染器重建及部分提交失败后的整帧恢复，无需每帧从 GPU 回读。绘制诊断分别统计 GPU 绘图次数和实际像素上传量。
+
+## 后台合成与窗口刷新（P2.5）
+
+每次启动辅助程序时，会话都会创建一个[常驻合成任务](../../../crates/desktop/oxideterm-gpui-remote-desktop/src/session/compositor.rs)。工作线程收到画面就直接唤醒合成器，增量断链时直接请求完整帧。后台按顺序更新 CPU 画面、整理脏区域并发布结果，继续处理积压时无需等待 UI。没有新帧或窗口隐藏且无人观察时，合成器休眠。
+
+窗口在 GPUI 下一帧回调中非阻塞地读取单个输出槽。通常后台会替换未读结果，保留后续操作依赖的绘图命令；积压超限时改用完整画面恢复。如果可见窗口收到通知却恰逢后台取走画面做合并，后台会把下一份结果留给窗口，后续更新继续合并为一个有大小限制的批次。窗口取走结果、隐藏或切换后，即使没有新输入，后台也会发布积累的更新。渲染器重置时，绘制线程也不等待后台写入。
+
+MCP 在完整批次之间按需请求截图。隐藏窗口仍可接受 MCP 观察，无需为每次增量唤醒窗口。关闭或重连时取消旧任务和待处理的截图请求，新辅助程序使用独立的画面缓冲区。
+
+## 跨进程共享原生画面（P3）
+
+沿用协议版本 1。只有同时声明 `binaryFrames`、`sharedFrames` 和 `nativeSurfaces` 的插件才会收到 `frameChannel.nativeSurfaces`。首帧仍走原通道。再次提交至少 1 MiB 的独立 BGRA 完整画面后，写线程可以为当前双槽池申请两张宿主创建的原生画面，全部打开并确认后才启用。局部更新、混合绘图和 SPICE 多屏拼接仍走 P1/P2。P3 传输已解码的像素，不改变远端编码协商。
+
+- macOS 向临时 Mach 端口发送 IOSurface 权限。GPUI 保留场景及每次 Metal 提交持有的槽位，直到最后一次读取结束。
+- Windows 复制 DXGI NT 句柄到子进程。渲染器在实际设备上打开纹理，通过键控互斥锁保护场景重绘。P1 槽里的上传源也用于按需截图。
+- Linux 通过私有套接字传递线性 DMA-BUF。只有格式、行跨度、尺寸及导入能力均匹配时才直接采样，其他兼容设备复用背景视频的 GPU 内部复制路径。
+
+原生画面沿用 P1 槽位序号，读完才归还。槽位耗尽时按原顺序发送二进制帧。渲染器导入失败时停用当前池的原生写入并唤醒合成器，即使不再来帧也能恢复。第一条依赖原生画面的增量在后台取得一次完整像素，再依序执行绘图。MCP 仅在需要截图时读取像素。旧池重置后，未完成的读取继续持有原资源。
+
+运行 `cargo test -p oxideterm-gpui-remote-desktop --test native_desktop` 验证双进程传输；macOS 还会用 Metal 离屏绘制共享画面并检查像素。
+
+### 后续各阶段启用条件
+
+| 阶段 | 必须验证的行为 |
+| --- | --- |
+| L1 共享像素 | 在 macOS 和 Windows 的 x64、ARM64，以及 Linux 的 x64、ARM64、LoongArch64、RISC-V64 上与 L0 对照。覆盖新旧版本双向兼容、辅助程序退出、隐藏、尺寸变化和消费端停滞。 |
+| GPU 绘图命令 | 将 VNC 双向重叠 CopyRect、填充和有序脏矩形与 CPU 结果逐像素对照。重叠复制使用临时存储。MCP 截图按需读取已完成帧，避免每帧回读。 |
+| L2 解码平面 | 各视频流独立协商编解码器、格式、平面偏移、行跨度和色彩信息。比较 GPU 回读成本与软件解码成本。 |
+| L3 原生表面 | 验证显卡身份、实际导入和同步：IOSurface/Metal、DXGI/D3D11、格式修饰符匹配的 DMA-BUF/WGPU。运行时探测，不按架构或解码器名称推断。覆盖设备重置、休眠和回退。 |
+
+### 对比 L0 与 L1
+
+```sh
+cargo test --locked -p oxideterm-remote-desktop --lib -- graphics::
+cargo bench --locked -p oxideterm-remote-desktop --bench frame_ipc
+cargo bench --locked -p oxideterm-remote-desktop --bench frame_ipc -- --verify-helper vnc /path/to/oxideterm-vnc-helper
+```
+
+[基准工具](../../../crates/desktop/oxideterm-remote-desktop/benches/frame_ipc.rs)通过正式工作线程启动独立子进程。每次只发送一条 `RequestFrame`，计时包含标准输入输出、BGRA 规范化、帧队列和 CPU 画面应用。预热 5 次后采样 40 次，输出等价的 L0 响应字节数（含帧头）、每帧实际共享像素字节数和 p50、p95 耗时。协议名用于标识合成的解码后负载，不代表真实服务器。比较不同传输方式时必须使用同一负载。启动、网络、解码、GPUI 刷新节奏、GPU 上传和屏幕显示不在计时范围内。
+
+计时之外还检查尺寸变化、槽位耗尽时的回退、脏区域定位和多显示器间隙。使用 `--verify-helper` 指定 `rdp`、`vnc` 或 `spice` 及对应可执行文件，分别关闭和启用共享传输，在预览模式下逐像素核对首帧及两次尺寸变化。
+
+首轮 L0 参考值（Apple M5，macOS 26.6.2，Rust 1.100.1，优化构建）：
+
+| 负载 | 响应字节数 | p50 | p95 |
+| --- | ---: | ---: | ---: |
+| RDP · 1920×1080 RGBA 全帧 | 8,294,536 | 1,482 µs | 1,583 µs |
+| VNC · 3840×2160，8 个 128×64 BGRA 矩形 | 263,509 | 61 µs | 71 µs |
+| SPICE · 3840×2160 BGRA 全帧 | 33,177,737 | 5,327 µs | 5,595 µs |
+
 ## 分开处理播放、采集与路由
 
 [PCM crate](../../../crates/media/oxideterm-pcm-audio/src/lib.rs)提供原生[播放](../../../crates/media/oxideterm-pcm-audio/src/playback.rs)与[采集](../../../crates/media/oxideterm-pcm-audio/src/capture.rs)。桌面协议通道及其各自的启用选项与宿主输出路由彼此独立。在 macOS 上，辅助程序请求时，会话从共享的[路由仲裁器](../../../crates/media/oxideterm-pcm-audio/src/host_routing.rs)取得租约，并在关闭或重置时释放。路由应答须匹配当前活动世代。开启音频不意味着开放剪贴板、文件或设备操作；播放也不依赖麦克风权限。

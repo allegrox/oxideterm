@@ -6,7 +6,8 @@ use oxideterm_gpui_ui::{
     motion::{DrawerEdge, SidebarMotion},
     separator::{
         MODERN_SIDEBAR_RESIZE_HOTZONE_INSET, SIDEBAR_RESIZE_HOTZONE_WIDTH,
-        modern_sidebar_resize_pill_hotzone, sidebar_resize_hotzone_chrome_with_idle,
+        modern_sidebar_resize_pill_hotzone, modern_workbench_split_hotzone,
+        sidebar_resize_hotzone_chrome_with_idle,
     },
 };
 use oxideterm_theme::ThemeTokens;
@@ -164,6 +165,17 @@ impl RailSide {
             Self::Right => "context-sidebar-toggle",
         }
     }
+}
+
+/// Outer gutter around the Modern workbench sheet. Kept at 0px so the sheet
+/// runs flush to the window's right and bottom edges as well as the docked
+/// navigation seam, leaving only the top corner beside navigation rounded.
+pub const MODERN_SHEET_GUTTER: f32 = 0.0;
+
+/// Whether the logical right context panel (AI / Host Tools) lives inside the
+/// Modern rounded workbench sheet alongside the main canvas.
+pub fn modern_context_panel_in_sheet(tokens: &ThemeTokens, zen_mode: bool, floating: bool) -> bool {
+    !floating && !zen_mode && tokens.is_modern_shell()
 }
 
 pub fn clamp_responsive_sidebar_width(width: f32, viewport: f32, min: f32, max: f32) -> f32 {
@@ -500,12 +512,29 @@ impl RailState {
                 "context-right-sidebar-resize-hotzone"
             };
             let modern_docked = !self.floating && !env.zen_mode && env.tokens.is_modern_shell();
-            let hotzone = if modern_docked {
+            let context_in_sheet = side == RailSide::Right
+                && modern_context_panel_in_sheet(&env.tokens, env.zen_mode, self.floating);
+            let sheet_top_inset = if env.titlebar_visible {
+                0.0
+            } else {
+                MODERN_SHEET_GUTTER
+            };
+            let hotzone = if context_in_sheet {
+                let theme = env.tokens.ui;
+                let hover_line =
+                    rgba((theme.border_strong << 8) | if theme.is_light() { 0xb3 } else { 0x99 });
+                let active_line = rgb(theme.accent);
+                modern_workbench_split_hotzone(id, hover_line, active_line, self.resizing)
+                    .top(px(top + sheet_top_inset))
+                    .bottom(px(MODERN_SHEET_GUTTER))
+            } else if modern_docked {
                 let theme = env.tokens.ui;
                 let hover_pill =
                     rgba((theme.text_muted << 8) | if theme.is_light() { 0x66 } else { 0x5c });
                 let active_pill = rgb(theme.accent);
                 modern_sidebar_resize_pill_hotzone(id, hover_pill, active_pill, self.resizing, left)
+                    .top(px(top))
+                    .bottom_0()
             } else {
                 let (idle_line, hover_line) = if self.resizing {
                     let accent = rgb(env.tokens.ui.accent);
@@ -515,9 +544,9 @@ impl RailState {
                     (line, line.alpha(1.0))
                 };
                 sidebar_resize_hotzone_chrome_with_idle(id, idle_line, hover_line, left)
+                    .top(px(top))
+                    .bottom_0()
             }
-            .top(px(top))
-            .bottom_0()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |host, _: &gpui::MouseDownEvent, window, cx| {
@@ -542,7 +571,13 @@ impl RailState {
                 hotzone,
                 move |edge, animated_width| {
                     let seam = base + animated_width;
-                    let offset = px(if modern_docked {
+                    let offset = px(if context_in_sheet {
+                        // The docked context drawer and rail live inside the sheet,
+                        // inset by `MODERN_SHEET_GUTTER` from the window edge (plus
+                        // the 1px internal hairline beside the rail); center the 9px
+                        // hotzone directly over the drawer split hairline.
+                        seam + MODERN_SHEET_GUTTER + 1.0 - SIDEBAR_RESIZE_HOTZONE_WIDTH * 0.5
+                    } else if modern_docked {
                         modern_sidebar_resize_hotzone_origin(seam)
                     } else {
                         sidebar_resize_hotzone_origin(seam)
@@ -1058,8 +1093,8 @@ pub fn sidebar_resize_hotzone_origin(seam: f32) -> f32 {
     seam - SIDEBAR_RESIZE_HOTZONE_WIDTH
 }
 
-/// Anchors docked Modern sidebar resize hotzones over the 6px workspace sheet
-/// gutter (`[seam - 2 .. seam + 7]`) instead of overlapping sidebar content.
+/// Centers docked Modern sidebar resize hotzones directly over the 1px seam
+/// between the navigation sidebar and the flush workbench sheet.
 pub fn modern_sidebar_resize_hotzone_origin(seam: f32) -> f32 {
     seam - MODERN_SIDEBAR_RESIZE_HOTZONE_INSET
 }
@@ -1379,6 +1414,18 @@ fn rail_panel_toggle<H: ShellHost>(
         RailSide::Left => "activity-rail-panel-toggle",
         RailSide::Right => "context-rail-panel-toggle",
     };
+    let in_sheet =
+        side == RailSide::Right && modern_context_panel_in_sheet(&t, env.zen_mode, false);
+    let cell_bg = if in_sheet {
+        if env.chrome_background.a >= 0.99 {
+            rgb(t.ui.bg)
+        } else {
+            let alpha = (env.chrome_background.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+            rgba((t.ui.bg << 8) | alpha)
+        }
+    } else {
+        env.chrome_background
+    };
     div()
         .flex_none()
         .w(px(t.metrics.activity_bar_width))
@@ -1387,10 +1434,9 @@ fn rail_panel_toggle<H: ShellHost>(
         .items_center()
         .justify_center()
         .when(env.tabbar_visible, |cell| {
-            cell.bg(env.chrome_background)
-                .when(!t.is_modern_shell(), |cell| {
-                    cell.border_b_1().border_color(env.divider)
-                })
+            cell.bg(cell_bg).when(!t.is_modern_shell(), |cell| {
+                cell.border_b_1().border_color(env.divider)
+            })
         })
         .child(
             icon_button(
@@ -1404,6 +1450,7 @@ fn rail_panel_toggle<H: ShellHost>(
                 },
             )
             .id(id)
+            .active(|style| style.opacity(0.76))
             .debug_selector(move || id.into())
             .role(gpui::Role::Button)
             .aria_label(label.clone())

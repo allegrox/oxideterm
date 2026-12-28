@@ -176,6 +176,8 @@ pub struct AppearanceSettings {
     pub use_system_titlebar: bool,
     #[serde(default)]
     pub zen_mode_keep_tabbar: bool,
+    #[serde(default)]
+    pub dim_inactive_panes: bool,
     #[serde(default = "default_window_opacity")]
     pub window_opacity: f64,
     pub animation_speed: AnimationSpeed,
@@ -213,6 +215,7 @@ impl Default for AppearanceSettings {
             show_window_titlebar: true,
             use_system_titlebar: false,
             zen_mode_keep_tabbar: false,
+            dim_inactive_panes: false,
             window_opacity: DEFAULT_WINDOW_OPACITY,
             animation_speed: AnimationSpeed::Normal,
             frosted_glass: FrostedGlassMode::Off,
@@ -270,6 +273,8 @@ fn default_in_app_frosted_glass_blur_strength() -> f64 {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionDefaults {
+    #[serde(default)]
+    pub video_decode: oxideterm_remote_desktop::VideoDecodePreference,
     pub username: String,
     pub port: i64,
     #[serde(flatten)]
@@ -279,6 +284,7 @@ pub struct ConnectionDefaults {
 impl Default for ConnectionDefaults {
     fn default() -> Self {
         Self {
+            video_decode: Default::default(),
             username: "root".to_string(),
             port: 22,
             extra: ExtraFields::new(),

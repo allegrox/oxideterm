@@ -57,7 +57,7 @@ impl HostToolsEntity {
             .flex_col()
             .gap_2()
             .border_b_1()
-            .border_color(rgba((tokens.ui.border << 8) | MONITOR_BORDER_ALPHA))
+            .border_color(crate::helpers::host_tools_divider(tokens))
             .child(self.render_mux_tabs(cx, tokens))
             .child(self.render_host_tmux_search(search_ime, tokens, i18n, cx))
             .child(self.render_mux_status_row(
@@ -101,40 +101,51 @@ impl HostToolsEntity {
         cx: &mut Context<Self>,
         tokens: &ThemeTokens,
     ) -> AnyElement {
-        let mut tabs = oxideterm_gpui_ui::tabs::tabs_list(tokens);
-        for provider in [None, Some(Multiplexer::Zellij), Some(Multiplexer::Herdr)] {
-            let label = match provider {
-                // The tab bar labels each provider by its display name, which
-                // starts with a capital like the sidebar entry; the tool itself
-                // keeps the collective name.
-                None => "Tmux",
-                Some(provider) => provider.name(),
-            };
-            tabs = tabs.child(
-                oxideterm_gpui_ui::tabs::tabs_trigger(
-                    tokens,
-                    label.into(),
-                    self.host_tmux.mux.provider == provider,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |tools, _, _, cx| {
-                        if tools.host_tmux.mux.provider != provider {
-                            tools.cancel_page_reads(cx);
-                            tools.cancel_page_prompts(cx);
-                            tools.resume_read = None;
-                            tools.resumed_read = false;
-                            tools.host_tmux.mux.clear_host();
-                            tools.host_tmux.mux.provider = provider;
-                            tools.request_active_tool_snapshot(HostSnapshotFeedback::Silent, cx);
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                    }),
-                ),
-            );
-        }
-        tabs.into_any_element()
+        let providers = [None, Some(Multiplexer::Zellij), Some(Multiplexer::Herdr)];
+        let active_index = providers
+            .iter()
+            .position(|provider| self.host_tmux.mux.provider == *provider);
+        oxideterm_gpui_ui::tabs::spring_tabs_list_fill(
+            tokens,
+            "host-tools-mux-provider-tabs",
+            active_index,
+            providers
+                .into_iter()
+                .map(|provider| {
+                    let label = match provider {
+                        // The tab bar labels each provider by its display name, which
+                        // starts with a capital like the sidebar entry; the tool itself
+                        // keeps the collective name.
+                        None => "Tmux",
+                        Some(provider) => provider.name(),
+                    };
+                    oxideterm_gpui_ui::tabs::spring_tabs_trigger(
+                        tokens,
+                        label.into(),
+                        self.host_tmux.mux.provider == provider,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |tools, _, _, cx| {
+                            if tools.host_tmux.mux.provider != provider {
+                                tools.cancel_page_reads(cx);
+                                tools.cancel_page_prompts(cx);
+                                tools.resume_read = None;
+                                tools.resumed_read = false;
+                                tools.host_tmux.mux.clear_host();
+                                tools.host_tmux.mux.provider = provider;
+                                tools
+                                    .request_active_tool_snapshot(HostSnapshotFeedback::Silent, cx);
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .into_any_element()
+                })
+                .collect(),
+        )
+        .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -211,8 +222,8 @@ impl HostToolsEntity {
                                 size: 24.0,
                                 disabled: self.mux_action_running(),
                                 has_background: true,
-                                background: Some(rgb(theme.bg_hover)),
-                                hover_background: Some(rgb(theme.bg_panel)),
+                                background: Some(crate::helpers::host_tools_icon_bg(tokens)),
+                                hover_background: Some(crate::helpers::host_tools_hover_bg(tokens)),
                                 idle_opacity: 1.0,
                                 ..oxideterm_gpui_ui::button::IconButtonOptions::compact(24.0)
                             },
@@ -246,8 +257,8 @@ impl HostToolsEntity {
                             size: 24.0,
                             disabled: default_attach.is_none() || !terminal_available,
                             has_background: true,
-                            background: Some(rgb(theme.bg_hover)),
-                            hover_background: Some(rgb(theme.bg_panel)),
+                            background: Some(crate::helpers::host_tools_icon_bg(tokens)),
+                            hover_background: Some(crate::helpers::host_tools_hover_bg(tokens)),
                             idle_opacity: 1.0,
                             ..oxideterm_gpui_ui::button::IconButtonOptions::compact(24.0)
                         },
@@ -401,8 +412,8 @@ impl HostToolsEntity {
                     oxideterm_gpui_ui::button::IconButtonOptions {
                         size: 18.0,
                         has_background: true,
-                        background: Some(rgb(theme.bg_hover)),
-                        hover_background: Some(rgb(theme.bg_panel)),
+                        background: Some(crate::helpers::host_tools_icon_bg(tokens)),
+                        hover_background: Some(crate::helpers::host_tools_hover_bg(tokens)),
                         idle_opacity: 1.0,
                         ..oxideterm_gpui_ui::button::IconButtonOptions::compact(18.0)
                     },
@@ -559,9 +570,9 @@ impl HostToolsEntity {
             .w_full()
             .min_w_0()
             .border_b_1()
-            .border_color(rgba((theme.border << 8) | MONITOR_BORDER_ALPHA))
+            .border_color(crate::helpers::host_tools_divider(tokens))
             .cursor_pointer()
-            .hover(|row| row.bg(rgb(theme.bg_hover)))
+            .hover(|row| row.bg(crate::helpers::host_tools_soft_hover_bg(tokens)))
             .child(
                 div()
                     .w_full()
@@ -602,8 +613,8 @@ impl HostToolsEntity {
                             size: 22.0,
                             disabled: attach_command.is_none() || !terminal_available,
                             has_background: true,
-                            background: Some(rgb(theme.bg_hover)),
-                            hover_background: Some(rgb(theme.bg_panel)),
+                            background: Some(crate::helpers::host_tools_icon_bg(tokens)),
+                            hover_background: Some(crate::helpers::host_tools_hover_bg(tokens)),
                             idle_opacity: 1.0,
                             ..oxideterm_gpui_ui::button::IconButtonOptions::compact(22.0)
                         },
@@ -850,10 +861,10 @@ impl HostToolsEntity {
                         .flex_none()
                         .text_size(px(tokens.metrics.ui_text_2xs))
                         .text_color(rgb(theme.text_muted))
-                        .child(mux_count_label(
+                        .child(format!(
+                            "{} {}",
                             node.tab_count,
-                            &i18n.t("sidebar.multiplexer.tabs_suffix_one"),
-                            &i18n.t("sidebar.multiplexer.tabs_suffix"),
+                            i18n.t_plural("sidebar.multiplexer.tabs_suffix", node.tab_count as u64),
                         )),
                 )
             })
@@ -863,10 +874,13 @@ impl HostToolsEntity {
                         .flex_none()
                         .text_size(px(tokens.metrics.ui_text_2xs))
                         .text_color(rgb(theme.text_muted))
-                        .child(mux_count_label(
+                        .child(format!(
+                            "{} {}",
                             node.pane_count,
-                            &i18n.t("sidebar.multiplexer.panes_suffix_one"),
-                            &i18n.t("sidebar.multiplexer.panes_suffix"),
+                            i18n.t_plural(
+                                "sidebar.multiplexer.panes_suffix",
+                                node.pane_count as u64
+                            ),
                         )),
                 )
             })
@@ -917,8 +931,8 @@ impl HostToolsEntity {
                         size: 22.0,
                         disabled: command.is_none() || !terminal_available,
                         has_background: true,
-                        background: Some(rgb(theme.bg_hover)),
-                        hover_background: Some(rgb(theme.bg_panel)),
+                        background: Some(crate::helpers::host_tools_icon_bg(tokens)),
+                        hover_background: Some(crate::helpers::host_tools_hover_bg(tokens)),
                         idle_opacity: 1.0,
                         ..oxideterm_gpui_ui::button::IconButtonOptions::compact(22.0)
                     },
@@ -972,11 +986,11 @@ impl HostToolsEntity {
             .w_full()
             .min_w_0()
             .border_b_1()
-            .border_color(rgba((theme.border << 8) | MONITOR_BORDER_ALPHA))
+            .border_color(crate::helpers::host_tools_divider(tokens))
             .when(show_chevron, |outer| {
                 outer
                     .cursor_pointer()
-                    .hover(|hovered| hovered.bg(rgb(theme.bg_hover)))
+                    .hover(|hovered| hovered.bg(crate::helpers::host_tools_soft_hover_bg(tokens)))
             })
             .when(show_chevron, |outer| {
                 let key = key.clone();

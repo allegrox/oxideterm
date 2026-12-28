@@ -157,12 +157,24 @@ impl WorkspaceApp {
     /// dropping it: an idle-looking parent may still own descendants that
     /// hold SFTP sessions, terminals or reconnect jobs, and the removal
     /// would tear those down with the subtree.
-    fn can_remove_inactive_session_subtree(&self, node_id: &NodeId, cx: &App) -> bool {
+    pub(in crate::workspace) fn can_remove_inactive_session_subtree(
+        &self,
+        node_id: &NodeId,
+        cx: &App,
+    ) -> bool {
         let runtime = self.workspace_runtime.read(cx);
         let dedicated_sftp = self.dedicated_sftp_connections.lock();
         session_subtree_is_inactive(&self.node_router, node_id, |id| {
-            runtime.connecting_node_locks().contains(id)
-                || runtime.has_active_reconnect_job(id)
+            runtime.has_session_connection_work(id)
+                || self.ssh_tunnels.has_pending_start(id)
+                || self.connections.flow.read(cx).proxy_chain_needs_node(id)
+                || self
+                    .forwarding_service
+                    .manager_for_node(id)
+                    .is_some_and(|manager| manager.active_forward_count() > 0)
+                || self
+                    .sftp_transfer_manager
+                    .has_unfinished_transfer_for_node(&id.0)
                 || self
                     .ssh_nodes
                     .get(id)
@@ -225,15 +237,12 @@ impl WorkspaceApp {
         let planned = self.active_sessions.selection.plan_removals(&rows);
         let selected = self.active_sessions.selection.selected.len();
         self.remove_active_session_targets(selected, planned, window, cx);
-        self.active_sessions.selection.clear();
-        self.active_sessions.context_menu = None;
-        cx.notify();
     }
 
     /// Shared removal path for batch multi-select and single row-menu removes:
     /// guarded subtree teardown plus the aggregated rising-notice outcome.
     /// `selected` counts targets the user acted on so guarded-away ones report
-    /// as skipped; the caller owns selection cleanup.
+    /// as skipped.
     fn remove_active_session_targets(
         &mut self,
         selected: usize,
@@ -245,6 +254,8 @@ impl WorkspaceApp {
         // Nodes deleted together with an earlier selected ancestor are already
         // gone from the user's view, so they must not count as skipped.
         let mut covered = HashSet::new();
+        let mut standalone = HashSet::new();
+        self.session_retention.removing_batch = true;
         for target in planned {
             match target {
                 ActiveSessionSelectionTarget::Node(node_id) => {
@@ -265,14 +276,15 @@ impl WorkspaceApp {
                             covered.insert(ActiveSessionSelectionTarget::Node(descendant));
                         }
                     }
-                    self.remove_inactive_session_tree_node(&node_id, window, cx);
+                    self.remove_session_tree_for_replacement(&node_id, window, cx);
                     removed += 1;
                 }
                 ActiveSessionSelectionTarget::Standalone(connection_id) => {
                     if self.standalone_connections.record(&connection_id).is_none() {
                         continue;
                     }
-                    self.remove_standalone_connection(&connection_id, window, cx);
+                    self.close_removed_standalone_surface(&connection_id, window, cx);
+                    standalone.insert(connection_id);
                     removed += 1;
                 }
             }
@@ -282,6 +294,23 @@ impl WorkspaceApp {
             .filter(|target| self.active_sessions.selection.selected.contains(target))
             .count();
         let skipped = selected.saturating_sub(removed + covered_selected);
+
+        self.session_retention.removing_batch = false;
+        let nodes = std::mem::take(&mut self.session_retention.removed_nodes);
+        if !standalone.is_empty() {
+            self.standalone_connections
+                .remove_closed_records(&standalone);
+        }
+        self.active_sessions
+            .selection
+            .finish_removal(selected, removed, &covered);
+        // Removal outcomes are reported through the rising notice overlay
+        // instead of the sidebar footer summary.
+        self.active_sessions.selection.clear();
+        self.finish_removed_session_records(&nodes, &standalone, cx);
+        if !self.sync_session_retention(cx) && !nodes.is_empty() {
+            self.persist_session_tree_snapshot();
+        }
         if removed > 0 || skipped > 0 {
             let detail = if skipped > 0 {
                 self.i18n
@@ -295,6 +324,8 @@ impl WorkspaceApp {
             };
             self.show_session_batch_deleted_notice(detail, cx);
         }
+        self.active_sessions.context_menu = None;
+        cx.notify();
     }
 
     /// Right-click menu over the active sessions sidebar; includes deploy public
@@ -381,8 +412,8 @@ impl WorkspaceApp {
                 .map(str::to_owned);
         }
         self.node_router
-            .node_runtime_snapshot(node_id)
-            .and_then(|mut snapshot| snapshot.config.default_project_directory.take())
+            .runtime_store()
+            .default_project_directory(node_id)
     }
 
     /// Ctrl-clicking "New Terminal" forces the same SFTP-alongside-terminal
@@ -472,7 +503,10 @@ impl WorkspaceApp {
             &sidebar.session_manual_order,
         )
     }
-    fn unfiltered_active_session_sidebar_rows(&self, cx: &App) -> Vec<ActiveSessionSidebarRow> {
+    pub(in crate::workspace) fn unfiltered_active_session_sidebar_rows(
+        &self,
+        cx: &App,
+    ) -> Vec<ActiveSessionSidebarRow> {
         let mut rows = session_rows(&self.node_router, &self.ssh_nodes);
 
         // Standalone records remain visible after their current surface is closed.
@@ -852,7 +886,9 @@ impl SessionPanelHost for WorkspaceApp {
                 }
             }
             Close(id) => {
-                self.close_terminal_session(id, window, cx);
+                if let Some(location) = self.tab_host.read(cx).terminal_location(id) {
+                    self.request_close_terminal_pane(location.tab_id, location.pane_id, window, cx);
+                }
             }
             FocusTab(id) | OpenDesktop(id) => {
                 self.set_active_tab(id, window, cx);

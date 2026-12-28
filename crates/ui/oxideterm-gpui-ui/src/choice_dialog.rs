@@ -12,7 +12,7 @@ use crate::modal::{
     MODAL_KEY_CONTEXT, TauriBackdropRole, dialog_content, dialog_title, staged_overlay_root,
     staged_overlay_scrim,
 };
-use crate::radio_group::{radio_group, radio_group_item};
+use crate::radio_group::{radio_group, radio_group_item_animated};
 
 const CHOICE_DIALOG_WIDTH: f32 = 400.0;
 
@@ -292,7 +292,7 @@ impl Render for ChoiceDialogView {
                 .px(px(14.0))
                 .py(px(11.0))
                 .rounded(px(if modern {
-                    tokens.radii.lg.max(12.0)
+                    tokens.radii.modern_scaled(12.0, 18.0)
                 } else {
                     tokens.radii.md
                 }))
@@ -339,7 +339,15 @@ impl Render for ChoiceDialogView {
                             row.hover(move |row| row.bg(hover_bg).border_color(hover_border))
                         })
                 })
-                .child(radio_group_item(tokens, selected, disabled).flex_none())
+                .child(
+                    radio_group_item_animated(
+                        tokens,
+                        ("choice-dialog-radio", index),
+                        selected,
+                        disabled,
+                    )
+                    .flex_none(),
+                )
                 .child(
                     div()
                         .when(!disabled, |label| label.flex_1())
@@ -490,7 +498,12 @@ impl Render for ChoiceDialogView {
                                     radius: ButtonRadius::Md,
                                     disabled: false,
                                 },
-                            ),
+                            )
+                            .when(modern, |btn| {
+                                btn.rounded(px(tokens
+                                    .radii
+                                    .modern_capsule(tokens.metrics.ui_button_default_height)))
+                            }),
                             self.keyboard_focus && self.focused_control == ChoiceFocus::Cancel,
                         )
                         .id("choice-dialog-cancel")
@@ -524,7 +537,12 @@ impl Render for ChoiceDialogView {
                                     radius: ButtonRadius::Md,
                                     disabled: false,
                                 },
-                            ),
+                            )
+                            .when(modern, |btn| {
+                                btn.rounded(px(tokens
+                                    .radii
+                                    .modern_capsule(tokens.metrics.ui_button_default_height)))
+                            }),
                             self.keyboard_focus && self.focused_control == ChoiceFocus::Confirm,
                         )
                         .id("choice-dialog-confirm")

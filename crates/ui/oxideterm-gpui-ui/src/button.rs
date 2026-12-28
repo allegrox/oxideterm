@@ -569,8 +569,8 @@ pub fn action_chip(
     let radius = if modern {
         match options.radius {
             ButtonRadius::None => 0.0,
-            ButtonRadius::Sm => tokens.radii.sm.max(6.0),
-            ButtonRadius::Md => tokens.radii.md.max(7.0),
+            ButtonRadius::Sm => tokens.radii.sm,
+            ButtonRadius::Md => tokens.radii.modern_scaled(7.0, 12.0),
         }
     } else {
         button_radius_px(tokens, options.radius)
@@ -992,8 +992,8 @@ fn button_base(tokens: &ThemeTokens, options: ButtonOptions, has_background: boo
     let radius = if modern {
         match options.radius {
             ButtonRadius::None => 0.0,
-            ButtonRadius::Sm => tokens.radii.sm.max(6.0),
-            ButtonRadius::Md => tokens.radii.md.max(8.0),
+            ButtonRadius::Sm => tokens.radii.sm,
+            ButtonRadius::Md => tokens.radii.md,
         }
     } else {
         button_radius_px(tokens, options.radius)
@@ -1105,6 +1105,16 @@ fn button_radius_px(tokens: &ThemeTokens, radius: ButtonRadius) -> f32 {
         ButtonRadius::None => 0.0,
         ButtonRadius::Sm => tokens.radii.sm,
         ButtonRadius::Md => tokens.radii.md,
+    }
+}
+
+/// Applies zero-animation-frame tactile press dimming via GPUI's native
+/// `.active(...)` state while leaving click activation instantaneous.
+pub fn button_press_feedback<E: gpui::StatefulInteractiveElement>(button: E, disabled: bool) -> E {
+    if disabled {
+        button
+    } else {
+        button.active(|style| style.opacity(0.76))
     }
 }
 

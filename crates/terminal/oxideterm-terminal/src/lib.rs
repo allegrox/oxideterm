@@ -35,6 +35,8 @@ pub use output::OutputCapture;
 pub mod login;
 mod process;
 mod process_lifecycle;
+#[cfg(unix)]
+pub use process_lifecycle::finish_local_pty_closes;
 mod recording_output;
 #[cfg(test)]
 #[path = "../tests/support/recording.rs"]
@@ -131,15 +133,15 @@ pub use session::{
 pub use session::{
     BleConnectionStatus, BleGattCharacteristicInfo, BleGattError, BleGattHandle,
     BleGattServiceInfo, BleResolveError, BleResolveStage, BleResolvedLink, BleSessionConfig,
-    DockerExecSessionConfig, EtConnectionStatus, EtTerminalConfig, EtTerminalSession,
-    EtTerminalStatus, EtTunnelStatus, MoshConnectionStatus, MoshPredictionDisplay,
-    MoshTerminalConfig, ObservedInputOutcome, SerialControlLine, SerialControlState,
-    SerialDisplayMode, SerialError, SerialErrorCode, SerialFlowControl, SerialLineEnding,
-    SerialParity, SerialPortInfo, SerialRuntimeOptions, SerialSendMode, SerialSessionConfig,
-    SshPtySession, SshSessionConfig, SshShellReadiness, TelnetControlCommand, TelnetLineEndings,
-    TelnetLoginCredentials, TelnetSessionConfig, TerminalDrainBudget, TerminalDrainReport,
-    TerminalMagicKind, TerminalOutputProcessor, TerminalResize, TerminalSession,
-    TerminalSessionBackend, TerminalSessionKind, TerminalSessionStatus,
+    CheckedSerialConfig, DockerExecSessionConfig, EtConnectionStatus, EtTerminalConfig,
+    EtTerminalSession, EtTerminalStatus, EtTunnelStatus, MoshConnectionStatus,
+    MoshPredictionDisplay, MoshTerminalConfig, ObservedInputOutcome, SerialControlLine,
+    SerialControlState, SerialDisplayMode, SerialError, SerialErrorCode, SerialFlowControl,
+    SerialLineEnding, SerialParity, SerialPortInfo, SerialRuntimeOptions, SerialSendMode,
+    SerialSessionConfig, SshPtySession, SshSessionConfig, SshShellReadiness, TelnetControlCommand,
+    TelnetLineEndings, TelnetLoginCredentials, TelnetSessionConfig, TerminalDrainBudget,
+    TerminalDrainReport, TerminalMagicKind, TerminalOutputProcessor, TerminalResize,
+    TerminalSession, TerminalSessionBackend, TerminalSessionKind, TerminalSessionStatus,
     ble_device_reservation_label, ble_resolve_profile_to_session, serial_list_ports,
 };
 pub use shell_completion::{

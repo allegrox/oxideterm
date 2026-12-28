@@ -1,6 +1,6 @@
 use gpui::{
     AnyElement, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, Rgba, Styled,
-    div, px, rgb, rgba,
+    div, prelude::FluentBuilder, px, rgb, rgba,
 };
 use oxideterm_theme::ThemeTokens;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -361,6 +361,23 @@ pub fn staged_dialog_overlay(
     .into_any_element()
 }
 
+pub fn dialog_enter(
+    tokens: &ThemeTokens,
+    id: impl Into<gpui::ElementId>,
+    card: impl IntoElement,
+) -> AnyElement {
+    crate::motion::zoom_fade_y(
+        tokens,
+        id,
+        div().child(card),
+        8.0,
+        0.95,
+        gpui::point(0.5, 0.5),
+        crate::motion::MotionDuration::Control,
+        true,
+    )
+}
+
 pub fn dialog_overlay(tokens: &ThemeTokens, dialog: impl IntoElement) -> AnyElement {
     staged_dialog_overlay(
         tokens,
@@ -389,13 +406,13 @@ pub fn dialog_content(tokens: &ThemeTokens) -> Div {
     let theme = tokens.ui;
     let modern = tokens.is_modern_shell();
     let radius = if modern {
-        tokens.radii.lg.max(12.0)
+        tokens.radii.modern_modal()
     } else {
         tokens.radii.lg
     };
     let border = if modern {
         if theme.is_light() {
-            rgba((theme.border_strong << 8) | 0xb8)
+            rgba(0x0f172a1c)
         } else {
             rgba(0xffffff22)
         }
@@ -428,7 +445,7 @@ pub fn dialog_header(tokens: &ThemeTokens) -> Div {
     let theme = tokens.ui;
     let modern = tokens.is_modern_shell();
     let radius = if modern {
-        tokens.radii.lg.max(12.0)
+        tokens.radii.modern_modal()
     } else {
         tokens.radii.lg
     };
@@ -443,7 +460,9 @@ pub fn dialog_header(tokens: &ThemeTokens) -> Div {
         // children need matching corners so painted header backgrounds cannot
         // show rectangular pixels outside the shell radius.
         .rounded_t(px(rounded_shell_child_radius(radius)))
-        .bg(rgba((theme.bg_panel << 8) | 0x26))
+        .when(!modern, |header| {
+            header.bg(rgba((theme.bg_panel << 8) | 0x26))
+        })
         .border_b_1()
         .border_color(if modern {
             crate::surface::hairline_divider_color(tokens, false)
@@ -485,7 +504,7 @@ pub fn dialog_footer(tokens: &ThemeTokens) -> Div {
     let theme = tokens.ui;
     let modern = tokens.is_modern_shell();
     let radius = if modern {
-        tokens.radii.lg.max(12.0)
+        tokens.radii.modern_modal()
     } else {
         tokens.radii.lg
     };
@@ -506,5 +525,7 @@ pub fn dialog_footer(tokens: &ThemeTokens) -> Div {
         // Mirrors browser clipping for the footer background at the bottom
         // edge of shared DialogContent surfaces.
         .rounded_b(px(rounded_shell_child_radius(radius)))
-        .bg(rgba((theme.bg_panel << 8) | 0x26))
+        .when(!modern, |footer| {
+            footer.bg(rgba((theme.bg_panel << 8) | 0x26))
+        })
 }

@@ -396,6 +396,7 @@ fn save_profile(
                     .unwrap_or_default(),
                 dedicated_new_terminal_connection: profile.dedicated_new_terminal_connection,
                 open_sftp_on_connect: oxideterm_connections::SshToolPreferences {
+                    ssh_config_auth: None,
                     sftp_on_connect: existing
                         .is_some_and(|connection| connection.options.open_sftp_on_connect),
                     ssh_tools: profile
@@ -977,6 +978,7 @@ fn terminal_options(options: &PublicTerminalOptions) -> ConnectionTerminalOption
 
 fn remote_desktop_options(options: &PublicRemoteDesktopOptions) -> RemoteDesktopSessionOptions {
     RemoteDesktopSessionOptions {
+        video_decode: None,
         clipboard: RemoteDesktopClipboardOptions {
             text: options.clipboard_text,
             images: options.clipboard_images,

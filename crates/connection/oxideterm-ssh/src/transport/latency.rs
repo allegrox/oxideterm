@@ -121,6 +121,14 @@ impl SshLatencyMonitor {
             })
     }
 
+    pub fn visible_connections(&self) -> std::collections::HashSet<String> {
+        self.visible
+            .iter()
+            .filter(|(_, at)| at.elapsed() < self.interval * 2)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     pub fn mark_visible(&mut self, connection_id: &str) {
         if let Some(at) = self.visible.get_mut(connection_id) {
             *at = Instant::now();
@@ -312,16 +320,11 @@ mod tests {
             .to_string();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let session = russh::server::run_stream(
-                Arc::new(russh::server::Config {
-                    keys: vec![key],
-                    ..Default::default()
-                }),
-                stream,
-                Peer,
-            )
-            .await
-            .unwrap();
+            let mut config = russh::server::Config::default();
+            config.keys = vec![key];
+            let session = russh::server::run_stream(Arc::new(config), stream, Peer)
+                .await
+                .unwrap();
             let _ = session.await;
         });
         let registry = SshConnectionRegistry::default();

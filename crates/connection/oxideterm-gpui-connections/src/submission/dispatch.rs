@@ -81,6 +81,10 @@ pub struct LocalFormSubmission {
 }
 
 impl LocalFormSubmission {
+    pub fn profile_id(&self) -> Option<&str> {
+        self.request.id.as_deref()
+    }
+
     pub fn shell_id(&self) -> Option<&str> {
         self.request.shell_id.as_deref()
     }
@@ -247,6 +251,7 @@ impl ConnectionFlowEntity {
             FormSubmission::StandaloneSftp if action == NewConnectionSubmitAction::Connect => {
                 let path = self.form.form.as_ref()?.sftp_initial_remote_path.trim();
                 let intent = SshConnectionIntent::StandaloneSftp {
+                    owner: std::sync::Arc::new(Some(self.form.draft_generation)),
                     saved_profile_id: None,
                     initial_remote_path: (!path.is_empty()).then(|| path.to_owned()),
                     pair_launch_token: None,

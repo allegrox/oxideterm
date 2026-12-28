@@ -785,7 +785,7 @@ impl TerminalPane {
         let snapshot = {
             let mut terminal = self.terminal.lock();
             terminal.scroll_to_display_offset(offset);
-            terminal.snapshot()
+            terminal.snapshot_consuming_damage()
         };
         self.snapshot = self.stamp_snapshot(snapshot);
         self.refresh_command_folding();
@@ -841,9 +841,10 @@ impl TerminalPane {
                     .copied()
                     .unwrap_or(0);
                 let labels = &self.preferences.command_selection_labels;
-                let mut label = labels
-                    .folded_output
-                    .replace("{{count}}", &fold.lines.len().to_string());
+                let mut label = self.preferences.i18n.t_count(
+                    "terminal.command_selection.folded_output",
+                    fold.lines.len() as u64,
+                );
                 let failure = self
                     .command_marks
                     .iter()

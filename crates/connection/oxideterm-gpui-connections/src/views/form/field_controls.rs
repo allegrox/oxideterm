@@ -3850,7 +3850,7 @@ impl ConnectionFormView {
         let modern = self.tokens.is_modern_shell();
         div()
             .rounded(px(if modern {
-                self.tokens.radii.lg.max(12.0)
+                self.tokens.radii.lg
             } else {
                 self.tokens.radii.md
             }))
@@ -5041,6 +5041,44 @@ impl ConnectionFormView {
                 capabilities,
                 cx,
             ))
+            .when(capabilities.hardware_video_decode, |column| {
+                let selected = self
+                    .connection_form_state(cx)
+                    .form
+                    .as_ref()
+                    .and_then(|form| form.remote_desktop_session_options.video_decode);
+                let mut options = div().flex().flex_wrap().items_center().gap(px(4.0));
+                for choice in std::iter::once(None)
+                    .chain(oxideterm_remote_desktop::VideoDecodePreference::ALL.map(Some))
+                {
+                    let key =
+                        choice.map_or("remote_desktop.decode_inherit", |mode| mode.label_key());
+                    options = options.child(
+                        oxideterm_gpui_ui::segmented_control_item(
+                            &self.tokens,
+                            self.i18n.t(key),
+                            selected == choice,
+                        )
+                        .flex_none()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.update_connection_form_state(cx, |state| {
+                                    if let Some(form) = state.form.as_mut() {
+                                        form.remote_desktop_session_options.video_decode = choice;
+                                    }
+                                });
+                                cx.notify();
+                            }),
+                        ),
+                    );
+                }
+                column.child(form_field(
+                    &self.tokens,
+                    self.i18n.t("remote_desktop.decode_mode"),
+                    options,
+                ))
+            })
             .child(self.form_hairline())
             .child({
                 use oxideterm_remote_desktop::RemoteDesktopModifierPreset;
@@ -5834,17 +5872,39 @@ impl ConnectionFormView {
     }
 
     pub(in crate::views) fn refresh_serial_ports(&mut self, cx: &mut Context<Self>) {
+        let scan = std::sync::Arc::new(());
         self.update_connection_form_state(cx, |state| {
             if let Some(form) = state.form.as_mut() {
+                form.serial_scan = Some(scan.clone());
                 form.serial_ports_loading = true;
                 form.error = None;
             }
         });
         cx.notify();
 
-        let result = (self.serial_ports)();
+        let ports = self.serial_ports.clone();
+        let task = cx.background_executor().spawn(async move { ports() });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| this.finish_serial_scan(scan, result, cx));
+        })
+        .detach();
+    }
+
+    fn finish_serial_scan(
+        &self,
+        scan: std::sync::Arc<()>,
+        result: Result<Vec<crate::form_model::SerialPortInfo>, String>,
+        cx: &mut Context<Self>,
+    ) {
         self.update_connection_form_state(cx, |state| {
-            if let Some(form) = state.form.as_mut() {
+            if let Some(form) = state.form.as_mut()
+                && form
+                    .serial_scan
+                    .as_ref()
+                    .is_some_and(|active| std::sync::Arc::ptr_eq(active, &scan))
+            {
+                form.serial_scan = None;
                 form.serial_ports_loading = false;
                 match result {
                     Ok(ports) => {
@@ -7381,12 +7441,22 @@ impl ConnectionFormView {
                 "modals.new_connection.container_launch_mode_debug",
             ));
         }
-        let build_row = |items: &[(crate::form_state::ContainerFormLaunchMode, &str)],
+        let build_row = |row_id: &'static str,
+                         items: &[(crate::form_state::ContainerFormLaunchMode, &str)],
                          cx: &mut Context<Self>| {
-            let mut row = segmented_tabs(&self.tokens);
-            for &(mode, label_key) in items {
-                row = row.child(
-                    segmented_tab(&self.tokens, self.i18n.t(label_key), mode == active_mode)
+            let active_index = items.iter().position(|&(mode, _)| mode == active_mode);
+            oxideterm_gpui_ui::tabs::spring_tabs_list_fill(
+                &self.tokens,
+                row_id,
+                active_index,
+                items
+                    .iter()
+                    .map(|&(mode, label_key)| {
+                        oxideterm_gpui_ui::tabs::spring_tabs_trigger(
+                            &self.tokens,
+                            self.i18n.t(label_key),
+                            mode == active_mode,
+                        )
                         .min_w_0()
                         .overflow_hidden()
                         .px(px(6.0))
@@ -7396,15 +7466,16 @@ impl ConnectionFormView {
                                 this.set_new_connection_container_launch_mode(mode, cx);
                                 cx.stop_propagation();
                             }),
-                        ),
-                );
-            }
-            row
+                        )
+                        .into_any_element()
+                    })
+                    .collect(),
+            )
         };
         let selector: AnyElement = if narrow_content && choices.len() > 4 {
             let split = choices.len().div_ceil(2);
-            let top = build_row(&choices[..split], cx);
-            let bottom = build_row(&choices[split..], cx);
+            let top = build_row("container-launch-mode-top-tabs", &choices[..split], cx);
+            let bottom = build_row("container-launch-mode-bottom-tabs", &choices[split..], cx);
             div()
                 .flex()
                 .flex_col()
@@ -7413,7 +7484,7 @@ impl ConnectionFormView {
                 .child(bottom)
                 .into_any_element()
         } else {
-            build_row(&choices, cx).into_any_element()
+            build_row("container-launch-mode-tabs", &choices, cx).into_any_element()
         };
         form_field(
             &self.tokens,
@@ -9708,9 +9779,10 @@ impl ConnectionFormView {
             );
 
         let algorithms_summary = if ssh_algorithms_custom_count > 0 {
-            self.i18n
-                .t("ssh.form.ssh_algorithms_custom_count")
-                .replace("{{count}}", &ssh_algorithms_custom_count.to_string())
+            self.i18n.t_count(
+                "ssh.form.ssh_algorithms_custom_count",
+                ssh_algorithms_custom_count as u64,
+            )
         } else {
             self.i18n.t("ssh.form.ssh_algorithms_follow_preset")
         };

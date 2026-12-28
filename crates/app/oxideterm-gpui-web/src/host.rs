@@ -1136,6 +1136,7 @@ impl Workspace {
             self.session_list.menu = None;
         }
         let tabbar_visible = !zen || settings.appearance.zen_mode_keep_tabbar;
+        let dim_inactive_panes = settings.appearance.dim_inactive_panes;
         let catalog_sidebar =
             self.rails.section == SidebarSection::Connections && self.rails.left.mounted();
         if self.demo
@@ -1198,11 +1199,25 @@ impl Workspace {
         self.tab_drop.regions.borrow_mut().clear();
         let center = if let Some(tab) = self.layout.active_tab().cloned() {
             let content = if let Some(root) = tab.root_pane {
+                let nav_docked = !self.rails.left.floating() && self.rails.left.rail_mounted();
+                let sheet_edges = if !zen && t.is_modern_shell() && nav_docked {
+                    PaneSheetEdges {
+                        clearance: PaneSheetEdges::modern_clearance(&t),
+                        top: !tabbar_visible || env.titlebar_visible,
+                        bottom: false,
+                        left: true,
+                        right: false,
+                    }
+                } else {
+                    PaneSheetEdges::default()
+                };
                 PaneTree {
                     tab: tab.id,
                     active: tab.active_pane_id,
                     zoomed: self.layout.zoomed_pane(tab.id),
                     drag: self.drag.clone(),
+                    dim_inactive_panes,
+                    sheet_edges,
                     supports_detach: false,
                     drop_regions: Some(self.tab_drop.regions.clone()),
                     tokens: t,
@@ -1477,14 +1492,28 @@ impl Workspace {
                 .tab_row(self.strip.clone().into_any_element(), true, true, &env, cx)
         });
         let merged_tabs = merge_tabs.then(|| tab_bar.take()).flatten();
+        let (title_row, leading_tabs_aligned) = if env.titlebar_visible {
+            let (row, aligned) = self.titlebar(w, &env, merged_tabs, cx);
+            (Some(row), aligned)
+        } else {
+            (None, false)
+        };
+        let first_tab_active = self.layout.active_tab_id().is_some_and(|active| {
+            self.layout
+                .main_tabs()
+                .next()
+                .is_some_and(|(_, tab)| tab.id == active)
+        });
+        let flush_active_leading_tab = merge_tabs
+            && leading_tabs_aligned
+            && first_tab_active
+            && self.strip.read(cx).leading_edge_settled();
         ShellContent::Frame(ShellFrameSlots {
             root,
             background: self
                 .window_wallpaper()
                 .and_then(|bg| self.wallpaper_layer(bg)),
-            title_row: env
-                .titlebar_visible
-                .then(|| self.titlebar(w, &env, merged_tabs, cx)),
+            title_row,
             left_rail: self
                 .rails
                 .left
@@ -1499,6 +1528,8 @@ impl Workspace {
             right_panel,
             center,
             tab_bar,
+            tabs_in_titlebar: merge_tabs,
+            flush_active_leading_tab,
             overlays,
             environment: env,
         })
@@ -1884,6 +1915,7 @@ impl Workspace {
                                 .size(px(t.metrics.tab_icon_size))
                                 .into_any_element(),
                             status: None,
+                            env_color: None,
                             bell: false,
                             unread: false,
                             closeable: false,
@@ -1935,6 +1967,7 @@ impl Workspace {
                             .size(px(t.metrics.tab_icon_size))
                             .into_any_element(),
                         status: None,
+                        env_color: self.layout.tab_color(tab.id),
                         bell: bells.contains(&tab.id),
                         unread: unread.contains(&tab.id),
                         closeable: !self.onboarding_locked(),
@@ -2187,11 +2220,21 @@ impl ShellHost for Workspace {
             }
             ShellRequest::DragResize(x) => {
                 if let Some(side) = self.rails.resizing_side() {
-                    let width = side.width_at(
+                    let mut width = side.width_at(
                         x.into(),
                         w.viewport_size().width.into(),
                         self.tokens.metrics.activity_bar_width,
                     );
+                    let zen = self.settings.read(cx).settings(cx).sidebar_ui.zen_mode;
+                    if side == RailSide::Right
+                        && oxideterm_gpui_shell::modern_context_panel_in_sheet(
+                            &self.tokens,
+                            zen,
+                            self.rails.right.floating(),
+                        )
+                    {
+                        width -= oxideterm_gpui_shell::MODERN_SHEET_GUTTER;
+                    }
                     let width = self.rails.width_for_drag(
                         side,
                         width,
@@ -2229,6 +2272,7 @@ impl PaneHost for Workspace {
         _: PaneId,
         c: PaneContent,
         _: bool,
+        edges: PaneSheetEdges,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<MountedPane> {
@@ -2240,6 +2284,18 @@ impl PaneHost for Workspace {
             body: match c {
                 PaneContent::Terminal(id) => {
                     let session = self.sessions.get(&id)?;
+                    let sheet_corners = oxideterm_gpui_terminal_view::TerminalSheetCorners {
+                        clearance: edges.clearance,
+                        top: edges.top,
+                        bottom: edges.bottom,
+                        left: edges.left,
+                        right: edges.right,
+                    };
+                    session.view.update(cx, |view, cx| {
+                        if view.set_sheet_corners(sheet_corners) {
+                            cx.notify();
+                        }
+                    });
                     self.wallpaper_content(&session.kind(), session.view.clone().into_any_element())
                 }
                 PaneContent::Page(id) => {

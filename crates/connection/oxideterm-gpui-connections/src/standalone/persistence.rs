@@ -88,8 +88,13 @@ impl StandaloneConnectionRegistry {
                     return None;
                 }
                 let launch = snapshot.launch.restore(snapshot.kind, store)?;
+                if !restart_safe(&launch) {
+                    return None;
+                }
                 Some(StandaloneConnectionRecord {
                     pending_ble: None,
+                    pending_start: None,
+                    preflight: None,
                     id: snapshot.id,
                     attempt_id: uuid::Uuid::new_v4().to_string(),
                     kind: snapshot.kind,
@@ -104,7 +109,17 @@ impl StandaloneConnectionRegistry {
             records,
             surface_revision: 0,
             snapshot_path: Some(path),
+            writer: Default::default(),
+            write_runtime: None,
         }
+    }
+
+    pub fn use_background_writer(&mut self, runtime: tokio::runtime::Handle) {
+        self.write_runtime = Some(runtime);
+    }
+
+    pub fn flush(&self) -> bool {
+        self.writer.flush()
     }
 
     pub fn persist(&self) {
@@ -114,10 +129,7 @@ impl StandaloneConnectionRegistry {
         let snapshots = self
             .records
             .iter()
-            .filter(|record| !matches!(&record.launch,
-                StandaloneConnectionLaunch::Container { config, .. }
-                if matches!(config.launch, oxideterm_docker::ContainerLaunchMode::Command { .. })
-            ))
+            .filter(|record| restart_safe(&record.launch))
             .map(|record| SessionSnapshot {
                 id: record.id.clone(),
                 title: record.title.clone(),
@@ -125,18 +137,92 @@ impl StandaloneConnectionRegistry {
                 launch: LaunchSnapshot::from_record(record),
             })
             .collect::<Vec<_>>();
+        let schedule = self
+            .writer
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace((path.clone(), snapshots))
+            .is_none();
+        if let Some(runtime) = &self.write_runtime {
+            if schedule
+                || self
+                    .writer
+                    .failed
+                    .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                let writer = self.writer.clone();
+                runtime.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    let _ = tokio::task::spawn_blocking(move || writer.flush()).await;
+                });
+            }
+        } else {
+            self.flush();
+        }
+    }
+}
+fn restart_safe(launch: &StandaloneConnectionLaunch) -> bool {
+    use StandaloneConnectionLaunch::*;
+    match launch {
+        Serial { config, .. } => config.pre_connect_command.is_none(),
+        Telnet { config, .. } => config.pre_connect_command.is_none(),
+        Ble { clues, .. } => clues.pre_connect_command.is_none(),
+        Container { config, .. } => !matches!(
+            config.launch,
+            oxideterm_docker::ContainerLaunchMode::Command { .. }
+        ),
+        // Metadata-only reauthentication must not turn a required proxy into a direct route.
+        MoshPreflight { config, .. } | EtPreflight { config, .. } => {
+            config.upstream_proxy.is_none()
+                && config.proxy_command.is_none()
+                && config.pre_connect_command.is_none()
+        }
+        RemoteDesktop { profile, .. } => profile.pre_connect_command.is_none(),
+        _ => true,
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SnapshotWriter {
+    failed: std::sync::atomic::AtomicBool,
+    pending: std::sync::Mutex<Option<(PathBuf, Vec<SessionSnapshot>)>>,
+    serial: std::sync::Mutex<()>,
+}
+
+impl SnapshotWriter {
+    fn flush(&self) -> bool {
+        let _serial = self.serial.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((path, snapshots)) = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return true;
+        };
         let result = serde_json::to_vec_pretty(&snapshots)
             .map_err(std::io::Error::other)
-            .and_then(|bytes| oxideterm_atomic_file::durable_write(path, &bytes));
+            .and_then(|bytes| oxideterm_atomic_file::durable_write(&path, &bytes));
         if let Err(error) = result {
+            self.failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(|| (path.clone(), snapshots));
             tracing::warn!(
                 path = %path.display(),
                 error = %error,
                 "failed to persist standalone session snapshot"
             );
+            return false;
         }
+        true
     }
+}
 
+impl StandaloneConnectionRegistry {
     pub fn connection_id_for_attempt(&self, attempt: &str) -> Option<String> {
         self.records
             .iter()
@@ -329,7 +415,7 @@ impl LaunchSnapshot {
                     StandaloneConnectionLaunch::SavedSerial {
                         profile_id,
                         config: SerialSessionConfig {
-                            pre_connect_command: None,
+                            pre_connect_command: profile.pre_connect_command.clone(),
                             port_path: profile.port_path.clone(),
                             baud_rate: profile.baud_rate,
                             data_bits: profile.data_bits,
@@ -357,7 +443,7 @@ impl LaunchSnapshot {
                         profile_id,
                         upstream_proxy: profile.upstream_proxy.clone(),
                         config: TelnetSessionConfig {
-                            pre_connect_command: None,
+                            pre_connect_command: profile.pre_connect_command.clone(),
                             line_endings:
                                 crate::form_state::terminal_telnet_line_endings_from_profile(
                                     profile,
@@ -513,6 +599,7 @@ fn proxy_chain_metadata(config: &SshConfig) -> Vec<SavedProxyHop> {
 
 fn auth_metadata(auth: &AuthMethod) -> SavedAuth {
     match auth {
+        AuthMethod::OpenSsh { primary, .. } => auth_metadata(primary),
         // Restoring an unsaved workspace draft must not grant access to a catalog credential.
         AuthMethod::Shared(_) | AuthMethod::Password { .. } => SavedAuth::Password {
             empty_password: false,

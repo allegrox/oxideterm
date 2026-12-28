@@ -1126,7 +1126,9 @@ fn established_network_failure_preserves_frame_until_retry_is_cancelled(cx: &mut
 }
 
 #[gpui::test]
-fn connected_frames_notify_the_panel_without_notifying_session_observers(cx: &mut TestAppContext) {
+async fn connected_frames_notify_the_panel_without_notifying_session_observers(
+    cx: &mut TestAppContext,
+) {
     use std::{cell::Cell, rc::Rc};
 
     let window = cx.add_window(|_, _| RemoteDesktopSessionTestRoot);
@@ -1189,37 +1191,162 @@ fn connected_frames_notify_the_panel_without_notifying_session_observers(cx: &mu
         )
     });
 
+    // Deliberately do not install a foreground mailbox listener. The real
+    // worker bridge must still wake and rearm the compositor on its own.
+    let (sender, wake) = session.update(cx, |s, cx| {
+        s.set_frame_visibility(true, cx);
+        let wake = s.start_compositor(1, &frame_slot, cx);
+        s.worker_wake = Some(wake.clone());
+        (s.delivery_tx.clone(), wake)
+    });
+    let submit = |event| {
+        let decision = frame_slot.push(event);
+        assert!(!decision.recovery_required);
+        if decision.frame_ready {
+            crate::worker::send_remote_desktop_worker_delivery(
+                &sender,
+                &wake,
+                RemoteDesktopWorkerDelivery::FrameReady {
+                    tab_id: TabId(40),
+                    generation: 1,
+                },
+            );
+        }
+    };
     let pixels = vec![1, 2, 3, 255, 4, 5, 6, 255];
+    submit(RemoteDesktopHelperEvent::Frame {
+        frame: RemoteDesktopFrame::new(size, RemoteDesktopFrameFormat::Bgra8, pixels.clone()),
+    });
+    cx.run_until_parked();
+    let capture =
+        |cx: &TestAppContext| cx.read(|app| session.read(app).request_public_mcp_frame(app));
+    let first = capture(cx).await.unwrap();
+    assert_eq!(first.bgra_bytes, pixels);
+    let poll = |cx: &TestAppContext| {
+        cx.read(|app| {
+            session
+                .read(app)
+                .request_public_mcp_frame_after(Some(first.generation), app)
+        })
+    };
+    let unchanged = poll(cx).await.unwrap();
+    assert_eq!(unchanged.generation, first.generation);
+    assert_eq!(unchanged.graphics_epoch, first.graphics_epoch);
+    assert_eq!(unchanged.size, size);
+    assert!(unchanged.bgra_bytes.is_empty());
+
+    // Cross the executor quantum without a single UI acknowledgement.
+    for value in 0..80u8 {
+        submit(RemoteDesktopHelperEvent::FrameUpdate {
+            update: RemoteDesktopFrameUpdate::new(
+                size,
+                RemoteDesktopRect::new(0, 0, 1, 1),
+                RemoteDesktopFrameFormat::Bgra8,
+                vec![value, 0, 0, 255],
+            ),
+        });
+    }
+    cx.run_until_parked();
+    assert_eq!(
+        poll(cx).await.unwrap().bgra_bytes,
+        [79, 0, 0, 255, 4, 5, 6, 255]
+    );
+    for (x, draw) in [
+        (
+            0,
+            oxideterm_remote_desktop::graphics::Draw::SolidFill {
+                bgra: [7, 8, 9, 255],
+            },
+        ),
+        (
+            1,
+            oxideterm_remote_desktop::graphics::Draw::CopyRect { x: 0, y: 0 },
+        ),
+    ] {
+        submit(RemoteDesktopHelperEvent::FrameUpdate {
+            update: draw.update(size, RemoteDesktopRect::new(x, 0, 1, 1)),
+        });
+        cx.run_until_parked();
+    }
+    let expected = [7, 8, 9, 255, 7, 8, 9, 255];
+    assert_eq!(capture(cx).await.unwrap().bgra_bytes, expected);
+    assert!(!frame_slot.has_queued_frame_events());
+    assert!(!cx.read(|app| session.read(app).state.snapshot().has_frame));
+    assert_eq!(panel_updates.get(), 0);
+    assert!(wake.take());
     window
         .update(cx, |_, window, app| {
-            session.update(app, |session, cx| {
-                session.set_frame_visibility(true, cx);
-                assert!(
-                    frame_slot
-                        .push(RemoteDesktopHelperEvent::Frame {
-                            frame: RemoteDesktopFrame::new(
-                                size,
-                                RemoteDesktopFrameFormat::Bgra8,
-                                pixels.clone()
-                            ),
-                        })
-                        .frame_ready
-                );
-                session
-                    .delivery_tx
-                    .send(RemoteDesktopWorkerDelivery::FrameReady {
-                        tab_id: TabId(40),
-                        generation: 1,
-                    })
-                    .unwrap();
-                let outcome = session.poll_deliveries(window, cx);
+            session.update(app, |s, cx| {
+                let outcome = s.poll_deliveries(window, cx);
                 assert!(!outcome.changed);
-                assert_eq!(session.state.frame_snapshot().unwrap().bgra_bytes, pixels);
+                assert!(!s.state.snapshot().has_frame);
             });
         })
         .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |_, window, app| {
+            window.simulate_next_frame(app);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|app| session.read(app).state.frame_snapshot().unwrap().bgra_bytes),
+        expected
+    );
     assert_eq!(session_updates.get(), 0);
     assert_eq!(panel_updates.get(), 1);
+
+    // Hide after scheduling a presentation but before the window can tick again.
+    submit(RemoteDesktopHelperEvent::Frame {
+        frame: RemoteDesktopFrame::new(size, RemoteDesktopFrameFormat::Bgra8, pixels.clone()),
+    });
+    cx.run_until_parked();
+    assert!(wake.take());
+    window
+        .update(cx, |_, window, app| {
+            session.update(app, |s, cx| {
+                s.poll_deliveries(window, cx);
+                s.attach_public_mcp_frame_observer(cx);
+                s.set_frame_visibility(false, cx);
+            });
+        })
+        .unwrap();
+    submit(RemoteDesktopHelperEvent::FrameUpdate {
+        update: RemoteDesktopFrameUpdate::new(
+            size,
+            RemoteDesktopRect::new(1, 0, 1, 1),
+            RemoteDesktopFrameFormat::Bgra8,
+            vec![90, 91, 92, 255],
+        ),
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        capture(cx).await.unwrap().bgra_bytes,
+        [1, 2, 3, 255, 90, 91, 92, 255]
+    );
+    assert!(!wake.take(), "an MCP-only delta must not wake the window");
+    submit(RemoteDesktopHelperEvent::Frame {
+        frame: RemoteDesktopFrame::new(size, RemoteDesktopFrameFormat::Bgra8, pixels)
+            .with_graphics_epoch(5),
+    });
+    cx.run_until_parked();
+    assert!(
+        wake.take(),
+        "a hidden epoch change must not wait for the abandoned tick"
+    );
+    window
+        .update(cx, |_, window, app| {
+            session.update(app, |s, cx| {
+                s.poll_deliveries(window, cx);
+                assert_eq!(s.input_frame_size(5).unwrap(), size);
+            });
+        })
+        .unwrap();
+    assert_eq!(panel_updates.get(), 1);
+    let in_flight = capture(cx);
+    session.update(cx, |s, _| s.shutdown_worker());
+    assert!(in_flight.await.is_err());
 }
 
 #[gpui::test]
@@ -1255,7 +1382,7 @@ fn hidden_rdp_and_vnc_sessions_resume_with_latest_frame(cx: &mut TestAppContext)
                 window.into(),
             );
             session.worker_generation = 1;
-            let wake = RemoteDesktopWorkerWake::default();
+            let wake = session.start_compositor(1, &frame_slot, cx);
             session.worker_wake = Some(wake.clone());
             session.schedule_worker_wake(1, wake, cx);
             session.install_release_handler(cx);
@@ -1282,14 +1409,14 @@ fn hidden_rdp_and_vnc_sessions_resume_with_latest_frame(cx: &mut TestAppContext)
                 .frame_ready
         );
         session.update(cx, |session, _| {
-            session
-                .delivery_tx
-                .send(RemoteDesktopWorkerDelivery::FrameReady {
+            crate::worker::send_remote_desktop_worker_delivery(
+                &session.delivery_tx,
+                session.worker_wake.as_ref().unwrap(),
+                RemoteDesktopWorkerDelivery::FrameReady {
                     tab_id,
                     generation: 1,
-                })
-                .unwrap();
-            session.worker_wake.as_ref().unwrap().mark();
+                },
+            );
         });
         cx.run_until_parked();
 
@@ -1475,6 +1602,79 @@ fn shutdown_after_window_close_releases_worker_and_secrets_once(cx: &mut TestApp
     assert!(request_rx.try_recv().is_err());
     let password_consumed = cx.read(|cx| session.read(cx).password.is_none());
     assert!(password_consumed);
+}
+
+#[gpui::test]
+fn decode_policy_respects_overrides_and_rejects_stale_completion(cx: &mut TestAppContext) {
+    use oxideterm_remote_desktop::{
+        VideoDecodeBackend, VideoDecodePreference as Mode, VideoDecodeStatus,
+    };
+    let window = cx.add_window(|_, _| RemoteDesktopSessionTestRoot);
+    let mut profile = preview_remote_desktop_profile(RemoteDesktopProtocol::Rdp);
+    profile.session_options.video_decode = Some(Mode::Software);
+    let mut provider = builtin_preview_provider_registry()
+        .unwrap()
+        .get_for_protocol(profile.protocol)
+        .cloned()
+        .unwrap();
+    provider.capabilities.hardware_video_decode = true;
+    provider.capabilities.dynamic_video_decode = true;
+    let (tx, rx) = mpsc::channel();
+    let session = cx.new(|_| {
+        RemoteDesktopSessionEntity::new(
+            TabId(33),
+            profile,
+            provider,
+            None,
+            PathBuf::new(),
+            RemoteDesktopFrameDeliverySlot::new(),
+            window.into(),
+        )
+    });
+    session.update(cx, |s, cx| {
+        assert_eq!(
+            s.worker_profile().session_options.video_decode,
+            Some(Mode::Software)
+        );
+        s.worker = Some(RemoteDesktopWorkerOwner::new(tx, thread::spawn(|| {})));
+        s.set_default_decode_preference(Mode::PreferHardware, cx);
+        assert!(rx.try_recv().is_err());
+        s.choose_decode(Some(Mode::Auto), cx);
+        s.choose_decode(None, cx);
+        for (request_id, preference) in [(1, Mode::Auto), (2, Mode::Software)] {
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                RemoteDesktopHelperRequest::SetVideoDecodePreference {
+                    request_id,
+                    preference
+                }
+            );
+        }
+        let latest = VideoDecodeStatus {
+            request_id: 2,
+            preference: Mode::Software,
+            backend: VideoDecodeBackend::Software,
+            ..Default::default()
+        };
+        s.decode.accept(latest);
+        s.decode.accept(VideoDecodeStatus {
+            request_id: 1,
+            backend: VideoDecodeBackend::VideoToolbox,
+            preference: Mode::Auto,
+            ..Default::default()
+        });
+        assert_eq!(s.decode.status, latest);
+        s.profile.session_options.video_decode = None;
+        s.set_default_decode_preference(Mode::Auto, cx);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            RemoteDesktopHelperRequest::SetVideoDecodePreference {
+                request_id: 3,
+                preference: Mode::Auto
+            }
+        );
+        assert_eq!(s.profile.session_options.video_decode, None);
+    });
 }
 
 #[gpui::test]

@@ -11,6 +11,7 @@ mod certificate_store;
 mod codec;
 mod fake;
 mod frame_queue;
+pub mod graphics;
 mod helper_process;
 mod helper_protocol;
 mod keyboard;
@@ -22,6 +23,10 @@ mod spice_vv;
 pub use spice_vv::SpiceVvFile;
 mod request_writer;
 mod secret;
+mod video;
+pub use video::{
+    VideoCodec, VideoDecodeBackend, VideoDecodePreference, VideoDecodeState, VideoDecodeStatus,
+};
 mod worker;
 
 pub use certificate_store::{

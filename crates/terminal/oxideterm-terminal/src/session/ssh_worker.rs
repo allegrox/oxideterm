@@ -182,10 +182,13 @@ impl SshPtySession {
             ui,
         });
         if let Some(runtime) = runtime {
-            runtime
-                .handle()
-                .clone()
-                .spawn(drive_worker(shared.clone(), wake_rx, runtime));
+            let ticket = oxideterm_workspace::shutdown::register();
+            let executor = runtime.handle().clone();
+            let worker = drive_worker(shared.clone(), wake_rx, runtime);
+            executor.spawn(async move {
+                let _ticket = ticket;
+                worker.await;
+            });
         } else {
             shared.failed.store(true, Ordering::Release);
             finish_worker(&shared);
@@ -312,6 +315,7 @@ struct WorkerState {
     slice_bytes: usize,
     last_background_redraw: Option<Instant>,
     redraw_pending: bool,
+    scratch_deadline: Option<Instant>,
 }
 
 struct Park {
@@ -382,6 +386,7 @@ fn run_worker(shared: &Shared, state: WorkerState) -> Option<Park> {
         mut slice_bytes,
         mut last_background_redraw,
         mut redraw_pending,
+        mut scratch_deadline,
     } = state;
     let started = Instant::now();
     let mut batch_started = None;
@@ -634,6 +639,21 @@ fn run_worker(shared: &Shared, state: WorkerState) -> Option<Park> {
                     report.mark_changed();
                 }
             }
+            // Arm a single idle wake only after a burst has left substantial scratch.
+            // A partial synchronized frame already owns a flush deadline.
+            if progress || control.is_some() || wait_writer.is_some() || delay.is_some() {
+                scratch_deadline = None;
+            } else if core.parser_state.scratch_capacity() >= 16 * 1024 {
+                let now = Instant::now();
+                let deadline =
+                    *scratch_deadline.get_or_insert_with(|| now + Duration::from_secs(2));
+                if now >= deadline {
+                    core.parser_state.release_idle_scratch();
+                    scratch_deadline = None;
+                } else {
+                    delay = Some(deadline - now);
+                }
+            }
             core.worker_control_pending = control.is_some();
             redraw_pending |= progress || !core.parser_state.pending_events.is_empty();
             let (urgent, mode) = publish(shared, &mut core);
@@ -704,6 +724,7 @@ fn run_worker(shared: &Shared, state: WorkerState) -> Option<Park> {
                 slice_bytes,
                 last_background_redraw,
                 redraw_pending,
+                scratch_deadline,
             },
             deadline: delay.map(|delay| Instant::now() + delay),
             writer: wait_writer,
@@ -823,6 +844,11 @@ fn publish(shared: &Shared, core: &mut SshPtyCore) -> (bool, TermMode) {
         status.lifecycle = core.lifecycle();
         status.interactive = core.is_interactive();
         status.shell_started = core.ssh_shell_started();
+        if (status.shell_started || !status.lifecycle.is_running())
+            && let Some(reply) = core.config.shell_reply.take()
+        {
+            let _ = reply.send(status.shell_started && status.lifecycle.is_running());
+        }
         let current = status.shell_readiness();
         if previous != current {
             urgent = true;
@@ -1545,6 +1571,13 @@ impl TerminalSessionBackend for SshPtySession {
     }
     fn buffer_text(&self) -> String {
         self.shared.core.lock().buffer_text()
+    }
+
+    fn try_initial_snapshot(&self) -> Option<TerminalSnapshot> {
+        self.shared
+            .core
+            .try_lock_until(Instant::now() + crate::backpressure::PARSER_TURN_BUDGET)
+            .map(|core| core.snapshot_consuming_damage())
     }
 
     fn snapshot(&self) -> TerminalSnapshot {

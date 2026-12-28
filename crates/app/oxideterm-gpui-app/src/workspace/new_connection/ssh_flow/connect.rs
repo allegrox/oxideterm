@@ -60,6 +60,12 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) {
         for result in results {
+            if let SshConnectionWorkerResult::Preflight { intent, .. } = &result
+                && let Some(id) = intent.standalone_attempt()
+                && !self.standalone_connections.is_connecting_attempt(id)
+            {
+                continue;
+            }
             if let SshConnectionWorkerResult::Preflight { config, status, .. } = &result
                 && let Some(origin) = &config.discovery_origin
             {
@@ -124,6 +130,27 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) {
         let mut adopt = |endpoint: oxideterm_gpui_connections::views::SftpConnectedEndpoint| {
+            // Another launch can win while this dedicated transport authenticates.
+            if self
+                .standalone_sftp_sessions
+                .get(&endpoint.id)
+                .is_some_and(|ep| {
+                    ep.handle.has_open_transport()
+                        && matches!(
+                            ep.handle.state(),
+                            oxideterm_ssh::ConnectionState::Active
+                                | oxideterm_ssh::ConnectionState::Idle
+                        )
+                })
+            {
+                self.ssh_registry
+                    .release(endpoint.handle.connection_id(), &endpoint.consumer);
+                return (endpoint.id, endpoint.path);
+            }
+            if let Some(previous) = self.standalone_sftp_sessions.remove(&endpoint.id) {
+                self.ssh_registry
+                    .release(&previous.connection_id, &previous.consumer);
+            }
             self.standalone_sftp_sessions.insert(
                 endpoint.id.clone(),
                 crate::workspace::sftp::StandaloneSftpRuntime {
@@ -137,20 +164,15 @@ impl WorkspaceApp {
         };
         let (primary, primary_path) = adopt(sftp.primary);
         let secondary = sftp.secondary.map(adopt);
-        let open_in_console = sftp
-            .saved_profile_id
-            .as_deref()
-            .is_some_and(|id| self.pending_sftp_console_standalone_profiles.remove(id))
-            || self
-                .pending_sftp_console_standalone_profiles
-                .remove(&primary);
+        self.sync_standalone_consoles();
         if let Some(profile_id) = sftp.saved_profile_id {
-            let _ = self
-                .connection_store
-                .mark_standalone_sftp_profile_used(&profile_id);
+            self.record_profile_usage(oxideterm_connections::UsageKind::Sftp, profile_id, cx);
         }
         self.set_connection_status(None, cx);
-        if open_in_console && secondary.is_none() {
+        if sftp.console
+            && secondary.is_none()
+            && self.settings_store.settings().sftp.console_enabled
+        {
             self.open_sftp_console_for_standalone(primary, sftp.title, primary_path, window, cx);
             return;
         }
@@ -316,7 +338,8 @@ impl WorkspaceApp {
             {
                 return;
             }
-            self.connections.finish_verified_saved_form(cx);
+            self.connections
+                .finish_verified_saved_form(attempt.as_deref(), cx);
             let result = self.queue_ssh_terminal_tab_for_node_with_mark_used(
                 origin,
                 node_id,
@@ -714,7 +737,11 @@ impl WorkspaceApp {
                 self.public_mcp
                     .cancel_public_mcp_terminal_open_if_request_ended(token)
             },
-            |id| self.standalone_sftp_sessions.contains_key(id),
+            |id| {
+                self.standalone_sftp_sessions
+                    .get(id)
+                    .is_some_and(|ep| ep.handle.has_open_transport())
+            },
             cx,
         ) else {
             return;
@@ -896,13 +923,7 @@ impl WorkspaceApp {
                     self.mark_manual_terminal_created(session_id, cx);
                 }
                 if let Some(id) = launch.saved_profile_id {
-                    let mosh = matches!(kind, SavedConnectionKind::Mosh);
-                    self.register_terminal_saved_connection(session_id, kind, id.clone(), cx);
-                    if mosh {
-                        let _ = self.connection_store.mark_mosh_profile_used(&id);
-                    } else {
-                        let _ = self.connection_store.mark_et_profile_used(&id);
-                    }
+                    self.register_terminal_saved_connection(session_id, kind, id, cx);
                 }
                 if let Some(token) = launch.token {
                     self.complete_public_mcp_standalone_terminal_open(

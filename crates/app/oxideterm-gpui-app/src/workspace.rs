@@ -53,6 +53,7 @@ mod root {
     pub(super) mod host_tools;
     pub(super) mod init;
     pub(super) mod modal_owner;
+    pub(super) mod modern_ui_prompt;
     pub(super) mod render;
     pub(super) mod runtime_settings;
     #[cfg(test)]
@@ -245,10 +246,11 @@ use crate::{
     PaletteHealthCheck, PaletteReconnectAll, PaletteResetPanes, Paste, PrevTab, Quit,
     ShellLauncher, ShowShortcuts, SplitHorizontal, SplitNavLeft, SplitNavRight, SplitVertical,
     SwitchLocaleChinese, SwitchLocaleEnglish, SwitchLocaleFrench, SwitchLocaleGerman,
-    SwitchLocaleItalian, SwitchLocaleJapanese, SwitchLocaleKorean, SwitchLocalePortugueseBrazil,
-    SwitchLocaleSpanish, SwitchLocaleTraditionalChinese, SwitchLocaleVietnamese, TerminalAiPanel,
-    TerminalClearScreen, TerminalFreeTypeMode, TerminalRecording, ToggleFullscreen,
-    TogglePrivacyMode, ToggleSidebar, ZenMode,
+    SwitchLocaleIndonesian, SwitchLocaleItalian, SwitchLocaleJapanese, SwitchLocaleKorean,
+    SwitchLocalePolish, SwitchLocalePortugueseBrazil, SwitchLocaleRussian, SwitchLocaleSpanish,
+    SwitchLocaleTraditionalChinese, SwitchLocaleTurkish, SwitchLocaleUkrainian,
+    SwitchLocaleVietnamese, TerminalAiPanel, TerminalClearScreen, TerminalFreeTypeMode,
+    TerminalRecording, ToggleFullscreen, TogglePrivacyMode, ToggleSidebar, ZenMode,
 };
 use crate::{assets::LucideIcon, bundled_fonts};
 use oxideterm_gpui_connections::form_state::TerminalLaunchOrigin;
@@ -322,6 +324,8 @@ pub(in crate::workspace) enum TabCloseConfirm {
     ApplicationQuit,
     Single { tab_id: TabId },
     SshPane { tab_id: TabId, pane_id: PaneId },
+    SshPanes { tab_id: TabId, panes: Vec<PaneId> },
+    LocalChildPanes { tab_id: TabId, panes: Vec<PaneId> },
     LocalChildPane { tab_id: TabId, pane_id: PaneId },
     LocalChildProcess { tab_id: TabId },
     LocalChildProcessBatch { tab_ids: Vec<TabId> },
@@ -330,6 +334,7 @@ pub(in crate::workspace) enum TabCloseConfirm {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum LocalTerminalCloseCheck {
+    Panes { tab_id: TabId, panes: Vec<PaneId> },
     Pane { tab_id: TabId, pane_id: PaneId },
     Single { tab_id: TabId },
     Batch { tab_ids: Vec<TabId> },
@@ -338,7 +343,9 @@ enum LocalTerminalCloseCheck {
 impl LocalTerminalCloseCheck {
     fn tab_ids(&self) -> Vec<TabId> {
         match self {
-            Self::Pane { tab_id, .. } | Self::Single { tab_id } => vec![*tab_id],
+            Self::Panes { tab_id, .. } | Self::Pane { tab_id, .. } | Self::Single { tab_id } => {
+                vec![*tab_id]
+            }
             Self::Batch { tab_ids } => tab_ids.clone(),
         }
     }
@@ -438,6 +445,8 @@ pub(crate) struct WorkspaceApp {
         Entity<oxideterm_gpui_shell::palette::ShellPalette<command_palette::PaletteAction>>,
     _command_palette_observation: Subscription,
     version_migration: VersionMigrationState,
+    modern_ui_prompt_open: bool,
+    modern_ui_prompt_initial_style: oxideterm_settings::UiStyle,
     onboarding: OnboardingState,
     onboarding_view: Entity<oxideterm_gpui_onboarding::OnboardingView>,
     shortcuts_modal: ShortcutsModalState,
@@ -553,7 +562,6 @@ pub(crate) struct WorkspaceApp {
     standalone_sftp_tabs: HashMap<TabId, sftp::StandaloneSftpTabBinding>,
     standalone_sftp_sessions: HashMap<String, sftp::StandaloneSftpRuntime>,
     sftp_consoles: HashMap<TerminalSessionId, sftp::console::SftpConsoleRuntime>,
-    pending_sftp_console_standalone_profiles: HashSet<String>,
     ftp_sessions: HashMap<String, Arc<sftp::ftp::FtpRuntime>>,
     container_file_sessions: HashMap<String, Arc<oxideterm_sftp::ContainerRuntime>>,
     dedicated_sftp_connections:
@@ -728,6 +736,7 @@ struct DetachedLocalTerminalSession {
     history: SharedTerminalCommandHistory,
     instance: Option<local_sessions::LocalTerminalInstance>,
     discovery_pane: Option<(Entity<TerminalPane>, Subscription)>,
+    _drain: Option<Task<()>>,
     session_id: TerminalSessionId,
     title: String,
     session: SharedTerminalSession,

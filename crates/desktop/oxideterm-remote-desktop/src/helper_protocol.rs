@@ -205,6 +205,9 @@ pub enum RemoteDesktopHelperRequest {
         /// platform audio routing arbitration (macOS `AVAudioRoutingArbiter`).
         #[serde(default)]
         host_audio_routing: bool,
+        /// Only the worker launching a compatible helper can transfer this endpoint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_channel: Option<crate::graphics::FrameChannel>,
     },
     Connect {
         protocol: RemoteDesktopProtocol,
@@ -303,6 +306,10 @@ pub enum RemoteDesktopHelperRequest {
     SpiceCancelFileTransfer {
         transfer_id: String,
     },
+    SetVideoDecodePreference {
+        request_id: u64,
+        preference: crate::VideoDecodePreference,
+    },
     SpiceSetDisplayTuning {
         image_compression: RemoteDesktopSpiceCompression,
         video_codec: RemoteDesktopSpiceVideoCodec,
@@ -342,6 +349,7 @@ impl fmt::Debug for RemoteDesktopHelperRequest {
                 session_options,
                 monitor_layout,
                 host_audio_routing,
+                frame_channel: _,
             } => formatter
                 .debug_struct("StartConnect")
                 .field("protocol", protocol)
@@ -522,6 +530,14 @@ impl fmt::Debug for RemoteDesktopHelperRequest {
                 .debug_struct("SpiceCancelFileTransfer")
                 .field("transfer_id", transfer_id)
                 .finish(),
+            Self::SetVideoDecodePreference {
+                request_id,
+                preference,
+            } => formatter
+                .debug_struct("SetVideoDecodePreference")
+                .field("request_id", request_id)
+                .field("preference", preference)
+                .finish(),
             Self::SpiceSetDisplayTuning {
                 image_compression,
                 video_codec,
@@ -557,6 +573,9 @@ impl fmt::Debug for RemoteDesktopHelperRequest {
     rename_all_fields = "camelCase"
 )]
 pub enum RemoteDesktopHelperEvent {
+    VideoDecodeStatus {
+        status: crate::VideoDecodeStatus,
+    },
     Status {
         status: RemoteDesktopSessionStatus,
         message: Option<String>,
@@ -702,6 +721,10 @@ impl fmt::Debug for RemoteDesktopHelperEvent {
             Self::Connected { size } => formatter
                 .debug_struct("Connected")
                 .field("size", size)
+                .finish(),
+            Self::VideoDecodeStatus { status } => formatter
+                .debug_tuple("VideoDecodeStatus")
+                .field(status)
                 .finish(),
             Self::CapabilitiesNegotiated { capabilities } => formatter
                 .debug_struct("CapabilitiesNegotiated")
@@ -1002,6 +1025,7 @@ mod tests {
             session_options: RemoteDesktopSessionOptions::default(),
             monitor_layout: RemoteDesktopMonitorLayout::default(),
             host_audio_routing: false,
+            frame_channel: None,
         };
         assert!(!format!("{request:?}").contains("proxy-secret"));
         let encoded = zeroize::Zeroizing::new(serde_json::to_string(&request).unwrap());
@@ -1103,6 +1127,7 @@ mod tests {
             decoded,
             RemoteDesktopHelperRequest::StartConnect {
                 host_audio_routing: false,
+                frame_channel: None,
                 ..
             }
         ));

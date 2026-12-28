@@ -103,12 +103,12 @@ pub fn segmented_control(
     let id = id.into();
     let modern = tokens.is_modern_shell();
     let sunken_pill_radius = if modern {
-        tokens.radii.sm.max(6.0)
+        tokens.radii.sm
     } else {
         tokens.radii.sm
     };
     let compact_pill_radius = if modern {
-        tokens.radii.md.max(8.0)
+        tokens.radii.md
     } else {
         tokens.radii.md
     };
@@ -200,7 +200,7 @@ pub fn segmented_control(
         SegmentedControlLayout::Fill => div()
             .w_full()
             .rounded(px(if modern {
-                tokens.radii.lg.max(10.0)
+                tokens.radii.lg
             } else {
                 tokens.radii.lg
             }))
@@ -235,8 +235,7 @@ pub fn selection_indicator(
     animate: bool,
 ) -> AnyElement {
     let id = id.into();
-    let mut policy =
-        crate::motion::spatial_spring(tokens, crate::motion::MotionDuration::Control, active_left);
+    let mut policy = crate::motion::glide_spring(tokens, active_left);
     if !animate {
         policy = policy.playback(gpui::SpringPlayback::Completed);
     }

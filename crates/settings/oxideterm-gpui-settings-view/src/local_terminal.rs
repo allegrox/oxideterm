@@ -78,7 +78,7 @@ impl LocalTerminalPage<'_> {
 
         self.select_setting_row(
             "settings_view.local_terminal.default_shell",
-            "settings_view.local_terminal.default_shell_hint",
+            "",
             SettingsSelect::LocalShell,
             value,
             self.tokens.metrics.settings_select_width,
@@ -339,22 +339,12 @@ impl LocalTerminalPage<'_> {
                     16.0,
                     rgb(theme.text_muted),
                 ))
-                .child(
-                    self.i18n
-                        .t("settings_view.privilege_credentials.credential_count")
-                        .replace("{{count}}", &credential_count.to_string()),
-                )
+                .child(self.i18n.t_count(
+                    "settings_view.privilege_credentials.credential_count",
+                    credential_count as u64,
+                ))
                 .into_any_element(),
-            Some(
-                div()
-                    .text_size(px(self.tokens.metrics.ui_text_xs))
-                    .text_color(rgb(theme.text_muted))
-                    .child(
-                        self.i18n
-                            .t("settings_view.privilege_credentials.description"),
-                    )
-                    .into_any_element(),
-            ),
+            None,
             self.workspace_toolbar_action_button(
                 self.i18n.t("terminal.privilege_helper.manage"),
                 Some(
@@ -394,7 +384,7 @@ impl LocalTerminalPage<'_> {
             self.reconnect_enabled_row(reconnect_enabled, cx),
             self.reconnect_select_row(
                 "settings_view.reconnect.max_attempts",
-                "settings_view.reconnect.max_attempts_hint",
+                "",
                 SettingsSelect::ReconnectMaxAttempts,
                 reconnect_attempt_label(settings.reconnect.max_attempts),
                 reconnect_enabled,
@@ -402,7 +392,7 @@ impl LocalTerminalPage<'_> {
             ),
             self.reconnect_select_row(
                 "settings_view.reconnect.base_delay",
-                "settings_view.reconnect.base_delay_hint",
+                "",
                 SettingsSelect::ReconnectBaseDelay,
                 reconnect_delay_label(settings.reconnect.base_delay_ms),
                 reconnect_enabled,
@@ -410,7 +400,7 @@ impl LocalTerminalPage<'_> {
             ),
             self.reconnect_select_row(
                 "settings_view.reconnect.max_delay",
-                "settings_view.reconnect.max_delay_hint",
+                "",
                 SettingsSelect::ReconnectMaxDelay,
                 reconnect_delay_label(settings.reconnect.max_delay_ms),
                 reconnect_enabled,
@@ -429,17 +419,13 @@ impl LocalTerminalPage<'_> {
                 .into_any_element(),
         );
 
-        self.settings_card(
-            "settings_view.reconnect.title",
-            "settings_view.reconnect.description",
-            content,
-        )
+        self.settings_card("settings_view.reconnect.title", "", content)
     }
 
     pub fn reconnect_enabled_row(&self, checked: bool, cx: &App) -> AnyElement {
         self.bool_row(
             "settings_view.reconnect.enabled",
-            "settings_view.reconnect.enabled_hint",
+            "",
             checked,
             set_reconnect_enabled,
             cx,

@@ -324,7 +324,7 @@ impl WorkspaceApp {
         env: &ShellEnvironment,
         center_tabs: Option<AnyElement>,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> (AnyElement, bool) {
         let theme = self.tokens.ui;
         // Keep the native drag bar merged with peripheral workspace chrome so
         // light palettes frame the center canvas cleanly without a top seam.
@@ -387,7 +387,16 @@ impl WorkspaceApp {
         let disclaimer_locked = self.onboarding_disclaimer_locked();
         let background_count = self.background_task_count(cx);
         let tasks = self.titlebar_background_tasks(style, background_count, disclaimer_locked, cx);
-        WorkspaceTitlebar {
+        let center_tabs_leading_align = (center_tabs.is_some()
+            && !env.swap_sidebars
+            && !env.zen_mode
+            && !self.rails.left.collapsed()
+            && !self.rails.left.floating())
+        .then(|| {
+            self.rails.left.occupied_width(&self.tokens) + oxideterm_gpui_shell::MODERN_SHEET_GUTTER
+        });
+        let viewport_width = f32::from(window.viewport_size().width);
+        let titlebar = WorkspaceTitlebar {
             style,
             background: self.workspace_chrome_background(titlebar_bg),
             divider: self.workspace_chrome_divider(),
@@ -403,26 +412,30 @@ impl WorkspaceApp {
                 .render_window_drag_region("workspace-titlebar-drag-right", cx)
                 .into_any_element(),
             center_tabs,
+            center_tabs_leading_align,
             background_tasks: Some((background_count, tasks)),
             floating_toggle: Some(self.rails.titlebar_floating_button(style, env, cx)),
             sidebar_toggles: self.rails.titlebar_toggles(style, env, cx),
-        }
-        .render(
-            &self.tokens,
-            f32::from(window.viewport_size().width),
-            |width, text, hover| self.render_tab_scope_trigger(width, text, hover, cx),
-            |wrapper, button| self.bind_titlebar_action(wrapper, button, disclaimer_locked, cx),
-        )
-        .when(
-            cfg!(target_os = "linux") && supported_controls.window_menu,
-            |bar| {
-                bar.on_mouse_down(MouseButton::Right, |event, window, cx| {
-                    window.show_window_menu(event.position);
-                    cx.stop_propagation();
-                })
-            },
-        )
-        .into_any_element()
+        };
+        let leading_tabs_aligned = titlebar.leading_tabs_aligned(&self.tokens, viewport_width);
+        let element = titlebar
+            .render(
+                &self.tokens,
+                viewport_width,
+                |width, text, hover| self.render_tab_scope_trigger(width, text, hover, cx),
+                |wrapper, button| self.bind_titlebar_action(wrapper, button, disclaimer_locked, cx),
+            )
+            .when(
+                cfg!(target_os = "linux") && supported_controls.window_menu,
+                |bar| {
+                    bar.on_mouse_down(MouseButton::Right, |event, window, cx| {
+                        window.show_window_menu(event.position);
+                        cx.stop_propagation();
+                    })
+                },
+            )
+            .into_any_element();
+        (element, leading_tabs_aligned)
     }
 
     fn run_titlebar_action(

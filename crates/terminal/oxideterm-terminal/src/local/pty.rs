@@ -216,6 +216,7 @@ impl LocalPtySession {
         let stats_rx = Arc::<ReadReports>::default();
         let stats_tx = stats_rx.clone();
         let mut terminal_config = interactive_terminal_config(scrollback_lines);
+        terminal_config.conpty = cfg!(windows);
         terminal_config.local_resume = resume.is_some();
         terminal_config.unicode_width_policy = local_config.unicode_width_policy;
 
@@ -965,16 +966,31 @@ impl LocalPtySession {
     }
 
     pub fn shutdown(&mut self) {
+        self.shutdown_inner(false);
+    }
+
+    pub(crate) fn close_interactive(&mut self) {
+        self.shutdown_inner(cfg!(unix));
+    }
+
+    fn shutdown_inner(&mut self, background: bool) {
         if matches!(self.lifecycle, TerminalLifecycle::Closed) {
             return;
         }
-
+        let deferred = background && self.lifecycle.is_running();
         if self.lifecycle.is_running() {
             self.audit_exit(oxideterm_audit::AuditOutcome::Cancelled, None);
-            self.process_tree.terminate();
+            #[cfg(unix)]
+            if deferred {
+                let notifier = self.notifier.0.clone();
+                self.process_tree.retire(move || {
+                    let _ = notifier.send(LocalGraphicsMsg::Shutdown);
+                });
+            }
+            if !deferred { self.process_tree.terminate(); }
         }
         // An exited child can still have a reader draining its recorded tail.
-        let _ = self.notifier.0.send(LocalGraphicsMsg::Shutdown);
+        if !deferred { let _ = self.notifier.0.send(LocalGraphicsMsg::Shutdown); }
         self.detach_io_thread();
 
         self.lifecycle = TerminalLifecycle::Closed;

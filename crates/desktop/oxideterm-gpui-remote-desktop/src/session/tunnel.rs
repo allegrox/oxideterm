@@ -2,6 +2,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::*;
+// The last owner cleans up after both cancellation and any in-flight publication.
+struct TunnelCleanup<C: FnOnce()>(Option<C>);
+
+impl<C: FnOnce()> Drop for TunnelCleanup<C> {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.0.take() {
+            cleanup();
+        }
+    }
+}
 
 // The window resolves the saved SSH route. This owner binds the desktop audit
 // and the lifetime of the hidden listener to the pending connection and lease.
@@ -46,11 +56,22 @@ impl PendingRemoteDesktopSshTunnel {
                 .map(str::to_owned);
             context
         });
-        let worker = runtime.spawn(oxideterm_audit::AuditContext::scope_optional(
-            tunnel_context,
-            open,
-        ));
-        Ok(Self::new(cleanup, worker, audit_context, connect_audit))
+        let cleanup = std::sync::Arc::new(std::sync::Mutex::new(TunnelCleanup(Some(cleanup))));
+        let opening = cleanup.clone();
+        let worker = runtime.spawn(async move {
+            let _opening = opening;
+            oxideterm_audit::AuditContext::scope_optional(tunnel_context, open).await
+        });
+        Ok(Self::new(
+            move || drop(cleanup),
+            worker,
+            audit_context,
+            connect_audit,
+        ))
+    }
+    pub fn with_readiness(mut self, ready: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.ready = Some(ready);
+        self
     }
     pub fn new(
         cleanup: impl FnOnce() + Send + 'static,
@@ -59,6 +80,7 @@ impl PendingRemoteDesktopSshTunnel {
         connect_audit: Option<oxideterm_audit::AuditOperation>,
     ) -> Self {
         Self {
+            ready: None,
             audit_context,
             connect_audit,
             cleanup: Some(Box::new(cleanup)),
@@ -94,6 +116,7 @@ impl PendingRemoteDesktopSshTunnel {
             }
         };
         let lease = RemoteDesktopSshTunnelLease {
+            ready: self.ready.take(),
             cleanup: self.cleanup.take(),
             audit_context: self.audit_context.take(),
             connect_audit: self.connect_audit.take(),

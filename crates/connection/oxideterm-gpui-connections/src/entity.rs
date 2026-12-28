@@ -16,7 +16,7 @@ use super::{
 use crate::launch::PendingStandaloneSftpPairLaunch;
 use gpui::{Context, EventEmitter, Task};
 use oxideterm_connections::{SaveConnectionWithSftpPolicy, SecretString};
-use oxideterm_editor_core::utf16::replace_utf16;
+use oxideterm_editor_core::utf16::replace_secret_utf16;
 use oxideterm_ssh::{
     HostKeyStatus, KeyboardInteractivePromptRequest, NativeSessionTreeConnectAction,
     NativeSessionTreeConnectPlan, SshConfig, SshPromptError, UpstreamProxyConfig,
@@ -87,6 +87,8 @@ pub struct ConnectionFlowEntity {
     active_proxy_connect_run: Option<NativeProxyConnectRun>,
     cancelled_proxy_connect_runs: VecDeque<NativeProxyConnectRun>,
     pub(crate) terminal_preflights: HashMap<String, crate::preflight::PendingTerminalPreflight>,
+    pub(crate) sftp_opens: HashMap<String, SftpOpen>,
+    pub(crate) form_attempt: Option<(String, u64)>,
     pending_sftp_pair_launches: HashMap<String, PendingStandaloneSftpPairLaunch>,
     next_proxy_connect_generation: u64,
     path_picker_task: Option<Task<()>>,
@@ -133,6 +135,20 @@ pub enum KeyboardInteractiveSubmitResult {
     Missing,
     Blocked,
     Submitted,
+}
+
+pub(crate) struct SftpOpen {
+    pub(crate) ticket: std::sync::Weak<Option<u64>>,
+    pub(crate) console: bool,
+    pub(crate) lifetime: OpenLifetime,
+}
+
+#[derive(Default)]
+pub(crate) struct OpenLifetime(pub(crate) tokio_util::sync::CancellationToken);
+impl Drop for OpenLifetime {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 impl ConnectionFlowEntity {
@@ -182,6 +198,8 @@ impl ConnectionFlowEntity {
             active_proxy_connect_run: None,
             cancelled_proxy_connect_runs: VecDeque::new(),
             terminal_preflights: HashMap::new(),
+            sftp_opens: HashMap::new(),
+            form_attempt: None,
             pending_sftp_pair_launches: HashMap::new(),
             next_proxy_connect_generation: 0,
             path_picker_task: None,
@@ -258,6 +276,9 @@ impl ConnectionFlowEntity {
     }
 
     pub fn begin_kube_port_forward(&mut self, key: KubePortForwardKey) -> bool {
+        if self.ssh_worker_tx.wake().is_stopped() {
+            return false;
+        }
         // Drop any listener that already exited so the user can restart it cleanly.
         if self
             .kube_port_forwards
@@ -280,12 +301,37 @@ impl ConnectionFlowEntity {
         key: &KubePortForwardKey,
         handle: Option<oxideterm_docker::KubePortForwardHandle>,
     ) {
-        self.kube_port_forwards_pending.remove(key);
+        if !self.kube_port_forwards_pending.remove(key) {
+            // Late listeners are stopped by their handle's Drop implementation.
+            return;
+        }
         if let Some(handle) = handle {
             if let Some(previous) = self.kube_port_forwards.insert(key.clone(), handle) {
                 previous.stop();
             }
         }
+    }
+
+    /// Final workspace shutdown only. Stop accepting completions before releasing
+    /// the per-attempt guards, prompt senders and jump-host leases.
+    pub fn stop_for_exit(&mut self) {
+        self.ssh_worker_tx.wake().stop();
+        self.cancel_pending_sftp_opens();
+        self.password_load_task.take();
+        self.path_picker_task.take();
+        self.form_attempt.take();
+        self.terminal_preflights.clear();
+        self.keyboard_interactive_timer_task.take();
+        self.keyboard_interactive_challenge.take();
+        self.host_key_challenge.take();
+        self.active_proxy_connect_run.take();
+        self.cancelled_proxy_connect_runs.clear();
+        self.kube_port_forwards_pending.clear();
+        self.kube_port_forwards.clear();
+        self.ssh_worker_results.clear();
+        self.ble_worker_results.clear();
+        self.ssh_worker_rx.try_iter().for_each(drop);
+        self.ble_worker_rx.try_iter().for_each(drop);
     }
 
     pub fn take_worker_results(&mut self) -> VecDeque<SshConnectionWorkerResult> {
@@ -297,6 +343,9 @@ impl ConnectionFlowEntity {
     }
 
     fn drain_worker_results(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.ssh_worker_tx.wake().is_stopped() {
+            return false;
+        }
         let ssh_batch =
             delivery::drain_channel(&self.ssh_worker_rx, delivery::USER_ACTION_DELIVERY_BUDGET);
         let ble_batch =
@@ -723,6 +772,17 @@ impl ConnectionFlowEntity {
         true
     }
 
+    pub fn cancel_saved_sftp_open(&mut self, id: &str) {
+        self.sftp_opens.remove(id);
+        self.pending_sftp_pair_launches
+            .retain(|_, launch| launch.saved_profile_id != id);
+    }
+
+    pub fn cancel_pending_sftp_opens(&mut self) {
+        self.sftp_opens.clear();
+        self.pending_sftp_pair_launches.clear();
+    }
+
     pub fn stage_sftp_pair_launch(&mut self, launch: PendingStandaloneSftpPairLaunch) -> String {
         let token = uuid::Uuid::new_v4().to_string();
         self.pending_sftp_pair_launches
@@ -779,7 +839,16 @@ impl ConnectionFlowEntity {
             return false;
         };
         // Pending endpoint configs still own credentials until the SFTP runtime adopts them.
-        self.pending_sftp_pair_launches.clear();
+        let mut closing = Vec::new();
+        self.sftp_opens.retain(|id, open| {
+            let draft = open.ticket.upgrade().is_some_and(|owner| owner.is_some());
+            if draft {
+                closing.push(id.clone());
+            }
+            !draft
+        });
+        self.pending_sftp_pair_launches
+            .retain(|_, launch| !closing.contains(&launch.saved_profile_id));
         self.form.close_select();
         self.password_load_task = None;
         if let Some(form) = self.form.form.as_mut() {
@@ -1367,7 +1436,7 @@ impl ConnectionFlowEntity {
         let Some(response) = challenge.responses.get_mut(challenge.focused_prompt) else {
             return false;
         };
-        response.push_str(text);
+        replace_secret_utf16(response, None, text);
         cx.emit(AuthenticationChanged);
         true
     }
@@ -1388,7 +1457,7 @@ impl ConnectionFlowEntity {
         let Some(response) = challenge.responses.get_mut(index) else {
             return false;
         };
-        replace_utf16(response, replacement_range, text);
+        replace_secret_utf16(response, replacement_range, text);
         cx.emit(AuthenticationChanged);
         true
     }

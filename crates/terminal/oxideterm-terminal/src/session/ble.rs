@@ -169,6 +169,7 @@ pub struct BleGattSharedState {
     /// Zero means the MTU has not been negotiated yet.
     negotiated_mtu: std::sync::atomic::AtomicU16,
     connected: std::sync::atomic::AtomicBool,
+    released: tokio_util::sync::CancellationToken,
 }
 
 impl BleGattSharedState {
@@ -186,6 +187,7 @@ impl BleGattSharedState {
             services: std::sync::Mutex::new(Vec::new()),
             negotiated_mtu: std::sync::atomic::AtomicU16::new(0),
             connected: std::sync::atomic::AtomicBool::new(false),
+            released: tokio_util::sync::CancellationToken::new(),
         }
     }
 
@@ -274,6 +276,10 @@ impl BleGattHandle {
         state: Arc<BleGattSharedState>,
     ) -> Self {
         Self { command_tx, state }
+    }
+
+    pub async fn wait_for_release(&self) {
+        self.state.released.cancelled().await;
     }
 
     pub fn shared_state(&self) -> &BleGattSharedState {
@@ -524,6 +530,8 @@ impl BleSession {
         };
         let (listener, event_rx) = local_event_channel();
         let recording_activity = listener.activity_sender();
+        let modem_activity = listener.activity_sender();
+        let input_activity = listener.activity_sender();
         let (worker_tx, worker_rx) = crate::backpressure::byte_bounded_channel_with_activity(
             crate::backpressure::TRANSPORT_OUTPUT_BACKLOG_BYTES,
             listener.activity_sender(),
@@ -563,7 +571,8 @@ impl BleSession {
         let mut worker = None;
         if let Some(runtime) = runtime.as_ref() {
             let worker_config = config.clone();
-            worker = Some(runtime.spawn(run_ble_worker(
+            let released = gatt_state.released.clone().drop_guard();
+            let job = run_ble_worker(
                 worker_config,
                 adapter_guard,
                 resolved_link,
@@ -571,9 +580,14 @@ impl BleSession {
                 gatt_rx,
                 gatt_state.clone(),
                 worker_tx,
+                input_activity,
                 close_token.clone(),
                 i18n.clone(),
-            )));
+            );
+            worker = Some(runtime.spawn(async move {
+                job.await;
+                drop(released);
+            }));
         } else {
             let _ = worker_tx.send_control(BleWorkerEvent::Failed(
                 i18n.t("terminal.ble.runtime_init_failed"),
@@ -616,7 +630,7 @@ impl BleSession {
             trigger_stream: None,
             input_encoder: TerminalInputEncoder::new(encoding),
             encoding_detector: EncodingMismatchDetector::new(encoding),
-            modem_consumer: ModemConsumer::new(),
+            modem_consumer: ModemConsumer::with_wake(Arc::new(move || modem_activity.notify())),
             shell_integration: TerminalShellIntegration::default(),
             serial_console_ingress: SerialConsoleIngress::default(),
             line_ending_ingress: LineEndingIngress::default(),
@@ -812,7 +826,10 @@ impl BleSession {
         if terminal_bytes.is_empty() {
             return;
         }
-        for kind in self.magic_scan.subscribed(self.output_capture.magic, &terminal_bytes) {
+        for kind in self
+            .magic_scan
+            .subscribed(self.output_capture.magic, &terminal_bytes)
+        {
             self.pending_events.push(TerminalEvent::MagicDetected(kind));
         }
         self.advance_display(if remote_output {
@@ -824,6 +841,12 @@ impl BleSession {
 
     fn process_terminal_output<'a>(&self, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
         apply_terminal_output_processor(&self.output_processor, bytes)
+    }
+
+    fn queue_modem_write(&mut self, transfer: &ModemTransfer, bytes: &[u8]) -> Result<()> {
+        self.write_protocol_bytes(bytes)?;
+        transfer.complete_server_write(bytes.len());
+        Ok(())
     }
 
     fn send_data(&mut self, bytes: Vec<u8>) -> Result<()> {
@@ -900,7 +923,7 @@ impl TerminalSessionBackend for BleSession {
         };
         let replies = {
             let mut term = self.term.lock();
-            term.resize_with_area(size,resize.area());
+            term.resize_with_area(size, resize.area());
             self.shell_integration
                 .reflow_command_marks(&term, |event| self.pending_events.push(event));
             self.engine.sync_graphics(&mut self.graphics)
@@ -954,7 +977,9 @@ impl TerminalSessionBackend for BleSession {
         self.close_token.cancel();
         if let Some(runtime) = self.runtime.take() {
             let worker = self.worker.take();
+            let ticket = oxideterm_workspace::shutdown::register();
             std::thread::spawn(move || {
+                let _ticket = ticket;
                 shutdown_ble_runtime(runtime, worker);
             });
         }
@@ -2129,6 +2154,7 @@ async fn run_ble_worker(
     mut gatt_rx: tokio::sync::mpsc::Receiver<BleGattCommand>,
     gatt_state: Arc<BleGattSharedState>,
     worker_tx: crate::backpressure::ByteBoundedSender<BleWorkerEvent>,
+    input_activity: crate::activity::TerminalActivitySender,
     close_token: tokio_util::sync::CancellationToken,
     i18n: oxideterm_i18n::I18n,
 ) {
@@ -2286,7 +2312,11 @@ async fn run_ble_worker(
                 _ = link_check.tick() => {
                     // `Err` means the platform cannot answer the query; only a
                     // definite `false` proves the peer is gone.
-                    if matches!(peripheral.is_connected().await, Ok(false)) {
+                    let connected = tokio::select! {
+                        _ = close_token.cancelled() => break,
+                        result = tokio::time::timeout(BLE_LINK_CHECK_INTERVAL, peripheral.is_connected()) => result,
+                    };
+                    if matches!(connected, Ok(Ok(false))) {
                         let _ = worker_tx.send_control(BleWorkerEvent::Closed);
                         break;
                     }
@@ -2361,6 +2391,10 @@ async fn run_ble_worker(
                 command = command_rx.recv() => {
                     match command {
                         Some(bytes) => {
+                            // Resume a modem frame deferred while the data queue was full.
+                            if command_rx.capacity() == 1 {
+                                input_activity.notify();
+                            }
                             // A stalled device write must not delay the close: the
                             // cancel branch releases the link without waiting out
                             // the blocked transport.

@@ -276,10 +276,10 @@ impl QuickCommandsView {
                         .apply_snapshot_json(&snapshot_json, QuickCommandImportStrategy::Rename)
                 });
                 if result.errors.is_empty() {
-                    let title = this
-                        .i18n
-                        .t("terminal.quick_commands.import_success")
-                        .replace("{{count}}", &result.imported.to_string());
+                    let title = this.i18n.t_count(
+                        "terminal.quick_commands.import_success",
+                        result.imported as u64,
+                    );
                     this.push_workspace_notice(
                         QuickCommandsNotice {
                             title,
@@ -352,7 +352,7 @@ impl QuickCommandsView {
                 .child(if modern {
                     div()
                         .size(px(40.0))
-                        .rounded(px(12.0))
+                        .rounded(px(self.tokens.radii.lg))
                         .bg(oxideterm_gpui_ui::control_soft_fill_color(&self.tokens))
                         .flex()
                         .items_center()
@@ -538,7 +538,7 @@ impl QuickCommandsView {
                     .group("quick-command-category")
                     .cursor_pointer()
                     .rounded(px(if modern {
-                        self.tokens.radii.md.max(8.0)
+                        self.tokens.radii.md
                     } else {
                         self.tokens.radii.md
                     }))

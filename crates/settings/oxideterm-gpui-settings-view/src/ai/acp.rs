@@ -181,10 +181,6 @@ impl AcpPage<'_> {
         self.i18n.t(key).replace("{{error}}", error)
     }
 
-    fn i18n_count(&self, key: &str, count: usize) -> String {
-        self.i18n.t(key).replace("{{count}}", &count.to_string())
-    }
-
     fn current_settings_input_value(&self, input: SettingsInput, _: &App) -> String {
         persisted_settings_input_value(self.settings, input).unwrap_or_default()
     }
@@ -200,7 +196,7 @@ impl AcpPage<'_> {
                 32.0
             }))
             .rounded(px(if modern {
-                self.tokens.radii.md.max(8.0)
+                self.tokens.radii.md
             } else {
                 self.tokens.radii.md
             }))
@@ -255,7 +251,8 @@ impl AcpPage<'_> {
                     .child(settings_ai_section_heading(
                         self.tokens,
                         self.i18n.t("ai.model_selector.custom_acp_agents"),
-                        self.i18n_count("settings_view.ai.acp_agents_summary", agent_count),
+                        self.i18n
+                            .t_count("settings_view.ai.acp_agents_summary", agent_count as u64),
                     ))
                     .child(
                         div()

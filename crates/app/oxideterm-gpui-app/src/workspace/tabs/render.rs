@@ -181,6 +181,7 @@ impl WorkspaceApp {
                 tooltip: Some(tooltip),
                 icon,
                 status,
+                env_color: self.tab_host.read(cx).tab_color(tab.id),
                 bell,
                 unread,
                 closeable: !onboarding || !locked,
@@ -210,6 +211,7 @@ impl WorkspaceApp {
                             cx,
                         ),
                         status: None,
+                        env_color: None,
                         bell: false,
                         unread: false,
                         closeable: false,
@@ -355,32 +357,30 @@ impl WorkspaceApp {
         let Some(snapshot) = self.tab_host.read(cx).close_confirm_snapshot() else {
             return div().into_any_element();
         };
-        let (title_key, description_key, other_tab_count) = match &snapshot.confirm {
-            TabCloseConfirm::ApplicationQuit => ("menu.quit", Some("menu.confirm_quit"), None),
-            TabCloseConfirm::Single { .. } | TabCloseConfirm::SshPane { .. } => (
+        let (title_key, description) = match &snapshot.confirm {
+            TabCloseConfirm::ApplicationQuit => ("menu.quit", self.i18n.t("menu.confirm_quit")),
+            TabCloseConfirm::Single { .. }
+            | TabCloseConfirm::SshPanes { .. }
+            | TabCloseConfirm::SshPane { .. } => (
                 "tabbar.confirm_close_terminal_title",
-                Some("tabbar.confirm_close_terminal_desc"),
-                None,
+                self.i18n.t("tabbar.confirm_close_terminal_desc"),
             ),
             TabCloseConfirm::LocalChildPane { .. }
+            | TabCloseConfirm::LocalChildPanes { .. }
             | TabCloseConfirm::LocalChildProcess { .. }
             | TabCloseConfirm::LocalChildProcessBatch { .. } => {
-                ("tabbar.child_process_warning", None, None)
+                ("tabbar.child_process_warning", String::new())
             }
             TabCloseConfirm::Other { tab_ids } => (
                 "tabbar.confirm_close_other_title",
-                Some("tabbar.confirm_close_other_desc"),
-                Some(tab_ids.len()),
+                self.i18n
+                    .t_count("tabbar.confirm_close_other_desc", tab_ids.len() as u64),
             ),
-        };
-        let description = match (description_key, other_tab_count) {
-            (Some(key), Some(count)) => self.i18n.t(key).replace("{{count}}", &count.to_string()),
-            (Some(key), None) => self.i18n.t(key),
-            (None, _) => String::new(),
         };
         let is_ssh_confirmation = matches!(
             &snapshot.confirm,
             TabCloseConfirm::Single { .. }
+                | TabCloseConfirm::SshPanes { .. }
                 | TabCloseConfirm::SshPane { .. }
                 | TabCloseConfirm::Other { .. }
         );

@@ -439,7 +439,25 @@ impl TerminalSession {
         encoding: TerminalEncoding,
         scrollback_lines: usize,
     ) -> std::result::Result<Self, SerialError> {
-        let audit = terminal_audit_context("serial", &config.port_path);
+        Self::serial_checked(
+            config.check_port()?,
+            cols,
+            rows,
+            graphics_options,
+            encoding,
+            scrollback_lines,
+        )
+    }
+
+    pub fn serial_checked(
+        config: CheckedSerialConfig,
+        cols: usize,
+        rows: usize,
+        graphics_options: GraphicsOptions,
+        encoding: TerminalEncoding,
+        scrollback_lines: usize,
+    ) -> std::result::Result<Self, SerialError> {
+        let audit = terminal_audit_context("serial", &config.config().port_path);
         let result = SerialSession::new(
             config,
             audit.clone(),
@@ -450,18 +468,7 @@ impl TerminalSession {
             scrollback_lines,
         );
         if result.is_err() {
-            let operation = oxideterm_audit::AuditOperation::in_context(
-                audit.as_ref(),
-                oxideterm_audit::AuditCategory::Connection,
-                "serial_connect",
-                None,
-            );
-            operation.finish(
-                oxideterm_audit::AuditOutcome::Failed,
-                oxideterm_audit::AuditEvidence::Lifecycle,
-                None,
-                None,
-            );
+            record_serial_open_failure(audit.as_ref());
         }
         Ok(Self {
             audit,
@@ -715,6 +722,22 @@ impl TerminalSession {
 
     pub fn set_unicode_width_policy(&mut self, policy: crate::UnicodeWidthPolicy) {
         self.backend.set_unicode_width_policy(policy);
+    }
+
+    pub fn standalone_transport_ready(&self) -> bool {
+        self.backend.console_connected()
+            || matches!(
+                self.mosh_connection_status(),
+                Some(MoshConnectionStatus::Connected)
+            )
+            || matches!(
+                self.et_connection_status(),
+                Some(EtConnectionStatus::Connected)
+            )
+    }
+
+    pub fn network_resumed(&mut self) {
+        self.backend.network_resumed();
     }
 
     pub fn mosh_connection_status(&self) -> Option<MoshConnectionStatus> {
@@ -1052,7 +1075,9 @@ impl TerminalSession {
         Ok(())
     }
 
-    pub fn maintenance_mode(&self) -> TermMode { self.backend.maintenance_mode() }
+    pub fn maintenance_mode(&self) -> TermMode {
+        self.backend.maintenance_mode()
+    }
 
     pub fn mode(&self) -> TermMode {
         self.backend.mode()
@@ -1119,7 +1144,7 @@ impl TerminalSession {
     }
 
     /// Queue UI geometry without requiring a synchronous local-history reflow.
-    pub fn request_measured_resize(&mut self,resize:TerminalResize)->Result<()>{
+    pub fn request_measured_resize(&mut self, resize: TerminalResize) -> Result<()> {
         self.backend.request_resize(resize)
     }
 
@@ -1219,10 +1244,59 @@ impl TerminalSession {
         self.backend.command_output_text(mark)
     }
 
+    /// A remount can race a long parser turn. Keep geometry valid until the
+    /// scheduler retries; no damage is consumed by this temporary frame.
+    pub fn initial_frame(
+        &self,
+        palette: &TerminalPalette,
+        cols: usize,
+        rows: usize,
+    ) -> (TerminalSnapshot, bool) {
+        if let Some(snapshot) = self.backend.try_initial_snapshot() {
+            return (snapshot, false);
+        }
+        use oxideterm_terminal_emulator::convert::{blank_snapshot_row, default_terminal_cell};
+        let size = TerminalSize {
+            cols,
+            rows,
+            cell_width: 0,
+            cell_height: 0,
+        };
+        let blank = default_terminal_cell(palette, &Default::default());
+        let row = blank_snapshot_row(size, 0, 0, blank);
+        let lines = (0..rows)
+            .map(|i| {
+                let mut r = row.clone();
+                r.absolute_line = i as i64;
+                r
+            })
+            .collect();
+        (
+            TerminalSnapshot {
+                generation: 0,
+                cols,
+                rows,
+                cursor_col: 0,
+                cursor_row: 0,
+                mouse_cursor: None,
+                cursor_shape: oxideterm_terminal_emulator::TerminalCursorShape::Hidden,
+                display_offset: 0,
+                scrollback_lines: 0,
+                lines,
+                row_reuse: None,
+                logical_context: Vec::new(),
+                images: Vec::new(),
+            },
+            true,
+        )
+    }
+
+    /// Observe the screen without advancing the pane's render baseline (e.g. MCP).
     pub fn snapshot(&self) -> TerminalSnapshot {
         self.backend.snapshot()
     }
 
+    /// Use only for a full frame that will replace the pane's snapshot immediately.
     pub fn snapshot_consuming_damage(&self) -> TerminalSnapshot {
         self.backend.snapshot_consuming_damage()
     }
@@ -1246,9 +1320,18 @@ impl TerminalSession {
     /// On success the caller must install the returned frame: its predecessor's
     /// row storage may have moved. A deferred capture never consumes the source.
     pub fn try_replace_render_snapshot(
-        &self, previous: &mut TerminalSnapshot, allow_defer: bool,
-    ) -> Option<(TerminalSnapshot, Option<crate::TerminalSelectionRange>, TermMode)> {
-        self.backend.try_render_from(oxideterm_terminal_emulator::convert::SnapshotSource::Retiring(previous), allow_defer)
+        &self,
+        previous: &mut TerminalSnapshot,
+        allow_defer: bool,
+    ) -> Option<(
+        TerminalSnapshot,
+        Option<crate::TerminalSelectionRange>,
+        TermMode,
+    )> {
+        self.backend.try_render_from(
+            oxideterm_terminal_emulator::convert::SnapshotSource::Retiring(previous),
+            allow_defer,
+        )
     }
 
     pub fn capture_logical_viewport(
@@ -1269,7 +1352,9 @@ impl TerminalSession {
     }
 
     /// Explicit pane close only. Process-wide shutdown must retain the resume slot.
-    pub fn forget_resume(&mut self)->Option<crate::resume::Update>{self.backend.forget_resume()}
+    pub fn forget_resume(&mut self) -> Option<crate::resume::Update> {
+        self.backend.forget_resume()
+    }
 
     pub fn shutdown(&mut self) {
         self.backend_lifetime.cancel();
@@ -1282,6 +1367,21 @@ impl TerminalSession {
     pub fn ssh_connection_handle(&self) -> Option<SshConnectionHandle> {
         self.backend.ssh_connection_handle()
     }
+}
+
+fn record_serial_open_failure(audit: Option<&oxideterm_audit::AuditContext>) {
+    oxideterm_audit::AuditOperation::in_context(
+        audit,
+        oxideterm_audit::AuditCategory::Connection,
+        "serial_connect",
+        None,
+    )
+    .finish(
+        oxideterm_audit::AuditOutcome::Failed,
+        oxideterm_audit::AuditEvidence::Lifecycle,
+        None,
+        None,
+    );
 }
 
 fn terminal_audit_context(protocol: &str, target: &str) -> Option<oxideterm_audit::AuditContext> {

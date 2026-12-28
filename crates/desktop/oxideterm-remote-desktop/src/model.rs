@@ -372,6 +372,10 @@ pub struct RemoteDesktopKeyboardOptions {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteDesktopSessionOptions {
+    /// None inherits the application default. During startup Some also
+    /// opts into decoder status messages from a compatible helper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_decode: Option<crate::VideoDecodePreference>,
     #[serde(default)]
     pub clipboard: RemoteDesktopClipboardOptions,
     #[serde(default)]
@@ -915,6 +919,10 @@ pub const REMOTE_DESKTOP_MAX_FRAME_UPDATE_BATCH_REGIONS: usize = 256;
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteDesktopFrame {
+    /// Local-only ticket. Never serialize a native resource into a v1 event.
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[serde(skip)]
+    pub native: Option<crate::graphics::NativeFrame>,
     pub size: RemoteDesktopSize,
     pub format: RemoteDesktopFrameFormat,
     #[serde(default)]
@@ -928,6 +936,8 @@ pub struct RemoteDesktopFrame {
 impl RemoteDesktopFrame {
     pub fn new(size: RemoteDesktopSize, format: RemoteDesktopFrameFormat, bytes: Vec<u8>) -> Self {
         Self {
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            native: None,
             size,
             format,
             graphics_epoch: 0,
@@ -957,11 +967,25 @@ impl RemoteDesktopFrame {
         Self::expected_len(self.size).is_some_and(|expected| expected == self.bytes.len())
     }
 
+    /// Native tickets are valid local bases, never inline codec payloads.
+    pub fn is_presentable(&self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        if let Some(native) = &self.native {
+            return self.bytes.is_empty()
+                && self.format == RemoteDesktopFrameFormat::Bgra8
+                && native.size() == self.size;
+        }
+        self.is_complete()
+    }
+
     pub fn apply_update(&mut self, update: &RemoteDesktopFrameUpdate) -> bool {
         if !self.can_apply_update(update) {
             return false;
         }
 
+        if let Some(draw) = update.draw {
+            return draw.apply(&mut self.bytes, self.size, update.rect);
+        }
         copy_rect_bytes(
             &mut self.bytes,
             self.size.width,
@@ -1009,6 +1033,9 @@ pub struct RemoteDesktopFrameUpdate {
     pub trace_id: Option<u64>,
     #[serde(default)]
     pub compression: RemoteDesktopFrameCompression,
+    /// Local operation; only the negotiated graphics stream may carry commands.
+    #[serde(skip)]
+    pub draw: Option<crate::graphics::Draw>,
     #[serde(with = "base64_frame_bytes")]
     pub bytes: Vec<u8>,
 }
@@ -1016,13 +1043,16 @@ pub struct RemoteDesktopFrameUpdate {
 impl RemoteDesktopFrameUpdate {
     /// A standalone, uncompressed desktop-sized update can also establish a new base.
     pub fn into_full_frame(self) -> Option<RemoteDesktopFrame> {
-        if self.compression != RemoteDesktopFrameCompression::None
+        if self.draw.is_some()
+            || self.compression != RemoteDesktopFrameCompression::None
             || self.rect != RemoteDesktopRect::new(0, 0, self.size.width, self.size.height)
             || !self.is_complete()
         {
             return None;
         }
         Some(RemoteDesktopFrame {
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            native: None,
             size: self.size,
             format: self.format,
             graphics_epoch: self.graphics_epoch,
@@ -1044,6 +1074,7 @@ impl RemoteDesktopFrameUpdate {
             graphics_epoch: 0,
             trace_id: None,
             compression: RemoteDesktopFrameCompression::None,
+            draw: None,
             bytes,
         }
     }
@@ -1063,13 +1094,21 @@ impl RemoteDesktopFrameUpdate {
     }
 
     pub fn is_complete(&self) -> bool {
+        if let Some(draw) = self.draw {
+            return self.bytes.is_empty()
+                && self.format == RemoteDesktopFrameFormat::Bgra8
+                && self.compression == RemoteDesktopFrameCompression::None
+                && draw.valid(self.size, self.rect);
+        }
         self.expected_len()
             .is_some_and(|expected| expected == self.bytes.len())
             && self.rect.fits_in(self.size)
     }
 
     pub fn merge(&mut self, incoming: &Self) -> bool {
-        if self.graphics_epoch != incoming.graphics_epoch
+        if self.draw.is_some()
+            || incoming.draw.is_some()
+            || self.graphics_epoch != incoming.graphics_epoch
             || self.size != incoming.size
             || self.format != incoming.format
             || self.compression != RemoteDesktopFrameCompression::None
@@ -1161,7 +1200,9 @@ impl RemoteDesktopFrameUpdate {
 
     // A failed merge leaves both buffers available for ordered delivery.
     pub(crate) fn merge_owned(&mut self, incoming: &mut Self) -> bool {
-        if self.size != incoming.size
+        if self.draw.is_some()
+            || incoming.draw.is_some()
+            || self.size != incoming.size
             || self.format != incoming.format
             || self.graphics_epoch != incoming.graphics_epoch
             || self.compression != RemoteDesktopFrameCompression::None
@@ -1240,6 +1281,15 @@ impl RemoteDesktopFrameUpdateBatch {
             return Err(incoming);
         }
 
+        if self
+            .updates
+            .iter()
+            .chain(&incoming.updates)
+            .any(|u| u.draw.is_some())
+        {
+            self.updates.extend(incoming.updates);
+            return Ok(());
+        }
         'next: for mut incoming_update in incoming.updates {
             for existing_update in self.updates.iter_mut().rev() {
                 if existing_update.merge_owned(&mut incoming_update) {

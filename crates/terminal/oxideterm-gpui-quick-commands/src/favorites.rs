@@ -94,7 +94,9 @@ impl Favorites<'_> {
                 .id("quick-bar-category")
                 .w(px(selector_width))
                 .h(px(28.0))
-                .when(modern, |trigger| trigger.rounded(px(8.0)))
+                .when(modern, |trigger| {
+                    trigger.rounded(px(self.tokens.radii.modern_row()))
+                })
                 .flex_none()
                 .role(gpui::Role::Button)
                 .aria_label(label)
@@ -147,7 +149,7 @@ impl Favorites<'_> {
                         .when(modern, |tag| {
                             tag.px(px(6.0))
                                 .h(px(22.0))
-                                .rounded(px(6.0))
+                                .rounded(px(self.tokens.radii.sm))
                                 .bg(oxideterm_gpui_ui::control_soft_fill_color(&self.tokens))
                         })
                         .text_size(px(10.0))
@@ -201,17 +203,16 @@ impl Favorites<'_> {
             .flex()
             .items_center()
             .pl(px(self.tokens.spacing.two))
-            .when_some(
-                oxideterm_gpui_ui::in_app_frosted_glass_blur(14.0),
-                |bar, radius| bar.backdrop_blur(radius),
-            )
-            .border_t_1()
-            .border_color(if modern {
-                oxideterm_gpui_ui::hairline_divider_color(&self.tokens, false)
-            } else {
-                self.border
+            .when(!modern, |bar| {
+                bar.when_some(
+                    oxideterm_gpui_ui::in_app_frosted_glass_blur(14.0),
+                    |bar, radius| bar.backdrop_blur(radius),
+                )
+                .border_t_1()
+                .border_color(self.border)
+                .bg(self.background)
             })
-            .bg(self.background)
+            .when(modern, |bar| bar.bg(rgba(0x00000000)))
             .child(selector)
             .child(
                 div()

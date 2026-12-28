@@ -66,6 +66,13 @@ pub(crate) fn reflow_blend_tau(dt_seconds: f32, tau_seconds: f32) -> f32 {
     1.0 - (-dt_seconds.max(0.0) / tau_seconds.max(0.001)).exp()
 }
 
+// Spatial pill/thumb glides need a slightly longer response (~190ms) and gentle
+// underdamping (zeta = 0.92) so the motion reads as a smooth physical glide
+// rather than a 5-frame snap.
+const GLIDE_BASELINE_MS: u64 = 190;
+const GLIDE_SETTLE_RESPONSE: f32 = 5.2;
+const GLIDE_DAMPING_RATIO: f32 = 0.92;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExitPresence {
     phase: ExitPhase,
@@ -285,6 +292,28 @@ pub fn phase_spatial_spring(
     } else {
         SpringPlayback::Completed
     })
+}
+
+/// Physical spring tuned for sliding thumbs and active selection pills (switches,
+/// segmented controls, and rail indicators). Retains velocity across rapid
+/// clicks and collapses to an instant settle when spatial motion is disabled.
+pub fn glide_spring(tokens: &ThemeTokens, target: f32) -> SpringAnimation<f32> {
+    let seconds = scaled_duration(tokens, GLIDE_BASELINE_MS)
+        .as_secs_f32()
+        .max(0.001);
+    let frequency = GLIDE_SETTLE_RESPONSE / seconds;
+    let config = SpringConfig::new(
+        frequency * frequency,
+        2.0 * GLIDE_DAMPING_RATIO * frequency,
+        1.0,
+    );
+    SpringAnimation::new(config).to(target).playback(
+        if tokens.motion.enabled && tokens.motion.spatial_enabled {
+            SpringPlayback::Running
+        } else {
+            SpringPlayback::Completed
+        },
+    )
 }
 
 /// GPUI fades individual primitives; fading the surface alone exposes its own

@@ -102,6 +102,24 @@ impl IdeWorkspaceEntity {
             .map(|entry| entry.modal.clone())
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub fn has_unsaved_changes(&self, cx: &mut App) -> bool {
+        self.surfaces_by_tab.values().any(|entry| {
+            entry
+                .surface
+                .update(cx, |surface, cx| surface.has_unsaved_changes(cx))
+        })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn release_sessions(&self, cx: &mut App) {
+        for entry in self.surfaces_by_tab.values() {
+            entry
+                .surface
+                .update(cx, |surface, cx| surface.release_remote_session(cx));
+        }
+    }
+
     pub fn open_project_count(&self, cx: &App) -> usize {
         // Count actual project owners, including inline and detached surfaces, rather than AI consumers.
         self.surfaces_by_tab
@@ -411,15 +429,36 @@ impl IdeWorkspaceEntity {
         &mut self,
         node_ids: &[NodeId],
         cx: &mut Context<Self>,
-    ) -> Option<ReconnectIdeSnapshot> {
+    ) -> Vec<(u64, ReconnectIdeSnapshot)> {
         self.surfaces_by_tab
-            .values()
-            .filter(|entry| node_ids.contains(&entry.node_id))
-            .find_map(|entry| {
+            .iter()
+            .filter(|(_, entry)| node_ids.contains(&entry.node_id))
+            .filter_map(|(id, entry)| {
                 entry
                     .surface
                     .update(cx, |surface, cx| surface.reconnect_snapshot(cx))
+                    .map(|snapshot| (*id, snapshot))
             })
+            .collect()
+    }
+
+    pub fn restore_captured_project(
+        &mut self,
+        tab: u64,
+        token: String,
+        snapshot: ReconnectIdeSnapshot,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(entry) = self.surfaces_by_tab.get(&tab) else {
+            return false;
+        };
+        if entry.node_id.0 != snapshot.connection_id {
+            return false;
+        }
+        entry.surface.update(cx, |surface, cx| {
+            surface.project_root_path().as_deref() == Some(snapshot.project_path.as_str())
+                && surface.restore_reconnect_snapshot(snapshot, token, cx)
+        })
     }
 
     pub fn restore_existing_for_reconnect(

@@ -169,7 +169,7 @@ pub fn ai_chat_input_frame(tokens: &ThemeTokens, focused: bool) -> Div {
     let modern = tokens.is_modern_shell();
     let theme = tokens.ui;
     let radius = if modern {
-        tokens.radii.lg.max(10.0)
+        tokens.radii.modern_menu()
     } else {
         tokens.radii.lg
     };
@@ -183,12 +183,12 @@ pub fn ai_chat_input_frame(tokens: &ThemeTokens, focused: bool) -> Div {
         crate::surface::control_field_fill_color(tokens)
     };
     let idle_border = if modern {
-        rgba((theme.border_strong << 8) | if theme.is_light() { 0x99 } else { 0x80 })
+        crate::surface::modern_popover_border_color(tokens)
     } else {
         crate::surface::control_border_color(tokens)
     };
     // The frame owns the only input surface; editor and footer remain transparent.
-    // Use `radii.lg` (or 14px in Modern) so nested send/stop buttons remain concentric.
+    // Use `modern_menu()` in Modern so nested send/stop capsules stay concentric.
     div()
         .relative()
         .w_full()
@@ -203,6 +203,9 @@ pub fn ai_chat_input_frame(tokens: &ThemeTokens, focused: bool) -> Div {
             idle_border
         })
         .bg(fill)
+        .when(modern, |frame| {
+            frame.shadow(crate::surface::modern_pill_shadow(tokens))
+        })
 }
 
 pub fn ai_chat_input_editor(tokens: &ThemeTokens, editor: impl IntoElement) -> Div {
@@ -272,14 +275,18 @@ pub fn ai_send_button(
         (rgb(tokens.ui.accent), rgb(tokens.ui.accent_text))
     };
     div()
-        .px(px(tokens.spacing.two + tokens.spacing.one / 2.0))
+        .px(px(if modern {
+            10.0
+        } else {
+            tokens.spacing.two + tokens.spacing.one / 2.0
+        }))
         .py(px(if modern {
             tokens.spacing.one
         } else {
             tokens.spacing.one / 2.0
         }))
         .rounded(px(if modern {
-            tokens.radii.md.max(8.0)
+            tokens.radii.modern_capsule(24.0)
         } else {
             tokens.radii.md
         }))
@@ -305,13 +312,22 @@ pub fn ai_stop_button(
     icon: impl IntoElement,
     focus_visible: bool,
 ) -> Div {
+    let modern = tokens.is_modern_shell();
     div()
         .flex()
         .items_center()
         .gap(px(tokens.spacing.one))
-        .px(px(tokens.spacing.two))
-        .py(px(tokens.spacing.one / 2.0))
-        .rounded(px(tokens.radii.md))
+        .px(px(if modern { 9.0 } else { tokens.spacing.two }))
+        .py(px(if modern {
+            tokens.spacing.one
+        } else {
+            tokens.spacing.one / 2.0
+        }))
+        .rounded(px(if modern {
+            tokens.radii.modern_capsule(24.0)
+        } else {
+            tokens.radii.md
+        }))
         .bg(tone_bg(tokens, AiTone::Red, AI_CHIP_BG_ALPHA))
         .text_color(rgb(tokens.ui.error))
         .text_size(px(ai_text_2xs(tokens)))
@@ -445,7 +461,7 @@ pub fn ai_message_body(
         .mt(px(tokens.spacing.one))
         .when(role == AiMessageRole::User, |body| {
             body.rounded(px(if modern {
-                tokens.radii.lg.max(10.0)
+                tokens.radii.lg
             } else {
                 tokens.radii.md
             }))

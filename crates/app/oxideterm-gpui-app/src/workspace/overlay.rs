@@ -1388,10 +1388,22 @@ impl WorkspaceOverlayEntity {
 }
 
 fn render_zen_hint(tokens: &ThemeTokens, label: &str) -> AnyElement {
+    let modern = tokens.is_modern_shell();
+    let card_radius = if modern {
+        tokens.radii.modern_toast_pill()
+    } else {
+        tokens.radii.md
+    };
+    let card_border = if modern {
+        oxideterm_gpui_ui::surface::modern_popover_border_color(tokens)
+    } else {
+        rgb(tokens.ui.border)
+    };
     let card = div()
-        .rounded(px(tokens.radii.md))
+        .rounded(px(card_radius))
+        .when(modern, |card| card.clip_rounded())
         .border_1()
-        .border_color(rgb(tokens.ui.border))
+        .border_color(card_border)
         .bg(rgba((tokens.ui.bg_elevated << 8) | 0xe6))
         .px(px(16.0))
         .py(px(8.0))
@@ -1424,10 +1436,22 @@ fn render_terminal_font_size_hud(
     mono_font_family: SharedString,
     font_size: i64,
 ) -> AnyElement {
+    let modern = tokens.is_modern_shell();
+    let card_radius = if modern {
+        tokens.radii.modern_toast_pill()
+    } else {
+        tokens.radii.sm
+    };
+    let card_border = if modern {
+        oxideterm_gpui_ui::surface::modern_popover_border_color(tokens)
+    } else {
+        rgb(tokens.ui.border)
+    };
     let card = div()
-        .rounded(px(tokens.radii.sm))
+        .rounded(px(card_radius))
+        .when(modern, |card| card.clip_rounded())
         .border_1()
-        .border_color(rgb(tokens.ui.border))
+        .border_color(card_border)
         .bg(rgba(
             (tokens.ui.bg_elevated << 8) | TERMINAL_FONT_SIZE_HUD_BACKGROUND_ALPHA,
         ))
@@ -1822,7 +1846,9 @@ mod tests {
         let workspace = shell.read_with(cx, |shell, _| shell.session_entity());
         let directory = fixture_dir.join("saved-working-directory");
         fs::create_dir(&directory).unwrap();
-        let attempts = cx.update(|window, cx| {
+        let overlay = workspace.read_with(cx, |workspace, _| workspace.overlay.clone());
+        let initial = std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
+        let observation = cx.update(|window, cx| {
             workspace.update(cx, |workspace, cx| {
                 workspace
                     .tokens
@@ -1919,22 +1945,10 @@ mod tests {
                     );
                     assert!(!workspace.command_palette.read(cx).is_open(), "{query}");
                 }
-                // Neither asynchronous gate can deliver until this window update returns.
+                // Both opens must join the in-flight profile reads before this update returns.
                 for id in [direct_id.as_str(), "routed"] {
-                    let before = workspace
-                        .overlay
-                        .read(cx)
-                        .progress
-                        .cards()
-                        .keys()
-                        .cloned()
-                        .collect::<Vec<_>>();
+                    assert!(workspace.tab_host.read(cx).saved_starts.contains_key(id));
                     workspace.open_saved_connection(id, window, cx);
-                    let cards = workspace.overlay.read(cx).progress.cards();
-                    assert!(
-                        before.iter().all(|attempt| cards.contains_key(attempt)),
-                        "duplicate open restarted preflight for {id}"
-                    );
                 }
                 assert!(
                     workspace
@@ -1987,30 +2001,68 @@ mod tests {
                         .as_deref(),
                     Some("Saved SSH handshake failed")
                 );
-                // Enter must publish the initial card before any worker result can reach the window.
-                let overlay = workspace.overlay.read(cx);
-                let card = |label: &str| {
-                    overlay
-                        .progress
-                        .cards()
-                        .values()
-                        .filter_map(|card| card.displayed.as_ref())
-                        .find(|event| event.label.as_deref() == Some(label))
-                        .unwrap_or_else(|| panic!("no visible card for {label}"))
-                };
-                let missing = card("Palette missing key");
-                assert_eq!(missing.status, ConnectionTraceStatus::Failed);
-                assert_eq!(missing.detail.as_deref(), Some("No default SSH key found"));
-                ["Palette preflight", "Palette jump gate"].map(|label| {
-                    let event = card(label);
-                    assert_eq!(event.status, ConnectionTraceStatus::Running);
-                    assert_eq!(event.detail.as_deref(), Some("Preparing connection"));
-                    event.attempt_id.clone()
-                })
+                // Observe the first displayed state, before either real worker can replace
+                // it with its exit code. Exercise duplicate opens during preflight too.
+                let observed = initial.clone();
+                cx.observe_in(
+                    &workspace.overlay,
+                    window,
+                    move |ws, overlay, window, cx| {
+                        for (label, id) in [
+                            ("Palette preflight", direct_id.as_str()),
+                            ("Palette jump gate", "routed"),
+                        ] {
+                            let mut seen = observed.borrow_mut();
+                            if seen.contains_key(label) {
+                                continue;
+                            }
+                            let cards = overlay.read(cx).progress.cards();
+                            let Some(event) = cards
+                                .values()
+                                .filter_map(|card| card.displayed.as_ref())
+                                .find(|event| event.label.as_deref() == Some(label))
+                            else {
+                                continue;
+                            };
+                            assert_eq!(event.status, ConnectionTraceStatus::Running);
+                            assert_eq!(event.detail.as_deref(), Some("Preparing connection"));
+                            seen.insert(label, event.attempt_id.clone());
+                            let before = cards.keys().cloned().collect::<Vec<_>>();
+                            ws.open_saved_connection(id, window, cx);
+                            let cards = overlay.read(cx).progress.cards();
+                            assert!(
+                                before.iter().all(|attempt| cards.contains_key(attempt)),
+                                "duplicate open restarted preflight for {id}"
+                            );
+                            assert!(
+                                !ws.tab_host.read(cx).saved_starts.contains_key(id),
+                                "duplicate open scheduled another profile read for {id}"
+                            );
+                        }
+                    },
+                )
             })
         });
         cx.run_until_parked();
-        let overlay = workspace.read_with(cx, |workspace, _| workspace.overlay.clone());
+        drop(observation);
+        let attempts = ["Palette preflight", "Palette jump gate"].map(|label| {
+            initial
+                .borrow()
+                .get(label)
+                .unwrap_or_else(|| panic!("no visible card for {label}"))
+                .clone()
+        });
+        overlay.read_with(cx, |overlay, _| {
+            let missing = overlay
+                .progress
+                .cards()
+                .values()
+                .filter_map(|card| card.displayed.as_ref())
+                .find(|event| event.label.as_deref() == Some("Palette missing key"))
+                .expect("no visible card for Palette missing key");
+            assert_eq!(missing.status, ConnectionTraceStatus::Failed);
+            assert_eq!(missing.detail.as_deref(), Some("No default SSH key found"));
+        });
         overlay.read_with(cx, |overlay, _| {
             assert_eq!(
                 overlay

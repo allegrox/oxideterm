@@ -27,7 +27,7 @@ impl RemoteDesktopSessionEntity {
             "read_only": snapshot.read_only,
             "has_frame": snapshot.has_frame,
             "graphics_epoch": snapshot.graphics_epoch,
-            "frame_generation": snapshot.frame_generation,
+            "frame_generation": self.latest_desktop_generation(),
             "pending_resize": snapshot.pending_resize,
             "provider_capabilities": self.provider.capabilities,
             "negotiated_capabilities": snapshot.negotiated_capabilities,
@@ -42,8 +42,39 @@ impl RemoteDesktopSessionEntity {
         })
     }
 
-    pub fn public_mcp_frame_snapshot(&self) -> Option<crate::RemoteDesktopFrameSnapshot> {
-        self.state.frame_snapshot()
+    pub(super) fn latest_desktop_generation(&self) -> Option<u64> {
+        self.compositor
+            .as_ref()
+            .map(|c| c.generation())
+            .filter(|g| *g != 0)
+            .or_else(|| self.state.snapshot().frame_generation)
+    }
+
+    /// The compositor services capture between complete batches, independently of paint.
+    pub fn request_public_mcp_frame(
+        &self,
+        cx: &App,
+    ) -> Task<Result<crate::RemoteDesktopFrameSnapshot, String>> {
+        self.request_public_mcp_frame_after(None, cx)
+    }
+
+    /// Unchanged or oversized frames carry only metadata. The MCP host still
+    /// decides the response and audit outcome, in that order of precedence.
+    pub fn request_public_mcp_frame_after(
+        &self,
+        after_generation: Option<u64>,
+        cx: &App,
+    ) -> Task<Result<crate::RemoteDesktopFrameSnapshot, String>> {
+        if let Some(compositor) = &self.compositor {
+            return compositor.snapshot(after_generation, cx);
+        }
+        // Static sessions can still own a completed frame after input stops.
+        let snapshot = self.state.begin_composition();
+        cx.background_spawn(async move {
+            snapshot
+                .snapshot(after_generation)
+                .ok_or_else(|| "The remote desktop has not produced a framebuffer".into())
+        })
     }
 
     pub fn attach_public_mcp_frame_observer(&mut self, cx: &mut Context<Self>) {

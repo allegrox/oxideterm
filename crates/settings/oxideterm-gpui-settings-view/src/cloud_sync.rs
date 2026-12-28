@@ -224,6 +224,7 @@ pub fn render_panel(
     let theme = tokens.ui;
     let padding = tokens.metrics.settings_content_padding;
     let gap = tokens.metrics.settings_page_gap;
+    let content_max_width = tokens.metrics.settings_content_max_width;
     div()
         .relative()
         .size_full()
@@ -253,7 +254,17 @@ pub fn render_panel(
                         .when(section != CloudSyncSection::Header, |item| {
                             item.line_height(px(CLOUD_SYNC_BODY_LINE_HEIGHT))
                         })
-                        .child(content.child(body))
+                        .child(
+                            content.child(
+                                // Match the shared settings reading measure on wide viewports.
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .max_w(px(content_max_width))
+                                    .mx_auto()
+                                    .child(body),
+                            ),
+                        )
                         .into_any_element()
                 })),
         )
@@ -820,7 +831,8 @@ impl CloudPage<'_> {
         if !behavior_rows.is_empty() {
             card = card
                 .child(div().w_full().h(px(1.0)).bg(rgb(theme.border)))
-                .child(cloud_sync_form_grid(behavior_rows));
+                // The checkbox shares the control line with a labeled select.
+                .child(cloud_sync_form_grid(behavior_rows).items_end());
         }
         cloud_sync_titled_card(
             &self.tokens,

@@ -79,6 +79,37 @@ impl MoshPluginSessions {
         }
     }
 
+    /// Let the terminal request a graceful close before cancelling a stuck bootstrap.
+    pub fn block_new_sessions(&self) {
+        self.state.lock().unwrap().blocked = true;
+    }
+
+    pub fn finish_shutdown(&self, deadline: std::time::Instant) -> bool {
+        let grace = deadline.saturating_duration_since(std::time::Instant::now());
+        let (state, _) = self
+            .completed
+            .wait_timeout_while(
+                self.state.lock().unwrap(),
+                grace.saturating_sub(std::time::Duration::from_secs(1)),
+                |s| !s.active.is_empty(),
+            )
+            .unwrap();
+        if state.active.is_empty() {
+            return true;
+        }
+        drop(state);
+        self.set_available(false);
+        let (state, _) = self
+            .completed
+            .wait_timeout_while(
+                self.state.lock().unwrap(),
+                deadline.saturating_duration_since(std::time::Instant::now()),
+                |s| !s.active.is_empty(),
+            )
+            .unwrap();
+        state.active.is_empty()
+    }
+
     pub fn stop(self: &Arc<Self>) -> std::thread::JoinHandle<()> {
         self.set_available(false);
         let sessions = self.clone();
@@ -148,10 +179,20 @@ impl Drop for Registration {
 }
 
 pub struct MoshSessionClient {
+    network_resume: bool,
     command_tx: mpsc::Sender<Request>,
     event_rx: mpsc::Receiver<QueuedEvent>,
 }
 impl MoshSessionClient {
+    pub async fn network_resumed(&self) -> Result<(), MoshSessionCommandError> {
+        if self.network_resume {
+            self.command_tx
+                .send(Request::NetworkResume)
+                .await
+                .map_err(|_| MoshSessionCommandError::Closed)?;
+        }
+        Ok(())
+    }
     pub async fn send_input_for_prediction(
         &self,
         prediction_id: u64,
@@ -293,14 +334,15 @@ pub async fn start_mosh_session(
         match wire::read_frame::<_, Event>(&mut stdout).await? {
             Event::Ready {
                 version: wire::PROTOCOL_VERSION,
-            } => Ok(()),
+                network_resume,
+            } => Ok(network_resume),
             _ => Err(std::io::Error::other("Mosh plugin handshake failed")),
         }
     };
     let result = tokio::select! {
         _ = registry_cancel.changed() => Err(MoshSessionStartError::Unavailable),
         result = tokio::time::timeout(Duration::from_secs(10), handshake) => match result {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(supported)) => Ok(supported),
             Ok(Err(error)) => {
                 tracing::warn!(
                     pid = child_pid,
@@ -321,11 +363,14 @@ pub async fn start_mosh_session(
         },
     };
     drop(start);
-    if let Err(error) = result {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return Err(error);
-    }
+    let network_resume = match result {
+        Ok(v) => v,
+        Err(error) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(error);
+        }
+    };
     tracing::info!(
         pid = child_pid,
         remote_port,
@@ -367,6 +412,7 @@ pub async fn start_mosh_session(
     });
     Ok((
         MoshSessionClient {
+            network_resume,
             command_tx: command_tx.clone(),
             event_rx,
         },

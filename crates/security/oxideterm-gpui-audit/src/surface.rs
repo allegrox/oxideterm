@@ -776,7 +776,7 @@ impl AuditView {
                                     .w_full()
                                     .max_h(px(220.0))
                                     .rounded(px(if modern {
-                                        self.tokens.radii.md.max(8.0)
+                                        self.tokens.radii.md
                                     } else {
                                         self.tokens.radii.md
                                     }))
@@ -900,7 +900,11 @@ impl AuditView {
                     cx.stop_propagation();
                 }),
             )
-            .child(overlay_content_boundary(card));
+            .child(oxideterm_gpui_ui::modal::dialog_enter(
+                &self.tokens,
+                "audit-confirm-dialog",
+                overlay_content_boundary(card),
+            ));
 
         Some(
             gpui::deferred(modal)

@@ -5,9 +5,8 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 use crate::{
@@ -24,7 +23,6 @@ const MAX_POOLED_BUFFERS: usize = 4;
 const MAX_BASE_FRAME_BYTES: usize = RemoteDesktopSize::MAX_DIMENSION as usize
     * RemoteDesktopSize::MAX_DIMENSION as usize
     * RemoteDesktopFrameFormat::Rgba8.bytes_per_pixel();
-const FRAME_PRESENTATION_INTERVAL: Duration = Duration::from_millis(16);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RemoteDesktopFrameQueuePush {
@@ -150,7 +148,9 @@ impl RemoteDesktopFrameQueue {
             let epoch_changed = self
                 .active_graphics_epoch
                 .is_some_and(|e| e != delta.graphics_epoch);
-            let changed = epoch_changed || self.surface_size.is_some_and(|s| s != delta.size);
+            let changed = epoch_changed
+                || self.surface_size.is_some_and(|s| s != delta.size)
+                || (self.surface_size.is_none() && event.has_draw_commands());
             self.active_graphics_epoch = Some(delta.graphics_epoch);
             self.surface_size = Some(delta.size);
             if changed || self.base_state != BaseState::Streaming {
@@ -173,7 +173,7 @@ impl RemoteDesktopFrameQueue {
         }
 
         let incoming_bytes = frame_event_bytes(&event);
-        if defer_pixels {
+        if defer_pixels || event.has_draw_commands() {
             // Visible updates retain their original order and buffer ownership.
             // Their total size is additive; never walk a growing tail here.
             self.queued_dirty_bytes = self.queued_dirty_bytes.saturating_add(incoming_bytes);
@@ -183,7 +183,12 @@ impl RemoteDesktopFrameQueue {
                     RemoteDesktopHelperEvent::FrameUpdateBatch { batch: next },
                 ) if batch.updates.len() + next.updates.len()
                     <= REMOTE_DESKTOP_MAX_FRAME_UPDATE_BATCH_REGIONS
-                    && batch.updates[0].format == next.updates[0].format =>
+                    && batch.updates[0].format == next.updates[0].format
+                    && !batch
+                        .updates
+                        .iter()
+                        .chain(&next.updates)
+                        .any(|u| u.draw.is_some()) =>
                 {
                     batch.updates.extend(next.updates);
                 }
@@ -296,8 +301,8 @@ pub struct RemoteDesktopFrameDeliverySlot {
     queue: Arc<Mutex<RemoteDesktopFrameQueue>>,
     ready_queued: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
-    last_presented_at: Arc<Mutex<Option<Instant>>>,
     frame_buffer_pool: Arc<Mutex<Vec<Arc<Vec<u8>>>>>,
+    shared_bytes: Arc<AtomicU64>,
 }
 
 impl Default for RemoteDesktopFrameDeliverySlot {
@@ -306,13 +311,23 @@ impl Default for RemoteDesktopFrameDeliverySlot {
             queue: Arc::new(Mutex::new(RemoteDesktopFrameQueue::default())),
             ready_queued: Arc::new(AtomicBool::new(false)),
             visible: Arc::new(AtomicBool::new(true)),
-            last_presented_at: Arc::new(Mutex::new(None)),
             frame_buffer_pool: Arc::default(),
+            shared_bytes: Arc::default(),
         }
     }
 }
 
 impl RemoteDesktopFrameDeliverySlot {
+    /// Pixel bytes transferred out of band, excluding descriptors and L0 spill.
+    pub fn shared_frame_bytes(&self) -> u64 {
+        self.shared_bytes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    pub(crate) fn record_shared_frame(&self, len: usize) {
+        self.shared_bytes.fetch_add(len as u64, Ordering::Relaxed);
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -394,13 +409,14 @@ impl RemoteDesktopFrameDeliverySlot {
         // allocation instead of patching a second frame under the queue lock.
         let event = match event {
             RemoteDesktopHelperEvent::FrameUpdate { update }
-                if update.rect
-                    == crate::RemoteDesktopRect::new(
-                        0,
-                        0,
-                        update.size.width,
-                        update.size.height,
-                    )
+                if update.draw.is_none()
+                    && update.rect
+                        == crate::RemoteDesktopRect::new(
+                            0,
+                            0,
+                            update.size.width,
+                            update.size.height,
+                        )
                     && update.is_complete()
                     && update.compression == crate::RemoteDesktopFrameCompression::None =>
             {
@@ -412,7 +428,8 @@ impl RemoteDesktopFrameDeliverySlot {
                 // A full region is a new base even in a batch. Apply only its
                 // ordered suffix on the producer, outside the delivery lock.
                 if let Some(index) = batch.updates.iter().rposition(|update| {
-                    update.compression == crate::RemoteDesktopFrameCompression::None
+                    update.draw.is_none()
+                        && update.compression == crate::RemoteDesktopFrameCompression::None
                         && update.rect
                             == crate::RemoteDesktopRect::new(
                                 0,
@@ -489,7 +506,7 @@ impl RemoteDesktopFrameDeliverySlot {
         if queue.presenting.len() == 0
             && matches!(
                 queue.frames.front(),
-                Some(RemoteDesktopHelperEvent::FrameUpdateBatch { .. })
+                Some(RemoteDesktopHelperEvent::FrameUpdateBatch { batch }) if !batch.updates.iter().any(|u| u.draw.is_some())
             )
             && let Some(RemoteDesktopHelperEvent::FrameUpdateBatch { batch }) =
                 queue.frames.pop_front()
@@ -537,24 +554,6 @@ impl RemoteDesktopFrameDeliverySlot {
     pub fn mark_frame_ready_queued(&self) -> bool {
         !self.ready_queued.swap(true, Ordering::AcqRel)
     }
-
-    pub fn mark_frame_presented(&self) {
-        if let Ok(mut last_presented_at) = self.last_presented_at.lock() {
-            *last_presented_at = Some(Instant::now());
-        }
-    }
-
-    pub fn next_frame_ready_delay(&self) -> Duration {
-        let now = Instant::now();
-        let Ok(last_presented_at) = self.last_presented_at.lock() else {
-            return Duration::ZERO;
-        };
-        let Some(previous_presented_at) = *last_presented_at else {
-            return Duration::ZERO;
-        };
-        FRAME_PRESENTATION_INTERVAL
-            .saturating_sub(now.saturating_duration_since(previous_presented_at))
-    }
 }
 
 pub fn is_remote_desktop_frame_event(event: &RemoteDesktopHelperEvent) -> bool {
@@ -590,9 +589,23 @@ fn recovery_frame(event: RemoteDesktopHelperEvent) -> Option<crate::RemoteDeskto
 
 fn frame_event_bytes(event: &RemoteDesktopHelperEvent) -> usize {
     match event {
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        RemoteDesktopHelperEvent::Frame { frame } if frame.native.is_some() => {
+            crate::RemoteDesktopFrame::expected_len(frame.size).unwrap_or(usize::MAX)
+        }
         RemoteDesktopHelperEvent::Frame { frame } => frame.bytes.len(),
         RemoteDesktopHelperEvent::FrameUpdate { update } => update.bytes.len(),
-        RemoteDesktopHelperEvent::FrameUpdateBatch { batch } => batch.byte_len(),
+        RemoteDesktopHelperEvent::FrameUpdateBatch { batch } => batch
+            .updates
+            .iter()
+            .map(|u| {
+                if u.draw.is_some() {
+                    u.expected_len().unwrap_or_default() / 4
+                } else {
+                    u.bytes.len()
+                }
+            })
+            .fold(0, usize::saturating_add),
         RemoteDesktopHelperEvent::FrameStreamReset { .. } => 0,
         _ => 0,
     }
@@ -840,16 +853,6 @@ mod tests {
             Some(RemoteDesktopHelperEvent::FrameStreamReset { graphics_epoch: 1 })
         );
         assert!(!slot.complete_delivery());
-    }
-
-    #[test]
-    fn slot_delays_ready_after_a_recent_presentation() {
-        let slot = RemoteDesktopFrameDeliverySlot::new();
-        slot.mark_frame_presented();
-
-        let delay = slot.next_frame_ready_delay();
-        assert!(delay > Duration::ZERO);
-        assert!(delay <= FRAME_PRESENTATION_INTERVAL);
     }
 
     #[test]

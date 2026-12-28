@@ -42,7 +42,9 @@ impl WorkspaceApp {
         let compact = dialog_width < VERSION_MIGRATION_COMPACT_WIDTH;
 
         oxideterm_gpui_ui::modal::dialog_backdrop()
-            .child(
+            .child(oxideterm_gpui_ui::modal::dialog_enter(
+                &self.tokens,
+                "version-migration-dialog",
                 oxideterm_gpui_ui::modal_container(&self.tokens)
                     .w(px(dialog_width))
                     .h(px(dialog_height))
@@ -65,7 +67,7 @@ impl WorkspaceApp {
                             .child(self.version_migration_page(compact, cx)),
                     )
                     .child(self.version_migration_footer(cx)),
-            )
+            ))
             .into_any_element()
     }
 
@@ -81,7 +83,13 @@ impl WorkspaceApp {
             .border_color(rgb(self.tokens.ui.border))
             // GPUI's overflow mask is rectangular, so the painted edge child
             // must own the dialog shell's inner top corners explicitly.
-            .rounded_t(px(rounded_shell_child_radius(self.tokens.radii.md)))
+            .rounded_t(px(rounded_shell_child_radius(
+                if self.tokens.is_modern_shell() {
+                    self.tokens.radii.modern_modal()
+                } else {
+                    self.tokens.radii.md
+                },
+            )))
             .bg(rgb(self.tokens.ui.bg_panel));
 
         if !compact {

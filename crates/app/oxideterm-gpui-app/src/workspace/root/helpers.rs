@@ -58,10 +58,15 @@ pub(in crate::workspace) fn root_locale_from_settings(language: Language) -> Loc
         Language::En => Locale::En,
         Language::EsEs => Locale::EsEs,
         Language::FrFr => Locale::FrFr,
+        Language::Id => Locale::Id,
         Language::It => Locale::It,
         Language::Ja => Locale::Ja,
         Language::Ko => Locale::Ko,
+        Language::Pl => Locale::Pl,
         Language::PtBr => Locale::PtBr,
+        Language::Ru => Locale::Ru,
+        Language::Tr => Locale::Tr,
+        Language::Uk => Locale::Uk,
         Language::Vi => Locale::Vi,
         Language::ZhCn => Locale::ZhCn,
         Language::ZhTw => Locale::ZhTw,
@@ -74,10 +79,15 @@ pub(in crate::workspace) fn settings_language_from_locale(locale: Locale) -> Lan
         Locale::En => Language::En,
         Locale::EsEs => Language::EsEs,
         Locale::FrFr => Language::FrFr,
+        Locale::Id => Language::Id,
         Locale::It => Language::It,
         Locale::Ja => Language::Ja,
         Locale::Ko => Language::Ko,
+        Locale::Pl => Language::Pl,
         Locale::PtBr => Language::PtBr,
+        Locale::Ru => Language::Ru,
+        Locale::Tr => Language::Tr,
+        Locale::Uk => Language::Uk,
         Locale::Vi => Language::Vi,
         Locale::ZhCn => Language::ZhCn,
         Locale::ZhTw => Language::ZhTw,
@@ -1200,6 +1210,9 @@ impl WorkspaceApp {
     }
 
     pub(in crate::workspace) fn enqueue_session_tree_snapshot(&self) -> bool {
+        if self.session_retention.shutting_down || self.session_retention.removing_batch {
+            return false;
+        }
         // Build the disk projection inside the SSH runtime so secret-bearing
         // configs and endpoint tokens are never cloned into an app snapshot.
         let persisted = self.node_router.export_persistence_snapshot();
@@ -1210,9 +1223,25 @@ impl WorkspaceApp {
             .lock()
             .replace((path, persisted))
             .is_none()
+            || self
+                .session_retention
+                .tree_writer
+                .failed
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(in crate::workspace) fn schedule_tree_write(&self) {
+        if self.enqueue_session_tree_snapshot() {
+            let writer = self.session_retention.tree_writer.clone();
+            self.forwarding_runtime
+                .spawn_blocking(move || writer.flush());
+        }
     }
 
     pub(in crate::workspace) fn persist_session_tree_snapshot(&self) {
+        if self.session_retention.removing_batch {
+            return;
+        }
         self.enqueue_session_tree_snapshot();
         self.session_retention.tree_writer.flush();
     }
@@ -1220,25 +1249,33 @@ impl WorkspaceApp {
 
 #[derive(Default)]
 pub(in crate::workspace) struct SessionTreeWriter {
+    failed: std::sync::atomic::AtomicBool,
     pending: parking_lot::Mutex<Option<(std::path::PathBuf, NodeTreePersistenceSnapshot)>>,
     serial: parking_lot::Mutex<()>,
 }
 
 impl SessionTreeWriter {
-    pub(in crate::workspace) fn flush(&self) {
+    pub(in crate::workspace) fn flush(&self) -> bool {
         // Take the latest snapshot only after acquiring the writer. An older
         // background job must never overwrite a later structural edit or quit.
         let _guard = self.serial.lock();
         let Some((path, persisted)) = self.pending.lock().take() else {
-            return;
+            return true;
         };
         if let Err(error) = write_session_tree_snapshot(&path, &persisted) {
+            self.failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.pending
+                .lock()
+                .get_or_insert_with(|| (path.clone(), persisted));
             tracing::warn!(
                 path = %path.display(),
                 error = %error,
                 "failed to persist session tree snapshot"
             );
+            return false;
         }
+        true
     }
 }
 

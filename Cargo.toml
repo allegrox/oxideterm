@@ -39,6 +39,7 @@ members = [
 
   "crates/desktop/oxideterm-gpui-remote-desktop",
   "crates/desktop/oxideterm-remote-desktop",
+  "crates/desktop/oxideterm-remote-surface",
 
   "crates/editor/oxideterm-editor-core",
   "crates/editor/oxideterm-editor-syntax",
@@ -77,6 +78,7 @@ members = [
   "crates/media/oxideterm-gpui-background",
   "crates/media/oxideterm-image-decoder",
   "crates/media/oxideterm-pcm-audio",
+  "crates/media/oxideterm-pixels",
 
   "crates/plugin/oxideterm-gpui-plugins",
   "crates/plugin/oxideterm-plugin-host-api",
@@ -159,8 +161,8 @@ gpui_platform_linux = { path = "crates/gpui/gpui_linux" }
 gpui_platform_web = { path = "crates/gpui/gpui_web" }
 gpui_renderer_wgpu = { path = "crates/gpui/gpui_wgpu" }
 # Keep the SSH protocol fork independent from application lint and test targets.
-russh = { git = "https://github.com/AnalyseDeCircuit/russh", rev = "d35ab25f6e4123347cfc47fd8fd1a19dde4a0f61" }
-ssh-key = { git = "https://github.com/AnalyseDeCircuit/SSH", rev = "b75c7a5de65e6a974af7cf06980266fce9d494b9" }
+russh = { git = "https://github.com/AnalyseDeCircuit/russh", rev = "68669581a10da08221fb4790c7b55ae2a0ae52b4" }
+ssh-key = { git = "https://github.com/AnalyseDeCircuit/SSH", rev = "269739ab40786ec2333a337ecc59b5ad4c215128" }
 # `serialport` pins nix 0.26, which predates loongarch64 ioctl constants.
 nix = { git = "https://github.com/AnalyseDeCircuit/nix", rev = "429ae9ae96ddecfca671848dc73207835801b067" }
 russh-sftp = { path = "crates/vendor/russh-sftp" }
@@ -170,7 +172,7 @@ suppaftp = { path = "crates/vendor/suppaftp" }
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
-version = "2.6.0"
+version = "2.7.0-beta.1"
 
 [workspace.dependencies]
 # Local packages. Opt into defaults at the call site for dependencies shared
@@ -236,6 +238,7 @@ oxideterm-mosh = { path = "crates/connection/oxideterm-mosh" }
 oxideterm-network-proxy = { path = "crates/connection/oxideterm-network-proxy" }
 oxideterm-notification-center = { path = "crates/foundation/oxideterm-notification-center" }
 oxideterm-pcm-audio = { path = "crates/media/oxideterm-pcm-audio", default-features = false }
+oxideterm-pixels = { path = "crates/media/oxideterm-pixels" }
 oxideterm-plugin-host-api = { path = "crates/plugin/oxideterm-plugin-host-api" }
 oxideterm-plugin-manifest = { path = "crates/plugin/oxideterm-plugin-manifest" }
 oxideterm-plugin-protocol = { path = "crates/plugin/oxideterm-plugin-protocol" }
@@ -247,6 +250,7 @@ oxideterm-public-mcp = { path = "crates/ai/oxideterm-public-mcp" }
 oxideterm-public-mcp-host = { path = "crates/ai/oxideterm-public-mcp-host" }
 oxideterm-quick-commands = { path = "crates/terminal/oxideterm-quick-commands" }
 oxideterm-remote-desktop = { path = "crates/desktop/oxideterm-remote-desktop" }
+oxideterm-remote-surface = { path = "crates/desktop/oxideterm-remote-surface" }
 oxideterm-render-policy = { path = "crates/ui/oxideterm-render-policy" }
 oxideterm-secret-store = { path = "crates/security/oxideterm-secret-store" }
 oxideterm-security-key = { path = "crates/security/oxideterm-security-key" }
@@ -388,7 +392,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rmcp = { version = "3.1.2", default-features = false, features = ["server", "transport-streamable-http-server"] }
 rmp-serde = "1"
-russh = { version = "=0.66.1", features = ["des", "dsa", "kex-sntrup", "guomi"] }
+russh = { version = "=0.67.1", features = ["des", "dsa", "kex-sntrup", "guomi"] }
 scap = { version = "0.0.8-zed", package = "zed-scap", default-features = false }
 schemars = { version = "1.0", features = ["indexmap2"] }
 semver = { version = "1.0", features = ["serde"] }
@@ -402,7 +406,7 @@ slotmap = "1.0.6"
 smallvec = { version = "1.6", features = ["union", "const_new"] }
 smol = "2.0"
 swash = "0.2.6"
-ssh-encoding = "=0.4.0-rc.2"
+ssh-encoding = "0.4.1"
 stacksafe = "1.0"
 strum = { version = "0.27.2", features = ["derive"] }
 subtle = "2.5"
@@ -595,6 +599,7 @@ tiny-skia = { opt-level = 3 }
 oxideterm-remote-desktop = { opt-level = 3 }
 oxideterm-gpui-remote-desktop = { opt-level = 3 }
 oxideterm-image-decoder = { opt-level = 3 }
+oxideterm-pixels = { opt-level = 3 }
 oxideterm-background-media = { opt-level = 3 }
 oxideterm-pcm-audio = { opt-level = 3 }
 fast_image_resize = { opt-level = 3 }
@@ -680,6 +685,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.oxideterm-image-decoder]
+opt-level = 2
+
+[profile.dev.package.oxideterm-pixels]
 opt-level = 2
 
 # Remote desktop decodes, normalizes, and uploads multi-megabyte framebuffers continuously in dev builds.

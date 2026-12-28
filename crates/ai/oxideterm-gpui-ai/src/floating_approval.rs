@@ -261,9 +261,30 @@ fn target(value: &Value) -> Option<&str> {
         .find_map(|key| value.get(key)?.as_str().filter(|s| !s.trim().is_empty()))
 }
 
+fn is_internal_runtime_handle_field(key: &str, value: &Value) -> bool {
+    matches!(
+        key,
+        "handle_id"
+            | "handleId"
+            | "session_id"
+            | "sessionId"
+            | "node_id"
+            | "nodeId"
+            | "tab_id"
+            | "tabId"
+            | "pane_id"
+            | "paneId"
+            | "connection_id"
+            | "connectionId"
+    ) || value
+        .as_str()
+        .is_some_and(|text| text.trim() == "[REDACTED_RUNTIME_HANDLE]")
+}
+
 fn format_object_fields(fields: &serde_json::Map<String, Value>) -> Vec<String> {
     fields
         .iter()
+        .filter(|(key, value)| !is_internal_runtime_handle_field(key, value))
         .map(|(key, value)| match value {
             Value::String(text) if !text.contains('\n') => format!("{key}: {text}"),
             _ => format!("{key}: {value}"),
@@ -276,6 +297,7 @@ fn execution_payload(value: &Value, shown_target: Option<&str>) -> String {
         return value.to_string();
     };
     let mut rest = object.clone();
+    rest.retain(|key, value| !is_internal_runtime_handle_field(key, value));
     // Avoid duplicating display-only target labels already shown in the card badge.
     if let Some(shown) = shown_target {
         for key in ["target_label", "targetLabel"] {
@@ -294,11 +316,12 @@ fn execution_payload(value: &Value, shown_target: Option<&str>) -> String {
     ] {
         if let Some(text) = rest.get(key).and_then(Value::as_str).map(str::to_owned) {
             rest.remove(key);
-            if rest.is_empty() {
+            let extra = format_object_fields(&rest);
+            if extra.is_empty() {
                 return text;
             }
             let mut lines = vec![text];
-            lines.extend(format_object_fields(&rest));
+            lines.extend(extra);
             return lines.join("\n");
         }
     }
@@ -511,18 +534,27 @@ impl Render for FloatingApprovalOverlay {
             .size(px(16.0))
             .flex_none()
             .text_color(rgb(theme.accent));
-        let shell = div()
-            .absolute()
-            .bottom(px(20.0))
-            .right(px(20.0 + frame.right_offset))
-            .occlude()
-            .flex()
-            .bg(rgb(theme.bg_elevated))
-            .border_1()
-            .border_color(rgb(theme.border))
-            .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(&tokens))
-            .text_size(px(tokens.metrics.ui_text_sm))
-            .text_color(rgb(theme.text));
+        let modern = tokens.is_modern_shell();
+        let shell = oxideterm_gpui_ui::material_surface(
+            &tokens,
+            div(),
+            oxideterm_gpui_ui::MaterialRole::Popover,
+        )
+        .absolute()
+        .bottom(px(20.0))
+        .right(px(20.0 + frame.right_offset))
+        .occlude()
+        .flex()
+        .when(!modern, |el| el.bg(rgb(theme.bg_elevated)))
+        .border_1()
+        .border_color(if modern {
+            oxideterm_gpui_ui::surface::modern_popover_border_color(&tokens)
+        } else {
+            rgb(theme.border)
+        })
+        .shadow(oxideterm_gpui_ui::surface::theme_overlay_shadow(&tokens))
+        .text_size(px(tokens.metrics.ui_text_sm))
+        .text_color(rgb(theme.text));
 
         if self.collapsed || (remote_desktop_fullscreen && !expanded) {
             let pill_label = if has_external {
@@ -536,7 +568,12 @@ impl Render for FloatingApprovalOverlay {
             };
             return shell
                 .id("ai-approval-pill")
-                .rounded_full()
+                .rounded(px(if modern {
+                    tokens.radii.modern_toast_pill()
+                } else {
+                    999.0
+                }))
+                .when(modern, |el| el.clip_rounded())
                 .items_center()
                 .gap(px(6.0))
                 .px(px(12.0))
@@ -687,7 +724,7 @@ impl Render for FloatingApprovalOverlay {
                 (
                     badge,
                     None,
-                    item.tool_name.clone(),
+                    crate::sidebar::transcript::tool_display_name(&i18n, &item.tool_name),
                     format!("ai-{}-{}", item.generation, item.tool_call_id),
                     item.preview_text.clone(),
                     item.preview_truncated,
@@ -736,7 +773,7 @@ impl Render for FloatingApprovalOverlay {
                 (
                     item.source_badge.clone(),
                     item.target_label.clone(),
-                    item.tool_name.clone(),
+                    crate::sidebar::transcript::tool_display_name(&i18n, &item.tool_name),
                     format!("external-{}", item.id),
                     preview_text,
                     preview_truncated,
@@ -763,11 +800,26 @@ impl Render for FloatingApprovalOverlay {
         let viewport = window.viewport_size();
         let width = (viewport.width - px(40.0 + frame.right_offset)).max(px(1.0));
         let preview_height = (viewport.height - px(240.0)).max(px(60.0));
+        let card_radius = if modern {
+            if expanded {
+                tokens.radii.modern_modal()
+            } else {
+                tokens.radii.modern_toast()
+            }
+        } else {
+            tokens.radii.lg
+        };
+        let preview_radius = if modern {
+            oxideterm_theme::UiRadii::modern_concentric(card_radius, 12.0)
+        } else {
+            tokens.radii.md
+        };
         shell
             // Let the preview scroll first, then keep the wheel event off the terminal.
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .w(width.min(px(if expanded { 680.0 } else { 380.0 })))
-            .rounded(px(tokens.radii.lg))
+            .rounded(px(card_radius))
+            .when(modern, |el| el.clip_rounded())
             .flex_col()
             .p(px(12.0))
             .gap(px(10.0))
@@ -783,15 +835,30 @@ impl Render for FloatingApprovalOverlay {
                             div()
                                 .min_w_0()
                                 .when(!expanded, |label| label.truncate())
-                                .bg(rgb(theme.bg_panel))
-                                .rounded(px(tokens.radii.sm))
-                                .px(px(6.0))
+                                .bg(if modern {
+                                    oxideterm_gpui_ui::control_soft_fill_color(&tokens)
+                                } else {
+                                    rgb(theme.bg_panel)
+                                })
+                                .rounded(px(if modern {
+                                    tokens.radii.modern_row()
+                                } else {
+                                    tokens.radii.sm
+                                }))
+                                .px(px(7.0))
                                 .py(px(2.0))
+                                .text_size(px(tokens.metrics.ui_text_xs))
                                 .text_color(rgb(theme.text_muted))
                                 .child(primary_badge),
                         )
                     })
-                    .child(div().min_w_0().whitespace_normal().child(tool_name)),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(tool_name),
+                    ),
             )
             .when_some(
                 secondary_target.filter(|target| !target.is_empty()),
@@ -817,9 +884,20 @@ impl Render for FloatingApprovalOverlay {
                         .max_h(preview_height.min(px(if expanded { 480.0 } else { 180.0 })))
                         .overflow_y_scrollbar()
                         .whitespace_normal()
-                        .bg(rgb(theme.bg))
-                        .rounded(px(tokens.radii.md))
-                        .p(px(8.0))
+                        .bg(if modern {
+                            rgb(theme.bg_secondary)
+                        } else {
+                            rgb(theme.bg)
+                        })
+                        .when(modern, |el| {
+                            el.border_1()
+                                .border_color(oxideterm_gpui_ui::hairline_divider_color(
+                                    &tokens, false,
+                                ))
+                        })
+                        .rounded(px(preview_radius))
+                        .px(px(10.0))
+                        .py(px(8.0))
                         .font_family("monospace")
                         .text_size(px(tokens.metrics.ui_text_xs))
                         .child(preview_text),

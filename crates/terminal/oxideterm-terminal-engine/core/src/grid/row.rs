@@ -113,7 +113,7 @@ impl Row<Cell> {
     }
 
     #[inline]
-    pub(crate) fn write_ascii_cores(cells: &mut [CellCore], bytes: &[u8], mut core: CellCore) {
+    fn write_ascii_cores(cells: &mut [CellCore], bytes: &[u8], mut core: CellCore) {
         for (dst, &byte) in cells.iter_mut().zip(bytes) {
             core.c = char::from(byte);
             *dst = core;
@@ -121,11 +121,17 @@ impl Row<Cell> {
     }
 
     #[inline]
-    pub(crate) fn write_fresh_ascii(&mut self, start: usize, text: &str, style: &Cell) {
-        debug_assert_eq!(self.occupied_len(), start);
+    pub(crate) fn write_ascii(&mut self, start: usize, text: &str, style: &Cell) {
+        debug_assert!(text.is_ascii());
+        let fresh = start == 0 && self.occ == 0;
         let range = start..start + text.len();
         if style.extra.is_none() && let Some(cells) = self.core_cells_mut(range.clone()) {
             Self::write_ascii_cores(cells, text.as_bytes(), CellCore::plain(style));
+            if fresh && style == &Cell::default() && !text.as_bytes().contains(&0)
+                && let RowData::Screen(screen) = &mut self.data
+            {
+                screen.note_plain_ascii(text.len());
+            }
         } else {
             for (dst, byte) in self.cells_mut(range).iter_mut().zip(text.bytes()) {
                 *dst = Cell { c: char::from(byte), ..style.clone() };
@@ -288,7 +294,7 @@ impl Row<Cell> {
     }
 
     #[inline]
-    fn pack_ascii_with_blank(
+    pub(super) fn pack_ascii_with_blank(
         &mut self, line: &str, style: &Cell, blank: &Cell, reuse: Option<PackedHistory>, writer: &mut PageWriter,
     ) -> (RowData<Cell>, usize) {
         debug_assert_eq!(self.occ, 0);
@@ -825,6 +831,7 @@ impl<T: GridCell> Row<T> {
         true
     }
 
+    #[inline]
     pub fn reset<D>(&mut self, template: &T)
     where
         T: ResetDiscriminant<D>,
@@ -861,6 +868,7 @@ impl<T: GridCell> Row<T> {
         self.occ = 0;
     }
 
+    #[inline]
     pub(super) fn recycle<D>(&mut self, buffer: RowData<T>, occ: usize, template: &T)
     where
         T: ResetDiscriminant<D>,
@@ -1194,6 +1202,11 @@ mod tests {
             _ => panic!("expected a writable screen buffer"),
         };
         let mut grid = Grid::<Cell>::new(3, 400, 20);
+        for line in [Line(0), Line(1)] {
+            assert_eq!(grid[line].heap_bytes(), 0);
+            grid[line].write_ascii(0, "seed", &Cell::default());
+            assert_eq!(grid[line].heap_bytes(), 400 * 16);
+        }
         for line in 0..80 {
             grid[Line(2)].cell_mut(Column(0)).c = char::from(b'A' + (line % 26) as u8);
             let leaving_identity = grid[Line(0)].identity();
@@ -1336,6 +1349,8 @@ mod tests {
             assert_eq!(row.occupied_len(), 120);
         }
         let row = &mut grid[Line(0)];
+        assert_eq!(row.heap_bytes(), 0, "direct history writes need no visible cell buffer");
+        row.write_ascii(0, "x", &style);
         assert_eq!(row.heap_bytes(), 120 * 16);
         for (dst, byte) in row.cells_mut(0..120).iter_mut().zip(line(3_150).bytes()) {
             dst.c = char::from(byte);
@@ -1354,6 +1369,36 @@ mod tests {
         assert_eq!(pinned[Line(-3_011)].ascii_prefix(), Some(line(140).as_str()));
         assert_eq!(grid[Line(-3_011)].ascii_prefix(), Some(line(1164).as_str()));
         assert_eq!(grid[Line(-1)].ascii_prefix(), Some(line(4174).as_str()));
+    }
+
+    #[test]
+    fn plain_ascii_history_respects_later_edits_and_nondefault_tails() {
+        let mut grid = Grid::<Cell>::new(5, 260, 16);
+        let text = format!("{}XY{}Z", "a".repeat(127), "b".repeat(128));
+        let style = Cell::default();
+        for line in 0..4 {
+            grid[Line(line)].write_ascii(0, &text, &style);
+        }
+        // A changed attribute alone must invalidate the plain-text path.
+        grid[Line(1)].mark_wrapped(Column(259));
+        grid[Line(2)].write_core_prefix(127, |cells| {
+            cells[0].c = '界';
+            cells[0].flags = Flags::WIDE_CHAR;
+            cells[1].c = ' ';
+            cells[1].flags = Flags::WIDE_CHAR_SPACER;
+            2
+        });
+        grid[Line(3)].clear_cells(0..260, Color::Indexed(5));
+        grid[Line(3)].write_ascii(0, "ok", &style);
+
+        grid.scroll_up::<Color>(&(Line(0)..Line(5)), 4);
+        assert_eq!(grid[Line(-4)].ascii_prefix().unwrap(), format!("{text} "));
+        assert!(grid[Line(-3)].last().unwrap().flags.contains(Flags::WRAPLINE));
+        assert_eq!(grid[Line(-2)].cell(Column(127)).c, '界');
+        assert_eq!(grid[Line(-2)].cell(Column(128)).flags, Flags::WIDE_CHAR_SPACER);
+        assert_eq!(grid[Line(-2)].cell(Column(129)).c, 'b');
+        assert_eq!(grid[Line(-1)].cell(Column(1)).c, 'k');
+        assert_eq!(grid[Line(-1)].last().unwrap().bg, Color::Indexed(5));
     }
 
     #[test]

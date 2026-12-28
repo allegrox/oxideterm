@@ -81,6 +81,7 @@ impl HostToolsDialogs {
             ),
         ] {
             let active = candidate == kind;
+            let modern = self.tokens.is_modern_shell();
             type_row = type_row.child(
                 div()
                     .id(("host-redis-create-kind", candidate as usize))
@@ -88,18 +89,42 @@ impl HostToolsDialogs {
                     .px_2()
                     .flex()
                     .items_center()
-                    .rounded(px(self.tokens.radii.md))
+                    .rounded(px(if modern {
+                        self.tokens.radii.modern_row()
+                    } else {
+                        self.tokens.radii.md
+                    }))
                     .cursor_pointer()
                     .text_size(px(self.tokens.metrics.ui_text_2xs))
-                    .when(active, |chip| {
-                        chip.bg(rgb(theme.bg_panel))
-                            .border_1()
-                            .border_color(rgba((theme.accent << 8) | MONITOR_BORDER_ALPHA))
-                            .text_color(rgb(theme.text))
+                    .when(modern, |chip| {
+                        chip.border_1()
+                            .border_color(if active {
+                                rgba((theme.accent << 8) | 0x45)
+                            } else {
+                                oxideterm_gpui_ui::control_border_color(&self.tokens)
+                            })
+                            .bg(crate::helpers::host_tools_chip_bg(&self.tokens, active))
+                            .text_color(rgb(crate::helpers::host_tools_chip_text(
+                                &self.tokens,
+                                active,
+                            )))
+                            .when(!active, |chip| {
+                                chip.hover(|chip| {
+                                    chip.bg(crate::helpers::host_tools_soft_hover_bg(&self.tokens))
+                                })
+                            })
                     })
-                    .when(!active, |chip| {
-                        chip.text_color(rgb(theme.text_muted))
-                            .hover(|chip| chip.bg(rgb(theme.bg_hover)))
+                    .when(!modern, |chip| {
+                        chip.when(active, |chip| {
+                            chip.bg(rgb(theme.bg_panel))
+                                .border_1()
+                                .border_color(rgba((theme.accent << 8) | MONITOR_BORDER_ALPHA))
+                                .text_color(rgb(theme.text))
+                        })
+                        .when(!active, |chip| {
+                            chip.text_color(rgb(theme.text_muted))
+                                .hover(|chip| chip.bg(rgb(theme.bg_hover)))
+                        })
                     })
                     .child(i18n.t(label_key))
                     .on_mouse_down(
@@ -137,6 +162,7 @@ impl HostToolsDialogs {
             ),
         ] {
             let active = ttl_never == never;
+            let modern = self.tokens.is_modern_shell();
             ttl_row = ttl_row.child(
                 div()
                     .id(id)
@@ -144,18 +170,42 @@ impl HostToolsDialogs {
                     .px_2()
                     .flex()
                     .items_center()
-                    .rounded(px(self.tokens.radii.md))
+                    .rounded(px(if modern {
+                        self.tokens.radii.modern_row()
+                    } else {
+                        self.tokens.radii.md
+                    }))
                     .cursor_pointer()
                     .text_size(px(self.tokens.metrics.ui_text_2xs))
-                    .when(active, |chip| {
-                        chip.bg(rgb(theme.bg_panel))
-                            .border_1()
-                            .border_color(rgba((theme.accent << 8) | MONITOR_BORDER_ALPHA))
-                            .text_color(rgb(theme.text))
+                    .when(modern, |chip| {
+                        chip.border_1()
+                            .border_color(if active {
+                                rgba((theme.accent << 8) | 0x45)
+                            } else {
+                                oxideterm_gpui_ui::control_border_color(&self.tokens)
+                            })
+                            .bg(crate::helpers::host_tools_chip_bg(&self.tokens, active))
+                            .text_color(rgb(crate::helpers::host_tools_chip_text(
+                                &self.tokens,
+                                active,
+                            )))
+                            .when(!active, |chip| {
+                                chip.hover(|chip| {
+                                    chip.bg(crate::helpers::host_tools_soft_hover_bg(&self.tokens))
+                                })
+                            })
                     })
-                    .when(!active, |chip| {
-                        chip.text_color(rgb(theme.text_muted))
-                            .hover(|chip| chip.bg(rgb(theme.bg_hover)))
+                    .when(!modern, |chip| {
+                        chip.when(active, |chip| {
+                            chip.bg(rgb(theme.bg_panel))
+                                .border_1()
+                                .border_color(rgba((theme.accent << 8) | MONITOR_BORDER_ALPHA))
+                                .text_color(rgb(theme.text))
+                        })
+                        .when(!active, |chip| {
+                            chip.text_color(rgb(theme.text_muted))
+                                .hover(|chip| chip.bg(rgb(theme.bg_hover)))
+                        })
                     })
                     .child(i18n.t(label_key))
                     .on_mouse_down(
@@ -237,12 +287,14 @@ impl HostToolsDialogs {
                         .px_3()
                         .flex()
                         .items_center()
-                        .rounded(px(self.tokens.radii.md))
+                        .rounded(px(crate::helpers::host_tools_chip_radius(&self.tokens)))
                         .cursor_pointer()
                         .text_size(px(self.tokens.metrics.ui_text_2xs))
                         .text_color(rgb(theme.text))
-                        .bg(rgb(theme.bg_hover))
-                        .hover(|button| button.bg(rgb(theme.bg_panel)))
+                        .bg(crate::helpers::host_tools_icon_bg(&self.tokens))
+                        .hover(|button| {
+                            button.bg(crate::helpers::host_tools_hover_bg(&self.tokens))
+                        })
                         .child(i18n.t("sidebar.host_redis.create_key.add_entry"))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -392,34 +444,38 @@ impl HostToolsDialogs {
                         cx.stop_propagation();
                     }),
                 )
-                .child(oxideterm_gpui_ui::modal::overlay_content_boundary(
-                    oxideterm_gpui_ui::modal::dialog_content(&self.tokens)
-                        .w(px(560.0))
-                        .max_h(px(620.0))
-                        .child(
-                            div()
-                                .px_4()
-                                .py_3()
-                                .border_b_1()
-                                .border_color(rgb(theme.border))
-                                .text_size(px(self.tokens.metrics.ui_text_sm))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(rgb(theme.text))
-                                .child(i18n.t("sidebar.host_redis.create_key.title")),
-                        )
-                        .child(body)
-                        .child(
-                            div()
-                                .px_4()
-                                .py_3()
-                                .border_t_1()
-                                .border_color(rgb(theme.border))
-                                .flex()
-                                .justify_end()
-                                .gap_2()
-                                .child(cancel_action)
-                                .child(submit_action),
-                        ),
+                .child(oxideterm_gpui_ui::modal::dialog_enter(
+                    &self.tokens,
+                    "host-redis-create-key-dialog",
+                    oxideterm_gpui_ui::modal::overlay_content_boundary(
+                        oxideterm_gpui_ui::modal::dialog_content(&self.tokens)
+                            .w(px(560.0))
+                            .max_h(px(620.0))
+                            .child(
+                                div()
+                                    .px_4()
+                                    .py_3()
+                                    .border_b_1()
+                                    .border_color(rgb(theme.border))
+                                    .text_size(px(self.tokens.metrics.ui_text_sm))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.text))
+                                    .child(i18n.t("sidebar.host_redis.create_key.title")),
+                            )
+                            .child(body)
+                            .child(
+                                div()
+                                    .px_4()
+                                    .py_3()
+                                    .border_t_1()
+                                    .border_color(rgb(theme.border))
+                                    .flex()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(cancel_action)
+                                    .child(submit_action),
+                            ),
+                    ),
                 ))
                 .into_any_element(),
         )

@@ -61,11 +61,55 @@ impl WorkspaceApp {
         } else {
             (None, title)
         };
+        // Only discovery keeps a pane scheduler. Other PTYs still need an event
+        // reader to observe child exit, answer queries and release startup files.
+        let drain = discovery_pane.is_none().then(|| {
+            let wake = session.lock().activity_receiver();
+            cx.spawn(async move |weak, cx| {
+                loop {
+                    let Ok(Some((running, more))) = weak.update(cx, |ws, cx| {
+                        let detached = ws.detached_local_terminals.get(&session_id)?;
+                        let mut backend = detached.session.lock();
+                        let budget = oxideterm_terminal::TerminalDrainBudget::normal();
+                        let report = backend.read_pending_with_budget(budget);
+                        // A hidden terminal cannot present approval or clipboard requests.
+                        let (events, pending) = backend.take_frame_events(budget);
+                        let running = backend.lifecycle().is_running();
+                        drop(backend);
+                        if ws.settings_store.settings().terminal.local_resume {
+                            for event in events {
+                                if let oxideterm_terminal::TerminalEvent::SaveResume(update) = event
+                                {
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            if update.save().is_err() {
+                                                tracing::warn!(
+                                                    "Could not update protected program resume data"
+                                                );
+                                            }
+                                        })
+                                        .detach();
+                                }
+                            }
+                        }
+                        Some((running, report.budget_exhausted || pending))
+                    }) else {
+                        break;
+                    };
+                    if more {
+                        tokio::task::yield_now().await;
+                    } else if !running || !wake.notified().await {
+                        break;
+                    }
+                }
+            })
+        });
         self.detached_local_terminals.insert(
             session_id,
             DetachedLocalTerminalSession {
                 history,
                 discovery_pane,
+                _drain: drain,
                 instance,
                 session_id,
                 title: title.clone(),
@@ -112,9 +156,9 @@ impl WorkspaceApp {
             self.kill_detached_local_terminal_session(*session_id, cx);
         }
         self.push_command_palette_toast(
-            self.i18n_replace(
+            self.i18n.t_count(
                 "command_palette.cleanup_result",
-                &[("count", stale_sessions.len().to_string())],
+                stale_sessions.len() as u64,
             ),
             None,
             TerminalNoticeVariant::Success,
@@ -205,6 +249,7 @@ impl WorkspaceApp {
         };
         let tab_id = self.alloc_tab_id(cx);
         let pane_id = self.alloc_pane_id(cx);
+        drop(detached._drain);
         let title = detached.title.clone();
         let pane = match detached.discovery_pane {
             Some((pane, _)) => {
@@ -277,7 +322,8 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(detached) = self.detached_local_terminals.remove(&session_id) {
-            self.release_public_mcp_terminal_for_closed_session(session_id, cx);
+            drop(detached._drain);
+            self.release_terminal_session(session_id, cx);
             self.close_plugin_connection_terminal(&detached.session, cx);
             let mut terminal = detached.session.lock();
             if let Some(clear) = terminal.forget_resume() {
@@ -292,9 +338,6 @@ impl WorkspaceApp {
             terminal.shutdown();
             drop(terminal);
         }
-        self.ai.authority.update(cx, |runtime, _cx| {
-            runtime.revoke_terminal_session(session_id);
-        });
         if self.detached_local_terminals.is_empty() {
             self.detached_local_terminals_popover_open = false;
         }
@@ -338,6 +381,22 @@ impl WorkspaceApp {
                 },
             ));
 
+        let modern = self.tokens.is_modern_shell();
+        let popover_radius = if modern {
+            self.tokens.radii.modern_menu()
+        } else {
+            self.tokens.radii.lg
+        };
+        let popover_border = if modern {
+            oxideterm_gpui_ui::surface::modern_popover_border_color(&self.tokens)
+        } else {
+            rgb(theme.border)
+        };
+        let header_divider = if modern {
+            oxideterm_gpui_ui::surface::hairline_divider_color(&self.tokens, false)
+        } else {
+            rgb(theme.border)
+        };
         let popover = position_detached_local_terminals_popover(
             div(),
             self.settings_store.settings().sidebar_ui.swap_sidebars,
@@ -345,9 +404,10 @@ impl WorkspaceApp {
         )
         .w(px(DETACHED_TERMINAL_POPOVER_WIDTH))
         .overflow_hidden()
-        .rounded(px(self.tokens.radii.lg))
+        .rounded(px(popover_radius))
+        .when(modern, |popover| popover.clip_rounded())
         .border_1()
-        .border_color(rgb(theme.border))
+        .border_color(popover_border)
         .bg(rgba(
             (theme.bg_elevated << 8) | DETACHED_TERMINAL_POPOVER_ALPHA,
         ))
@@ -360,10 +420,10 @@ impl WorkspaceApp {
                 .items_center()
                 .justify_between()
                 .border_b_1()
-                .border_color(rgb(theme.border))
+                .border_color(header_divider)
                 // Browser popovers clip the painted header through the
                 // parent radius; GPUI must align to the inner border curve.
-                .rounded_t(px(rounded_shell_child_radius(self.tokens.radii.lg)))
+                .rounded_t(px(rounded_shell_child_radius(popover_radius)))
                 .bg(rgba((theme.bg << 8) | DETACHED_TERMINAL_HEADER_ALPHA))
                 .px(px(12.0))
                 .py(px(8.0))

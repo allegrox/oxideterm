@@ -86,7 +86,11 @@ impl CatalogView {
 
     fn session_manager_card_surface(&self, radius: f32, has_background: bool) -> Div {
         let modern = self.tokens.is_modern_shell();
-        let card_radius = if modern { radius.max(10.0) } else { radius };
+        let card_radius = if modern {
+            self.tokens.radii.modern_scaled(10.0, 16.0)
+        } else {
+            radius
+        };
         let surface = oxideterm_gpui_ui::semantic_surface(
             &self.tokens,
             oxideterm_gpui_ui::SurfaceOptions::new(oxideterm_gpui_ui::SurfaceKind::Inspector)
@@ -1840,12 +1844,37 @@ impl CatalogView {
             .items_center()
             .relative()
             .when(sidebar, |row| {
+                let modern = self.tokens.is_modern_shell();
+                let modern_selected_bg = if theme.is_light() {
+                    rgb(theme.bg_card)
+                } else {
+                    rgb(theme.bg_elevated)
+                };
+                let modern_selected_border =
+                    rgba((theme.border_strong << 8) | if theme.is_light() { 0x80 } else { 0x59 });
+                let hover_bg = if modern {
+                    oxideterm_gpui_ui::control_soft_hover_color(&self.tokens)
+                } else {
+                    rgb(theme.bg_hover)
+                };
                 row.px_2()
                     .py(px(5.0))
                     .gap(px(self.tokens.spacing.two))
-                    .rounded(px(self.tokens.radii.sm))
+                    .rounded(px(if modern {
+                        self.tokens.radii.modern_row()
+                    } else {
+                        self.tokens.radii.sm
+                    }))
                     .cursor_pointer()
-                    .when(is_selected, |row| {
+                    .when(is_selected && modern, |row| {
+                        row.border_1()
+                            .border_color(modern_selected_border)
+                            .bg(modern_selected_bg)
+                            .shadow(oxideterm_gpui_ui::surface::modern_control_shadow(
+                                &self.tokens,
+                            ))
+                    })
+                    .when(is_selected && !modern, |row| {
                         row.bg(rgba((theme.accent << 8) | 0x1a)).child(
                             div()
                                 .absolute()
@@ -1857,9 +1886,7 @@ impl CatalogView {
                                 .bg(rgb(theme.accent)),
                         )
                     })
-                    .when(!is_selected, |row| {
-                        row.hover(move |row| row.bg(rgb(theme.bg_hover)))
-                    })
+                    .when(!is_selected, |row| row.hover(move |row| row.bg(hover_bg)))
             })
             .when(!sidebar, |row| {
                 row.border_b_1()

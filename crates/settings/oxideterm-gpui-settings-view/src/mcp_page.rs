@@ -785,12 +785,10 @@ impl McpSettingsPage<'_> {
                                             "{} · {} · {}",
                                             self.i18n.t(status_key),
                                             self.i18n.t(mode_key),
-                                            self.i18n
-                                                .t("settings_view.network.mcp_permission_count")
-                                                .replace(
-                                                    "{{count}}",
-                                                    &permission_count.to_string()
-                                                )
+                                            self.i18n.t_count(
+                                                "settings_view.network.mcp_permission_count",
+                                                permission_count as u64,
+                                            )
                                         )),
                                 ),
                         )
@@ -1091,7 +1089,11 @@ impl McpSettingsPage<'_> {
                     MouseButton::Left,
                     self.press(McpSettingsRequest::CloseEditor),
                 )
-                .child(dialog)
+                .child(oxideterm_gpui_ui::modal::dialog_enter(
+                    &self.tokens,
+                    "settings-mcp-client-dialog",
+                    dialog,
+                ))
                 .into_any_element(),
         )
     }

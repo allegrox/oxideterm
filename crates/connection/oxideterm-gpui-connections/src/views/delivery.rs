@@ -20,6 +20,7 @@ pub struct SftpConnectedEndpoint {
 }
 
 pub struct SftpConnected {
+    pub console: bool,
     pub title: String,
     pub saved_profile_id: Option<String>,
     pub primary: SftpConnectedEndpoint,
@@ -45,6 +46,29 @@ impl ConnectionFlowEntity {
                 checked_hop,
                 status,
             } => {
+                let stale_sftp = match &intent {
+                    crate::launch::SshConnectionIntent::StandaloneSftp {
+                        owner,
+                        saved_profile_id,
+                        ..
+                    } => !self.accepts_sftp_open(owner, saved_profile_id.as_deref()),
+                    crate::launch::SshConnectionIntent::StandaloneSftpSecondary {
+                        owner, ..
+                    } => {
+                        !self
+                            .sftp_opens
+                            .values()
+                            .any(|open| open.ticket.ptr_eq(&std::sync::Arc::downgrade(owner)))
+                            || (owner.is_some() && !self.owns_open_draft(**owner))
+                    }
+                    _ => false,
+                };
+                if stale_sftp {
+                    if let Some(token) = intent.standalone_sftp_pair_launch_token() {
+                        self.take_sftp_pair_launch(token);
+                    }
+                    return None;
+                }
                 if let Err(stale) = self.claim_terminal_preflight(&mut intent) {
                     return Some(Request::RetirePreflight(stale));
                 }
@@ -95,6 +119,8 @@ impl ConnectionFlowEntity {
                 .finish_connection_test(result, i18n, cx)
                 .map(|message| Request::ConnectionStatus(Some(message))),
             Result::StandaloneSftpConnected {
+                owner,
+                registry,
                 endpoint_id,
                 saved_profile_id,
                 title,
@@ -102,8 +128,17 @@ impl ConnectionFlowEntity {
                 consumer,
                 result,
             } => match result {
+                Ok(handle) if !self.accepts_sftp_open(&owner, saved_profile_id.as_deref()) => {
+                    registry.release(handle.connection_id(), &consumer);
+                    None
+                }
                 Ok(handle) => self.sftp_connected(
+                    *owner,
                     SftpConnected {
+                        console: saved_profile_id
+                            .as_ref()
+                            .and_then(|id| self.sftp_opens.get(id))
+                            .is_some_and(|open| open.console),
                         title,
                         saved_profile_id,
                         primary: SftpConnectedEndpoint {
@@ -116,9 +151,14 @@ impl ConnectionFlowEntity {
                     },
                     cx,
                 ),
-                Err(error) => self.worker_error(error, cx),
+                Err(_) if !self.accepts_sftp_open(&owner, saved_profile_id.as_deref()) => None,
+                Err(error) if self.owns_open_draft(*owner) => self.worker_error(error, cx),
+                Err(error) if owner.is_none() => Some(Request::ConnectionStatus(Some(error))),
+                Err(_) => None,
             },
             Result::StandaloneSftpPairConnected {
+                owner,
+                registry,
                 saved_profile_id,
                 title,
                 primary_endpoint_id,
@@ -129,8 +169,15 @@ impl ConnectionFlowEntity {
                 secondary_consumer,
                 result,
             } => match result {
+                Ok((a, b)) if !self.accepts_sftp_open(&owner, Some(&saved_profile_id)) => {
+                    registry.release(a.connection_id(), &primary_consumer);
+                    registry.release(b.connection_id(), &secondary_consumer);
+                    None
+                }
                 Ok((primary_handle, secondary_handle)) => self.sftp_connected(
+                    *owner,
                     SftpConnected {
+                        console: false,
                         title,
                         saved_profile_id: Some(saved_profile_id),
                         primary: SftpConnectedEndpoint {
@@ -148,8 +195,19 @@ impl ConnectionFlowEntity {
                     },
                     cx,
                 ),
-                Err(error) => self.worker_error(error, cx),
+                Err(_) if !self.accepts_sftp_open(&owner, Some(&saved_profile_id)) => None,
+                Err(error) if self.owns_open_draft(*owner) => self.worker_error(error, cx),
+                Err(error) if owner.is_none() => Some(Request::ConnectionStatus(Some(error))),
+                Err(_) => None,
             },
+            Result::KeyboardInteractivePrompt { response_tx, .. }
+            | Result::SecurityKeyPrompt { response_tx, .. }
+                if response_tx.is_closed() =>
+            {
+                None
+            }
+            Result::PasswordPrompt { response_tx, .. } if response_tx.is_closed() => None,
+            Result::SecurityKeyProvider { response_tx } if response_tx.is_closed() => None,
             Result::KeyboardInteractivePrompt {
                 request,
                 response_tx,
@@ -236,10 +294,13 @@ impl ConnectionFlowEntity {
 
     fn sftp_connected(
         &mut self,
+        owner: Option<u64>,
         endpoint: SftpConnected,
         cx: &mut Context<Self>,
     ) -> Option<Request> {
-        self.clear_form_after_submit(cx);
+        if self.owns_open_draft(owner) {
+            self.clear_form_after_submit(cx);
+        }
         Some(Request::AdoptSftp(endpoint))
     }
 }

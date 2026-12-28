@@ -35,13 +35,40 @@ impl WorkspaceApp {
     /// tunnels) open their tab later and return `None`.
     pub(in crate::workspace) fn open_remote_desktop_connection_for_connection(
         &mut self,
+        profile: RemoteDesktopConnectionProfile,
+        password: Option<RemoteDesktopSecret>,
+        ssh_gateway_connection_id: Option<String>,
+        connection_attempt_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<TabId> {
+        self.launch_remote_desktop(
+            profile,
+            password,
+            ssh_gateway_connection_id,
+            connection_attempt_id,
+            false,
+            window,
+            cx,
+        )
+    }
+    fn launch_remote_desktop(
+        &mut self,
         mut profile: RemoteDesktopConnectionProfile,
         password: Option<RemoteDesktopSecret>,
         ssh_gateway_connection_id: Option<String>,
         mut connection_attempt_id: Option<String>,
+        gate_passed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<TabId> {
+        let epoch = self.app_lock.lock_enter_gen;
+        if connection_attempt_id
+            .as_ref()
+            .is_some_and(|id| !self.standalone_connections.is_connecting_attempt(id))
+        {
+            return None;
+        }
         let Some(provider) = self.remote_desktop_provider(profile.protocol, cx) else {
             if let Some(attempt) = connection_attempt_id.as_deref() {
                 self.standalone_connections.mark_attempt_error(attempt);
@@ -49,13 +76,32 @@ impl WorkspaceApp {
             self.show_missing_remote_desktop_plugin(profile.protocol, cx);
             return None;
         };
-        if let Some(command) = profile.pre_connect_command.take() {
+        if connection_attempt_id.is_none()
+            && (profile.pre_connect_command.is_some() || ssh_gateway_connection_id.is_some())
+        {
+            let kind =
+                standalone_connections::StandaloneConnectionKind::remote_desktop(profile.protocol);
+            let launch = standalone_connections::StandaloneConnectionLaunch::remote_desktop(
+                &self.connection_store,
+                &profile,
+                &provider,
+                password.as_ref(),
+                ssh_gateway_connection_id.as_deref(),
+            );
+            connection_attempt_id = Some(self.standalone_connections.insert_pending(
+                kind,
+                profile.label.clone(),
+                launch,
+            ));
+        }
+        if !gate_passed && let Some(command) = profile.pre_connect_command.clone() {
             // The desktop provider must not open before the local precondition
             // succeeds; the attempt continues through the same path afterwards.
             let window_handle = window.window_handle();
             let i18n = self.i18n.clone();
             let (gate, window_close) = self.spawn_window_pre_connect(command, window, cx);
-            cx.spawn(async move |workspace, cx| {
+            let owner = connection_attempt_id.clone();
+            let task = cx.spawn(async move |workspace, cx| {
                 let _window_close = window_close;
                 let Ok(result) = gate.await else {
                     return;
@@ -63,6 +109,17 @@ impl WorkspaceApp {
                 let failure = result.err();
                 let _ = cx.update_window(window_handle, move |_, window, cx| {
                     let _ = workspace.update(cx, |workspace, cx| {
+                        if connection_attempt_id.as_deref().is_none_or(|id| {
+                            !workspace.standalone_connections.is_connecting_attempt(id)
+                        }) {
+                            return;
+                        }
+                        if !workspace.accepts_launch(epoch, cx) {
+                            if let Some(id) = connection_attempt_id.as_deref() {
+                                workspace.standalone_connections.cancel_attempt(id);
+                            }
+                            return;
+                        }
                         if let Some(failure) = failure {
                             let message = oxideterm_terminal::pre_connect_failure_message(
                                 Some(&i18n),
@@ -78,18 +135,20 @@ impl WorkspaceApp {
                             cx.notify();
                             return;
                         }
-                        workspace.open_remote_desktop_connection_for_connection(
+                        workspace.launch_remote_desktop(
                             profile,
                             password,
                             ssh_gateway_connection_id,
                             connection_attempt_id,
+                            true,
                             window,
                             cx,
                         );
                     });
                 });
-            })
-            .detach();
+            });
+            self.standalone_connections
+                .track_start(owner.as_deref(), task);
             return None;
         }
         if let Some(attempt) = connection_attempt_id.as_deref() {
@@ -106,6 +165,8 @@ impl WorkspaceApp {
                 launch,
             );
         }
+        // The launch record owns the gate; it is never part of the provider payload.
+        profile.pre_connect_command = None;
         let Some(ssh_gateway_connection_id) = ssh_gateway_connection_id else {
             return self.open_remote_desktop_connection_tab_for_connection(
                 profile,
@@ -119,22 +180,6 @@ impl WorkspaceApp {
         };
         // Gateway transport has one route owner; never proxy the loopback tunnel again.
         profile.socks_proxy = None;
-        if connection_attempt_id.is_none() {
-            let kind =
-                standalone_connections::StandaloneConnectionKind::remote_desktop(profile.protocol);
-            let launch = standalone_connections::StandaloneConnectionLaunch::remote_desktop(
-                &self.connection_store,
-                &profile,
-                &provider,
-                password.as_ref(),
-                Some(&ssh_gateway_connection_id),
-            );
-            connection_attempt_id = Some(self.standalone_connections.insert_pending(
-                kind,
-                profile.label.clone(),
-                launch,
-            ));
-        }
         let reconnect_gateway_connection_id = ssh_gateway_connection_id.clone();
         let pending_tunnel =
             match self.start_remote_desktop_ssh_tunnel(ssh_gateway_connection_id, &profile, cx) {
@@ -149,12 +194,19 @@ impl WorkspaceApp {
                 }
             };
         let window_handle = window.window_handle();
-        cx.spawn(async move |workspace, cx| {
+        let owner = connection_attempt_id.clone();
+        let task = cx.spawn(async move |workspace, cx| {
             match pending_tunnel.finish().await {
                 Ok((transport_endpoint, lease)) => {
                     profile.transport_endpoint = Some(transport_endpoint);
                     let _ = cx.update_window(window_handle, move |_, window, cx| {
                         let _ = workspace.update(cx, |workspace, cx| {
+                            if !workspace.accepts_launch(epoch, cx) {
+                                if let Some(id) = connection_attempt_id.as_deref() {
+                                    workspace.standalone_connections.cancel_attempt(id);
+                                }
+                                return;
+                            }
                             if connection_attempt_id.as_deref().is_some_and(|attempt_id| {
                                 !workspace
                                     .standalone_connections
@@ -179,6 +231,13 @@ impl WorkspaceApp {
                 }
                 Err(error) => {
                     let _ = workspace.update(cx, |workspace, cx| {
+                        if !workspace.accepts_launch(epoch, cx)
+                            || connection_attempt_id.as_deref().is_none_or(|id| {
+                                !workspace.standalone_connections.is_connecting_attempt(id)
+                            })
+                        {
+                            return;
+                        }
                         workspace.report_remote_desktop_ssh_gateway_error(error, cx);
                         if let Some(connection_attempt_id) = connection_attempt_id.as_deref() {
                             workspace
@@ -188,8 +247,9 @@ impl WorkspaceApp {
                     });
                 }
             }
-        })
-        .detach();
+        });
+        self.standalone_connections
+            .track_start(owner.as_deref(), task);
         None
     }
 
@@ -200,6 +260,7 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) -> Result<PendingRemoteDesktopSshTunnel, String> {
         let runtime = self.forwarding_runtime.clone();
+        let (ready, listener) = tokio::sync::watch::channel(false);
         PendingRemoteDesktopSshTunnel::start(profile, &runtime, |target_endpoint| {
             let Some(gateway) = self
                 .connection_store
@@ -258,6 +319,7 @@ impl WorkspaceApp {
                         worker_lease_id,
                         &node_id,
                         &ssh_gateway_connection_id,
+                        ready,
                         target_endpoint.host,
                         target_endpoint.port,
                     )
@@ -270,6 +332,7 @@ impl WorkspaceApp {
                 forwarding_service.close_remote_desktop_tunnel(lease_id)
             }))
         })
+        .map(|pending| pending.with_readiness(listener))
     }
 
     fn report_remote_desktop_ssh_gateway_error(&mut self, detail: String, cx: &mut Context<Self>) {
@@ -431,6 +494,10 @@ impl WorkspaceApp {
             )
         });
         let plugins = self.plugin_entity.downgrade();
+        let mut usage = self
+            .connection_store
+            .get_remote_desktop_profile(&profile.id)
+            .map(|p| p.id.clone());
         let session = RemoteDesktopSessionEntity::open(
             tab_id,
             profile,
@@ -450,6 +517,8 @@ impl WorkspaceApp {
             window.window_handle(),
             cx,
         );
+        let network = self.workspace_runtime.read(cx).network_availability();
+        session.update(cx, |s, _| s.set_network_availability(network));
         let session_subscription = cx.subscribe(
             &session,
             move |workspace, session, event: &RemoteDesktopSessionEvent, cx| {
@@ -462,16 +531,36 @@ impl WorkspaceApp {
             .keybindings
             .remote_desktop
             .clone();
+        let decode = self
+            .settings_store
+            .settings()
+            .connection_defaults
+            .video_decode;
         session.update(cx, |session, cx| {
+            session.set_default_decode_preference(decode, cx);
             session.set_keyboard_settings(keyboard_settings, cx);
         });
         Self::mount_remote_desktop_panel(&session, &self.remote_desktop, cx);
         let mut previous_status = session.read(cx).active_session_status();
-        let sidebar_observation = cx.observe(&session, move |_, session, cx| {
+        if previous_status == oxideterm_remote_desktop::RemoteDesktopSessionStatus::Connected
+            && let Some(id) = usage.take()
+        {
+            self.record_profile_usage(oxideterm_connections::UsageKind::Desktop, id, cx);
+        }
+        let sidebar_observation = cx.observe(&session, move |workspace, session, cx| {
             // Only liveness is shown outside the desktop tab.
             let status = session.read(cx).active_session_status();
             if status != previous_status {
                 previous_status = status;
+                if status == oxideterm_remote_desktop::RemoteDesktopSessionStatus::Connected
+                    && let Some(id) = usage.take()
+                {
+                    workspace.record_profile_usage(
+                        oxideterm_connections::UsageKind::Desktop,
+                        id,
+                        cx,
+                    );
+                }
                 cx.notify();
             }
         });
