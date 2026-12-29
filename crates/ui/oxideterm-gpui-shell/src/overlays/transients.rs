@@ -128,7 +128,7 @@ struct RisingNoticeEntry<A> {
     generation: u64,
     hovered: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RisingNoticeContent {
     pub title: String,
     pub description: Option<String>,
@@ -305,6 +305,9 @@ impl<N, A> TransientOverlays<N, A> {
     ) {
         if let Some(entry) = self.rising_notices.last_mut()
             && entry.key == key
+            && entry.content == content
+            && entry.foreground == foreground
+            && entry.persistent == persistent
             && entry.presence.phase() == ExitPhase::Visible
         {
             entry.content = content;
@@ -1240,6 +1243,31 @@ mod tests {
                 .iter()
                 .all(|view| !(view.id == rebuilt && view.phase == ExitPhase::Visible))
         );
+    }
+
+    #[test]
+    fn same_key_with_different_content_starts_a_new_notice() {
+        let now = Instant::now();
+        let mut overlays = TransientOverlays::<(), ()>::new(Duration::ZERO);
+        push(&mut overlays, "same", false, Duration::from_secs(2), now);
+        let mut changed = content("same");
+        changed.status_text = Some("50%".into());
+        changed.progress = Some(50.0);
+        overlays.push_rising_notice(
+            "same".into(),
+            changed,
+            None,
+            None,
+            false,
+            true,
+            Duration::from_secs(2),
+            now,
+        );
+        let views = overlays.rising_notice_views();
+        assert_eq!(views.len(), 2);
+        assert!(views.iter().all(|view| view.count == 1));
+        assert_eq!(views[1].status_text.as_deref(), Some("50%"));
+        assert_eq!(views[1].progress, Some(50.0));
     }
 
     #[test]

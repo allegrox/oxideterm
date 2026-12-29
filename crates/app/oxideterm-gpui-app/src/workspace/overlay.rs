@@ -734,7 +734,14 @@ impl WorkspaceOverlayEntity {
                     progress,
                     kind,
                 };
-                let key = rising_notice_key(&content, persistent);
+                let key = rising_notice_key(
+                    &content,
+                    persistent,
+                    foreground,
+                    action
+                        .as_ref()
+                        .map(|action| (&action.target, action.label.as_str())),
+                );
                 let now = cx.background_executor().now();
                 self.transients.push_rising_notice(
                     key, content, foreground, action, persistent, flash, ttl, now,
@@ -1590,13 +1597,26 @@ fn invoke_notice_action(action: NoticeAction, window: &mut gpui::Window, cx: &mu
 /// stable identity fields plus the persistence mode: the same text sent with
 /// a different kind or a different `persistent` flag keeps its own row and its
 /// own count instead of reopening another kind's notice.
-fn rising_notice_key(content: &RisingNoticeContent, persistent: bool) -> String {
+fn rising_notice_key(
+    content: &RisingNoticeContent,
+    persistent: bool,
+    foreground: Option<u32>,
+    action: Option<(&NoticeActionTarget, &str)>,
+) -> String {
     format!(
-        "{:?}\u{1f}{}\u{1f}{}\u{1f}{}",
+        "{:?}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}\u{1f}{:?}\u{1f}{:?}\u{1f}{}\u{1f}{}\u{1f}{}",
         content.kind,
         content.title,
         content.description.as_deref().unwrap_or_default(),
+        content.status_text.as_deref().unwrap_or_default(),
+        content.progress.map(f32::to_bits),
         persistent,
+        foreground,
+        action.is_some(),
+        action
+            .map(|(target, _)| format!("{target:?}"))
+            .unwrap_or_default(),
+        action.map(|(_, label)| label).unwrap_or_default(),
     )
 }
 #[cfg(test)]
@@ -2748,6 +2768,74 @@ mod tests {
             assert_eq!(views[0].progress, Some(80.0));
             assert_eq!(views[0].count, 1);
             assert!(!views[0].flash);
+        });
+    }
+
+    #[gpui::test]
+    fn rising_notice_key_includes_status_progress_foreground_and_action(cx: &mut TestAppContext) {
+        let overlay = cx.new(|cx| WorkspaceOverlayEntity::new(Duration::ZERO, cx));
+        overlay.update(cx, |overlay, cx| {
+            let notice = |status: &str, progress: f32| WorkspaceOverlayIntent::RisingNotice {
+                title: "Import".to_string(),
+                description: Some("Detail".to_string()),
+                status_text: Some(status.to_string()),
+                progress: Some(progress),
+                action: None,
+                kind: RisingNoticeKind::Info,
+                ttl: Duration::from_secs(2),
+                foreground: None,
+                persistent: false,
+                flash: true,
+            };
+            overlay.apply_intent(notice("25%", 25.0), cx);
+            overlay.apply_intent(notice("50%", 50.0), cx);
+            let views = overlay.transients.rising_notice_views();
+            assert_eq!(views.len(), 2);
+            assert!(views.iter().all(|view| view.count == 1));
+            assert_eq!(views[1].status_text.as_deref(), Some("50%"));
+            assert_eq!(views[1].progress, Some(50.0));
+
+            let base = RisingNoticeContent {
+                title: "Progress".to_string(),
+                description: None,
+                status_text: Some("50%".to_string()),
+                progress: Some(50.0),
+                kind: RisingNoticeKind::Info,
+            };
+            let key = rising_notice_key(&base, false, None, None);
+            assert_ne!(key, rising_notice_key(&base, false, Some(0xff0000), None));
+            assert_ne!(
+                key,
+                rising_notice_key(
+                    &base,
+                    false,
+                    None,
+                    Some((&NoticeActionTarget::Probe, "Retry"))
+                )
+            );
+            assert_ne!(
+                rising_notice_key(
+                    &base,
+                    false,
+                    None,
+                    Some((&NoticeActionTarget::Probe, "Retry"))
+                ),
+                rising_notice_key(
+                    &base,
+                    false,
+                    None,
+                    Some((&NoticeActionTarget::Probe, "Close"))
+                )
+            );
+            let mut progress = base.clone();
+            progress.progress = Some(75.0);
+            assert_ne!(key, rising_notice_key(&progress, false, None, None));
+            let mut status = base.clone();
+            status.status_text = Some("75%".to_string());
+            assert_ne!(key, rising_notice_key(&status, false, None, None));
+            let mut description = base.clone();
+            description.description = Some("More".to_string());
+            assert_ne!(key, rising_notice_key(&description, false, None, None));
         });
     }
 
