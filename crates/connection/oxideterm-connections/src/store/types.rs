@@ -509,7 +509,7 @@ impl ConnectionSshTools {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct LoginActions {
     pub enabled: bool,
     pub timeout_secs: u64,
@@ -520,9 +520,58 @@ pub struct LoginActions {
 pub struct LoginStep {
     pub expect: String,
     pub regex: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<oxideterm_terminal_triggers::PreviousMatch>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub template: bool,
     pub text: String,
     pub credential_id: Option<String>,
     pub enter: bool,
+}
+
+// Older readers must see a disabled, empty plan, even when only one step needs new semantics.
+impl Serialize for LoginActions {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let guarded = self
+            .steps
+            .iter()
+            .any(|step| step.template || step.previous.is_some());
+        let mut wire = serializer.serialize_struct("LoginActions", if guarded { 4 } else { 3 })?;
+        wire.serialize_field("enabled", &(self.enabled && !guarded))?;
+        wire.serialize_field("timeout_secs", &self.timeout_secs)?;
+        wire.serialize_field(
+            "steps",
+            if guarded {
+                &[] as &[LoginStep]
+            } else {
+                &self.steps
+            },
+        )?;
+        if guarded {
+            wire.serialize_field("guarded", &(self.enabled, &self.steps))?;
+        }
+        wire.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for LoginActions {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            enabled: bool,
+            timeout_secs: u64,
+            steps: Vec<LoginStep>,
+            guarded: Option<(bool, Vec<LoginStep>)>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let (enabled, steps) = wire.guarded.unwrap_or((wire.enabled, wire.steps));
+        Ok(Self {
+            enabled,
+            timeout_secs: wire.timeout_secs,
+            steps,
+        })
+    }
 }
 
 impl std::fmt::Debug for LoginActions {
@@ -1226,8 +1275,11 @@ impl ConnectionInfo {
     pub fn matches_search_query(&self, query: &str) -> bool {
         let port = self.port.to_string();
         crate::pinyin::matches_search_fields(
-            self.display_search_fields()
-                .chain([self.host.as_str(), port.as_str(), self.username.as_str()]),
+            self.display_search_fields().chain([
+                self.host.as_str(),
+                port.as_str(),
+                self.username.as_str(),
+            ]),
             query,
         )
     }
@@ -1500,6 +1552,83 @@ pub struct SaveSerialProfileRequest {
     pub terminal: ConnectionTerminalOptions,
     pub pre_connect_command: Option<String>,
     pub connect_on_open: Option<bool>,
+}
+
+fn default_sqlite_read_only() -> bool {
+    true
+}
+
+/// Persisted local SQLite database connection profile.
+///
+/// Carries no credentials; access is governed by local filesystem permissions.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SqliteProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    pub path: String,
+    #[serde(default = "default_sqlite_read_only")]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_background_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+impl SqliteProfile {
+    pub fn new(name: impl Into<String>, path: impl Into<String>, read_only: bool) -> Self {
+        let now = Utc::now();
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: name.into(),
+            group: None,
+            path: path.into(),
+            read_only,
+            icon: None,
+            color: None,
+            icon_background_color: None,
+            notes: None,
+            tags: Vec::new(),
+            created_at: now,
+            updated_at: now,
+            last_used_at: None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty() {
+            bail!("SQLite connection name cannot be empty");
+        }
+        if self.path.trim().is_empty() {
+            bail!("SQLite database path cannot be empty");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SaveSqliteProfileRequest {
+    pub id: Option<String>,
+    pub name: String,
+    pub group: Option<String>,
+    pub path: String,
+    pub read_only: bool,
+    pub icon: Option<String>,
+    pub color: Option<String>,
+    pub icon_background_color: Option<String>,
+    pub notes: Option<String>,
+    pub tags: Vec<String>,
 }
 
 /// Persisted container launch profile. Addresses the container by name (plus
@@ -3247,6 +3376,10 @@ pub struct ConnectionStoreData {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_desktop_tombstones: Vec<DeletedConnectionTombstone>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sqlite_profiles: Vec<SqliteProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sqlite_tombstones: Vec<DeletedConnectionTombstone>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_privilege_credentials: Vec<SavedPrivilegeCredential>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ssh_common_privilege_credentials: Vec<SavedPrivilegeCredential>,
@@ -3294,6 +3427,8 @@ impl Default for ConnectionStoreData {
             standalone_sftp_tombstones: Vec::new(),
             remote_desktop_profiles: Vec::new(),
             remote_desktop_tombstones: Vec::new(),
+            sqlite_profiles: Vec::new(),
+            sqlite_tombstones: Vec::new(),
             local_privilege_credentials: Vec::new(),
             ssh_common_privilege_credentials: Vec::new(),
             pending_keychain_cleanup: Vec::new(),
@@ -3580,6 +3715,7 @@ impl std::ops::DerefMut for StoreSnapshot {
 #[derive(Clone, Debug)]
 pub struct ConnectionStore {
     revision: write_coordination::StoreRevision,
+    staged_edits: Option<batch_edit::StagedSecrets>,
     path: PathBuf,
     data: StoreSnapshot,
     storage_format: ConnectionStoreStorageFormat,

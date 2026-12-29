@@ -108,10 +108,10 @@ pub(crate) fn menu_indicator_icon(tokens: &ThemeTokens, checked: bool, radio: bo
                     .bg(rgb(tokens.ui.accent)),
             )
         } else {
-            slot.child(
+            slot.p(px(1.0)).child(
                 svg()
                     .path(MENU_CHECK_ICON_PATH)
-                    .size(px(tokens.metrics.ui_menu_indicator_size - 1.0))
+                    .size_full()
                     .text_color(rgb(tokens.ui.accent)),
             )
         };

@@ -65,7 +65,7 @@ impl WorkspaceApp {
             ) => self.open_standalone_sftp_tab_surface(endpoint, title, None, cx),
             Some(SftpRemoteId::Node(node_id)) => {
                 if self.ssh_nodes.contains_key(&node_id) {
-                    if self.embedded_sftp_node_id.as_ref() == Some(&node_id) {
+                    if self.embedded_sftp.bound_node() == Some(&node_id) {
                         self.open_sftp_sidebar_surface(node_id, None, cx);
                     } else {
                         self.open_sftp_tab_surface(node_id, None, cx);
@@ -135,7 +135,16 @@ impl WorkspaceApp {
         if self.sftp_pages.contains_key(&id) {
             return;
         }
-        let view = cx.new(SftpWorkspaceEntity::new);
+        let sftp_settings = &self.settings_store.settings().sftp;
+        let sort_field = oxideterm_gpui_sftp::sftp_sort_field_from_pref(sftp_settings.sort_field);
+        let sort_direction =
+            oxideterm_gpui_sftp::sftp_sort_direction_from_pref(sftp_settings.sort_direction);
+        let sort_case_sensitive = sftp_settings.sort_case_sensitive;
+        let view = cx.new(|cx| {
+            let mut entity = SftpWorkspaceEntity::new(cx);
+            entity.apply_sort_preferences(sort_field, sort_direction, sort_case_sensitive);
+            entity
+        });
         let events = cx.subscribe(
             &view,
             move |workspace, _, event: &SftpWorkspaceEvent, cx| {

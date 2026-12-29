@@ -389,6 +389,26 @@ fn activity_packets_coalesce_without_losing_prompt_and_context_boundaries() {
     );
     parser.advance(&mut term,b"\x1b]7501;id=old:state=error\x07\x1b]7501;id=next:state=working:progress=23\x07");
     assert_eq!(handle.take_snapshot().primary().unwrap().progress,Some(23));
+
+    use crate::signals::State;
+    // Ordinary OSC 133/633 command boundaries must not synthesize activity badges.
+    parser.advance(&mut term, b"\x1bc\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07");
+    assert!(handle.take_snapshot().primary().is_none());
+    parser.advance(&mut term, b"\x1b]633;C\x07\x1b]633;D;1\x07\x1b]633;A\x07");
+    assert!(handle.take_snapshot().primary().is_none());
+    // Explicit OSC 9;4 and OSC 7501 signals still drive activity, and prompt clears in-flight states.
+    parser.advance(&mut term, b"\x1b]9;4;1;49\x07");
+    assert_eq!(handle.take_snapshot().primary().unwrap().progress, Some(49));
+    parser.advance(&mut term, b"\x1b]9;4;0\x07");
+    assert!(handle.take_snapshot().primary().is_none());
+    parser.advance(&mut term, b"\x1b]7501;app=pi:state=blocked:kind=permission\x07");
+    assert!(handle.take_snapshot().primary().unwrap().need == Some(crate::signals::Need::Permission));
+    parser.advance(&mut term, b"\x1b]7501;app=pi:state=error\x07\x1b]633;D;0\x07\x1b]633;A\x07");
+    let activity = handle.take_snapshot();
+    assert!(activity.primary().unwrap().state == State::Error);
+    assert_eq!(activity.application(activity.primary().unwrap()), Some("pi"));
+    parser.advance(&mut term, b"\x1b]7501;state=clear\x07\x1b]133;C\x07\x1b]133;A\x07");
+    assert!(handle.take_snapshot().primary().is_none());
 }
 
 #[test]
@@ -1928,9 +1948,23 @@ fn full_damage() {
     assert!(term.damage.full);
     term.reset_damage();
 
-    // We shouldn't trigger fully damage when cursor gets update.
+    // A stationary cursor still needs repainting, but not a full grid invalidation.
+    let before = term.display_stamp();
     term.set_color(NamedColor::Cursor as usize, Rgb::default());
     assert!(!term.damage.full);
+    assert!(before != term.display_stamp());
+
+    let before = term.display_stamp();
+    term.kitty_colors(&[b"cursor="], true);
+    assert!(term.colors.dynamic(NamedColor::Cursor as usize));
+    assert!(!term.damage.full);
+    assert!(before != term.display_stamp());
+
+    let before = term.display_stamp();
+    term.reset_color(NamedColor::Cursor as usize);
+    assert!(!term.colors.dynamic(NamedColor::Cursor as usize));
+    assert!(!term.damage.full);
+    assert!(before != term.display_stamp());
 
     // However requesting terminal damage should mark terminal as fully damaged in `Insert`
     // mode.

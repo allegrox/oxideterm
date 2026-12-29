@@ -317,6 +317,24 @@ the actual WGPU uniform.
 
 ## Local Patch Inventory
 
+### Physical keyboard identity for terminal protocols
+
+The terminal needs the key before GPUI normalizes it for shortcut matching.
+`platform/native_key.rs` lends physical identity, layout levels, keypad and
+lock state to synchronous keyboard callbacks. Nested dispatch restores the
+outer value on return. No committed text or native event handle is retained.
+Keep `Keystroke` equality, shortcut lookup and platform text composition separate.
+
+`interactive.rs`, `window.rs` and `elements/div.rs` route physical modifier
+transitions to opt-in listeners on the focused path. These events do not
+participate in key bindings or replace aggregate modifier notifications.
+macOS reuses the layout translation from `events.rs`; X11 and Wayland retain
+XKB identity before keypad normalization; Web uses DOM code and lock state.
+Windows carries the original virtual key, scan, enhanced bit, sided control
+state and repeat count. Text composition stays on the normal IME path.
+When refreshing GPUI, keep physical key-up paired with the corresponding
+down even after Shift or Ctrl changes, and do not synthesize events on focus.
+
 ### Password input and paste ownership (#962)
 
 - `gpui/src/platform.rs` and `gpui/src/window.rs`: keep
@@ -496,6 +514,26 @@ The Metal headless regression `corner_contours_match_across_paint_paths` checks
 actual pixels for fills, rounded clips, images, sharp and blurred shadows, and
 equal- and unequal-width borders. Settings persistence, the selector, and its
 11 localized labels remain product-owned rather than framework APIs.
+
+### Non-quad batch depth with equal-depth comparison
+
+`crates/gpui/gpui_wgpu/src/wgpu_renderer.rs` uses `CompareFunction::GreaterEqual`
+so isolated filter groups rendered with `depth_scale == 0` still draw at the cleared
+depth. Under that comparison, non-`Quads` batches must use
+`quad_depth(quad_cursor - 1, depth_scale)` (or `0.0` when no earlier quad exists)
+instead of `quad_depth(quad_cursor, depth_scale)`: using the next quad's depth makes
+earlier shadows, paths, and text sprites equal in depth to later opaque quads and
+composite over them, and also makes a shadow equal in depth to the first quad at
+its own order and composite over its own opaque background. The previous quad's
+equal depth still passes over same-order quads under `GreaterEqual`. Keep this
+depth rule paired with `GreaterEqual`; restoring strict `Greater` requires restoring
+the original non-quad depth. Inset shadows are inserted after their element's background
+(`Style::paint`), so they receive a later draw order than that background and
+still pass over it with the previous-quad depth. The headless WGPU tests
+`shadows_stay_behind_opaque_quads_at_the_same_draw_order`,
+`non_quad_batches_respect_later_and_same_order_opaque_quads`, and
+`inset_shadows_stay_visible_over_their_opaque_background` cover shadow
+occlusion, non-quad bleed-through, and inset shadow visibility respectively.
 
 ### Transparent border-only quad overdraw
 

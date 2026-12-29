@@ -164,7 +164,17 @@ impl server::Handler for Peer {
                 | Mode::LoginPty
         ) {
             // The second prompt in this banner predates the reply and must not advance login.
-            session.data(channel, b"Choose> Confirm?".to_vec())?;
+            if self.mode == Mode::Connecting {
+                // Both menus fit in one lookback window. Only the newest
+                // prompt may supply the choice to the independent shell.
+                session.data(
+                    channel,
+                    b"5. production\nChoose>\n\x1b[32m2. production\x1b[0m\r".to_vec(),
+                )?;
+                session.data(channel, b"\nChoose> Confirm?".to_vec())?;
+            } else {
+                session.data(channel, b"Choose> Confirm?".to_vec())?;
+            }
         }
         Ok(())
     }
@@ -481,13 +491,28 @@ async fn fixture_in(
             Duration::from_secs(1),
             Some(
                 [
-                    Step::new(
-                        "Choose>",
-                        false,
-                        Reply::Text(Zeroizing::new("2".into())),
-                        true,
-                    )
-                    .unwrap(),
+                    if mode == Mode::Connecting {
+                        let mut previous = oxideterm_terminal_triggers::PreviousMatch::default();
+                        previous.matcher.mode =
+                            oxideterm_terminal_triggers::TerminalTriggerMatchMode::Regex;
+                        previous.matcher.pattern = r"^(?P<id>[0-9]+)\. production$".into();
+                        Step::with_previous(
+                            "Choose>",
+                            false,
+                            Reply::Template(Zeroizing::new("${prev.id}".into())),
+                            true,
+                            Some(&previous),
+                        )
+                        .unwrap()
+                    } else {
+                        Step::new(
+                            "Choose>",
+                            false,
+                            Reply::Text(Zeroizing::new("2".into())),
+                            true,
+                        )
+                        .unwrap()
+                    },
                     Step::new("Confirm?", false, next, true).unwrap(),
                 ]
                 .into(),
@@ -1392,6 +1417,15 @@ async fn shell_login_waits_for_progress_and_only_retries_the_marker() {
         ))
     ));
     assert_eq!(report.stage, crate::RemoteEnvStage::WaitForShell);
+    report.observe(&ChannelMsg::Data {
+        data: b"\r\n2Next prompt>".to_vec().into(),
+    });
+    assert_eq!(report.finish().last_line(), Some("•Next prompt>"));
+    let mut echo = ProbeCapture::for_connection(&handle);
+    echo.observe(&ChannelMsg::Data {
+        data: b"2Next prompt>".to_vec().into(),
+    });
+    assert_eq!(echo.finish().last_line(), Some("[REDACTED]"));
     // Neither the selected account nor the initialization script may be replayed.
     {
         let sent = counts.stdin.lock().unwrap();
@@ -1712,6 +1746,16 @@ async fn command_cache_is_discarded_when_physical_transport_is_replaced() {
         SshCommandChannel::Exec
     );
     let (replacement, replacement_counts, replacement_server) = fixture(Mode::Pty).await;
+    let expected = handle.transport_identity().unwrap();
+    let mut report = SshSnapshotDiagnostics::default();
+    let queued = handle.capture_command_observed(
+        None,
+        Some(&expected),
+        "business-command",
+        Duration::from_secs(2),
+        8192,
+        &mut report,
+    );
     let retired = handle.physical::<PooledSshConnection>().unwrap();
     let lifetime = handle.lifetime_for_transport(&retired).unwrap();
     handle.set_physical(replacement.physical::<PooledSshConnection>().unwrap());
@@ -1719,6 +1763,11 @@ async fn command_cache_is_discarded_when_physical_transport_is_replaced() {
     assert!(handle.lifetime_for_transport(&retired).is_none());
     assert_eq!(handle.command_channel_state(), CommandChannelState::Unknown);
     handle.set_remote_env(replacement.remote_env().unwrap());
+    assert!(matches!(
+        queued.await,
+        Err(SshTransportError::CommandChannelUnavailable)
+    ));
+    assert_eq!(replacement_counts.payloads.load(Ordering::SeqCst), 0);
     handle.ensure_command_channel().await.unwrap();
     assert_eq!(
         handle

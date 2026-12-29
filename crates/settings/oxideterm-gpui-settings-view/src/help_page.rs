@@ -148,12 +148,7 @@ impl HelpPresentation<'_> {
                     cx.stop_propagation();
                 })
                 .into_any_element();
-                let row = self.setting_row(
-                    "settings_view.help.browser_report",
-                    "settings_view.help.browser_report_hint",
-                    button,
-                    cx,
-                );
+                let row = self.setting_row("settings_view.help.browser_report", "", button, cx);
                 self.settings_card("settings_view.help.diagnostics", "", vec![row])
             }
             SettingsSectionId::HelpTechStack => self.tech_badges(&[
@@ -180,7 +175,7 @@ impl HelpPresentation<'_> {
             self.help_update_source_row(source_label, cx),
             self.bool_row(
                 "settings_view.help.auto_check_updates",
-                "settings_view.help.auto_check_updates_hint",
+                "",
                 self.settings.general.auto_check_updates,
                 set_auto_check_updates,
                 cx,
@@ -222,21 +217,8 @@ impl HelpPresentation<'_> {
             cx,
         );
 
-        let mut rows = vec![
-            self.setting_row(
-                "settings_view.help.log_level",
-                "settings_view.help.log_level_hint",
-                log_level_control,
-                cx,
-            ),
-            self.bool_row(
-                "settings_view.terminal.show_performance_overlay",
-                "",
-                self.settings.terminal.show_fps_overlay,
-                set_show_terminal_performance_overlay,
-                cx,
-            ),
-        ];
+        let mut rows =
+            vec![self.setting_row("settings_view.help.log_level", "", log_level_control, cx)];
         if open_logs {
             rows.push(self.help_action_row(
                 "settings_view.help.open_logs",
@@ -247,6 +229,13 @@ impl HelpPresentation<'_> {
                 cx,
             ));
         }
+        rows.push(self.bool_row(
+            "settings_view.terminal.show_performance_overlay",
+            "",
+            self.settings.terminal.show_fps_overlay,
+            set_show_terminal_performance_overlay,
+            cx,
+        ));
         self.settings_card(
             "settings_view.help.diagnostics",
             "",
@@ -665,7 +654,7 @@ impl HelpPresentation<'_> {
         if is_portable {
             return self.setting_row(
                 "settings_view.help.portable_mode",
-                "settings_view.help.portable_mode_hint",
+                "",
                 self.help_pill_badge(
                     self.i18n.t("settings_view.help.portable_updates"),
                     self.tokens.ui.text,

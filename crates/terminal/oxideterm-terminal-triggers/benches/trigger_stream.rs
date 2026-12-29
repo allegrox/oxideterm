@@ -1,11 +1,9 @@
 // Copyright (C) 2026 AnalyseDeCircuit
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::{sync::Arc, time::Duration};
+use std::{hint::black_box, sync::Arc, time::Duration};
 
-use criterion::{
-    BatchSize, BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main,
-};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use oxideterm_terminal_triggers::{
     CompiledTriggerSet, TERMINAL_TRIGGERS_SCHEMA_VERSION, TerminalTrigger, TerminalTriggerAction,
     TerminalTriggerDispatch, TerminalTriggerMatch, TerminalTriggerMatchMode, TerminalTriggerScope,
@@ -21,6 +19,7 @@ fn trigger(id: &str, pattern: &str, mode: TerminalTriggerMatchMode) -> TerminalT
         name: id.to_string(),
         description: None,
         enabled: true,
+        previous: None,
         matcher: TerminalTriggerMatch {
             pattern: pattern.to_string(),
             mode,
@@ -123,6 +122,13 @@ fn benchmark_trigger_stream(criterion: &mut Criterion) {
 
     let mut group = criterion.benchmark_group("terminal_trigger_stream");
     benchmark_case(&mut group, "disabled_plain", &plain, None);
+    for (case, pattern) in [("history_miss", "absent"), ("history_hit", "READY")] {
+        let mut rule = trigger("history", "READY", TerminalTriggerMatchMode::Literal);
+        let mut previous = oxideterm_terminal_triggers::PreviousMatch::default();
+        previous.matcher.pattern = pattern.into();
+        rule.previous = Some(previous);
+        benchmark_case(&mut group, case, &plain, compile(vec![rule]));
+    }
     let mut tooltip = trigger("tooltip", "READY", TerminalTriggerMatchMode::Literal);
     tooltip.action = TerminalTriggerAction::ShowTooltip {
         text: "Ready".into(),

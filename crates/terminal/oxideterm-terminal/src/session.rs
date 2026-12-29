@@ -77,52 +77,59 @@ fn command_output_text_from_term<T: EventListener>(
     term: &Term<T>,
     mark: &TerminalCommandMark,
 ) -> String {
-    if mark.stale {
-        return String::new();
-    }
-    if let Some(start) = mark.output_start {
-        if mark.is_closed && mark.output_end.is_none() {
-            return String::new();
-        }
-        let end = mark
-            .output_end
-            .unwrap_or_else(|| crate::shell_integration::cursor_position(term));
-        // Copy full command output retained in the terminal's configured scrollback
-        // without imposing an arbitrary line or byte truncation cap.
-        return crate::shell_integration::text_between_positions(
-            term,
-            start,
-            end,
-            usize::MAX,
-            usize::MAX,
-        );
-    }
-    if mark.detection_source == crate::TerminalCommandMarkDetectionSource::ShellIntegration {
-        return String::new();
-    }
-    let start = mark.output_start_line();
-    let last_available = term.total_lines().saturating_sub(1);
-    let end = mark
-        .end_line
-        .unwrap_or_else(|| {
-            let scrollback = term.total_lines().saturating_sub(term.screen_lines());
-            let cursor_line = term.renderable_content().cursor.point.line.0.max(0) as usize;
-            scrollback.saturating_add(cursor_line)
-        })
-        .min(last_available);
-    if start > end {
-        return String::new();
-    }
+    command_output_from_grid(term, mark, None).unwrap_or_default()
+}
 
-    let mut text = String::new();
-    for absolute_line in start..=end {
-        if absolute_line > start {
-            text.push('\n');
-        }
-        let line = crate::shell_integration::line_text(term, absolute_line);
-        text.push_str(&line);
+fn command_output_from_grid<T: EventListener>(
+    term: &Term<T>,
+    mark: &TerminalCommandMark,
+    prefix: Option<&str>,
+) -> Option<String> {
+    use crate::TerminalCommandPosition as Position;
+    if mark.stale
+        || mark.is_bookmark()
+        || term
+            .mode()
+            .intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE)
+        || !std::ptr::eq(term.grid(), term.primary_grid())
+        || mark
+            .grid
+            .as_ref()
+            .is_some_and(|grid| grid.expired() || *grid != crate::CommandGrid::capture(term))
+    {
+        return None;
     }
-    text
+    let (start, end) = if let Some(start) = mark.output_start {
+        let end = if mark.is_closed {
+            mark.output_end?
+        } else {
+            crate::shell_integration::cursor_position(term)
+        };
+        (start, end)
+    } else {
+        if mark.detection_source == crate::TerminalCommandMarkDetectionSource::ShellIntegration {
+            return None;
+        }
+        let last = mark
+            .end_line
+            .unwrap_or_else(|| crate::shell_integration::cursor_position(term).line);
+        (
+            Position {
+                line: mark.output_start_line(),
+                column: 0,
+            },
+            Position {
+                line: last.saturating_add(1),
+                column: 0,
+            },
+        )
+    };
+    if end < start || end.line > term.total_lines() || end.column > term.columns() {
+        return None;
+    }
+    Some(crate::shell_integration::text_between_positions(
+        term, start, end, prefix,
+    ))
 }
 
 pub(crate) use oxideterm_terminal_emulator::clear_terminal_buffer;
@@ -141,6 +148,8 @@ fn apply_terminal_output_processor<'a>(
 // facade, local PTY adapter, and SSH PTY owner keep their existing API and
 // private access while avoiding another thousand-line implementation file.
 include!("session/types.rs");
+mod folding;
+pub use folding::FoldAccess;
 include!("session/line_endings.rs");
 include!("session/facade.rs");
 include!("session/playback.rs");
@@ -356,6 +365,21 @@ mod tests {
             panic!("expected OSC 52 clipboard query");
         };
         assert_eq!(formatter("clipboard"), "\x1b]52;c;Y2xpcGJvYXJk\x07");
+        parser.advance(&mut term, b"\x1b]52;p;?\x1b\\");
+        let AlacEvent::ClipboardLoad(crate::ClipboardType::Selection, formatter) =
+            event_rx.try_recv().unwrap()
+        else {
+            panic!("primary selection must not be routed to the clipboard");
+        };
+        assert_eq!(formatter("ok"), "\x1b]52;p;b2s=\x1b\\");
+        parser.advance(&mut term, b"\x1b]52;c;YQ==\x18");
+        assert!(event_rx.try_recv().is_err(), "cancelled clipboard write");
+        parser.advance(&mut term, b"\x1b]52;c;YQ==\x1b");
+        assert!(event_rx.try_recv().is_err(), "missing final byte of ST");
+        parser.advance(&mut term, b"\\");
+        assert!(matches!(event_rx.try_recv(),
+            Ok(AlacEvent::ClipboardStore(crate::ClipboardType::Clipboard, text)) if text == "a"
+        ));
     }
 
     #[test]
@@ -554,6 +578,7 @@ mod tests {
                 name: "ready".to_string(),
                 description: None,
                 enabled: true,
+                previous: None,
                 matcher: TerminalTriggerMatch {
                     pattern: "READY".to_string(),
                     mode: TerminalTriggerMatchMode::Literal,
@@ -590,6 +615,43 @@ mod tests {
         );
         TerminalSessionBackend::set_trigger_rules(&mut session, rules);
         session
+    }
+
+    #[test]
+    fn ssh_tmux_exit_restores_outer_focus_before_the_next_directory_report() {
+        let exit = b"%exit\n\x1b\\\x1b]7;file://outer/new\x07";
+        for chunk_size in [exit.len(), 1] {
+            let (mut parser, _) = SshParser::new(
+                &SshSessionConfig::new("localhost", 22, "fixture"),
+                TerminalResize::new(80, 24, 8, 16),
+                GraphicsOptions::default(),
+                TerminalEncoding::Utf8,
+                100,
+            );
+            parser.feed_transport_output(
+                b"\x1bP1000p%begin 0 0 0\n%end 0 0 0\n%layout-change @1 80x24,0,0,1 80x24,0,0,1 *\n",
+            );
+            for chunk in exit.chunks(chunk_size) {
+                parser.feed_transport_output(chunk);
+            }
+            parser.pending_events.retain(|event| {
+                matches!(
+                    event,
+                    TerminalEvent::TmuxFocus(_) | TerminalEvent::CwdChanged { .. }
+                )
+            });
+            assert!(
+                matches!(
+                    parser.pending_events.as_slice(),
+                    [
+                        TerminalEvent::TmuxFocus(pane),
+                        TerminalEvent::TmuxFocus(0),
+                        TerminalEvent::CwdChanged { cwd, host },
+                    ] if *pane != 0 && cwd == "/new" && host.as_deref() == Some("outer")
+                ),
+                "chunk size {chunk_size}"
+            );
+        }
     }
 
     #[test]

@@ -506,14 +506,27 @@ impl LocalPtySession {
     }
 
     fn write_transport_bytes(&mut self, bytes: Cow<'_, [u8]>, text: bool) -> Result<()> {
+        let epoch = self.tmux_display.epoch();
         if let Some((commands, replies)) = self.tmux_display.observed_commands(&bytes, text) {
-            return self.write_control_batch(commands, replies);
+            return self.write_bound_batch(epoch, commands, replies);
         }
         if self.lifecycle.is_running() && !self.shell_channel_owned() && !bytes.is_empty() {
             self.notifier
                 .0
                 .send(LocalGraphicsMsg::Input(Cow::Owned(bytes.into_owned())))
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reply_to_origin(
+        &mut self,
+        origin: crate::TmuxReplyTarget,
+        bytes: zeroize::Zeroizing<Vec<u8>>,
+    ) -> Result<()> {
+        let epoch = self.tmux_display.epoch();
+        if let Some((commands, replies)) = self.tmux_display.reply_to(&origin, &bytes) {
+            self.write_bound_batch(epoch, commands, replies)?;
         }
         Ok(())
     }
@@ -533,6 +546,15 @@ impl LocalPtySession {
         &mut self,
         commands: Vec<Vec<u8>>,
         replies: Vec<crate::tmux::ExternalReply>,
+    ) -> Result<()> {
+        self.write_bound_batch(self.tmux_display.epoch(), commands, replies)
+    }
+
+    fn write_bound_batch(
+        &mut self,
+        epoch: u64,
+        commands: Vec<Vec<u8>>,
+        mut replies: Vec<crate::tmux::ExternalReply>,
     ) -> Result<()> {
         use crate::local_graphics_event_loop::EventLoopSendError;
         if commands.is_empty() {
@@ -555,6 +577,7 @@ impl LocalPtySession {
             anyhow::bail!("local terminal session has closed");
         }
         // Admit the entire paste, including the closing bracket and all reply tags.
+        replies.push(crate::tmux::ExternalReply::Epoch(epoch));
         match self
             .notifier
             .0
@@ -908,26 +931,27 @@ impl LocalPtySession {
                 let _ = self.write_protocol_bytes(text.as_bytes());
                 false
             }
-            AlacEvent::ClipboardStore(_, text) => {
+            AlacEvent::ClipboardStore(target, text) => {
                 self.pending_events
-                    .push(TerminalEvent::ClipboardStore(text));
+                    .push(TerminalEvent::ClipboardStore(target, text));
                 false
             }
-            AlacEvent::ClipboardLoad(_, formatter) => {
+            AlacEvent::ClipboardLoad(target, formatter) => {
                 self.pending_events
-                    .push(TerminalEvent::ClipboardLoad(formatter));
+                    .push(TerminalEvent::ClipboardLoad(target, formatter));
                 false
             }
             AlacEvent::ColorSchemeRequest => {
                 let _ = self.write_protocol_bytes(self.palette.color_scheme_report().as_bytes());
                 false
             }
+            AlacEvent::ColorBatch(batch) => {
+                let response = self.palette.color_batch_reply(&batch);
+                let _ = self.write_protocol_bytes(response.as_bytes());
+                false
+            }
             AlacEvent::ColorRequest(index, formatter) => {
-                let color = color_for_alacritty_request(
-                    index,
-                    &self.palette,
-                    self.display_term().lock().colors(),
-                );
+                let color = self.palette.base_color(index);
                 let _ = self.write_protocol_bytes(formatter(color).as_bytes());
                 false
             }
@@ -1222,7 +1246,8 @@ impl LocalPtySession {
     }
 
     pub fn clear_buffer(&mut self) {
-        let term = self.display_term();
+        if self.tmux_display.clear_active_buffer() { return; }
+        let term = self.term.clone();
         let mut term = term.lock();
         crate::session::clear_terminal_buffer(&mut term);
         self.graphics.clear();
@@ -1319,11 +1344,24 @@ impl LocalPtySession {
         &self,
         request: crate::LogicalViewportRequest,
     ) -> Option<crate::LogicalViewport> {
-        Some(crate::capture_logical_viewport_from_term(
-            &self.display_term().lock(),
+        if let Some(view) = self.tmux_display.logical_viewport(request) {
+            return Some(view);
+        }
+        Some(oxideterm_terminal_emulator::logical_viewport::capture_logical_viewport_with_graphics(
+            &self.term.lock(),
             &self.palette,
             request,
+            &self.graphics,
         ))
+    }
+
+    pub(crate) fn try_fold_grid(&self, access: crate::FoldAccess<'_>) -> Option<()> {
+        if self.resize_pending() || self.tmux_display.is_active() {
+            return None;
+        }
+        let mut term = self.term.try_lock_unfair()?;
+        access.visit(&mut term, self.size, &self.graphics, &self.palette);
+        Some(())
     }
 
     pub fn snapshot_with_display_offset(

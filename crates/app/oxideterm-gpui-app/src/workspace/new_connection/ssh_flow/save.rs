@@ -109,12 +109,16 @@ impl WorkspaceApp {
             self.apply_host_tool_monitoring_settings(cx);
             self.queue_cloud_sync_dirty_refresh(cx);
         }
+        if let Some(warning) = result.warning {
+            self.push_command_palette_toast(warning, None, TerminalNoticeVariant::Warning, cx);
+        }
         match result.effect {
             None => {}
             Some(Effect::Ftp) => self.submit_ftp_connection_form(action, cx),
             Some(Effect::LocalTerminal(plan)) => {
                 self.open_local_terminal_from_form(plan, window, cx)
             }
+            Some(Effect::Sqlite(plan)) => self.open_sqlite_from_form(plan, window, cx),
             Some(Effect::Console(open)) => self.open_console_from_form(open, window, cx),
             Some(Effect::Ble(open)) => {
                 self.start_ble_open_flow(open, cx);
@@ -220,6 +224,37 @@ impl WorkspaceApp {
             }
             Some(Effect::Preflight((config, title, intent))) => {
                 self.start_connection_preflight_plan(config, title, intent, false, window, cx);
+            }
+            Some(Effect::ConfirmBatch {
+                generation,
+                details,
+            }) => {
+                let title = self.i18n.t("sessionManager.batch.confirm");
+                let cancel = self.i18n.t("common.actions.cancel");
+                let save = self.i18n.t("sessionManager.edit_properties.save");
+                let prompt = window.prompt(
+                    gpui::PromptLevel::Warning,
+                    &title,
+                    Some(&details),
+                    &[cancel.as_str(), save.as_str()],
+                    cx,
+                );
+                cx.spawn_in(window, async move |workspace, cx| {
+                    let accept = matches!(prompt.await, Ok(1));
+                    let _ = workspace.update_in(cx, |this, window, cx| {
+                        if this.connections.flow.update(cx, |flow, cx| {
+                            cx.notify();
+                            flow.confirm_batch(generation, accept)
+                        }) {
+                            this.submit_new_connection_form_with_action(
+                                NewConnectionSubmitAction::Save,
+                                window,
+                                cx,
+                            );
+                        }
+                    });
+                })
+                .detach();
             }
             Some(Effect::CloseForm) => self.close_new_connection_form(window, cx),
             Some(Effect::ReportSaveError(error)) => self.report_saved_next_hop_message(error, cx),

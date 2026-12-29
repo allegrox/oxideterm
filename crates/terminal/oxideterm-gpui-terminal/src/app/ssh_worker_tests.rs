@@ -438,6 +438,23 @@ fn ssh_search_refreshes_during_output(cx: &mut TestAppContext) {
     });
     cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
     cx.run_until_parked();
+    // A busy SSH parser can defer the first visible snapshot. Publishing it
+    // invalidates the search cache, so start the debounce assertion after paint.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pane.read_with(cx, |pane, _| {
+        pane.snapshot
+            .lines
+            .iter()
+            .any(|line| line.text().contains("hidden late-hit"))
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "restored SSH output was not presented"
+        );
+        cx.update(|window, app| window.draw(app).clear(app));
+        cx.run_until_parked();
+        std::thread::yield_now();
+    }
     cx.executor().advance_clock(TERMINAL_SEARCH_DEBOUNCE);
     cx.run_until_parked();
     pane.read_with(cx, |pane, _| {
@@ -466,18 +483,33 @@ fn exited_ssh_pane_requests_reconnect_only_for_enter_and_resumes_in_place(cx: &m
     });
     let (sender, channel) = peer.ready.recv_timeout(Duration::from_secs(5)).unwrap();
     peer.runtime
-        .block_on(sender.data(channel, b"original output\r\n".to_vec()))
+        .block_on(sender.data(
+            channel,
+            b"original output\r\n\x1b[?2004hdev@host:/work$ ".to_vec(),
+        ))
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !pane.read_with(cx, |pane, _| {
         pane.terminal
             .lock()
             .buffer_text()
-            .contains("original output")
+            .contains("dev@host:/work$")
     }) {
         assert!(Instant::now() < deadline, "initial output missing");
         std::thread::sleep(Duration::from_millis(2));
     }
+    pane.update(cx, |pane, cx| {
+        pane.tick(cx);
+        let now = Instant::now();
+        pane.last_terminal_input = now - Duration::from_secs(2);
+        pane.last_terminal_activity = now - Duration::from_secs(1);
+        assert_eq!(pane.directory_sync_status(), DirectorySyncStatus::Ready);
+        assert_eq!(
+            pane.confirmed_working_directory(),
+            None,
+            "a prompt is not a directory report"
+        );
+    });
     let connection_id = pane.read_with(cx, |pane, _| {
         pane.terminal
             .lock()
@@ -556,6 +588,10 @@ fn exited_ssh_pane_requests_reconnect_only_for_enter_and_resumes_in_place(cx: &m
         assert!(!pane.can_reconnect_ssh());
         assert!(!pane.ssh_reconnect_pending());
         assert_eq!(pane.current_working_directory(), None);
+        assert!(
+            !pane.can_sync_working_directory(),
+            "the old prompt must not survive reconnect"
+        );
         assert!(
             pane.terminal
                 .lock()
@@ -946,7 +982,9 @@ fn line_paste_paces_submissions_preserves_final_text_and_stops(cx: &mut TestAppC
         }
         input
     };
-    for bracketed in [false, true] {
+    // The server's ready signal precedes client acknowledgement. Enable first
+    // so the default (disabled) mode cannot satisfy the first parser barrier.
+    for bracketed in [true, false] {
         let mode = if bracketed {
             b"\x1b[?2004h"
         } else {
@@ -956,14 +994,15 @@ fn line_paste_paces_submissions_preserves_final_text_and_stops(cx: &mut TestAppC
             .block_on(sender.data(channel, mode.to_vec()))
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while pane.read_with(cx, |pane, _| {
-            pane.terminal
-                .lock()
-                .mode()
-                .contains(TermMode::BRACKETED_PASTE)
-        }) != bracketed
-        {
-            assert!(Instant::now() < deadline, "paste mode was not parsed");
+        while !pane.read_with(cx, |pane, _| {
+            let terminal = pane.terminal.lock();
+            terminal.ssh_shell_started()
+                && terminal.mode().contains(TermMode::BRACKETED_PASTE) == bracketed
+        }) {
+            assert!(
+                Instant::now() < deadline,
+                "SSH shell or paste mode not ready"
+            );
             std::thread::sleep(Duration::from_millis(2));
         }
         pane.update(cx, |pane, cx| pane.tick(cx));
@@ -1025,7 +1064,10 @@ fn line_paste_paces_submissions_preserves_final_text_and_stops(cx: &mut TestAppC
                         .advance_clock(super::paste::LINE_PASTE_INTERVAL);
                 }
                 cx.run_until_parked();
-                pane.update(cx, |pane, cx| pane.send_protocol_bytes(b"@", cx));
+                assert!(
+                    pane.update(cx, |pane, cx| pane.send_protocol_bytes(b"@", cx)),
+                    "paste marker rejected: bracketed={bracketed}, tick={i}"
+                );
                 assert_eq!(
                     read_through_marker(),
                     wire.as_bytes(),

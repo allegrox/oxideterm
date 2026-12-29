@@ -140,6 +140,12 @@ pub struct SftpSettings {
     // The sidebar keeps flat/tree as a user preference; tabs always stay flat.
     #[serde(default)]
     pub sidebar_view_mode: SftpSidebarViewMode,
+    #[serde(default)]
+    pub sort_field: SftpSortFieldPreference,
+    #[serde(default)]
+    pub sort_direction: SftpSortDirectionPreference,
+    #[serde(default)]
+    pub sort_case_sensitive: bool,
     // Preserve the user's embedded sidebar split without exposing transient
     // drag state in settings.
     #[serde(default = "default_sftp_sidebar_session_fraction")]
@@ -168,6 +174,9 @@ impl Default for SftpSettings {
             console_enabled: false,
             presentation: SftpPresentationPreference::Ask,
             sidebar_view_mode: SftpSidebarViewMode::Flat,
+            sort_field: SftpSortFieldPreference::Name,
+            sort_direction: SftpSortDirectionPreference::Asc,
+            sort_case_sensitive: false,
             sidebar_session_fraction: default_sftp_sidebar_session_fraction(),
             transfer_protocol: FileTransferProtocolPreference::Auto,
             max_concurrent_transfers: 3,
@@ -224,6 +233,25 @@ pub enum SftpSidebarViewMode {
     #[default]
     Flat,
     Tree,
+}
+
+/// Preferred sort column for SFTP file lists.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SftpSortFieldPreference {
+    #[default]
+    Name,
+    Size,
+    Modified,
+}
+
+/// Preferred sort direction for SFTP file lists.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SftpSortDirectionPreference {
+    #[default]
+    Asc,
+    Desc,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -679,6 +707,8 @@ impl<'de> Deserialize<'de> for DiagnosticsSettings {
 pub struct HostToolsSettings {
     #[serde(default = "default_host_tool_enabled")]
     pub monitor_enabled: bool,
+    #[serde(default)]
+    pub quick_monitor_enabled: bool,
     #[serde(default = "default_host_tool_enabled")]
     pub gpu_enabled: bool,
     #[serde(default = "default_host_tool_enabled")]
@@ -752,6 +782,7 @@ impl Default for HostToolsSettings {
         Self {
             // Existing installations keep their current behavior until the user opts out.
             monitor_enabled: true,
+            quick_monitor_enabled: false,
             gpu_enabled: true,
             processes_enabled: true,
             services_enabled: true,
@@ -911,6 +942,63 @@ pub struct WindowGeometry {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PrivacySettings {
+    /// Excludes OxideTerm windows from OS screen capture and screen sharing
+    /// (`NSWindowSharingType::None` on macOS, `WDA_EXCLUDEFROMCAPTURE` on Windows).
+    /// Intentionally independent of Privacy Mode so users can still record
+    /// tutorials with text masking when desired.
+    #[serde(default)]
+    pub screen_capture_protection: bool,
+    /// Applies a hover-to-peek frosted blur curtain over inactive split panes
+    /// and unfocused tab groups while Privacy Mode is active.
+    #[serde(default = "default_privacy_blur_inactive_panes")]
+    pub blur_inactive_panes: bool,
+    /// Masks detected tokens, JWTs, URI passwords, and secret assignments in
+    /// visible terminal rows at render time while Privacy Mode is active.
+    #[serde(default = "default_privacy_redact_terminal_secrets")]
+    pub redact_terminal_secrets: bool,
+    /// Also masks IPv4/IPv6 addresses, domains, and emails in visible terminal
+    /// rows at render time while Privacy Mode is active.
+    #[serde(default)]
+    pub redact_terminal_endpoints: bool,
+    /// Masks all connection/host names (including custom aliases) in the
+    /// Dashboard and Welcome views while Privacy Mode is active.
+    #[serde(default)]
+    pub mask_dashboard_names: bool,
+    /// Masks all filenames and breadcrumb paths in SFTP panes while Privacy
+    /// Mode is active.
+    #[serde(default)]
+    pub mask_sftp_files: bool,
+    /// Masks all filenames and breadcrumb paths in the Local File Manager while
+    /// Privacy Mode is active.
+    #[serde(default)]
+    pub mask_local_files: bool,
+}
+
+fn default_privacy_blur_inactive_panes() -> bool {
+    true
+}
+
+fn default_privacy_redact_terminal_secrets() -> bool {
+    true
+}
+
+impl Default for PrivacySettings {
+    fn default() -> Self {
+        Self {
+            screen_capture_protection: false,
+            blur_inactive_panes: default_privacy_blur_inactive_panes(),
+            redact_terminal_secrets: default_privacy_redact_terminal_secrets(),
+            redact_terminal_endpoints: false,
+            mask_dashboard_names: false,
+            mask_sftp_files: false,
+            mask_local_files: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PersistedSettings {
     pub version: u32,
     pub general: GeneralSettings,
@@ -963,6 +1051,8 @@ pub struct PersistedSettings {
     pub diagnostics: DiagnosticsSettings,
     #[serde(default)]
     pub host_tools: HostToolsSettings,
+    #[serde(default)]
+    pub privacy: PrivacySettings,
     // Device-only preferences must stay outside the synchronised hostTools defaults.
     #[serde(default, skip_serializing_if = "crate::HostToolOverrides::is_empty")]
     pub local_host_tools: crate::HostToolOverrides,
@@ -1004,6 +1094,7 @@ impl Default for PersistedSettings {
             discovery_sources: Vec::new(),
             diagnostics: DiagnosticsSettings::default(),
             host_tools: HostToolsSettings::default(),
+            privacy: PrivacySettings::default(),
             local_host_tools: crate::HostToolOverrides::default(),
             extra: ExtraFields::new(),
         }
@@ -1223,7 +1314,7 @@ mod misc_tests {
     }
 
     #[test]
-    fn absent_host_tool_settings_enable_tools_without_overriding_explicit_flags() {
+    fn host_tool_defaults_respect_explicit_flags_and_keep_quick_monitor_opt_in() {
         for monitor_enabled in [None, Some(false)] {
             let mut value = PersistedSettings::default().to_value();
             value.as_object_mut().unwrap().remove("hostTools");
@@ -1233,6 +1324,7 @@ mod misc_tests {
             let restored: PersistedSettings = serde_json::from_value(value).unwrap();
             let tools = restored.host_tools;
             assert_eq!(tools.monitor_enabled, monitor_enabled.unwrap_or(true));
+            assert!(!tools.quick_monitor_enabled);
             assert_eq!(
                 [
                     tools.gpu_enabled,
@@ -1249,6 +1341,17 @@ mod misc_tests {
                 [true; 10]
             );
         }
+        let mut defaults: HostToolsSettings =
+            serde_json::from_str(r#"{"quickMonitorEnabled":true,"monitorEnabled":false}"#).unwrap();
+        assert!(defaults.quick_monitor_enabled);
+        let overrides: crate::HostToolOverrides = serde_json::from_str(
+            r#"{"quick_monitor":{"enabled":false},"monitor":{"interval_secs":5}}"#,
+        )
+        .unwrap();
+        overrides.apply_to(&mut defaults);
+        assert!(!defaults.quick_monitor_enabled);
+        assert!(!defaults.monitor_enabled);
+        assert_eq!(defaults.monitor_sampling_interval_secs, 5);
     }
 
     #[test]

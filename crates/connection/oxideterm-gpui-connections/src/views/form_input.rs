@@ -18,6 +18,8 @@ pub enum ConnectionsInput {
 
 pub(super) enum FormAction {
     FocusForm,
+    #[cfg(not(target_family = "wasm"))]
+    InsertLoginVariable(String),
     FocusFormSelect,
     FocusInput(ConnectionsInput, MouseDownEvent),
     DragInputSelection(MouseMoveEvent),
@@ -29,6 +31,8 @@ pub(super) enum FormAction {
         standalone_sftp: bool,
     },
     OpenTunnel,
+    BrowseSqliteFile,
+    CreateSqliteFile,
     LeaveTunnel,
     CloseTunnel,
     SaveTunnel {
@@ -40,6 +44,11 @@ pub(super) enum FormAction {
     OpenPluginForm {
         plugin: String,
         type_id: String,
+    },
+    LeavePluginForm,
+    ClosePluginForm,
+    SavePluginForm {
+        connect: bool,
     },
     OpenMoshPlugin,
     OpenEtPlugin,
@@ -89,6 +98,7 @@ fn is_mono_connection_field(field: crate::form_state::NewConnectionField) -> boo
     matches!(
         field,
         Field::LocalCwd
+            | Field::SqlitePath
             | Field::Host
             | Field::Port
             | Field::Username

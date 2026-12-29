@@ -14,7 +14,7 @@ use oxideterm_terminal::{
     TermMode, TerminalEditorApplication, TerminalEditorClipboardOperation, TerminalRow,
     TerminalSearchMatch, TerminalSnapshot,
 };
-use oxideterm_terminal_unicode::visual_line_for_row;
+use oxideterm_terminal_unicode::visual_line_for_row_if_bidi;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
@@ -102,6 +102,10 @@ impl TerminalPane {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
 
+        let repeated = event.is_held || gpui::NativeKey::current().repeat;
+        if !repeated {
+            self.reported_keys.forget(&event.keystroke, None);
+        }
         if self.stop_line_paste() {
             cx.notify();
             if key == "escape" {
@@ -234,7 +238,8 @@ impl TerminalPane {
                 .as_deref()
                 .is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control));
         if !self.modem_transfer_active()
-            && (printable_altgr
+            && (self.marked_text.is_some()
+                || printable_altgr
                 || (event.prefer_character_input
                     && oxideterm_gpui_terminal_view::input::application_keypad(
                         &event.keystroke,
@@ -309,9 +314,6 @@ impl TerminalPane {
         }
 
         let mode = self.terminal.lock().mode();
-        if !mode.contains(TermMode::WIN32_INPUT) {
-            self.win32_pressed_keys.clear();
-        }
         if self.modem_transfer_active()
             && key.eq_ignore_ascii_case("c")
             && modifiers.control
@@ -377,7 +379,14 @@ impl TerminalPane {
         // Shells may enable application cursor mode too; only alternate-screen applications
         // and negotiated keyboard protocols bypass these shell editing shortcuts.
         if !self.modem_transfer_active()
-            && !mode.intersects(TermMode::ALT_SCREEN | TermMode::KITTY_KEYBOARD_PROTOCOL)
+            && !mode.intersects(
+                TermMode::ALT_SCREEN
+                    | TermMode::KITTY_KEYBOARD_PROTOCOL
+                    | TermMode::WIN32_INPUT
+                    | TermMode::MODIFY_OTHER_KEYS
+                    | TermMode::MODIFY_OTHER_KEYS_ALL
+                    | TermMode::MODIFY_OTHER_KEYS_UNMODIFIED,
+            )
         {
             let sequence: Option<&[u8]> = match configured {
                 Some(TerminalShortcut::WordBackward) => Some(b"\x1bb"),
@@ -493,61 +502,101 @@ impl TerminalPane {
                 return true;
             }
         }
-        let key_event_type = if event.is_held {
+        let kind = if repeated {
             KittyKeyEventType::Repeat
         } else {
             KittyKeyEventType::Press
         };
-        if let Some(sequence) = configurable_key_escape_sequence(
-            &event.keystroke,
-            &mode,
-            false,
+        let stroke = &event.keystroke;
+        let Some(encoded) = encode_key(
+            stroke,
+            mode,
+            !cfg!(target_os = "macos"),
             self.settings.backspace_sequence,
             self.settings.delete_sequence,
-            key_event_type,
-        ) {
-            if mode.contains(TermMode::WIN32_INPUT)
-                && sequence.starts_with("\x1b[")
-                && sequence.ends_with('_')
-            {
-                let legacy_mode = mode & !TermMode::WIN32_INPUT;
-                let semantic_sequence = configurable_key_escape_sequence(
-                    &event.keystroke,
-                    &legacy_mode,
-                    false,
-                    self.settings.backspace_sequence,
-                    self.settings.delete_sequence,
-                    key_event_type,
-                );
-                let semantic_bytes = semantic_sequence
-                    .as_deref()
-                    .unwrap_or(if event.keystroke.key == "enter" {
-                        "\n"
-                    } else {
-                        ""
-                    })
-                    .as_bytes();
-                let secret_entry = self.input_answers_privilege_prompt(semantic_bytes);
-                if self.send_user_encoded_key_without_broadcast(
-                    semantic_bytes,
-                    Some((&event.keystroke.key, sequence.as_bytes())),
-                    cx,
-                ) && !secret_entry
-                {
-                    // Other panes can use SSH or a different keyboard protocol.
-                    self.broadcast_user_input(
+            kind,
+        ) else {
+            return false;
+        };
+        let logical = encoded.logical(
+            stroke,
+            mode,
+            self.settings.backspace_sequence,
+            self.settings.delete_sequence,
+        );
+        let semantic = logical.as_bytes();
+        let secret = self.input_answers_privilege_prompt(semantic);
+        if self.send_user_encoded_key_without_broadcast(
+            semantic,
+            Some(encoded.bytes.as_bytes()),
+            cx,
+        ) == Some(true)
+        {
+            let forwarded = !secret
+                && self.input_broadcaster.as_ref().is_some_and(|send| {
+                    let key = super::BroadcastKey {
+                        stroke,
+                        event: kind,
+                        source: cx.entity_id(),
+                    };
+                    send(
                         super::TerminalBroadcastInputKind::Protocol,
-                        semantic_bytes,
+                        semantic,
+                        Some(key),
                         cx,
-                    );
-                }
-            } else {
-                self.send_user_protocol_bytes(sequence.as_bytes(), cx);
-            }
-            return true;
+                    )
+                });
+            self.reported_keys
+                .delivered(stroke, mode, &encoded, None, forwarded);
         }
+        true
+    }
 
-        false
+    pub(super) fn deliver_broadcast_key(
+        &mut self,
+        key: super::BroadcastKey<'_>,
+        semantic: &[u8],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.modem_transfer_active() || !self.terminal_accepts_input() {
+            return false;
+        }
+        let source = Some(key.source);
+        if key.event == KittyKeyEventType::Press {
+            self.reported_keys.forget(key.stroke, source);
+        }
+        let mode = self.terminal.lock().mode();
+        if let Some(encoded) = encode_key(
+            key.stroke,
+            mode,
+            !cfg!(target_os = "macos"),
+            self.settings.backspace_sequence,
+            self.settings.delete_sequence,
+            key.event,
+        ) {
+            let result = self.send_user_encoded_key_without_broadcast(
+                semantic,
+                Some(encoded.bytes.as_bytes()),
+                cx,
+            );
+            if result == Some(true) {
+                self.reported_keys
+                    .delivered(key.stroke, mode, &encoded, source, false);
+            }
+            return result.is_some();
+        }
+        // A plain target can accept text, never the source's negotiated envelope.
+        if let Some(text) = key
+            .stroke
+            .key_char
+            .as_deref()
+            .filter(|text| !text.is_empty() && !text.chars().any(char::is_control))
+        {
+            return self.commit_text_without_broadcast(text, cx);
+        }
+        !semantic.is_empty()
+            && !semantic.starts_with(b"\x1b[")
+            && self.send_user_protocol_bytes_without_broadcast(semantic, cx)
     }
 
     fn handle_terminal_autosuggest_key(
@@ -726,26 +775,41 @@ impl TerminalPane {
     }
 
     pub(crate) fn handle_key_up(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) {
+        self.release_key(&event.keystroke, None, cx);
+    }
+
+    pub(super) fn release_key(
+        &mut self,
+        stroke: &gpui::Keystroke,
+        source: Option<gpui::EntityId>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.reported_keys.is_empty() {
+            return false;
+        }
+        if self.modem_transfer_active() || !self.terminal_accepts_input() {
+            self.reported_keys.forget(stroke, source);
+            return false;
+        }
         let mode = self.terminal.lock().mode();
-        if mode.contains(TermMode::WIN32_INPUT) {
-            // Modifiers may have changed since key-down. The delivered key identity,
-            // not the current chord, determines whether ConPTY needs a release.
-            if !self.win32_pressed_keys.remove(&event.keystroke.key) {
-                return;
-            }
-        } else {
-            self.win32_pressed_keys.clear();
+        let (wire, forwarded) = self.reported_keys.release(stroke, mode, source);
+        if forwarded
+            && source.is_none()
+            && let Some(send) = &self.input_broadcaster
+        {
+            let key = super::BroadcastKey {
+                stroke,
+                event: KittyKeyEventType::Release,
+                source: cx.entity_id(),
+            };
+            send(
+                super::TerminalBroadcastInputKind::Protocol,
+                &[],
+                Some(key),
+                cx,
+            );
         }
-        if let Some(sequence) = configurable_key_escape_sequence(
-            &event.keystroke,
-            &mode,
-            false,
-            self.settings.backspace_sequence,
-            self.settings.delete_sequence,
-            KittyKeyEventType::Release,
-        ) {
-            self.send_protocol_bytes(sequence.as_bytes(), cx);
-        }
+        wire.is_some_and(|wire| self.send_protocol_bytes(wire.as_bytes(), cx))
     }
 
     pub(crate) fn handle_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
@@ -826,34 +890,23 @@ impl TerminalPane {
 
         let previous_offset = self.visible_scroll_offset();
         let snapshot_started = self.preferences.show_performance_overlay.then(Instant::now);
-        let snapshot = {
-            let folded_offset = self.folding_active().then(|| {
-                let offset = previous_offset
-                    .saturating_add_signed(terminal_scroll_delta(scroll_delta.rows) as isize)
-                    .min(self.visible_scroll_history());
-                self.physical_scroll_offset(offset)
-            });
-            let mut terminal = self.terminal.lock();
-            if let Some(offset) = folded_offset {
-                if self.snapshot_dirty {
-                    // Evaluate pending output damage against the published baseline
-                    // before scrolling replaces damage with Full.
-                    let _ = terminal.snapshot_incremental(&self.snapshot);
-                    terminal.scroll_to_display_offset(offset);
-                    terminal.snapshot_consuming_damage()
-                } else {
-                    let physical_delta = (offset as i64 - self.snapshot.display_offset as i64)
-                        .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
-                        as i32;
-                    terminal.scroll_lines_snapshot_incremental(physical_delta, &self.snapshot)
-                }
-            } else {
-                let delta = terminal_scroll_delta(scroll_delta.rows);
-                // Always route wheel scrolling through the damage-aware path so
-                // pending overwrites prune selection before scrolling repaints.
-                terminal.scroll_lines_snapshot_incremental(delta, &self.snapshot)
-            }
-        };
+        if self.folding_active() {
+            let offset = self
+                .pending_fold_offset()
+                .unwrap_or(previous_offset)
+                .saturating_add_signed(terminal_scroll_delta(scroll_delta.rows) as isize)
+                .min(self.visible_scroll_history());
+            self.scroll_fold_to_offset(offset);
+        } else {
+            let delta = terminal_scroll_delta(scroll_delta.rows);
+            // Pending overwrites must prune selection before scrolling repaints.
+            let snapshot = self
+                .terminal
+                .lock()
+                .scroll_lines_snapshot_incremental(delta, &self.snapshot);
+            self.snapshot = self.stamp_snapshot(snapshot);
+            self.snapshot_dirty = false;
+        }
         if let Some(snapshot_started) = snapshot_started {
             // This includes the synchronous viewport snapshot used by both precise touchpads and
             // discrete wheels; overscan animation snapshots update the same diagnostic counter.
@@ -865,12 +918,8 @@ impl TerminalPane {
             self.render_stats.scroll_snapshot_count =
                 self.render_stats.scroll_snapshot_count.saturating_add(1);
         }
-        let next_offset = self.command_folding.offset(&snapshot);
+        let next_offset = self.visible_scroll_offset();
         if next_offset == previous_offset {
-            // The backend may have consumed output damage even when scrolling was clamped.
-            self.snapshot = self.stamp_snapshot(snapshot);
-            self.snapshot_dirty = false;
-            self.refresh_command_folding();
             self.clear_smooth_scroll_remainder();
             cx.notify();
             return;
@@ -880,9 +929,6 @@ impl TerminalPane {
         } else {
             -((previous_offset - next_offset) as f32)
         };
-        self.snapshot_dirty = false;
-        self.snapshot = self.stamp_snapshot(snapshot);
-        self.refresh_command_folding();
         if scroll_delta.animate_rows {
             self.start_smooth_scroll_row_animation(applied_rows);
         }
@@ -1028,7 +1074,7 @@ impl TerminalPane {
             for row in lines.iter().rev() {
                 start -= 1;
                 let mut trailing = true;
-                for cell in row.cells.iter().rev() {
+                for (_, cell) in row.text_cells().rev() {
                     for c in std::iter::once(cell.ch)
                         .chain(cell.zerowidth().chars())
                         .rev()
@@ -1172,7 +1218,11 @@ impl TerminalPane {
         let text = match self.selected_text() {
             Some(text) if !text.is_empty() => text,
             // A rejected selection must never silently turn into a viewport copy.
-            None if had_selection => return,
+            _ if had_selection => return,
+            _ if self.folding_active() => {
+                let (snapshot, _) = self.painted_viewport();
+                snapshot_text_from_rows(&snapshot.lines)
+            }
             _ => self.snapshot_text(),
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -1405,7 +1455,26 @@ impl TerminalPane {
     }
 
     fn selected_text(&self) -> Option<String> {
-        self.text_for_selection(&self.snapshot, self.selection?)
+        let selection = self.selection?;
+        if self.folding_active() && !self.command_folding.select_all {
+            let request = Self::selection_request(selection, MAX_CLIPBOARD_EXTRACT_BYTES);
+            let hidden = self.command_folding.hidden_selection_lines(
+                self.snapshot.scrollback_lines,
+                request.start_line,
+                request.end_line,
+            );
+            if !hidden.is_empty() {
+                return match self.try_render_session()?.try_extract_visible_selection(
+                    &self.snapshot,
+                    request,
+                    &hidden,
+                )? {
+                    GridTextExtractResult::Extracted(text) => Some(text),
+                    GridTextExtractResult::TooLarge { .. } => None,
+                };
+            }
+        }
+        self.text_for_selection(&self.snapshot, selection)
     }
 
     pub(super) fn select_all(&mut self, cx: &mut Context<Self>) {
@@ -1431,6 +1500,7 @@ impl TerminalPane {
         self.selection_autoscroll_position = None;
         self.copy_on_select_generation = self.copy_on_select_generation.wrapping_add(1);
         self.set_selection(Some(selection));
+        self.command_folding.select_all = true;
         cx.notify();
     }
 
@@ -1464,8 +1534,15 @@ impl TerminalPane {
         selection: TerminalSelection,
         max_bytes: usize,
     ) -> Option<String> {
+        match terminal.extract_grid_text(Self::selection_request(selection, max_bytes)) {
+            GridTextExtractResult::Extracted(text) => Some(text),
+            GridTextExtractResult::TooLarge { .. } => None,
+        }
+    }
+
+    fn selection_request(selection: TerminalSelection, max_bytes: usize) -> GridTextExtractRequest {
         let (start, end) = selection.normalized();
-        let request = GridTextExtractRequest {
+        GridTextExtractRequest {
             start_line: start.line,
             start_col: start.col,
             end_line: end.line,
@@ -1478,10 +1555,6 @@ impl TerminalPane {
                 }
             },
             max_bytes: Some(max_bytes),
-        };
-        match terminal.extract_grid_text(request) {
-            GridTextExtractResult::Extracted(text) => Some(text),
-            GridTextExtractResult::TooLarge { .. } => None,
         }
     }
 
@@ -1583,29 +1656,40 @@ impl TerminalPane {
         true
     }
 
+    pub(super) fn copy_redacted_selection_to_clipboard_if_present(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(text) = self.selected_text().filter(|text| !text.is_empty()) else {
+            return false;
+        };
+        let redacted = oxideterm_gpui_ui::redact_sensitive_text(&text, true, true);
+        cx.write_to_clipboard(ClipboardItem::new_string(redacted));
+        if !self.settings.keep_selection_on_copy {
+            self.set_selection(None);
+            cx.notify();
+        }
+        true
+    }
+
     pub(super) fn terminal_point_for_position(
         &self,
         position: gpui::Point<Pixels>,
     ) -> TerminalPoint {
         let origin = self.content_origin();
-        let smooth_scroll_y_offset = if self.settings.smooth_scroll && !self.long_line_view_active()
-        {
-            f32::from(self.smooth_scroll_offset_px)
-        } else {
-            0.0
-        };
+        let (painted, smooth_scroll_y_offset) = self.painted_viewport();
         let row = terminal_viewport_row_for_position(
             f32::from(position.y - origin.y),
             smooth_scroll_y_offset,
             self.metrics.line_height_f32(),
-            self.displayed_snapshot().rows.min(self.snapshot.rows),
+            if self.long_line_view_active() {
+                self.snapshot.rows
+            } else {
+                painted.lines.len()
+            },
         );
         let offset = if self.logical_viewport().is_some()
-            && self
-                .displayed_snapshot()
-                .lines
-                .get(row)
-                .is_some_and(|line| line.active_input)
+            && painted.lines.get(row).is_some_and(|line| line.active_input)
         {
             self.pinned_horizontal_offset()
         } else {
@@ -1616,18 +1700,12 @@ impl TerminalPane {
             / self.metrics.cell_width_f32())
         .floor()
         .max(0.0) as usize;
-        let col = col
-            / self
-                .displayed_snapshot()
-                .lines
-                .get(row)
-                .map_or(1, |r| r.hints.column_scale());
-        let logical_col = self
-            .displayed_snapshot()
+        let col = col / painted.lines.get(row).map_or(1, |r| r.hints.column_scale());
+        let logical_col = painted
             .lines
             .get(row)
-            .map(visual_line_for_row)
-            .filter(|line| line.has_bidi)
+            .filter(|_| self.settings.bidi_enabled)
+            .and_then(visual_line_for_row_if_bidi)
             .map(|line| line.logical_col_for_visual_col(col))
             .unwrap_or(col);
 
@@ -1683,7 +1761,8 @@ impl TerminalPane {
         }
         let point = self.terminal_point_for_position(position);
         let cell = self
-            .displayed_snapshot()
+            .painted_viewport()
+            .0
             .lines
             .get(point.row)
             .and_then(|row| row.cells.get(point.col))?;
@@ -1692,7 +1771,7 @@ impl TerminalPane {
             return None;
         }
         self.layout_cache.borrow_mut().link_at(
-            self.displayed_snapshot(),
+            self.painted_viewport().0,
             point.row,
             point.col,
             self.settings
@@ -1764,6 +1843,7 @@ impl TerminalPane {
             self.scrollbar_hide_task = None;
             self.clear_terminal_hover(cx);
             self.hovered_link = None;
+            self.hovered_privacy_cell = None;
             self.hovered_command_mark_id = None;
             cx.notify();
         } else {
@@ -1858,7 +1938,12 @@ impl TerminalPane {
         }
         let history = self.visible_scroll_history();
         let offset = ((1.0 - scroll_fraction) * history as f32).round() as usize;
-        let offset = self.physical_scroll_offset(offset);
+        if self.folding_active() {
+            self.clear_smooth_scroll_remainder();
+            self.scroll_fold_to_offset(offset);
+            cx.notify();
+            return;
+        }
         let snapshot = {
             let mut terminal = self.terminal.lock();
             terminal.scroll_to_display_offset(offset);
@@ -1892,7 +1977,7 @@ impl TerminalPane {
 
     fn select_word(&mut self, position: gpui::Point<Pixels>, cx: &mut Context<Self>) {
         let point = self.terminal_point_for_position(position);
-        if let Some(selection) = word_selection_at_point(self.displayed_snapshot(), point) {
+        if let Some(selection) = word_selection_at_point(self.painted_viewport().0, point) {
             let selection = self.physical_selection(selection);
             self.set_selection(Some(selection));
             self.selecting = false;
@@ -1908,7 +1993,7 @@ impl TerminalPane {
         cx: &mut Context<Self>,
     ) -> bool {
         let point = self.terminal_point_for_position(position);
-        let Some(selection) = matching_pair_selection_at_point(self.displayed_snapshot(), point)
+        let Some(selection) = matching_pair_selection_at_point(self.painted_viewport().0, point)
         else {
             return false;
         };
@@ -1921,7 +2006,7 @@ impl TerminalPane {
 
     fn select_line(&mut self, position: gpui::Point<Pixels>, cx: &mut Context<Self>) {
         let point = self.terminal_point_for_position(position);
-        if let Some(selection) = line_selection_at_point(self.displayed_snapshot(), point) {
+        if let Some(selection) = line_selection_at_point(self.painted_viewport().0, point) {
             let selection = self.physical_selection(selection);
             self.set_selection(Some(selection));
             self.selecting = false;
@@ -2028,15 +2113,17 @@ impl TerminalPane {
         self.pending_search_reveal = false;
         self.search_navigation_needs_viewport_anchor = true;
 
-        let target_offset = self.physical_scroll_offset(target_offset);
-        let snapshot = {
-            let mut terminal = self.terminal.lock();
-            terminal.scroll_to_display_offset(target_offset);
-            terminal.snapshot_consuming_damage()
-        };
         self.clear_smooth_scroll_remainder();
-        self.snapshot = self.stamp_snapshot(snapshot);
-        self.refresh_command_folding();
+        if self.folding_active() {
+            self.scroll_fold_to_offset(target_offset);
+        } else {
+            let snapshot = {
+                let mut terminal = self.terminal.lock();
+                terminal.scroll_to_display_offset(target_offset);
+                terminal.snapshot_consuming_damage()
+            };
+            self.snapshot = self.stamp_snapshot(snapshot);
+        }
         self.update_selection(position, cx);
         self.schedule_selection_autoscroll(cx);
     }
@@ -2068,8 +2155,10 @@ impl TerminalPane {
             cx.notify();
             return;
         }
-        let folded_offset = self.folding_active().then(|| {
-            let current = self.visible_scroll_offset();
+        if self.folding_active() {
+            let current = self
+                .pending_fold_offset()
+                .unwrap_or_else(|| self.visible_scroll_offset());
             let page = self.snapshot.rows.saturating_sub(1).max(1);
             let target = match action {
                 TerminalScrollAction::PageUp => current.saturating_add(page),
@@ -2079,21 +2168,20 @@ impl TerminalPane {
                 TerminalScrollAction::Top => self.visible_scroll_history(),
                 TerminalScrollAction::Bottom => 0,
             };
-            self.physical_scroll_offset(target.min(self.visible_scroll_history()))
-        });
+            self.clear_smooth_scroll_remainder();
+            self.scroll_fold_to_offset(target.min(self.visible_scroll_history()));
+            cx.notify();
+            return;
+        }
         let snapshot = {
             let mut terminal = self.terminal.lock();
-            if let Some(offset) = folded_offset {
-                terminal.scroll_to_display_offset(offset);
-            } else {
-                match action {
-                    TerminalScrollAction::PageUp => terminal.page_up(),
-                    TerminalScrollAction::PageDown => terminal.page_down(),
-                    TerminalScrollAction::LineUp => terminal.scroll_lines(1),
-                    TerminalScrollAction::LineDown => terminal.scroll_lines(-1),
-                    TerminalScrollAction::Top => terminal.scroll_to_top(),
-                    TerminalScrollAction::Bottom => terminal.scroll_to_bottom(),
-                }
+            match action {
+                TerminalScrollAction::PageUp => terminal.page_up(),
+                TerminalScrollAction::PageDown => terminal.page_down(),
+                TerminalScrollAction::LineUp => terminal.scroll_lines(1),
+                TerminalScrollAction::LineDown => terminal.scroll_lines(-1),
+                TerminalScrollAction::Top => terminal.scroll_to_top(),
+                TerminalScrollAction::Bottom => terminal.scroll_to_bottom(),
             }
             terminal.snapshot_consuming_damage()
         };
@@ -2115,9 +2203,11 @@ impl TerminalPane {
             .selected_search_match
             .unwrap_or(0)
             .min(matches.len() - 1);
-        // Both choosing the anchor and revealing it use the same history origin.
-        let snapshot = self.terminal.lock().snapshot_consuming_damage();
-        self.snapshot = self.stamp_snapshot(snapshot);
+        // Use the same frame for the folded anchor and the matching ranges.
+        if !self.folding_active() {
+            let snapshot = self.terminal.lock().snapshot_consuming_damage();
+            self.snapshot = self.stamp_snapshot(snapshot);
+        }
         self.selected_search_match =
             if std::mem::take(&mut self.search_navigation_needs_viewport_anchor) {
                 self.nearest_search_match(&matches)
@@ -2182,10 +2272,16 @@ impl TerminalPane {
             cx.notify();
             return;
         }
-        self.expand_folds_for_search(search_match);
         let line =
             (self.snapshot.scrollback_lines as i64 + i64::from(search_match.line)).max(0) as usize;
-        self.scroll_to_absolute_line(line, cx);
+        if self.folding_active() {
+            self.expand_folds_for_search(search_match);
+            self.clear_smooth_scroll_remainder();
+            self.request_fold_scroll(line, (self.snapshot.rows / 3).max(1), false);
+            cx.notify();
+        } else {
+            self.scroll_to_absolute_line(line, cx);
+        }
     }
 
     pub(crate) fn handle_mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
@@ -2621,6 +2717,8 @@ impl TerminalPane {
                     )
                 {
                     self.update_archive_hover(link, event.position, cx);
+                } else if link.explicit {
+                    self.update_hyperlink_hover(link, event.position, cx);
                 } else {
                     self.clear_terminal_hover(cx);
                 }
@@ -2642,14 +2740,27 @@ impl TerminalPane {
         let hovered_command_mark_id = can_hover_command_marks
             .then(|| {
                 let absolute_line = self.absolute_line_for_position(event.position);
-                self.command_mark_id_at_absolute_line(absolute_line)
+                self.command_at_line(absolute_line)
             })
             .flatten();
-        let hover_changed = hovered_link != self.hovered_link
-            || hovered_command_mark_id != self.hovered_command_mark_id;
-        if hover_changed {
+        let mark_changed = hovered_command_mark_id != self.hovered_command_mark_id.as_deref();
+        if mark_changed {
+            self.hovered_command_mark_id = hovered_command_mark_id.map(str::to_owned);
+        }
+        let hovered_privacy_cell = if can_hover_terminal_content
+            && oxideterm_gpui_ui::privacy_terminal_redaction().is_active()
+        {
+            let point = self.terminal_point_for_position(event.position);
+            Some((point.row, point.col))
+        } else {
+            None
+        };
+        let privacy_peek_changed = hovered_privacy_cell != self.hovered_privacy_cell;
+        if privacy_peek_changed {
+            self.hovered_privacy_cell = hovered_privacy_cell;
+        }
+        if mark_changed || hovered_link != self.hovered_link || privacy_peek_changed {
             self.hovered_link = hovered_link;
-            self.hovered_command_mark_id = hovered_command_mark_id;
             cx.notify();
         }
 
@@ -3556,13 +3667,6 @@ fn active_input_cursor_move(
 
     let cursor_offset = grid_offset_from_block_start(snapshot.cursor_row, cursor_col, start, width);
     let raw_target_offset = grid_offset_from_block_start(target.row, target_col, start, width);
-    if let Some(state) = input_state
-        && let Some(range) =
-            active_command_visible_range(Some(state), cursor_offset, start, end, width)
-    {
-        let target_offset = raw_target_offset.clamp(range.start, range.end);
-        return tracked_command_cursor_move(state, target_offset, range.start);
-    }
 
     Some(FreeTypeCursorMove::new(
         visible_input_cursor_delta(
@@ -3574,24 +3678,34 @@ fn active_input_cursor_move(
     ))
 }
 
+// Readline can print a real space instead of letting the terminal wrap a
+// wide glyph. Without the input buffer this is ambiguous, unlike grid padding.
+fn possible_readline_padding(snapshot: &TerminalSnapshot, index: usize) -> bool {
+    let row = &snapshot.lines[index];
+    row.wrapped
+        && row.cells.last().is_some_and(|cell| {
+            cell.ch == ' '
+                && cell.zerowidth().is_empty()
+                && cell.sized().is_none()
+                && !cell.style_origin.leading_wide_spacer()
+        })
+        && !row.cells.iter().rev().nth(1).is_some_and(|cell| cell.wide)
+        && snapshot
+            .lines
+            .get(index + 1)
+            .and_then(|next| next.cells.first())
+            .is_some_and(|cell| cell.wide)
+}
+
 fn visible_input_cursor_delta(snapshot: &TerminalSnapshot, from: usize, to: usize) -> isize {
     let width = snapshot.cols.max(1);
     let steps = (from.min(to)..from.max(to))
         .filter(|offset| {
             let col = offset % width;
             let row = &snapshot.lines[offset / width];
-            // Readline can paint a margin space before wrapping a wide glyph;
-            // neither that padding nor a wide glyph's second cell is a key step.
-            let wide_wrap_padding = col + 1 == width
-                && row.wrapped
-                && row.cells.get(col).is_some_and(|cell| cell.ch == ' ')
-                && snapshot
-                    .lines
-                    .get(offset / width + 1)
-                    .and_then(|next| next.cells.first())
-                    .is_some_and(|cell| cell.wide);
-            !wide_wrap_padding
+            !row.cells.get(col).is_some_and(|cell| cell.is_padding())
                 && (col == 0 || !row.cells.get(col - 1).is_some_and(|cell| cell.wide))
+                && (col + 1 != width || !possible_readline_padding(snapshot, offset / width))
         })
         .count() as isize;
     if to < from { -steps } else { steps }
@@ -3607,8 +3721,8 @@ fn visible_input_end(snapshot: &TerminalSnapshot, start: usize, end: usize) -> u
                 .get(offset / width)?
                 .cells
                 .get(offset % width)?;
-            (cell.ch != ' ' || !cell.zerowidth().is_empty())
-                .then_some((offset + if cell.wide { 2 } else { 1 }).min(end))
+            (!cell.is_padding() && (cell.ch != ' ' || !cell.zerowidth().is_empty()))
+                .then_some((offset + cell.span()).min(end))
         })
         .unwrap_or(start)
 }
@@ -3687,40 +3801,18 @@ fn active_input_command_target_index(
         return None;
     }
     let width = snapshot.cols.max(1);
-    let cursor_col = snapshot.cursor_col.min(width.saturating_sub(1));
-    let target_col = target.col.min(width.saturating_sub(1));
-    if let Some(range) =
-        active_command_visible_range_from_viewport_cursor(snapshot, input_state, cursor_col, width)
-        && viewport_offset_is_inside_range_row(target.row, range, width)
-    {
-        let raw_target_offset = viewport_grid_offset(target.row, target_col, width);
-        let target_offset = raw_target_offset.clamp(range.start, range.end);
-        return Some(command_cursor_index_for_cell(
-            &input_state.value,
-            target_offset.saturating_sub(range.start),
-        ));
+    let raw = viewport_grid_offset(target.row, target.col.min(width - 1), width);
+    let (range, [index]) = command_positions(snapshot, input_state, [raw])?;
+    if !viewport_offset_is_inside_range_row(target.row, range, width) {
+        let (first, last) = active_input_block_bounds(snapshot)?;
+        if !(first..=last).contains(&target.row)
+            || range.start < first * width
+            || range.end > (last + 1) * width
+        {
+            return None;
+        }
     }
-
-    let (block_start, block_end) = active_input_block_bounds(snapshot)?;
-    if !(block_start..=block_end).contains(&target.row) {
-        return None;
-    }
-    let cursor_offset =
-        grid_offset_from_block_start(snapshot.cursor_row, cursor_col, block_start, width);
-    let range = active_command_visible_range(
-        Some(input_state),
-        cursor_offset,
-        block_start,
-        block_end,
-        width,
-    )?;
-    let raw_target_offset =
-        grid_offset_from_block_start(target.row, target_col, block_start, width);
-    let target_offset = raw_target_offset.clamp(range.start, range.end);
-    Some(command_cursor_index_for_cell(
-        &input_state.value,
-        target_offset.saturating_sub(range.start),
-    ))
+    Some(index)
 }
 
 fn active_input_block_bounds(snapshot: &TerminalSnapshot) -> Option<(usize, usize)> {
@@ -3752,33 +3844,6 @@ fn active_input_block_bounds(snapshot: &TerminalSnapshot) -> Option<(usize, usiz
     Some((start, end))
 }
 
-fn active_command_visible_range_from_viewport_cursor(
-    snapshot: &TerminalSnapshot,
-    input_state: &TerminalAutosuggestInputState,
-    cursor_col: usize,
-    width: usize,
-) -> Option<ActiveCommandVisibleRange> {
-    // The input tracker can prove the command span even when the terminal
-    // snapshot only marks the cursor row as active input.
-    if input_state.cursor_index > input_state.value.len()
-        || !input_state.value.is_char_boundary(input_state.cursor_index)
-    {
-        return None;
-    }
-
-    let cursor_offset = viewport_grid_offset(snapshot.cursor_row, cursor_col, width);
-    let prefix_width = terminal_text_display_width(&input_state.value[..input_state.cursor_index]);
-    let command_width = terminal_text_display_width(&input_state.value);
-    let start = cursor_offset.checked_sub(prefix_width)?;
-    let end = start.saturating_add(command_width);
-    let viewport_cell_count = snapshot.rows.saturating_mul(width);
-    if end > viewport_cell_count {
-        return None;
-    }
-
-    Some(ActiveCommandVisibleRange { start, end })
-}
-
 fn viewport_grid_offset(row: usize, col: usize, width: usize) -> usize {
     row.saturating_mul(width).saturating_add(col)
 }
@@ -3805,35 +3870,148 @@ struct ActiveCommandVisibleRange {
     end: usize,
 }
 
-fn active_command_visible_range(
-    input_state: Option<&TerminalAutosuggestInputState>,
-    cursor_offset: usize,
-    block_start: usize,
-    block_end: usize,
-    width: usize,
-) -> Option<ActiveCommandVisibleRange> {
-    let state = input_state?;
-    if state.cursor_index > state.value.len() || !state.value.is_char_boundary(state.cursor_index) {
-        return None;
+// Match the echoed command from the cursor outwards. A shell editing step can
+// span multiple codepoint cells; the occupied columns come from the actual grid.
+fn command_positions<const N: usize>(
+    snapshot: &TerminalSnapshot,
+    state: &TerminalAutosuggestInputState,
+    targets: [usize; N],
+) -> Option<(ActiveCommandVisibleRange, [usize; N])> {
+    let width = snapshot.cols.max(1);
+    let cursor = viewport_grid_offset(
+        snapshot.cursor_row,
+        snapshot.cursor_col.min(width - 1),
+        width,
+    );
+    let limit = snapshot.rows.saturating_mul(width);
+    let prefix = state.value.get(..state.cursor_index)?;
+    let suffix = state.value.get(state.cursor_index..)?;
+    let mut indices = [0; N];
+    let mut start = cursor;
+    let mut end = cursor;
+    let mut hit = |left: usize, right: usize, byte: usize, len: usize| {
+        for (index, target) in indices.iter_mut().zip(targets) {
+            if left <= target && target < right {
+                *index = if target - left < right - target {
+                    byte
+                } else {
+                    byte + len
+                };
+            }
+        }
+    };
+    let cell_at = |offset: usize| {
+        snapshot
+            .lines
+            .get(offset / width)?
+            .cells
+            .get(offset % width)
+    };
+    let policy = snapshot.grapheme_width();
+    let estimate = |cluster: &str| -> usize {
+        if cluster.is_ascii() {
+            return cluster.len();
+        }
+        if policy == Some(false) {
+            cluster
+                .chars()
+                .filter_map(unicode_width::UnicodeWidthChar::width)
+                .sum()
+        } else {
+            cluster.width().min(2)
+        }
+    };
+    let mut echoed = true;
+    for (byte, cluster) in prefix.grapheme_indices(true).rev() {
+        let right = start;
+        let mut rest = cluster;
+        while echoed && !rest.is_empty() {
+            let Some(offset) = start.checked_sub(1) else {
+                echoed = false;
+                break;
+            };
+            let Some(cell) = cell_at(offset) else {
+                echoed = false;
+                break;
+            };
+            start = offset;
+            if cell.is_padding()
+                || (offset % width != 0 && cell_at(offset - 1).is_some_and(|c| c.wide))
+            {
+                continue;
+            }
+            let Some(left) = rest
+                .strip_suffix(cell.zerowidth())
+                .and_then(|v| v.strip_suffix(cell.ch))
+            else {
+                echoed = false;
+                break;
+            };
+            rest = left;
+        }
+        if !echoed {
+            if policy.is_none() {
+                break;
+            }
+            start = right.checked_sub(estimate(cluster))?;
+        }
+        hit(start, right, byte, cluster.len());
     }
-
-    let prefix_width = terminal_text_display_width(&state.value[..state.cursor_index]);
-    let command_width = terminal_text_display_width(&state.value);
-    let start = cursor_offset.checked_sub(prefix_width)?;
-    let end = start.saturating_add(command_width);
-    let block_cell_count = block_end
-        .saturating_sub(block_start)
-        .saturating_add(1)
-        .saturating_mul(width);
-    if end > block_cell_count {
-        return None;
+    let prefix_echoed = echoed;
+    if echoed || policy.is_some() {
+        echoed = true;
+        for (byte, cluster) in suffix.grapheme_indices(true) {
+            let mut rest = cluster;
+            let left = end;
+            while echoed && !rest.is_empty() {
+                let Some(cell) = cell_at(end) else {
+                    echoed = false;
+                    break;
+                };
+                if cell.is_padding() {
+                    end += 1;
+                    continue;
+                }
+                let Some(right) = rest
+                    .strip_prefix(cell.ch)
+                    .and_then(|v| v.strip_prefix(cell.zerowidth()))
+                else {
+                    echoed = false;
+                    break;
+                };
+                rest = right;
+                end += cell.span();
+            }
+            if !echoed {
+                if policy.is_none() {
+                    break;
+                }
+                end = left.checked_add(estimate(cluster))?;
+            }
+            hit(left, end, byte + state.cursor_index, cluster.len());
+        }
     }
-
-    Some(ActiveCommandVisibleRange { start, end })
+    if policy.is_none() && (!prefix_echoed || !echoed) {
+        // A composed viewport without an authoritative echo has no mode stamp.
+        start = cursor.checked_sub(terminal_text_display_width(prefix))?;
+        end = cursor.checked_add(terminal_text_display_width(suffix))?;
+        indices =
+            targets.map(|t| command_cursor_index_for_cell(&state.value, t.saturating_sub(start)));
+    } else {
+        for (index, target) in indices.iter_mut().zip(targets) {
+            if target >= end {
+                *index = state.value.len();
+            }
+        }
+    }
+    (end <= limit).then_some((ActiveCommandVisibleRange { start, end }, indices))
 }
 
 fn terminal_text_display_width(text: &str) -> usize {
-    UnicodeWidthStr::width(text)
+    if text.is_ascii() {
+        return text.len();
+    }
+    text.graphemes(true).map(UnicodeWidthStr::width).sum()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3855,19 +4033,6 @@ enum FreeTypeCursorBoundary {
     CommandEnd,
 }
 
-fn tracked_command_cursor_move(
-    state: &TerminalAutosuggestInputState,
-    target_offset: usize,
-    command_start_offset: usize,
-) -> Option<FreeTypeCursorMove> {
-    // Arrow keys move through the remote line editor by logical characters, not
-    // terminal cells. Convert the clicked cell back to a command string boundary
-    // before deciding how many key presses to send.
-    let target_cell = target_offset.saturating_sub(command_start_offset);
-    let target_index = command_cursor_index_for_cell(&state.value, target_cell);
-    command_cursor_move_to_index(state, target_index)
-}
-
 fn command_cursor_move_to_index(
     input_state: &TerminalAutosuggestInputState,
     target_index: usize,
@@ -3886,13 +4051,16 @@ fn command_cursor_move_to_index(
 }
 
 fn command_cursor_index_for_cell(text: &str, target_cell: usize) -> usize {
+    if text.is_ascii() {
+        return target_cell.min(text.len());
+    }
     let mut cell_cursor = 0usize;
     for (byte_index, grapheme) in text.grapheme_indices(true) {
         if target_cell <= cell_cursor {
             return byte_index;
         }
 
-        let width = UnicodeWidthStr::width(grapheme);
+        let width = grapheme.width();
         let next_cell_cursor = cell_cursor.saturating_add(width);
         if target_cell < next_cell_cursor {
             // Wide cells and composed graphemes do not have a legal cursor stop
@@ -3921,8 +4089,15 @@ fn free_type_selection_delete_bytes(
     input_state: &TerminalAutosuggestInputState,
     mode: TermMode,
 ) -> Option<Vec<u8>> {
-    let (start_index, end_index) =
-        free_type_selection_command_range(snapshot, selection, input_state)?;
+    let range = free_type_selection_command_range(snapshot, selection, input_state)?;
+    command_delete_bytes(input_state, range, mode)
+}
+
+fn command_delete_bytes(
+    input_state: &TerminalAutosuggestInputState,
+    (start_index, end_index): (usize, usize),
+    mode: TermMode,
+) -> Option<Vec<u8>> {
     if start_index >= end_index {
         return None;
     }
@@ -3959,9 +4134,9 @@ fn free_type_selection_cut_payload(
     input_state: &TerminalAutosuggestInputState,
     mode: TermMode,
 ) -> Option<(String, Vec<u8>)> {
-    let text = free_type_selected_command_text(snapshot, selection, input_state)?;
-    let bytes = free_type_selection_delete_bytes(snapshot, selection, input_state, mode)?;
-    Some((text, bytes))
+    let range = free_type_selection_command_range(snapshot, selection, input_state)?;
+    let bytes = command_delete_bytes(input_state, range, mode)?;
+    Some((input_state.value[range.0..range.1].to_owned(), bytes))
 }
 
 fn free_type_selection_move_bytes(
@@ -4065,19 +4240,9 @@ pub(super) fn terminal_prompt_input(
     let mut text = Zeroizing::new(String::new());
     for index in first_row..=last_row {
         let row = snapshot.lines.get(index)?;
-        if !row.active_input || (index < last_row && !row.wrapped) {
-            return None;
-        }
-        if index < last_row
-            && row.cells.last().is_some_and(|cell| cell.ch == ' ')
-            && snapshot
-                .lines
-                .get(index + 1)?
-                .cells
-                .first()
-                .is_some_and(|cell| cell.wide)
+        if !row.active_input
+            || (index < last_row && (!row.wrapped || possible_readline_padding(snapshot, index)))
         {
-            // The paint snapshot cannot distinguish a wide-wrap spacer from a typed space.
             return None;
         }
         let begin = if index == first_row { start.column } else { 0 };
@@ -4089,12 +4254,17 @@ pub(super) fn terminal_prompt_input(
         let mut column = begin;
         while column < end {
             let cell = row.cells.get(column)?;
-            if cell.ch.is_control() || (cell.wide && column + 1 >= end) {
+            if cell.is_padding() {
+                column += 1;
+                continue;
+            }
+            let span = cell.span();
+            if cell.ch.is_control() || column + span > end {
                 return None;
             }
             text.push(cell.ch);
             text.push_str(cell.zerowidth());
-            column += if cell.wide { 2 } else { 1 };
+            column += span;
         }
     }
     (text.chars().count() <= TERMINAL_FREE_TYPE_MAX_CURSOR_STEPS).then_some(text)
@@ -4190,31 +4360,19 @@ fn free_type_selection_command_range(
 
     let (block_start, block_end) = active_input_block_bounds(snapshot)?;
     let width = snapshot.cols.max(1);
-    let cursor_col = snapshot.cursor_col.min(width.saturating_sub(1));
-    let cursor_offset =
-        grid_offset_from_block_start(snapshot.cursor_row, cursor_col, block_start, width);
-    let command_range = active_command_visible_range(
-        Some(input_state),
-        cursor_offset,
-        block_start,
-        block_end,
-        width,
-    )?;
     let (selection_start, selection_end) = selection.normalized();
-    let start_offset = selection_point_offset(snapshot, selection_start, block_start, width)?;
-    let end_offset =
-        selection_point_offset(snapshot, selection_end, block_start, width)?.saturating_add(1);
-    let start_offset = start_offset.clamp(command_range.start, command_range.end);
-    let end_offset = end_offset.clamp(command_range.start, command_range.end);
-    if start_offset >= end_offset {
+    let base = block_start * width;
+    let start = base + selection_point_offset(snapshot, selection_start, block_start, width)?;
+    let end = base + selection_point_offset(snapshot, selection_end, block_start, width)? + 1;
+    let (range, [first, last]) = command_positions(snapshot, input_state, [start, end])?;
+    if range.start < base
+        || range.end > (block_end + 1) * width
+        || start >= range.end
+        || end <= range.start
+    {
         return None;
     }
-
-    let start_index =
-        command_cursor_index_for_cell(&input_state.value, start_offset - command_range.start);
-    let end_index =
-        command_cursor_index_for_cell(&input_state.value, end_offset - command_range.start);
-    Some((start_index.min(end_index), start_index.max(end_index)))
+    Some((first.min(last), first.max(last)))
 }
 
 fn selection_point_offset(
@@ -4332,7 +4490,7 @@ fn snapshot_text_from_rows(rows: &[TerminalRow]) -> String {
             out.push('\n');
         }
         let start = out.len();
-        for cell in row.cells.iter() {
+        for (_, cell) in row.text_cells() {
             out.push(cell.ch);
             out.push_str(cell.zerowidth());
         }
@@ -4347,7 +4505,7 @@ fn privilege_prompt_text_from_snapshot(snapshot: &TerminalSnapshot) -> String {
     };
 
     if !cursor_row.active_input {
-        return cursor_row.text().trim_end().to_string();
+        return snapshot_text_from_rows(std::slice::from_ref(cursor_row));
     }
 
     let mut start = snapshot.cursor_row;
@@ -4838,7 +4996,7 @@ mod tests {
                 ("$ abc\u{1b}[5D", None),
                 ("$ abc\u{1b}[?25l", None),
                 ("$ abc\u{1b}[2;1H", None),
-                ("$ 123456789设置", None),
+                ("$ 123456789设置", Some("123456789设置")),
             ] {
                 let mut terminal = pane.terminal.lock();
                 terminal.feed_recording_output(b"\x1b[?25h\x1b[2J\x1b[3J\x1b[H");
@@ -7549,7 +7707,8 @@ mod tests {
             pane.command_marks = vec![
                 TerminalCommandMark {
                     command_id: "cmd-1".to_string(),
-                    command: Some("for ((i=1;i<=20;i++)); do echo $i; done".to_string()),
+                    command: Some("for ((i=1;i<=20;i++)); do echo $i; done".into()),
+                    grid: None,
                     start_line: 0,
                     command_line: 0,
                     command_line_clipped: false,
@@ -7573,7 +7732,8 @@ mod tests {
                 },
                 TerminalCommandMark {
                     command_id: "cmd-2".to_string(),
-                    command: Some("ls -la".to_string()),
+                    command: Some("ls -la".into()),
+                    grid: None,
                     start_line: 21,
                     command_line: 22,
                     command_line_clipped: false,

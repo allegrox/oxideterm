@@ -13,7 +13,6 @@ use std::{
 
 use anyhow::Result;
 use async_channel::Sender;
-use chrono::Timelike;
 use futures::future::{Either, pending, select};
 use gpui::{
     App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, PathPromptOptions, Pixels,
@@ -115,6 +114,22 @@ pub type SharedTerminalSession = Arc<Mutex<TerminalSession>>;
 pub type TerminalInputInterceptor =
     Arc<dyn Fn(&[u8], Option<&str>) -> TerminalInputInterceptorResult + Send + Sync>;
 pub type TerminalInputBroadcaster = Rc<dyn Fn(TerminalBroadcastInputKind, &[u8], &mut App)>;
+pub type RoutedInputBroadcaster =
+    Rc<dyn Fn(TerminalBroadcastInputKind, &[u8], Option<BroadcastKey<'_>>, &mut App) -> bool>;
+
+/// Only valid during synchronous fan-out. No queued input or pane ownership.
+#[derive(Clone, Copy)]
+pub struct BroadcastKey<'a> {
+    stroke: &'a gpui::Keystroke,
+    event: KittyKeyEventType,
+    source: gpui::EntityId,
+}
+
+impl BroadcastKey<'_> {
+    pub fn is_release(self) -> bool {
+        self.event == KittyKeyEventType::Release
+    }
+}
 pub type LinePasteBroadcast = Box<dyn FnMut(&[u8], &mut App) -> bool>;
 pub type LinePasteBroadcastFactory = Rc<dyn Fn(&mut App) -> LinePasteBroadcast>;
 const PRIVILEGE_PROMPT_DEBUG_ENV: &str = "OXIDETERM_PRIVILEGE_DEBUG";
@@ -219,6 +234,14 @@ pub enum TerminalWorkingDirectorySource {
     ShellIntegration,
     SessionDefault,
     VisibleCommand,
+    ConfirmedCommand,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DirectorySyncStatus {
+    Ready,
+    Busy,
+    PromptUnknown,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -540,7 +563,32 @@ enum LeftMouseGesture {
     LocalSelection,
 }
 
+#[derive(Default)]
+struct PaneShell {
+    facts: crate::command_facts::PaneFacts,
+    command_marks: Vec<TerminalCommandMark>,
+    command_mark_id_aliases: HashMap<String, String>,
+    mark_window: CommandMarkWindow,
+    command_folding: command_folding::CommandFolding,
+    command_reflow_pending: bool,
+    selected_command_mark_id: Option<String>,
+    hovered_command_mark_id: Option<String>,
+    ai_command_prompt: Option<AiCommandPrompt>,
+    cwd: Option<String>,
+    cwd_host: Option<String>,
+    cwd_source: Option<TerminalWorkingDirectorySource>,
+    pending_cwd: Option<PendingTerminalCwd>,
+    shell_properties: HashMap<String, Zeroizing<String>>,
+    input_tracker: TerminalInputTracker,
+    autosuggest_prompt_active: bool,
+    autosuggest_input_start: Option<oxideterm_terminal::TerminalCommandPosition>,
+    status: Option<ShellIntegrationStatus>,
+    cwd_status: Option<TerminalCwdShellIntegrationStatus>,
+}
+
 pub struct TerminalPane {
+    mux_focus: u64,
+    mux_shells: HashMap<u64, PaneShell>,
     terminal: Arc<Mutex<TerminalSession>>,
     // The backend kind is immutable for the pane's full lifetime.
     session_kind: TerminalSessionKind,
@@ -593,6 +641,7 @@ pub struct TerminalPane {
     context_tail: std::cell::RefCell<(u64, zeroize::Zeroizing<String>)>,
     next_snapshot_line_id: u64,
     terminal_timestamps_enabled: bool,
+    terminal_line_numbers_enabled: bool,
     // Visual-only metadata keyed by stable snapshot line identity; never write this
     // into the PTY buffer, copied text, or search/indexed terminal content.
     row_timestamps: TerminalRowTimestampStore,
@@ -626,15 +675,15 @@ pub struct TerminalPane {
     // Owning terminal session id, stamped by the workspace at pane
     // registration; interceptors use it to attribute input to a session.
     plugin_session_id: Option<String>,
-    win32_pressed_keys: HashSet<String>,
-    input_broadcaster: Option<TerminalInputBroadcaster>,
+    reported_keys: ReportedKeys,
+    input_broadcaster: Option<RoutedInputBroadcaster>,
     line_paste_broadcast_factory: Option<LinePasteBroadcastFactory>,
     #[cfg(test)]
     test_accepts_input: bool,
     input_locked: bool,
     shell_ide_preparing: bool,
     shell_ide_progress: Option<(String, Option<f32>)>,
-    marked_text: Option<String>,
+    marked_text: Option<Arc<TerminalPreedit>>,
     /// IME caret inside `marked_text`, in UTF-16 units; only read while composing.
     marked_text_caret_utf16: Option<usize>,
     privilege_prompt_inline_hint: Option<String>,
@@ -652,6 +701,7 @@ pub struct TerminalPane {
     search_navigation_needs_viewport_anchor: bool,
     pending_search_reveal: bool,
     hovered_link: Option<TerminalLinkRange>,
+    hovered_privacy_cell: Option<(usize, usize)>,
     timestamp_hover: Option<TerminalTextHover>,
     archive_hover: Option<TerminalTextHover>,
     interactive_trigger_rules: Option<Arc<oxideterm_terminal_triggers::CompiledTriggerSet>>,
@@ -679,9 +729,11 @@ pub struct TerminalPane {
     cwd_host: Option<String>,
     cwd_shell_integration_status: TerminalCwdShellIntegrationStatus,
     shell_integration_status: ShellIntegrationStatus,
+    shell_properties: std::collections::HashMap<String, Zeroizing<String>>,
     editor_integration: Option<ActiveTerminalEditorIntegration>,
     pending_editor_clipboard: Option<PendingTerminalEditorClipboard>,
     command_marks: Vec<TerminalCommandMark>,
+    mark_window: CommandMarkWindow,
     command_marks_render_cache: Arc<[CommandMarkAnnotation]>,
     command_marks_render_cache_dirty: bool,
     selected_command_mark_id: Option<String>,
@@ -854,6 +906,7 @@ pub enum TerminalContextAction {
     FillCommandBarFromSelection,
     OpenSearch,
     OpenSessionTriggers,
+    ToggleCommandBar,
     SaveOutputToFile,
     PreviewArchiveCommand,
 }
@@ -898,7 +951,7 @@ pub use oxideterm_gpui_terminal_view::timestamps::{
     TerminalRowTimestamp, TerminalRowTimestampStore,
 };
 use oxideterm_gpui_terminal_view::timestamps::{
-    record_timestampable_snapshot_rows, trim_row_timestamp_history,
+    record_timestampable_rows, trim_row_timestamp_history,
 };
 
 #[derive(Clone)]
@@ -1735,6 +1788,7 @@ impl TerminalPane {
             context_tail: Default::default(),
             next_snapshot_line_id,
             terminal_timestamps_enabled: false,
+            terminal_line_numbers_enabled: false,
             row_timestamps: TerminalRowTimestampStore::default(),
             awaiting_transport: matches!(
                 session_kind,
@@ -1765,7 +1819,7 @@ impl TerminalPane {
             pending_trigger_matches: VecDeque::new(),
             plugin_input_interceptor: None,
             plugin_session_id: None,
-            win32_pressed_keys: HashSet::new(),
+            reported_keys: Default::default(),
             input_broadcaster: None,
             line_paste_broadcast_factory: None,
             #[cfg(test)]
@@ -1790,6 +1844,7 @@ impl TerminalPane {
             search_navigation_needs_viewport_anchor: false,
             pending_search_reveal: false,
             hovered_link: None,
+            hovered_privacy_cell: None,
             timestamp_hover: None,
             archive_hover: None,
             interactive_trigger_rules: None,
@@ -1815,6 +1870,7 @@ impl TerminalPane {
             pending_cwd: None,
             cwd_host: None,
             cwd_shell_integration_status,
+            shell_properties: Default::default(),
             shell_integration_status: ShellIntegrationStatus {
                 detected: false,
                 state: ShellIntegrationLifecycleState::Idle,
@@ -1824,9 +1880,12 @@ impl TerminalPane {
             editor_integration: None,
             pending_editor_clipboard: None,
             command_marks: Vec::new(),
+            mark_window: CommandMarkWindow::default(),
             command_marks_render_cache: Arc::from([]),
             command_marks_render_cache_dirty: false,
             selected_command_mark_id: None,
+            mux_focus: 0,
+            mux_shells: HashMap::new(),
             command_mark_id_aliases: HashMap::new(),
             input_tracker: TerminalInputTracker::default(),
             command_history: preferences.command_history.clone(),
@@ -1972,6 +2031,7 @@ impl TerminalPane {
     }
 
     fn set_selection(&mut self, selection: Option<TerminalSelection>) {
+        self.command_folding.select_all = false;
         let range = selection.map(|selection| {
             let (start, end) = selection.normalized();
             let is_block = selection.mode == TerminalSelectionMode::Block;
@@ -2197,7 +2257,9 @@ impl TerminalPane {
             snapshot.reuse_unchanged_rows_from(&self.snapshot);
         }
         self.visible_timestamps = None;
-        self.record_snapshot_row_timestamps(&snapshot, retired);
+        if self.terminal_timestamps_enabled {
+            self.record_snapshot_row_timestamps(&snapshot, retired);
+        }
         self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
         if self.snapshot_generation == 0 {
             self.snapshot_generation = 1;
@@ -2206,20 +2268,12 @@ impl TerminalPane {
     }
 
     fn record_snapshot_row_timestamps(&mut self, snapshot: &TerminalSnapshot, retired: bool) {
-        // Match iTerm-style semantics: a row label is the time that row was
-        // last modified, not the time it first became visible in the viewport.
-        let now = chrono::Local::now();
-        let millis = now.num_seconds_from_midnight() * 1_000 + now.timestamp_subsec_millis();
         if retired && let Some(edit) = snapshot.lines.layout_edit(&(0..snapshot.lines.len())) {
             for range in edit.ranges.iter() {
-                oxideterm_gpui_terminal_view::timestamps::record_timestampable_rows(
-                    &mut self.row_timestamps,
-                    &snapshot.lines[range.clone()],
-                    millis,
-                );
+                record_timestampable_rows(&mut self.row_timestamps, &snapshot.lines[range.clone()]);
             }
         } else {
-            record_timestampable_snapshot_rows(&mut self.row_timestamps, snapshot, millis);
+            record_timestampable_rows(&mut self.row_timestamps, &snapshot.lines);
         }
         self.trim_row_timestamps(snapshot);
     }
@@ -2245,10 +2299,27 @@ impl TerminalPane {
 
     pub fn toggle_terminal_timestamps(&mut self, cx: &mut Context<Self>) {
         self.terminal_timestamps_enabled = !self.terminal_timestamps_enabled;
+        self.visible_timestamps = None;
+        if self.terminal_timestamps_enabled {
+            record_timestampable_rows(&mut self.row_timestamps, &self.snapshot.lines);
+        } else {
+            self.row_timestamps.entries.clear();
+        }
         self.set_horizontal_offset(px(0.0));
         self.horizontal_scrollbar_drag = None;
         // Timestamp visibility is paint-only. Do not restamp or resize here:
         // both would make old scrollback look like it was modified at toggle time.
+        cx.notify();
+    }
+
+    pub fn terminal_line_numbers_enabled(&self) -> bool {
+        self.terminal_line_numbers_enabled
+    }
+
+    pub fn toggle_terminal_line_numbers(&mut self, cx: &mut Context<Self>) {
+        self.terminal_line_numbers_enabled = !self.terminal_line_numbers_enabled;
+        self.set_horizontal_offset(px(0.0));
+        self.horizontal_scrollbar_drag = None;
         cx.notify();
     }
 
@@ -2289,6 +2360,11 @@ impl TerminalPane {
         self.shell_integration_status.clone()
     }
 
+    /// Untrusted, session-local shell metadata. Never use for identity or authorization.
+    pub fn shell_property(&self, key: &str) -> Option<&str> {
+        self.shell_properties.get(key).map(|value| value.as_str())
+    }
+
     pub fn current_working_directory(&self) -> Option<String> {
         self.pending_cwd
             .as_ref()
@@ -2312,6 +2388,15 @@ impl TerminalPane {
         cwd: String,
         cx: &mut Context<Self>,
     ) {
+        self.set_command_directory(cwd, TerminalWorkingDirectorySource::VisibleCommand, cx);
+    }
+
+    fn set_command_directory(
+        &mut self,
+        cwd: String,
+        source: TerminalWorkingDirectorySource,
+        cx: &mut Context<Self>,
+    ) {
         let cwd = cwd.trim();
         if cwd.is_empty() || cwd.chars().any(char::is_control) {
             return;
@@ -2319,7 +2404,7 @@ impl TerminalPane {
         // Workspace-owned directory actions only call this after selecting a
         // path that was already resolved by the active pane's directory scope.
         self.cwd = Some(cwd.to_string());
-        self.cwd_source = Some(TerminalWorkingDirectorySource::VisibleCommand);
+        self.cwd_source = Some(source);
         self.pending_cwd = None;
         cx.emit(TerminalPaneEvent::CurrentDirectoryChanged);
         cx.notify();
@@ -2387,22 +2472,70 @@ impl TerminalPane {
     }
 
     pub fn can_sync_working_directory(&self) -> bool {
-        // SFTP can target an unfocused pane. Only submit to a recognized empty
-        // shell prompt, never append to a draft or feed a foreground program.
-        let mode = self.terminal.lock().mode();
-        self.terminal_accepts_input()
-            && self.autosuggest_prompt_active
-            && self.history_input_available(mode)
-            && !self.input_tracker.untracked
-            && !self.input_tracker.recovered_from_screen
-            && self.input_tracker.value.is_empty()
-            && self.marked_text.is_none()
-            && self.paste_editor.is_none()
-            && self.tmux_prompt.is_none()
+        self.directory_sync_status() == DirectorySyncStatus::Ready
+    }
+
+    pub fn directory_sync_status(&self) -> DirectorySyncStatus {
+        use DirectorySyncStatus::*;
+        if self.input_tracker.untracked
+            || self.input_tracker.recovered_from_screen
+            || !self.input_tracker.value.is_empty()
+            || self.marked_text.is_some()
+            || self.paste_editor.is_some()
+            || self.tmux_prompt.is_some()
+            || self.line_paste_task.is_some()
+            || self
+                .login_notice
+                .as_ref()
+                .is_some_and(|notice| notice.active())
+            || self.ssh_reconnect_pending()
+        {
+            return Busy;
+        }
+        let ssh = self.session_kind == TerminalSessionKind::SshPty;
+        let terminal = self.terminal.lock();
+        let mode = terminal.mode();
+        if !self.terminal_accepts_input_with_interactive_state(terminal.is_interactive())
+            || terminal.shell_channel_owned()
+            || (ssh && !terminal.ssh_shell_started())
+            || !self.shell_input_safe(mode)
+        {
+            return Busy;
+        }
+        if self.autosuggest_prompt_active {
+            return Ready;
+        }
+        // A submitted command owns the channel until the shell returns it.
+        // Never override a known lifecycle with a line printed by a program.
+        if self.shell_integration_status.detected || self.pending_cwd.is_some() {
+            return Busy;
+        }
+        if !ssh
+            || !mode.contains(TermMode::BRACKETED_PASTE | TermMode::SHOW_CURSOR)
+            || self.last_terminal_activity.elapsed() < AI_PROMPT_QUIET
+            || self.last_terminal_activity <= self.last_terminal_input
+        {
+            return PromptUnknown;
+        }
+        // A hidden pane's last painted snapshot can predate its current input.
+        let snapshot =
+            terminal.snapshot_with_display_offset(0, self.snapshot.rows, Some(&self.snapshot));
+        drop(terminal);
+        if empty_ssh_directory_prompt(&snapshot) {
+            Ready
+        } else {
+            PromptUnknown
+        }
     }
 
     pub fn command_marks(&self) -> Vec<TerminalCommandMark> {
-        self.command_marks.clone()
+        self.command_marks
+            .iter()
+            .filter_map(|source| {
+                let mut mark = source.clone();
+                mark.trim_history(self.mark_window.origin).then_some(mark)
+            })
+            .collect()
     }
 
     pub fn command_facts(&self) -> Vec<TerminalCommandFact> {
@@ -2505,8 +2638,11 @@ impl TerminalPane {
                 self.autosuggest_prompt_active || self.ssh_client_side_history_fallback_active()
             }
         };
-        prompt_available
-            && shell_history_input_mode(mode)
+        prompt_available && self.shell_input_safe(mode)
+    }
+
+    fn shell_input_safe(&self, mode: TermMode) -> bool {
+        shell_history_input_mode(mode)
             && !self.modem_prompt_active
             && self.modem_transfer.is_none()
             && !self.trzsz_prompt_active
@@ -2972,6 +3108,9 @@ impl TerminalPane {
         let next_settings = TerminalUiSettings::from_preferences(&preferences);
         let command_folding_changed =
             self.preferences.command_folding_enabled != preferences.command_folding_enabled;
+        if self.preferences.i18n.locale() != preferences.i18n.locale() {
+            self.command_folding.invalidate_labels();
+        }
         if command_folding_changed {
             // Remove the visual mapping before resizing the grid for the gutter.
             // The underlying output remains available when folding is disabled.
@@ -3026,6 +3165,10 @@ impl TerminalPane {
             .set_byte_limit(preferences.render_policy.image_cache_bytes);
         if image_budget_changed || overlay_enabled_now {
             self.memory_stats_dirty = true;
+        }
+        if self.preferences.timestamp_precision != preferences.timestamp_precision {
+            self.set_horizontal_offset(px(0.0));
+            self.horizontal_scrollbar_drag = None;
         }
         self.preferences = preferences;
         self.refresh_paste_editor(cx);
@@ -3348,7 +3491,17 @@ impl TerminalPane {
         {
             next.lock().set_manual_recording(Some(recorder.feed()))?;
         }
+        self.shell_properties.clear();
+        self.reported_keys.clear();
+        self.command_fact_ledger.interrupt_audit_commands();
+        self.reset_command_marks_for_terminal_reset();
         self.terminal = next.clone();
+        self.image_cache.reset_session();
+        self.snapshot.images.clear();
+        self.smooth_scroll_snapshot_cache = None;
+        self.command_folding.release_snapshot();
+        self.long_line_view.snapshot = None;
+        self.layout_cache.borrow_mut().clear();
         self.render_transport = Default::default();
         self.ssh_reconnect_generation = self.ssh_reconnect_generation.wrapping_add(1);
         self.sync_terminal_output_events_enabled();
@@ -4199,6 +4352,23 @@ impl TerminalPane {
         true
     }
 
+    pub fn send_ai_command_line(
+        &mut self,
+        command: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<String>> {
+        // Capture the prompt before a fast echo can change it. A failed write
+        // must not leave a pending command waiting for output that never came.
+        let id = self.begin_command_mark(command, TerminalCommandMarkDetectionSource::Ai, cx);
+        if !self.send_command_line(command, cx) {
+            if id.is_some() {
+                self.invalidate_open_marks(TerminalCommandMarkClosedBy::Unknown);
+            }
+            anyhow::bail!("Terminal command write failed");
+        }
+        Ok(id)
+    }
+
     pub fn send_command_line_with_mark(
         &mut self,
         command: &str,
@@ -4599,6 +4769,16 @@ impl TerminalPane {
     }
 
     pub fn set_input_broadcaster(&mut self, broadcaster: Option<TerminalInputBroadcaster>) {
+        self.input_broadcaster = broadcaster.map(|send| {
+            let route: RoutedInputBroadcaster = Rc::new(move |kind, bytes, _, cx| {
+                send(kind, bytes, cx);
+                false
+            });
+            route
+        });
+    }
+
+    pub fn set_routed_input_broadcaster(&mut self, broadcaster: Option<RoutedInputBroadcaster>) {
         self.input_broadcaster = broadcaster;
         self.line_paste_broadcast_factory = None;
     }
@@ -4623,24 +4803,42 @@ impl TerminalPane {
         parent_id: Option<&str>,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.send_routed_input(kind, bytes, None, parent_id, cx)
+    }
+
+    pub fn send_routed_input(
+        &mut self,
+        kind: TerminalBroadcastInputKind,
+        bytes: &[u8],
+        key: Option<BroadcastKey<'_>>,
+        parent_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(key) = key.filter(|key| key.is_release()) {
+            return self.release_key(key.stroke, Some(key.source), cx);
+        }
         // Mirrored input uses the target pane's normal interception and PTY
         // path, but never re-enters the broadcaster and creates a loop.
         self.broadcast_parent_id = Some(parent_id.unwrap_or_default().to_string());
         self.last_broadcast_mark_id = None;
-        let sent = match kind {
-            TerminalBroadcastInputKind::Protocol => {
-                self.send_user_protocol_bytes_without_broadcast(bytes, cx)
-            }
-            TerminalBroadcastInputKind::Text => std::str::from_utf8(bytes)
-                .is_ok_and(|text| self.commit_text_without_broadcast(text, cx)),
-            TerminalBroadcastInputKind::Paste | TerminalBroadcastInputKind::PasteLine => {
-                std::str::from_utf8(bytes).is_ok_and(|text| {
-                    self.paste_text_without_broadcast(
-                        text,
-                        kind == TerminalBroadcastInputKind::PasteLine,
-                        cx,
-                    )
-                })
+        let sent = if let Some(key) = key {
+            self.deliver_broadcast_key(key, bytes, cx)
+        } else {
+            match kind {
+                TerminalBroadcastInputKind::Protocol => {
+                    self.send_user_protocol_bytes_without_broadcast(bytes, cx)
+                }
+                TerminalBroadcastInputKind::Text => std::str::from_utf8(bytes)
+                    .is_ok_and(|text| self.commit_text_without_broadcast(text, cx)),
+                TerminalBroadcastInputKind::Paste | TerminalBroadcastInputKind::PasteLine => {
+                    std::str::from_utf8(bytes).is_ok_and(|text| {
+                        self.paste_text_without_broadcast(
+                            text,
+                            kind == TerminalBroadcastInputKind::PasteLine,
+                            cx,
+                        )
+                    })
+                }
             }
         };
         let command_id = self.last_broadcast_mark_id.take();
@@ -4693,6 +4891,9 @@ impl TerminalPane {
             self.stop_line_paste();
         }
         self.input_locked = locked;
+        if locked {
+            self.reported_keys.clear();
+        }
         cx.notify();
     }
 
@@ -4893,6 +5094,9 @@ impl TerminalPane {
         let mut event_effect = TerminalEventEffect::default();
         let mut command_completed = false;
         for event in events {
+            command_completed |= matches!(&event,TerminalEvent::TmuxShell(_,true,inner)
+                if matches!(inner.as_ref(),TerminalEvent::ShellIntegration(shell)
+                    if shell.kind == oxideterm_terminal::ShellIntegrationEventKind::CommandEnd));
             command_completed |= matches!(&event, TerminalEvent::ShellIntegration(shell)
                 if shell.kind == oxideterm_terminal::ShellIntegrationEventKind::CommandEnd);
             event_effect.combine(self.handle_terminal_event(event, cx));
@@ -5327,13 +5531,140 @@ impl TerminalPane {
         *stats != previous_stats
     }
 
+    fn swap_shell(&mut self, pane: &mut PaneShell) {
+        self.command_fact_ledger.swap_pane(&mut pane.facts);
+        std::mem::swap(&mut self.command_marks, &mut pane.command_marks);
+        std::mem::swap(
+            &mut self.command_mark_id_aliases,
+            &mut pane.command_mark_id_aliases,
+        );
+        std::mem::swap(&mut self.mark_window, &mut pane.mark_window);
+        std::mem::swap(&mut self.command_folding, &mut pane.command_folding);
+        std::mem::swap(
+            &mut self.command_reflow_pending,
+            &mut pane.command_reflow_pending,
+        );
+        std::mem::swap(
+            &mut self.selected_command_mark_id,
+            &mut pane.selected_command_mark_id,
+        );
+        std::mem::swap(
+            &mut self.hovered_command_mark_id,
+            &mut pane.hovered_command_mark_id,
+        );
+        std::mem::swap(&mut self.ai_command_prompt, &mut pane.ai_command_prompt);
+        std::mem::swap(&mut self.cwd, &mut pane.cwd);
+        std::mem::swap(&mut self.cwd_host, &mut pane.cwd_host);
+        std::mem::swap(&mut self.cwd_source, &mut pane.cwd_source);
+        std::mem::swap(&mut self.pending_cwd, &mut pane.pending_cwd);
+        std::mem::swap(&mut self.shell_properties, &mut pane.shell_properties);
+        std::mem::swap(&mut self.input_tracker, &mut pane.input_tracker);
+        std::mem::swap(
+            &mut self.autosuggest_prompt_active,
+            &mut pane.autosuggest_prompt_active,
+        );
+        std::mem::swap(
+            &mut self.autosuggest_input_start,
+            &mut pane.autosuggest_input_start,
+        );
+        let next = pane.status.take().unwrap_or(ShellIntegrationStatus {
+            detected: false,
+            state: ShellIntegrationLifecycleState::Idle,
+            integration_source: None,
+            last_seen_at: None,
+        });
+        pane.status = Some(std::mem::replace(&mut self.shell_integration_status, next));
+        let cwd = pane
+            .cwd_status
+            .take()
+            .unwrap_or(TerminalCwdShellIntegrationStatus::NotAttempted);
+        pane.cwd_status = Some(std::mem::replace(
+            &mut self.cwd_shell_integration_status,
+            cwd,
+        ));
+    }
+
+    fn focus_shell(&mut self, id: u64, cx: &mut Context<Self>) {
+        if id == self.mux_focus {
+            return;
+        }
+        let mut previous = PaneShell::default();
+        self.swap_shell(&mut previous);
+        self.mux_shells.insert(self.mux_focus, previous);
+        if let Some(mut next) = self.mux_shells.remove(&id) {
+            self.swap_shell(&mut next);
+        }
+        self.mux_focus = id;
+        self.mime_grant = None;
+        self.editor_integration = None;
+        self.pending_editor_clipboard = None;
+        self.command_marks_changed();
+        self.command_marks_render_cache = Arc::from([]);
+        self.mark_window.rendered = None;
+        self.close_suggestion_popup();
+        cx.emit(TerminalPaneEvent::CurrentDirectoryChanged);
+    }
+
     fn handle_terminal_event(
         &mut self,
         event: TerminalEvent,
         cx: &mut Context<Self>,
     ) -> TerminalEventEffect {
+        if matches!(
+            &event,
+            TerminalEvent::SessionRestarted | TerminalEvent::ChildExited(_)
+        ) {
+            self.focus_shell(0, cx);
+            for (_, mut pane) in self.mux_shells.drain() {
+                self.command_fact_ledger.retire_pane(&mut pane.facts);
+            }
+        }
+        match event {
+            TerminalEvent::TmuxFocus(id) => {
+                self.focus_shell(id, cx);
+                TerminalEventEffect::notify()
+            }
+            TerminalEvent::TmuxRetired(id) => {
+                if id == self.mux_focus {
+                    self.focus_shell(0, cx);
+                }
+                if let Some(mut pane) = self.mux_shells.remove(&id) {
+                    self.command_fact_ledger.retire_pane(&mut pane.facts);
+                }
+                TerminalEventEffect::default()
+            }
+            TerminalEvent::TmuxShell(id, active, event) => {
+                if active {
+                    self.focus_shell(id, cx);
+                }
+                if id == self.mux_focus {
+                    return self.apply_terminal_event(*event, cx, active);
+                }
+                // Keep background closures and audit facts paired without changing
+                // foreground cwd, privilege prompts or command annotations.
+                let mut pane = self.mux_shells.remove(&id).unwrap_or_default();
+                self.swap_shell(&mut pane);
+                self.apply_terminal_event(*event, cx, false);
+                self.swap_shell(&mut pane);
+                self.mux_shells.insert(id, pane);
+                TerminalEventEffect::default()
+            }
+            event => self.apply_terminal_event(event, cx, true),
+        }
+    }
+
+    fn apply_terminal_event(
+        &mut self,
+        event: TerminalEvent,
+        cx: &mut Context<Self>,
+        foreground: bool,
+    ) -> TerminalEventEffect {
         let raw = matches!(&event, TerminalEvent::Output(_));
         match event {
+            TerminalEvent::TmuxFrame(_)
+            | TerminalEvent::TmuxShell(..)
+            | TerminalEvent::TmuxFocus(_)
+            | TerminalEvent::TmuxRetired(_) => TerminalEventEffect::default(),
             TerminalEvent::Output(bytes) | TerminalEvent::PrintableOutput(bytes) => {
                 let session_log_failed = self
                     .session_log
@@ -5432,13 +5763,7 @@ impl TerminalPane {
                 {
                     return TerminalEventEffect::default();
                 }
-                let duration_ms = match style {
-                    TerminalBellStyle::Off => 0,
-                    TerminalBellStyle::SoftFlash => 220,
-                    TerminalBellStyle::EdgeGlow => 260,
-                    TerminalBellStyle::CursorPulse => 320,
-                    TerminalBellStyle::HeaderStrip => 280,
-                };
+                let duration_ms = render::terminal_visual_bell_duration_ms(style);
                 self.bell_flash_started_at = Some(Instant::now());
                 self.bell_flash_generation = self.bell_flash_generation.wrapping_add(1);
                 let generation = self.bell_flash_generation;
@@ -5469,6 +5794,8 @@ impl TerminalPane {
                 TerminalEventEffect::notify()
             }
             TerminalEvent::SessionRestarted => {
+                self.command_fact_ledger.interrupt_audit_commands();
+                self.invalidate_open_marks(TerminalCommandMarkClosedBy::SessionLost);
                 self.mime_grant = None;
                 self.mime_sender = None;
                 self.program_activity = Default::default();
@@ -5484,9 +5811,10 @@ impl TerminalPane {
                 self.encoding_hint = None;
                 self.encoding_hint_dismissed = false;
                 self.invalidate_drop_fallback_state();
+                self.shell_properties.clear();
                 self.terminal_exited = false;
                 self.ssh_reconnect_state = SshReconnectState::Idle;
-                self.win32_pressed_keys.clear();
+                self.reported_keys.clear();
                 self.tmux_prompt = None;
                 self.paste_editor = None;
                 self.stop_line_paste();
@@ -5497,6 +5825,17 @@ impl TerminalPane {
                 self.cwd_source = None;
                 self.cwd_host = None;
                 self.pending_cwd = None;
+                // A replacement SSH shell must establish its own prompt before
+                // a directory action can use it, even if the old grid is retained.
+                self.reset_history_input();
+                self.autosuggest_input_start = None;
+                self.autosuggest_prompt_active = false;
+                self.shell_integration_status = ShellIntegrationStatus {
+                    detected: false,
+                    state: ShellIntegrationLifecycleState::Idle,
+                    integration_source: None,
+                    last_seen_at: None,
+                };
                 cx.emit(TerminalPaneEvent::CurrentDirectoryChanged);
                 self.title = String::new().into();
                 self.last_pty_resize = None;
@@ -5507,6 +5846,8 @@ impl TerminalPane {
                 TerminalEventEffect::notify()
             }
             TerminalEvent::ProcessingFailed => {
+                self.command_fact_ledger.interrupt_audit_commands();
+                self.invalidate_open_marks(TerminalCommandMarkClosedBy::SessionLost);
                 tracing::error!(
                     session_kind = ?self.session_kind,
                     reconnect_generation = self.ssh_reconnect_generation,
@@ -5522,6 +5863,7 @@ impl TerminalPane {
                 self.notify_modem_connection_lost_if_active();
                 self.stop_line_paste();
                 self.terminal_exited = true;
+                self.shell_properties.clear();
                 self.emit_trzsz_notice(
                     self.preferences.processing_failed_message.clone(),
                     None,
@@ -5549,11 +5891,13 @@ impl TerminalPane {
                 self.invalidate_drop_fallback_state();
                 self.ssh_reconnect_state = SshReconnectState::Idle;
                 self.command_fact_ledger.interrupt_audit_commands();
+                self.invalidate_open_marks(TerminalCommandMarkClosedBy::SessionLost);
                 self.cancel_pending_tmux_mouse();
                 self.notify_trzsz_connection_lost_if_active();
                 self.notify_modem_connection_lost_if_active();
                 self.stop_line_paste();
                 self.terminal_exited = true;
+                self.shell_properties.clear();
                 TerminalEventEffect::notify()
             }
             TerminalEvent::ChildExited(code) => {
@@ -5573,12 +5917,14 @@ impl TerminalPane {
                 self.invalidate_drop_fallback_state();
                 self.ssh_reconnect_state = SshReconnectState::Idle;
                 self.command_fact_ledger.interrupt_audit_commands();
+                self.invalidate_open_marks(TerminalCommandMarkClosedBy::SessionLost);
                 self.cancel_pending_tmux_mouse();
                 self.notify_trzsz_connection_lost_if_active();
                 self.notify_modem_connection_lost_if_active();
                 let should_emit_exit = !self.terminal_exited;
                 self.stop_line_paste();
                 self.terminal_exited = true;
+                self.shell_properties.clear();
                 self.title = match code {
                     Some(code) => format!("Process exited ({code})").into(),
                     None => "Process exited".into(),
@@ -5675,6 +6021,16 @@ impl TerminalPane {
                 cx.write_to_clipboard(ClipboardItem::new_string(event.text.to_string()));
                 TerminalEventEffect::default()
             }
+            TerminalEvent::ShellProperty(key, value) => {
+                if value.is_empty() {
+                    self.shell_properties.remove(&key);
+                } else if self.shell_properties.len() < 64
+                    || self.shell_properties.contains_key(&key)
+                {
+                    self.shell_properties.insert(key, value);
+                }
+                TerminalEventEffect::default()
+            }
             TerminalEvent::ShellIntegration(event) => {
                 self.autosuggest_input_start = match event.kind {
                     oxideterm_terminal::ShellIntegrationEventKind::CommandStart => {
@@ -5722,26 +6078,43 @@ impl TerminalPane {
                 TerminalEventEffect::notify()
             }
             TerminalEvent::CommandMark(event) => {
-                if let TerminalCommandMarkEvent::Closed(mark) = &event {
+                if !matches!(event, TerminalCommandMarkEvent::HistoryTrimmed { .. }) {
+                    self.materialize_command_origin();
+                }
+                if foreground
+                    && let TerminalCommandMarkEvent::Closed(mark) = &event
+                    && !mark.stale
+                {
                     self.observe_terminal_cwd_action_from_closed_command_mark(mark, cx);
                 }
                 // Command boundaries drive AI ownership even when their visual marks are hidden.
                 match event {
+                    TerminalCommandMarkEvent::Bookmark(mark) => {
+                        self.command_marks.push(mark);
+                        self.trim_command_marks();
+                    }
                     TerminalCommandMarkEvent::Created(mut mark) => {
                         if mark.detection_source
                             == TerminalCommandMarkDetectionSource::ShellIntegration
                             && let Some((index, submitted_by)) =
                                 self.shell_integration_dedup_candidate(&mark)
                         {
-                            let shell_command_id = mark.command_id.clone();
-                            let frontend_command_id = self.command_marks[index].command_id.clone();
-                            mark.command_id = frontend_command_id.clone();
+                            let provisional = self.command_marks.remove(index);
+                            let shell_command_id =
+                                std::mem::replace(&mut mark.command_id, provisional.command_id);
+                            mark.command = mark.command.or(provisional.command);
                             mark.submitted_by = Some(submitted_by);
-                            self.command_marks.remove(index);
                             self.command_mark_id_aliases
-                                .insert(shell_command_id, frontend_command_id);
+                                .insert(shell_command_id, mark.command_id.clone());
+                        } else {
+                            self.close_open_command_marks_before(
+                                mark.start_line,
+                                TerminalCommandMarkClosedBy::NextCommand,
+                                TerminalCommandMarkConfidence::Unknown,
+                                cx,
+                            );
                         }
-                        if let Some(command) = mark.command.as_deref() {
+                        if foreground && let Some(command) = mark.command.as_deref() {
                             // Shell integration is the terminal-owned
                             // submitted-command source. Feed it to the
                             // privilege tracker so bare sudo prompts do not
@@ -5767,34 +6140,32 @@ impl TerminalPane {
                         {
                             mark.command_id = frontend_command_id;
                         }
-                        self.command_fact_ledger.close_from_mark(&mark);
-                        if let Some(existing) = self
+                        let existing = self
                             .command_marks
                             .iter_mut()
-                            .find(|candidate| candidate.command_id == mark.command_id)
-                        {
+                            .rev()
+                            .find(|candidate| candidate.command_id == mark.command_id);
+                        if let Some(old) = &existing {
+                            mark.submitted_by = old.submitted_by.or(mark.submitted_by);
+                            if mark.submitted_by.is_some() && mark.command.is_none() {
+                                mark.command = old.command.clone();
+                            }
+                        }
+                        self.command_fact_ledger.close_from_mark(&mark);
+                        if let Some(existing) = existing {
                             *existing = mark;
-                        } else {
+                        } else if !mark.stale {
                             self.command_marks.push(mark);
+                            self.trim_command_marks();
                         }
                     }
                     TerminalCommandMarkEvent::Reset => {
                         self.autosuggest_input_start = None;
-                        self.clear_visual_command_marks();
+                        self.reset_command_marks_for_terminal_reset();
                     }
                     TerminalCommandMarkEvent::HistoryTrimmed { lines } => {
-                        self.autosuggest_input_start =
-                            self.autosuggest_input_start.and_then(|mut start| {
-                                start.line = start.line.checked_sub(lines)?;
-                                Some(start)
-                            });
-                        let before = self.command_marks.len();
-                        self.command_marks
-                            .retain_mut(|mark| mark.trim_history(lines));
-                        if self.command_marks.len() != before {
-                            self.prune_command_mark_aliases();
-                        }
-                        self.command_fact_ledger.trim_history(lines);
+                        self.advance_command_origin(lines);
+                        return TerminalEventEffect::notify();
                     }
                     TerminalCommandMarkEvent::Reflowed { cols, rows, marks } => {
                         self.autosuggest_input_start = None;
@@ -5843,7 +6214,7 @@ impl TerminalPane {
                 self.cwd_shell_integration_status = TerminalCwdShellIntegrationStatus::Active;
                 self.pending_cwd = None;
                 self.cwd_host = host;
-                if changed {
+                if foreground && changed {
                     cx.emit(TerminalPaneEvent::CurrentDirectoryChanged);
                 }
                 TerminalEventEffect::notify()
@@ -5866,19 +6237,56 @@ impl TerminalPane {
                 self.handle_mime(request, cx);
                 TerminalEventEffect::default()
             }
-            TerminalEvent::ClipboardStore(text) => {
+            TerminalEvent::ClipboardStore(target, text) => {
+                let mut text = Zeroizing::new(text);
                 if self.settings.osc52_clipboard {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    match target {
+                        oxideterm_terminal::ClipboardType::Clipboard => cx.write_to_clipboard(
+                            ClipboardItem::new_string(std::mem::take(&mut *text)),
+                        ),
+                        oxideterm_terminal::ClipboardType::Selection => {
+                            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                            cx.write_to_primary(ClipboardItem::new_string(std::mem::take(
+                                &mut *text,
+                            )));
+                        }
+                    }
                 }
                 TerminalEventEffect::default()
             }
-            TerminalEvent::ClipboardLoad(formatter) => {
-                if let Some(response) = build_osc52_clipboard_response(
+            request @ (TerminalEvent::ClipboardLoad(..) | TerminalEvent::TmuxClipboardLoad(..)) => {
+                let (target, formatter, origin) = match request {
+                    TerminalEvent::ClipboardLoad(target, formatter) => (target, formatter, None),
+                    TerminalEvent::TmuxClipboardLoad(target, formatter, origin) => {
+                        (target, formatter, Some(origin))
+                    }
+                    _ => unreachable!(),
+                };
+                if let Some(mut response) = build_osc52_clipboard_response(
                     self.settings.osc52_clipboard_read,
-                    || cx.read_from_clipboard().and_then(|item| item.text()),
+                    || {
+                        match target {
+                            oxideterm_terminal::ClipboardType::Clipboard => {
+                                cx.read_from_clipboard()
+                            }
+                            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                            oxideterm_terminal::ClipboardType::Selection => cx.read_from_primary(),
+                            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+                            oxideterm_terminal::ClipboardType::Selection => None,
+                        }
+                        .and_then(ClipboardItem::into_text)
+                    },
                     formatter.as_ref(),
                 ) {
-                    self.send_protocol_bytes(response.as_bytes(), cx);
+                    if let Some(origin) = origin {
+                        let bytes = Zeroizing::new(std::mem::take(&mut *response).into_bytes());
+                        let result = self.terminal.lock().reply_to_tmux(origin, bytes);
+                        if let Err(error) = result {
+                            self.report_transport_pressure(&error);
+                        }
+                    } else {
+                        self.send_protocol_bytes(response.as_bytes(), cx);
+                    }
                 }
                 TerminalEventEffect::default()
             }
@@ -5893,7 +6301,7 @@ impl TerminalPane {
         }
         self.focused = focused;
         if !focused {
-            self.win32_pressed_keys.clear();
+            self.reported_keys.clear();
             self.left_mouse_gesture = None;
             self.tracked_right_application_modifiers = None;
             self.last_mouse_report_point = None;
@@ -5923,7 +6331,7 @@ impl TerminalPane {
     fn report_transport_pressure(&mut self, error: &anyhow::Error) {
         if matches!(
             self.session_kind,
-            TerminalSessionKind::Serial | TerminalSessionKind::Telnet
+            TerminalSessionKind::Serial | TerminalSessionKind::Ble | TerminalSessionKind::Telnet
         ) && error.downcast_ref::<std::io::Error>().is_some_and(|e| {
             matches!(
                 e.kind(),
@@ -5957,7 +6365,10 @@ impl TerminalPane {
             let mode = terminal.mode();
             // A complete HEX submission is parsed by the sender/paste path.
             // Individual keys, protocol frames and plugin bytes stay literal.
-            let serial = if terminal.kind() == TerminalSessionKind::Serial {
+            let serial = if matches!(
+                terminal.kind(),
+                TerminalSessionKind::Serial | TerminalSessionKind::Ble
+            ) {
                 terminal
                     .serial_runtime_options()
                     .filter(|opts| opts.send_mode == SerialSendMode::Text)
@@ -5977,14 +6388,7 @@ impl TerminalPane {
                 && (serial.is_some() || terminal.kind() == TerminalSessionKind::Telnet);
             let result = if let Some(text) = text.filter(|_| encode) {
                 terminal.write_text(text)
-            } else if enter
-                || (user_input
-                    && matches!(bytes, b"\r" | b"\r\n")
-                    && terminal.kind() == TerminalSessionKind::Ble
-                    && terminal
-                        .serial_runtime_options()
-                        .is_some_and(|opts| opts.send_mode == SerialSendMode::Text))
-            {
+            } else if enter {
                 terminal.write_input(bytes)
             } else {
                 terminal.write_protocol_bytes(bytes)
@@ -6031,40 +6435,35 @@ impl TerminalPane {
         cx: &mut Context<Self>,
     ) -> bool {
         self.send_user_encoded_key_without_broadcast(bytes, None, cx)
+            .is_some()
     }
 
     fn send_user_encoded_key_without_broadcast(
         &mut self,
         semantic_bytes: &[u8],
-        encoded_key: Option<(&str, &[u8])>,
+        encoded_key: Option<&[u8]>,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Option<bool> {
         if !self.terminal_accepts_input() {
-            return false;
+            return None;
         }
-        let Some(bytes) = self.apply_plugin_input_interceptor(semantic_bytes, cx) else {
-            return false;
-        };
+        let bytes = self.apply_plugin_input_interceptor(semantic_bytes, cx)?;
         // Command/secret tracking and plugins consume the logical input. Only
-        // the PTY sees the negotiated Windows envelope; plugin replacements
+        // the PTY sees the negotiated keyboard envelope; plugin replacements
         // remain literal input, matching the existing hook contract.
         let unchanged =
             matches!(&bytes, InterceptedInput::Original(_)) || &*bytes == semantic_bytes;
         let wire_bytes = if unchanged {
-            encoded_key.map_or(semantic_bytes, |(_, encoded)| encoded)
+            encoded_key.unwrap_or(semantic_bytes)
         } else {
             &bytes
         };
         if let Some(mode) = self.send_terminal_bytes(wire_bytes, unchanged, None, cx) {
-            if unchanged && let Some((key, _)) = encoded_key {
-                // Only delivered Win32 presses own a future release, including repeats.
-                self.win32_pressed_keys.insert(key.to_owned());
-            }
             self.observe_user_input("protocol", &bytes, mode, cx);
             self.restore_live_output_after_user_input();
-            return true;
+            return Some(unchanged);
         }
-        false
+        None
     }
 
     fn broadcast_user_input(
@@ -6073,12 +6472,12 @@ impl TerminalPane {
         bytes: &[u8],
         cx: &mut Context<Self>,
     ) {
-        let Some(broadcaster) = self.input_broadcaster.clone() else {
+        let Some(broadcaster) = &self.input_broadcaster else {
             return;
         };
         // The callback is synchronous and receives borrowed input so commands
         // are never retained in pane events, logs, or background tasks.
-        broadcaster(kind, bytes, cx);
+        broadcaster(kind, bytes, None, cx);
     }
 
     fn send_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
@@ -6378,7 +6777,16 @@ impl TerminalPane {
         // Plugin substitutions are already wire bytes; only unchanged committed
         // text is encoded according to the receiving terminal's character set.
         let original = (&*bytes == text.as_bytes()).then_some(text);
-        if let Some(mode) = self.send_terminal_bytes(&bytes, original.is_some(), original, cx) {
+        let encoded = original
+            .and_then(|text| encoded_commit(mode, text))
+            .map(Zeroizing::new);
+        let wire = encoded.as_ref().map_or(&*bytes, |s| s.as_bytes());
+        if let Some(mode) = self.send_terminal_bytes(
+            wire,
+            original.is_some(),
+            original.filter(|_| encoded.is_none()),
+            cx,
+        ) {
             self.observe_user_input("text", &bytes, mode, cx);
             self.restore_live_output_after_user_input();
             return true;
@@ -6392,7 +6800,11 @@ impl TerminalPane {
         selected_range_utf16: Option<Range<usize>>,
         cx: &mut Context<Self>,
     ) {
-        self.marked_text = (!text.is_empty()).then(|| text.to_string());
+        if text.is_empty() {
+            self.marked_text = None;
+        } else if self.marked_text.as_ref().is_none_or(|old| &old[..] != text) {
+            self.marked_text = Some(Arc::new(TerminalPreedit::new(text.to_owned())));
+        }
         if self.marked_text.is_some() {
             self.invalidate_drop_fallback_state();
         }
@@ -6406,7 +6818,7 @@ impl TerminalPane {
     fn marked_text_cells_before_utf16(&self, utf16_offset: usize) -> usize {
         self.marked_text
             .as_deref()
-            .map_or(0, |text| marked_text_cells_before_utf16(text, utf16_offset))
+            .map_or(0, |text| text.cells_before(utf16_offset))
     }
 
     fn clear_marked_text(&mut self, cx: &mut Context<Self>) {
@@ -6416,9 +6828,7 @@ impl TerminalPane {
     }
 
     fn marked_text_range(&self) -> Option<Range<usize>> {
-        self.marked_text
-            .as_ref()
-            .map(|text| 0..text.encode_utf16().count())
+        self.marked_text.as_ref().map(|text| 0..text.utf16_len())
     }
 
     fn observe_host_window(
@@ -6735,7 +7145,15 @@ impl TerminalPane {
     }
 
     fn timestamp_gutter_width(&self) -> f32 {
-        terminal_timestamp_gutter_width(&self.metrics, self.terminal_timestamps_enabled)
+        oxideterm_gpui_terminal_view::metrics::terminal_gutter_width(
+            &self.metrics,
+            self.terminal_timestamps_enabled,
+            self.preferences.timestamp_precision,
+            self.terminal_line_numbers_enabled,
+            self.snapshot
+                .scrollback_lines
+                .saturating_add(self.snapshot.rows),
+        )
     }
 
     fn terminal_content_padding_x(&self) -> f32 {
@@ -8148,32 +8566,30 @@ mod tests {
             })
         });
         pane.update(cx, |pane, cx| {
+            pane.test_accepts_input = true;
+            pane.terminal
+                .lock()
+                .feed_recording_output(b"\x1b]133;A\x07dev@box:~$ \x1b]133;B\x07");
+            pane.tick(cx);
             let id = pane
-                .begin_command_mark("printf done", TerminalCommandMarkDetectionSource::Ai, cx)
+                .send_ai_command_line("printf done", cx)
+                .unwrap()
                 .expect("AI completion tracking must not depend on visual marks");
             assert_eq!(
                 pane.ai_command_status(&id),
                 Some(crate::TerminalCommandFactStatus::Open)
             );
             assert_eq!(pane.command_mark_gutter_width(), 0.0);
-            let mut shell = pane.command_marks.last().unwrap().clone();
-            shell.command_id = "shell-command".into();
-            shell.detection_source = TerminalCommandMarkDetectionSource::ShellIntegration;
-            pane.handle_terminal_event(
-                TerminalEvent::CommandMark(TerminalCommandMarkEvent::Created(shell.clone())),
-                cx,
-            );
+            pane.terminal
+                .lock()
+                .feed_recording_output(b"printf done\r\n\x1b]133;C\x07done");
+            pane.tick(cx);
             // Reapplying hidden-mark preferences must keep the shell/frontend ID association.
             pane.set_preferences(pane.preferences.clone(), cx);
-            shell.is_closed = true;
-            shell.closed_by = Some(TerminalCommandMarkClosedBy::ShellIntegration);
-            shell.end_line = Some(shell.start_line + 1);
-            shell.exit_code = Some(0);
-            shell.finished_at = Some(shell.started_at + 10);
-            pane.handle_terminal_event(
-                TerminalEvent::CommandMark(TerminalCommandMarkEvent::Closed(shell)),
-                cx,
-            );
+            pane.terminal
+                .lock()
+                .feed_recording_output(b"\x1b]133;D;0\x07");
+            pane.tick(cx);
             assert_eq!(
                 pane.ai_command_status(&id),
                 Some(crate::TerminalCommandFactStatus::Closed)
@@ -8188,6 +8604,51 @@ mod tests {
                 ("printf done", Some(0))
             );
             assert_eq!(pane.command_mark_gutter_width(), 0.0);
+
+            // Without B, the shell gives us output boundaries but no command text.
+            pane.terminal
+                .lock()
+                .feed_recording_output(b"\r\n\x1b]133;A\x07dev@box[15:45:34] ~ > ");
+            pane.tick(cx);
+            let second = pane.send_ai_command_line("false", cx).unwrap().unwrap();
+            pane.terminal
+                .lock()
+                .feed_recording_output(b"\rdev@box[15:45:35] ~ > false\r\n\x1b]133;C\x07");
+            pane.tick(cx);
+            assert_eq!(pane.ai_pending_command_id(), Some(second.as_str()));
+            pane.terminal
+                .lock()
+                .feed_recording_output(b"\x1b]133;D;1\x07");
+            pane.tick(cx);
+            let records = pane.ai_command_records();
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[1].command_id, second);
+            assert_eq!(records[1].command, "false");
+            assert_eq!(records[1].source, TerminalCommandMarkDetectionSource::Ai);
+            assert_eq!(records[1].exit_code, Some(1));
+            assert!(!pane.ai_command_input_pending());
+
+            // A different echo at the same coordinates must not supply the AI exit code.
+            pane.terminal
+                .lock()
+                .feed_recording_output(b"\x1b]133;A\x07dev@box[15:45:36] ~ > ");
+            pane.tick(cx);
+            let third = pane.send_ai_command_line("false", cx).unwrap().unwrap();
+            pane.terminal
+                .lock()
+                .feed_recording_output(b"echo false\r\n\x1b]133;C\x07\x1b]133;D;0\x07");
+            pane.tick(cx);
+            let records = pane.ai_command_records();
+            assert_eq!(records[2].command_id, third);
+            assert_eq!(records[2].exit_code, None);
+
+            pane.input_locked = true;
+            assert!(pane.send_ai_command_line("echo ping", cx).is_err());
+            assert_eq!(
+                pane.ai_command_records().last().unwrap().status,
+                crate::TerminalCommandFactStatus::Stale
+            );
+            assert!(!pane.ai_command_input_pending());
         });
     }
 
@@ -8591,6 +9052,38 @@ mod tests {
         pane.update(cx, |pane, cx| {
             pane.test_accepts_input = true;
             assert!(!pane.can_sync_working_directory(), "unknown prompt");
+            assert_eq!(
+                pane.directory_sync_status(),
+                DirectorySyncStatus::PromptUnknown
+            );
+            pane.settings.command_marks_enabled = true;
+            for (exit, confirmed) in [(None, None), (Some(1), None), (Some(0), Some("/work"))] {
+                pane.set_pending_current_working_directory_from_terminal_action(
+                    "/work".into(),
+                    "cd /work".into(),
+                    cx,
+                );
+                assert_eq!(pane.confirmed_working_directory(), None);
+                pane.begin_command_mark(
+                    "cd /work",
+                    TerminalCommandMarkDetectionSource::CommandBar,
+                    cx,
+                )
+                .unwrap();
+                let mut mark = pane.command_marks.last().unwrap().clone();
+                mark.is_closed = true;
+                mark.closed_by = Some(TerminalCommandMarkClosedBy::ShellIntegration);
+                mark.exit_code = exit;
+                pane.handle_terminal_event(
+                    TerminalEvent::CommandMark(TerminalCommandMarkEvent::Closed(mark)),
+                    cx,
+                );
+                assert_eq!(
+                    pane.confirmed_working_directory(),
+                    confirmed,
+                    "exit: {exit:?}"
+                );
+            }
             pane.handle_terminal_event(
                 TerminalEvent::CwdChanged {
                     cwd: "/work".into(),
@@ -8615,6 +9108,7 @@ mod tests {
             }
             pane.observe_autosuggest_input_bytes(b"cat > output", cx);
             assert!(!pane.can_sync_working_directory(), "unfinished command");
+            assert_eq!(pane.directory_sync_status(), DirectorySyncStatus::Busy);
             pane.observe_autosuggest_input_bytes(b"\r", cx);
             assert!(
                 !pane.can_sync_working_directory(),
@@ -8919,6 +9413,18 @@ mod tests {
         row
     }
 
+    fn record_timestampable_snapshot_rows(
+        store: &mut TerminalRowTimestampStore,
+        snapshot: &TerminalSnapshot,
+        millis: u32,
+    ) {
+        for row in snapshot.lines.iter() {
+            let mut row = row.clone();
+            row.set_output_millis(Some(millis));
+            record_timestampable_rows(store, std::slice::from_ref(&row));
+        }
+    }
+
     fn timestamp_test_snapshot(row: TerminalRow) -> TerminalSnapshot {
         TerminalSnapshot {
             row_reuse: None,
@@ -9016,7 +9522,7 @@ mod tests {
         let changed_snapshot = timestamp_test_snapshot(timestamp_test_row(42, "pwd"));
         let previous_frame = store.for_rows(&content_snapshot.lines);
         record_timestampable_snapshot_rows(&mut store, &changed_snapshot, 36_003_000);
-        assert_eq!(previous_frame.get(42).unwrap().label(), "[10:00:01.000]");
+        assert_eq!(previous_frame.get(42).unwrap().label(), "10:00:01.000");
         assert_eq!(
             store.get(42).map(|timestamp| timestamp.millis),
             Some(36_003_000)
@@ -9038,7 +9544,7 @@ mod tests {
 
         record_timestampable_snapshot_rows(&mut store, &content_snapshot, 3_723_004);
         let label = store.get(42).unwrap().label();
-        assert_eq!(label, "[01:02:03.004]");
+        assert_eq!(label, "01:02:03.004");
         assert_eq!(label.chars().count(), TERMINAL_TIMESTAMP_LABEL_CELLS);
 
         let cleared_snapshot = timestamp_test_snapshot(timestamp_test_row(42, ""));
@@ -9082,6 +9588,9 @@ mod tests {
             .find(|row| row.text().trim() == "kept")
             .unwrap();
         let original_key = terminal_row_timestamp_identity(kept);
+        let burst_time = kept
+            .output_millis()
+            .expect("first burst carries its own time");
         let mut store = TerminalRowTimestampStore::default();
         record_timestampable_snapshot_rows(&mut store, &before, 1_000);
         terminal.feed_recording_output(b"\r\nsame\r\nsame\r\nsame\r\nsame");
@@ -9098,6 +9607,20 @@ mod tests {
         }
         terminal.scroll_to_top();
         let top = terminal.snapshot();
+        // The history above the first viewport was never rendered. Visit it
+        // after the newer output, without supplying a presentation clock.
+        let mut delayed = TerminalRowTimestampStore::default();
+        record_timestampable_rows(&mut delayed, &after.lines);
+        record_timestampable_rows(&mut delayed, &top.lines);
+        for row in &top.lines {
+            assert_eq!(
+                delayed
+                    .get(terminal_row_timestamp_identity(row))
+                    .unwrap()
+                    .millis,
+                burst_time
+            );
+        }
         record_timestampable_snapshot_rows(&mut store, &top, 5_000);
         terminal.scroll_to_display_offset(4);
         let historical = terminal.snapshot();

@@ -399,6 +399,16 @@ impl WorkspaceApp {
             appearance.in_app_frosted_glass_blur_strength as f32,
         );
         oxideterm_gpui_ui::set_privacy_mode(self.privacy_mode);
+        let privacy = &self.settings_store.settings().privacy;
+        oxideterm_gpui_ui::set_privacy_terminal_redaction(
+            privacy.redact_terminal_secrets,
+            privacy.redact_terminal_endpoints,
+        );
+        oxideterm_gpui_ui::set_privacy_surface_options(
+            privacy.mask_dashboard_names,
+            privacy.mask_sftp_files,
+            privacy.mask_local_files,
+        );
         if self.needs_active_pane_focus
             && !window.has_active_prompt()
             && active_tab_projection.as_ref().is_some_and(|(_, kind, _)| {
@@ -416,6 +426,7 @@ impl WorkspaceApp {
                         | TabKind::Plugin { .. }
                         | TabKind::CloudSync
                         | TabKind::Knowledge
+                        | TabKind::Sqlite
                         | TabKind::RemoteDesktop
                         | TabKind::Onboarding
                 )
@@ -464,6 +475,7 @@ impl WorkspaceApp {
                 }
                 (TabKind::CloudSync, _) => self.render_cloud_sync_surface(),
                 (TabKind::Knowledge, _) => self.render_knowledge_workspace_surface(),
+                (TabKind::Sqlite, _) => self.render_sqlite_surface(*tab_id, cx),
                 (TabKind::RemoteDesktop, _) => {
                     self.render_remote_desktop_surface(*tab_id, window, cx)
                 }
@@ -495,6 +507,19 @@ impl WorkspaceApp {
             window,
             cx,
         );
+        let content = if self.privacy_curtain {
+            div()
+                .size_full()
+                .relative()
+                .child(content)
+                .child(oxideterm_gpui_shell::panes::privacy_blur_curtain(
+                    &self.tokens,
+                    self.render_policy.allow_background_blur,
+                ))
+                .into_any_element()
+        } else {
+            content
+        };
         let active_tab_window_modals = active_tab_projection
             .as_ref()
             .map(|(tab_id, kind, _)| self.render_tab_window_modals(*tab_id, kind, window, cx))
@@ -720,6 +745,7 @@ impl WorkspaceApp {
                 return;
             }
             if this.audit.read(cx).owns_keyboard(window)
+                || this.host_tools.read(cx).quick_monitor_owns_keyboard(window)
                 || this
                     .host_tools_panel
                     .read(cx)
@@ -1211,7 +1237,26 @@ impl WorkspaceApp {
             }),
         )
         .when(!disclaimer_locked, |root| {
-            root.on_action(cx.listener(|this, _: &NewTerminal, window, cx| {
+            root.on_drop::<gpui::ExternalPaths>(cx.listener(
+                |this, paths: &gpui::ExternalPaths, window, cx| {
+                    let sqlite_paths: Vec<PathBuf> = paths
+                        .paths()
+                        .iter()
+                        .filter(|p| oxideterm_sqlite::is_sqlite_database_path(p))
+                        .cloned()
+                        .collect();
+                    for path in sqlite_paths {
+                        this.open_sqlite_tab(
+                            path,
+                            None,
+                            oxideterm_sqlite::SqliteOpenMode::ReadOnly,
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            ))
+            .on_action(cx.listener(|this, _: &NewTerminal, window, cx| {
                 let _ = this.create_local_terminal_tab(window, cx);
             }))
             .on_action(cx.listener(
@@ -1594,10 +1639,6 @@ impl WorkspaceApp {
             }), |root, menu| root.child(menu))
             .at(DesktopPortal::ConnectionForm as u16)
             .child(self.connections.form_body())
-            .when_some(
-                self.render_plugin_connection_form(window, cx),
-                |root, form| root.child(form),
-            )
             .at(DesktopPortal::SftpPresentation as u16)
             .when_some(self.render_sftp_presentation_dialog(cx), |root, dialog| {
                 root.child(dialog)
@@ -1666,6 +1707,11 @@ impl WorkspaceApp {
             .at(DesktopPortal::TerminalTriggerQuickCommand as u16)
             .when_some(
                 self.render_terminal_trigger_quick_command_confirm(cx),
+                |root, dialog| root.child(dialog),
+            )
+            .at(DesktopPortal::ProgramResume as u16)
+            .when_some(
+                self.render_program_resume_confirm_dialog(cx),
                 |root, dialog| root.child(dialog),
             )
             .at(DesktopPortal::CloudSync as u16)

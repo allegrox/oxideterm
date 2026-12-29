@@ -287,6 +287,19 @@ impl WorkspaceApp {
                     standalone.insert(connection_id);
                     removed += 1;
                 }
+                ActiveSessionSelectionTarget::Plugin(instance_id) => {
+                    if !self
+                        .plugin_entity
+                        .read(cx)
+                        .connections
+                        .sessions
+                        .contains_key(&instance_id)
+                    {
+                        continue;
+                    }
+                    self.remove_plugin_connection(&instance_id, window, cx);
+                    removed += 1;
+                }
             }
         }
         let covered_selected = covered
@@ -516,6 +529,7 @@ impl WorkspaceApp {
                 .iter()
                 .map(|record| self.standalone_active_session_sidebar_row(record, cx)),
         );
+        self.append_plugin_active_session_rows(&mut rows, cx);
         let host = self.tab_host.read(cx);
         let mut local_instances = host.local_sessions.iter().collect::<Vec<_>>();
         local_instances.sort_by_key(|(id, _)| id.0);
@@ -606,6 +620,112 @@ impl WorkspaceApp {
             },
         )
     }
+
+    fn append_plugin_active_session_rows(&self, rows: &mut Vec<ActiveSessionSidebarRow>, cx: &App) {
+        let plugins = self.plugin_entity.read(cx);
+        if plugins.connections.sessions.is_empty() {
+            return;
+        }
+        let host = self.tab_host.read(cx);
+        let mut entries: Vec<_> = plugins
+            .connections
+            .sessions
+            .iter()
+            .map(|(instance_id, session)| {
+                let terminal = session.terminal.as_ref().and_then(|shared| {
+                    host.panes().iter().find_map(|(pane_id, pane)| {
+                        Arc::ptr_eq(&pane.read(cx).shared_session(), shared)
+                            .then(|| self.session_id_for_pane(*pane_id, cx))
+                            .flatten()
+                    })
+                });
+                let title = if session.title.is_empty() {
+                    session
+                        .definition
+                        .as_ref()
+                        .map(|def| def.title.clone())
+                        .unwrap_or_else(|| session.plugin_id.clone())
+                } else {
+                    session.title.clone()
+                };
+                let plugin_session =
+                    oxideterm_gpui_connections::active_sessions::PluginActiveSession {
+                        instance_id: instance_id.clone(),
+                        plugin_id: session.plugin_id.clone(),
+                        profile_id: session.profile_id.clone(),
+                        icon: session.icon_name().to_string(),
+                        badge: session.badge().map(str::to_string),
+                        summary: session.summary.clone(),
+                        error_message: session.error_message.clone(),
+                        status: session.status.to_string(),
+                        busy: session.busy,
+                        has_unsaved_changes: session.has_unsaved_changes,
+                        supports_reconnect: session.supports_reconnect(),
+                        tab: session.tab,
+                        terminal,
+                    };
+                (title, session.parent_node_id.clone(), plugin_session)
+            })
+            .collect();
+        entries.sort_by(|left, right| {
+            left.0
+                .to_lowercase()
+                .cmp(&right.0.to_lowercase())
+                .then_with(|| left.2.instance_id.cmp(&right.2.instance_id))
+        });
+
+        let mut nested = Vec::new();
+        let mut root_level = Vec::new();
+        for (title, parent_node_id, plugin_session) in entries {
+            if let Some(parent_id) = parent_node_id
+                && rows.iter().any(|row| row.node_id == parent_id)
+            {
+                nested.push((parent_id, title, plugin_session));
+            } else {
+                root_level.push(ActiveSessionSidebarRow::plugin(
+                    title,
+                    None,
+                    0,
+                    plugin_session,
+                ));
+            }
+        }
+
+        // Insert SSH-hosted plugin sessions immediately after their parent SSH subtree
+        // so tree rails and depth align with jump-host descendants.
+        for (parent_id, title, plugin_session) in nested {
+            let Some(parent_idx) = rows.iter().position(|row| row.node_id == parent_id) else {
+                root_level.push(ActiveSessionSidebarRow::plugin(
+                    title,
+                    None,
+                    0,
+                    plugin_session,
+                ));
+                continue;
+            };
+            let parent_depth = rows[parent_idx].depth;
+            rows[parent_idx].has_children = true;
+            let mut insert_at = parent_idx + 1;
+            while insert_at < rows.len() && rows[insert_at].depth > parent_depth {
+                if rows[insert_at].parent_id.as_ref() == Some(&parent_id) {
+                    rows[insert_at].is_last = false;
+                }
+                insert_at += 1;
+            }
+            rows.insert(
+                insert_at,
+                ActiveSessionSidebarRow::plugin(
+                    title,
+                    Some(parent_id),
+                    parent_depth + 1,
+                    plugin_session,
+                ),
+            );
+        }
+
+        rows.extend(root_level);
+    }
+
     pub(in crate::workspace) fn toggle_active_session_sidebar_view(
         &mut self,
         cx: &mut Context<Self>,
@@ -673,19 +793,30 @@ impl SessionMetadata for WorkspaceApp {
                 super::super::session_icons::session_icon_from_id(profile.icon.as_deref())
             })
             .unwrap_or(LucideIcon::Terminal.into());
-        let mut text = text;
-        let host = self.tab_host.read(cx);
-        if !self.privacy_mode
-            && !self.app_lock.locked
-            && let Some(location) = host.terminal_location(session_id)
-            && let Some(pane) = host.panes().get(&location.pane_id)
-        {
-            text.insert_str(
-                0,
-                &oxideterm_gpui_terminal::activity::badge(&pane.read(cx).program_activity),
-            );
-        }
         (text, icon)
+    }
+
+    fn terminal_activity(
+        &self,
+        session_id: TerminalSessionId,
+        cx: &App,
+    ) -> Option<oxideterm_gpui_shell::sessions::tree::TerminalRowBadge> {
+        if self.privacy_mode || self.app_lock.locked {
+            return None;
+        }
+        let host = self.tab_host.read(cx);
+        let location = host.terminal_location(session_id)?;
+        let pane = host.panes().get(&location.pane_id)?;
+        let indicator = oxideterm_gpui_terminal::activity::indicator(
+            &pane.read(cx).program_activity,
+            &self.tokens,
+        )?;
+        Some(oxideterm_gpui_shell::sessions::tree::TerminalRowBadge {
+            icon: indicator.icon,
+            color: indicator.color,
+            progress: indicator.progress,
+            attention: indicator.attention,
+        })
     }
     fn open_node_pages(&self, id: &NodeId, cx: &App) -> Vec<OpenNodePage> {
         let active_tab_id = self.active_content_tab_id(cx);
@@ -909,6 +1040,19 @@ impl SessionPanelHost for WorkspaceApp {
                 ),
                 _ => self.reconnect_standalone_connection(&id, window, cx),
             },
+            Plugin(instance_id, action) => match action {
+                SessionNodeRowAction::Disconnect => {
+                    self.disconnect_plugin_connection(&instance_id, cx)
+                }
+                SessionNodeRowAction::Remove => {
+                    self.remove_plugin_connection(&instance_id, window, cx)
+                }
+                _ => self.reconnect_plugin_connection(&instance_id, cx),
+            },
+            OpenPluginTab(instance_id) => {
+                self.focus_or_reopen_plugin_connection_tab(&instance_id, window, cx);
+                self.dismiss_sidebar_overlay(cx);
+            }
             Lifecycle(id, SessionNodeRowAction::Remove) => self.remove_active_session_targets(
                 1,
                 vec![ActiveSessionSelectionTarget::Node(id)],

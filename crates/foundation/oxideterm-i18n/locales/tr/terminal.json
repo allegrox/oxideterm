@@ -9,7 +9,8 @@
       "git": "Git durumu",
       "project": "Proje görevleri",
       "latency": "SSH gecikmesi",
-      "search": "Ara"
+      "search": "Ara",
+      "hide_bar": "Terminal Alt Çubuğunu Gizle"
     },
     "function_key_confirm": "Bu işlev tuşu için programın tanımı gönderilsin mi? Komutlar hemen çalıştırılabilir.",
     "function_key_send": "Bir kez gönder",
@@ -251,7 +252,9 @@
       "copy_edit_submenu": "Kopyala ve düzenle",
       "commands_submenu": "Komut blokları",
       "session_view_submenu": "Oturum ve görünüm",
-      "encoding_submenu": "Kodlama"
+      "encoding_submenu": "Kodlama",
+      "copy_redacted": "Maskeleyerek Kopyala",
+      "toggle_command_bar": "Terminal alt çubuğu"
     },
     "modem": {
       "timeout": "Karşı taraf zamanında yanıt vermedi. Aktarım programını başlatıp tekrar deneyin.",
@@ -793,6 +796,7 @@
       "section_view": "Görünüm",
       "section_rules": "Kurallar",
       "timestamps": "Satır zaman damgaları",
+      "line_numbers": "Satır numaraları",
       "long_line": "Uzun satır görünümü",
       "back": "Geri",
       "emulation_submenu": "Terminal modu",

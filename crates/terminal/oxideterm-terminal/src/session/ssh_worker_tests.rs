@@ -1428,6 +1428,67 @@ fn login_fixture(steps: Vec<crate::login::Step>, timeout: Duration) -> Fixture {
 }
 
 #[test]
+fn ssh_login_actions_answer_only_the_latest_qualified_menu_and_reset_between_steps() {
+    use crate::login::{Reply, Step};
+    use oxideterm_terminal_triggers::{PreviousMatch, TerminalTriggerMatchMode};
+    let mut history = PreviousMatch::default();
+    history.matcher.mode = TerminalTriggerMatchMode::Regex;
+    history.matcher.pattern = r"^(?P<id>\d+)\. production\z".into();
+    let first = Step::with_previous(
+        "Choose>",
+        false,
+        Reply::Template(Zeroizing::new("${prev.id}".into())),
+        true,
+        Some(&history),
+    )
+    .unwrap();
+    let second = Step::with_previous(
+        "Next>",
+        false,
+        Reply::Text(Zeroizing::new("${HOME}".into())),
+        true,
+        Some(&history),
+    )
+    .unwrap();
+    let f = login_fixture(vec![first, second], Duration::from_secs(10));
+    let send = |data: &[u8]| {
+        let before = f.terminal.shared.core.lock().consumed_sequence;
+        f.send(data);
+        wait_until(|| f.terminal.shared.core.lock().consumed_sequence > before);
+    };
+    send(b"2. production\r\nChoose>\n3. staging\nChoose>");
+    assert!(f.input.is_empty());
+    send(b"\n5. production\nChoose>\rRefreshing menu");
+    assert!(
+        f.input.is_empty(),
+        "a rewritten prompt must revoke its reply"
+    );
+    send(b"\n6. production\nChoose>\x08");
+    assert!(
+        f.input.is_empty(),
+        "an erased delimiter must revoke its reply"
+    );
+    send(b"\n\x1b[32m12. production\x1b[0m\r\nChoo");
+    assert!(f.input.is_empty());
+    send(b"se>   ");
+    assert_eq!(
+        f.input.recv_timeout(Duration::from_secs(5)).unwrap().0,
+        b"12\r"
+    );
+    send(b"Next>");
+    assert!(f.input.is_empty());
+    send(b"\n4. production\nNext>");
+    assert_eq!(
+        f.input.recv_timeout(Duration::from_secs(5)).unwrap().0,
+        b"${HOME}\r"
+    );
+    assert_eq!(
+        f.input.recv_timeout(Duration::from_secs(5)).unwrap().0,
+        b"after-login\r"
+    );
+}
+
+#[test]
 fn ssh_login_actions_require_fresh_prompts_and_separate_credential_approvals() {
     use crate::login::{Credential, Reply, Step};
     let password = |id: &str| {
@@ -1974,6 +2035,24 @@ fn ssh_packet_splits_preserve_grid_modes_selection_graphics_and_private_recordin
         sixel.data.as_ref().unwrap().rgba.as_ref(),
         [255, 0, 0, 255].repeat(180)
     );
+    // Versions are process-wide cache keys. Each replay uploads fresh Kitty and
+    // Sixel images, but both fragments of the damaged Sixel share one upload.
+    let mut last_version = 0;
+    let mut checked_images = |mut images: Vec<crate::TerminalImageSnapshot>| {
+        assert_eq!(images.len(), 3);
+        assert!(images[0].version > last_version);
+        assert!(images[1].version > images[0].version);
+        assert_eq!(images[2].version, images[1].version);
+        last_version = images[1].version;
+        for (image, ordinal) in images.iter_mut().zip([1, 2, 2]) {
+            let data = Arc::make_mut(image.data.as_mut().unwrap());
+            assert_eq!(image.version, data.version);
+            image.version = ordinal;
+            data.version = ordinal;
+        }
+        images
+    };
+    let expected_images = checked_images(expected.images);
     for chunk_size in [1, 7, transcript.len()] {
         let mut fixture = Fixture::new();
         fixture
@@ -2028,7 +2107,11 @@ fn ssh_packet_splits_preserve_grid_modes_selection_graphics_and_private_recordin
                 .collect::<Vec<_>>(),
             "chunk size {chunk_size}"
         );
-        assert_eq!(actual.images, expected.images);
+        assert_eq!(
+            checked_images(actual.images),
+            expected_images,
+            "chunk size {chunk_size}"
+        );
         assert_eq!(fixture.terminal.mode(), baseline.mode());
         assert_eq!(fixture.terminal.selection(), selection);
         let mut recording = Vec::new();

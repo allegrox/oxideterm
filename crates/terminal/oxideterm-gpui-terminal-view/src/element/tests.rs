@@ -813,6 +813,83 @@ fn glyph_edge_enhancement_excludes_selection_in_both_paint_layouts() {
 }
 
 #[test]
+fn osc_colors_and_link_groups_survive_snapshot_and_overlay_reuse() {
+    use crate::selection::{TerminalGridPoint, TerminalSelectionMode};
+    use oxideterm_terminal_emulator::{
+        GraphicsOptions, TerminalEmulator, TerminalEmulatorEvent, TerminalSize,
+    };
+    let mut terminal = TerminalEmulator::new(
+        TerminalSize {
+            cols: 80,
+            rows: 2,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        GraphicsOptions::default(),
+    );
+    let mut palette = String::from("\x1b]4");
+    for i in 0..16 {
+        palette.push_str(&format!(";{i};#1234{i:02x}"));
+    }
+    palette.push_str("\x1b\\");
+    let mut replies = Vec::new();
+    let uri = "https://example.org/a;b;c;d;e;f;g;h;i;j;k;l;m;n;o;p;q";
+    let packet = format!(
+        "{palette}\x1b]4;15;?;15;#000000\x1b\\\x1b]5;0;#abcdef\x07\x1b]106;0;1\x07\
+        \x1b[1mB\x1b[0m\x1b]8;id=a;{uri}\x07AA\x1b]8;id=b;{uri}\x07B\x1b]8;id=a;{uri}\x07A\x1b]8;;\x07\
+        \x1b]17;#123456\x07\x1b]19;rgb:ff/00/00\x07\x1b]12;blue\x07\
+        \x1b]21;3=rgbi:1/0/0;3=?;cursor=?;nonsense=?\x07"
+    );
+    for bytes in packet.as_bytes().chunks(3) {
+        for event in terminal.feed_bytes(bytes) {
+            if let TerminalEmulatorEvent::PtyWrite(data) = event {
+                replies.extend_from_slice(&data);
+            }
+        }
+    }
+    assert_eq!(replies, b"\x1b]4;15;rgb:1212/3434/0f0f\x1b\\\x1b]21;3=rgb:ff/00/00;cursor=rgb:00/00/ff;unknown=bm9uc2Vuc2U\x07");
+    let mut view = element(terminal.snapshot());
+    let row = &view.snapshot.lines[0];
+    assert_eq!(row.cells[0].fg, TerminalColor::rgb(0xab, 0xcd, 0xef));
+    let links = crate::links::detect_osc8_ranges(0, row);
+    assert_eq!(
+        links
+            .iter()
+            .map(|l| (l.start_col, l.end_col, l.target.as_str()))
+            .collect::<Vec<_>>(),
+        [(1, 3, uri), (3, 4, uri), (4, 5, uri)]
+    );
+    view.hovered_link = Some(links[0].clone());
+    view.selection = Some(TerminalSelection {
+        anchor: TerminalGridPoint { line: 0, col: 0 },
+        head: TerminalGridPoint { line: 0, col: 1 },
+        mode: TerminalSelectionMode::Simple,
+    });
+    let mut layers = interaction::InteractionLayers::default();
+    layers.update(&view, 0..2, true);
+    assert_eq!(
+        layers
+            .explicit_links
+            .iter()
+            .map(|r| (r.col, r.cells))
+            .collect::<Vec<_>>(),
+        [(1, 2), (4, 1)]
+    );
+    assert_eq!(layers.selections[0].color, Hsla::from(rgb(0x123456)));
+    assert_eq!(layers.selection_text, Some(Hsla::from(rgb(0xff0000))));
+    assert_eq!(view.cursor_background(), Hsla::from(rgb(0x0000ff)));
+    let _ = terminal.feed_bytes(b"\x1b]105\x07\x1b]117\x07\x1b]119\x07\x1b]112\x07");
+    let reset = terminal.incremental_snapshot(&view.snapshot);
+    assert_ne!(
+        reset.lines[0].cells[0].fg,
+        TerminalColor::rgb(0xab, 0xcd, 0xef)
+    );
+    assert_eq!(reset.selection_foreground(), None);
+    assert_eq!(reset.selection_background(), None);
+    assert_eq!(reset.cursor_background_override(), None);
+}
+
+#[test]
 fn selection_uses_theme_color_and_wide_cell_spans() {
     use crate::selection::{TerminalGridPoint, TerminalSelectionMode};
 
@@ -1107,6 +1184,7 @@ fn frame_layout_cache_reuses_unchanged_frames_and_invalidates_on_layout_changes(
         end_col: 4,
         kind: TerminalLinkKind::Trigger,
         target: "action".into(),
+        explicit: false,
         detected_path_row_signature: None,
     });
     overlay.update(&view, 0..2, false);
@@ -1129,7 +1207,7 @@ fn frame_layout_cache_reuses_unchanged_frames_and_invalidates_on_layout_changes(
             .iter()
             .map(|run| run.text.as_ref())
             .collect::<Vec<_>>(),
-        vec!["[12:00:00.000]", "[12:00:01.250]"]
+        vec!["12:00:00", ".000", "12:00:01", ".250"]
     );
 
     // Visible row content change must invalidate even when snapshot generation is unchanged.
@@ -1177,8 +1255,10 @@ fn frame_layout_cache_reuses_unchanged_frames_and_invalidates_on_layout_changes(
     pane.row_timestamps = Some(Arc::new(labels));
     let current = pane.cached_layout_for_bounds(bounds);
     assert_eq!(current.patch.as_ref().unwrap().1.as_ref(), &[1..2]);
-    assert_eq!(current.timestamp_runs[0].text.as_ref(), "[00:00:02.500]");
-    assert_eq!(original.timestamp_runs[0].text.as_ref(), "[00:00:01.000]");
+    assert_eq!(current.timestamp_runs[0].text.as_ref(), "00:00:02");
+    assert_eq!(current.timestamp_runs[1].text.as_ref(), ".500");
+    assert_eq!(original.timestamp_runs[0].text.as_ref(), "00:00:01");
+    assert_eq!(original.timestamp_runs[1].text.as_ref(), ".000");
     assert_eq!(
         original.cached_rows[1].layout.text_runs[0].text.as_ref(),
         "old"
@@ -1246,16 +1326,16 @@ fn timestamp_runs_share_text_run_cache_across_matching_labels_and_frames() {
         element(snapshot(0, vec![row0, row1, row2])).row_timestamps(Some(Arc::new(timestamps)));
 
     let first = view.layout_for_rows(0..3, Some(&mut cache));
-    assert_eq!(first.timestamp_runs.len(), 3);
+    assert_eq!(first.timestamp_runs.len(), 6);
     let cache0 = first.timestamp_runs[0]
         .cache
         .as_ref()
         .expect("cached timestamp layout");
-    let cache1 = first.timestamp_runs[1]
+    let cache1 = first.timestamp_runs[2]
         .cache
         .as_ref()
         .expect("cached timestamp layout");
-    let cache2 = first.timestamp_runs[2]
+    let cache2 = first.timestamp_runs[4]
         .cache
         .as_ref()
         .expect("cached timestamp layout");
@@ -1272,12 +1352,71 @@ fn timestamp_runs_share_text_run_cache_across_matching_labels_and_frames() {
     ));
 
     // Changing timestamp color must produce a distinct cache entry rather than reusing stale style.
-    view.theme.header_foreground ^= 0x0010_1010;
+    view.theme.foreground ^= 0x0010_1010;
     let restyled = view.layout_for_rows(0..3, Some(&mut cache));
     assert!(!Arc::ptr_eq(
         cache0,
         restyled.timestamp_runs[0].cache.as_ref().unwrap()
     ));
+
+    // Precision changes must reshape the timestamp runs without trailing milliseconds.
+    view.timestamp_precision = oxideterm_settings::TerminalTimestampPrecision::Seconds;
+    let seconds_only = view.layout_for_rows(0..3, Some(&mut cache));
+    assert_eq!(
+        seconds_only
+            .timestamp_runs
+            .iter()
+            .map(|run| (run.row, run.col, run.text.as_ref()))
+            .collect::<Vec<_>>(),
+        vec![(0, 0, "12:34:56"), (1, 0, "12:34:56"), (2, 0, "12:34:57")]
+    );
+
+    view.timestamp_precision = oxideterm_settings::TerminalTimestampPrecision::Minutes;
+    let minutes_only = view.layout_for_rows(0..3, Some(&mut cache));
+    assert_eq!(
+        minutes_only
+            .timestamp_runs
+            .iter()
+            .map(|run| (run.row, run.col, run.text.as_ref()))
+            .collect::<Vec<_>>(),
+        vec![(0, 0, "12:34"), (1, 0, "12:34"), (2, 0, "12:34")]
+    );
+
+    // Line numbers right-align using buffer-wide numbering, suppress blank trailing canvas,
+    // and shift timestamps right by the inter-column gap when both are active.
+    let mut rows = view.snapshot.lines.iter().cloned().collect::<Vec<_>>();
+    for (idx, row) in rows.iter_mut().enumerate() {
+        row.absolute_line = idx as i64;
+    }
+    let mut blank_tail = row_with_text_and_cursor(24, "", 0);
+    blank_tail.absolute_line = 3;
+    blank_tail.source_id = 204;
+    blank_tail.timestamp_signature = None;
+    rows.push(blank_tail);
+    let mut snap = snapshot(1, rows);
+    snap.scrollback_lines = 99;
+    snap.rows = 4;
+    snap.cursor_row = 2;
+    let combined = element(snap)
+        .row_timestamps(view.row_timestamps.clone())
+        .timestamp_precision(oxideterm_settings::TerminalTimestampPrecision::Seconds)
+        .line_numbers_enabled(true);
+    let combined_layout = combined.layout_for_rows(0..4, Some(&mut cache));
+    assert_eq!(
+        combined_layout
+            .timestamp_runs
+            .iter()
+            .map(|run| (run.row, run.col, run.text.as_ref()))
+            .collect::<Vec<_>>(),
+        vec![
+            (0, 0, "100"),
+            (0, 5, "12:34:56"),
+            (1, 0, "101"),
+            (1, 5, "12:34:56"),
+            (2, 0, "102"),
+            (2, 5, "12:34:57"),
+        ]
+    );
 }
 
 #[test]

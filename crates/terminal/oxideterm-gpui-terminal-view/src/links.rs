@@ -30,23 +30,16 @@ impl<'a> LinkText<'a> {
         if context.is_none() {
             for index in rows.clone() {
                 let mut mapped = Vec::new();
-                let mut skip = false;
                 for (col, cell) in snapshot.lines[index]
-                    .cells
-                    .iter()
-                    .take(snapshot.cols)
-                    .enumerate()
+                    .text_cells()
+                    .take_while(|(col, _)| *col < snapshot.cols)
                 {
-                    if std::mem::take(&mut skip) || cell.style_origin.leading_wide_spacer() {
-                        continue;
-                    }
                     mapped.push((local.len(), col));
                     local.push(cell.ch);
                     for ch in cell.zerowidth().chars() {
                         mapped.push((local.len(), col));
                         local.push(ch);
                     }
-                    skip = cell.wide;
                 }
                 if !mapped.is_empty() {
                     columns.push((index, mapped));
@@ -86,14 +79,12 @@ impl<'a> LinkText<'a> {
             else {
                 return true;
             };
-            let end_col = last
-                + 1
-                + usize::from(
-                    self.snapshot.lines[row]
-                        .cells
-                        .get(last)
-                        .is_some_and(|c| c.wide),
-                );
+            let end_col = (last
+                + self.snapshot.lines[row]
+                    .cells
+                    .get(last)
+                    .map_or(1, |c| c.span()))
+            .min(self.snapshot.cols);
             // Persistent ranges are sorted, disjoint, and may be relative to
             // a cached logical line rather than the current viewport.
             let pos = existing.partition_point(|l| (origin + l.row, l.end_col) <= (row, start_col));
@@ -112,6 +103,7 @@ impl<'a> LinkText<'a> {
                     .get_or_insert_with(|| SharedString::from(text.to_owned()))
                     .clone(),
                 kind,
+                explicit: false,
                 detected_path_row_signature: (kind == TerminalLinkKind::Path)
                     .then(|| self.snapshot.lines[row].signature),
             });
@@ -141,7 +133,7 @@ impl<'a> LinkText<'a> {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Eq, Hash, PartialEq)]
 pub struct TerminalLinkRange {
     pub row: usize,
     pub start_col: usize,
@@ -149,8 +141,20 @@ pub struct TerminalLinkRange {
     // Cached visible link ranges are rebuilt every frame, so targets must remain cheap to clone.
     pub target: SharedString,
     pub kind: TerminalLinkKind,
+    /// True when produced by an explicit OSC 8 hyperlink sequence rather than text detection.
+    pub explicit: bool,
     // A path hit may outlive the snapshot that the pointer was over.
     pub detected_path_row_signature: Option<u64>,
+}
+
+impl std::fmt::Debug for TerminalLinkRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TerminalLinkRange")
+            .field("row", &self.row)
+            .field("columns", &(self.start_col..self.end_col))
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -328,7 +332,7 @@ fn collect_explicit_links(
             && col < cols
             && !probe.found()
             && !std::mem::take(&mut skip_wide_spacer)
-            && !cell.style_origin.leading_wide_spacer()
+            && !cell.is_padding()
         {
             probe.push(cell.ch);
             for ch in cell.zerowidth().chars() {
@@ -348,7 +352,10 @@ fn collect_explicit_links(
 
         let start_col = col;
         col += 1;
-        while col < terminal_row.cells.len() && terminal_row.cells[col].hyperlink() == Some(uri) {
+        while col < terminal_row.cells.len()
+            && terminal_row.cells[col].hyperlink() == Some(uri)
+            && terminal_row.cells[col].hyperlink_id() == cell.hyperlink_id()
+        {
             observe(col);
             col += 1;
         }
@@ -359,6 +366,7 @@ fn collect_explicit_links(
             end_col: col,
             target: uri.into(),
             kind: terminal_link_kind_for_target(uri),
+            explicit: true,
             detected_path_row_signature: None,
         });
     }
@@ -372,8 +380,32 @@ pub fn terminal_link_kind_for_target(target: &str) -> TerminalLinkKind {
     }
 }
 
-fn trim_target(text: &str) -> &str {
+pub(crate) fn trim_target(text: &str) -> &str {
     text.trim_end_matches(['.', ',', ':', ';', '!', '?', ')', ']'])
+}
+
+pub(crate) fn trim_url_end(text: &str) -> &str {
+    let text = text.trim_end_matches(['.', ',', ':', ';', '!', '?']);
+    if !text.ends_with([')', ']']) {
+        return text;
+    }
+
+    // Count only delimiters inside the URL, not surrounding prose or Markdown.
+    let mut parens = 0;
+    let mut brackets = 0;
+    let mut end = 0;
+    for (index, byte) in text.bytes().enumerate() {
+        match byte {
+            b'(' => parens += 1,
+            b'[' => brackets += 1,
+            b')' if parens > 0 => parens -= 1,
+            b']' if brackets > 0 => brackets -= 1,
+            b'.' | b',' | b':' | b';' | b'!' | b'?' | b')' | b']' => continue,
+            _ => {}
+        }
+        end = index + 1;
+    }
+    &text[..end]
 }
 
 fn detect_url_ranges(
@@ -382,34 +414,65 @@ fn detect_url_ranges(
 ) -> Vec<TerminalLinkRange> {
     let text = line.text();
     let mut ranges = Vec::new();
-    let mut index = 0;
-    while let Some(offset) = text[index..].find("http") {
-        let start = index + offset;
-        let rest = &text[start..];
-        let len = if rest.starts_with("https://") {
-            8
-        } else if rest.starts_with("http://") {
-            7
-        } else {
-            index = start + 4;
-            continue;
-        };
-        index = rest
-            .find(is_link_terminator)
-            .map_or(text.len(), |n| start + n);
-        let url = trim_target(&text[start..index]);
-        if url.len() <= len {
-            continue;
-        }
+    for range in http_url_ranges(text) {
         line.append_target(
             &mut ranges,
             (existing, 0),
-            start,
-            url,
+            range.start,
+            &text[range],
             TerminalLinkKind::Url,
         );
     }
     ranges
+}
+
+pub(crate) fn http_url_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let mut index = 0;
+    std::iter::from_fn(move || {
+        while let Some(offset) = text[index..].find("http") {
+            let start = index + offset;
+            let rest = &text[start..];
+            let len = if rest.starts_with("https://") {
+                8
+            } else if rest.starts_with("http://") {
+                7
+            } else {
+                index = start + 4;
+                continue;
+            };
+            let mut tail = &rest[len..];
+            // Only a valid IPv6 host may bypass the usual square-bracket boundary.
+            if let Some(host) = tail.strip_prefix('[')
+                && let Some(end) = host.find(is_link_terminator)
+                && host[end..].starts_with(']')
+                && host[..end].parse::<std::net::Ipv6Addr>().is_ok()
+            {
+                tail = &host[end + 1..];
+            }
+            index = tail
+                .find(is_link_terminator)
+                .map_or(text.len(), |n| text.len() - tail.len() + n);
+            let url = trim_url_end(&text[start..index]);
+            if url.len() <= len {
+                continue;
+            }
+            // A remote port must be a nonzero decimal u16. Parsing alone also accepts '+'.
+            if rest[len..].starts_with('[') {
+                let suffix = &url[rest.len() - tail.len()..];
+                let authority = suffix.split(['/', '?', '#']).next().unwrap_or_default();
+                if !authority.is_empty()
+                    && !authority.strip_prefix(':').is_some_and(|port| {
+                        port.bytes().all(|b| b.is_ascii_digit())
+                            && port.parse::<std::num::NonZeroU16>().is_ok()
+                    })
+                {
+                    continue;
+                }
+            }
+            return Some(start..start + url.len());
+        }
+        None
+    })
 }
 
 fn detect_path_ranges(

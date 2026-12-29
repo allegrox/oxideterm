@@ -6,10 +6,9 @@ mod tests {
     use crate::recording_test_support::{AuditTestKeys, PausedFiles};
 
     use oxideterm_terminal_engine::{
-        event::VoidListener,
-        screen::Config,
+        Dispatch, GraphicsTarget, Input, ShellInput, TerminalEngine, TerminalParser,
     };
-    use oxideterm_terminal_engine::{Dispatch, GraphicsTarget, Input, ShellInput, TerminalEngine, TerminalParser};
+    use oxideterm_terminal_engine::{event::VoidListener, screen::Config};
     use oxideterm_terminal_graphics::{GraphicsIngress, TerminalGraphicsSegment};
 
     use crate::process::{parse_lsof_cwd, parse_process_table_for_group};
@@ -429,8 +428,10 @@ wait"#;
             AuditContext::new(service.client(), AuditSource::User).session("local", "localhost");
         let config = crate::LocalPtyConfig {
             shell: Some(
-                crate::ShellInfo::new("test-sh", "Test", "/bin/sh")
-                    .with_args(vec!["-c".into(), "printf '\\033[?2026htail'; exit 7".into()]),
+                crate::ShellInfo::new("test-sh", "Test", "/bin/sh").with_args(vec![
+                    "-c".into(),
+                    "printf '\\033[?2026htail'; exit 7".into(),
+                ]),
             ),
             load_profile: false,
             ..Default::default()
@@ -1150,19 +1151,41 @@ wait"#;
             let frame = b"\x1b[?2026h\x1b[2;1H*\x1b[4;5H\x1b[?2026l";
             for (index, byte) in frame.iter().enumerate() {
                 let mut changes = Vec::new();
-                engine.dispatch(&mut term, size, Input::Bytes(std::slice::from_ref(byte)), GraphicsTarget::Deferred(&mut changes), |segment| match segment {
-                    Dispatch::Text{parser,term,bytes,proof} => {
-                        if recording {
-                            shell.advance_with_recording(parser,term,ShellInput::new(bytes, std::str::from_utf8(bytes).ok(), proof),|_| {});
-                        } else {
-                            shell.advance(parser,term,bytes,|_| {});
+                engine.dispatch(
+                    &mut term,
+                    size,
+                    Input::Bytes(std::slice::from_ref(byte)),
+                    GraphicsTarget::Deferred(&mut changes),
+                    |segment| match segment {
+                        Dispatch::Text {
+                            parser,
+                            term,
+                            bytes,
+                            proof,
+                        } => {
+                            if recording {
+                                shell.advance_with_recording(
+                                    parser,
+                                    term,
+                                    ShellInput::new(bytes, std::str::from_utf8(bytes).ok(), proof),
+                                    |_| {},
+                                );
+                            } else {
+                                shell.advance(parser, term, bytes, |_| {});
+                            }
                         }
-                    }
-                    Dispatch::Flush { parser, term } => {
-                        shell.advance_observed(parser, term, ShellInput::sync_flush(), recording, |_| {});
-                    }
-                    Dispatch::Reply(_) => panic!("redraw must stay terminal output"),
-                });
+                        Dispatch::Flush { parser, term } => {
+                            shell.advance_observed(
+                                parser,
+                                term,
+                                ShellInput::sync_flush(),
+                                recording,
+                                |_| {},
+                            );
+                        }
+                        Dispatch::Reply(_) => panic!("redraw must stay terminal output"),
+                    },
+                );
                 assert!(changes.is_empty(), "redraw must not emit graphics");
                 snapshot = incremental_snapshot_from_term(
                     &mut term,
@@ -1188,10 +1211,9 @@ wait"#;
                     .iter()
                     .enumerate()
                     .flat_map(|(row, line)| {
-                        line.cells
-                            .iter()
-                            .enumerate()
-                            .filter_map(move |(col, _)| frame.cursor_at(row, col).then_some((row, col)))
+                        line.cells.iter().enumerate().filter_map(move |(col, _)| {
+                            frame.cursor_at(row, col).then_some((row, col))
+                        })
                     })
                     .collect::<Vec<_>>();
                 assert_eq!(painted_cursors, [if complete { (3, 4) } else { (3, 2) }]);
@@ -1361,7 +1383,12 @@ wait"#;
         assert_eq!(snapshot.cursor_row, 0);
         assert_eq!(snapshot.cursor_col, 2);
         assert_eq!(snapshot.cursor_shape, TerminalCursorShape::Block);
-        assert_eq!((0..first_row.cells.len()).filter(|&col| snapshot.cursor_at(0, col)).count(), 1);
+        assert_eq!(
+            (0..first_row.cells.len())
+                .filter(|&col| snapshot.cursor_at(0, col))
+                .count(),
+            1
+        );
         assert!(snapshot.cursor_at(0, 2));
     }
 
@@ -1544,7 +1571,8 @@ wait"#;
                 cell_width: 8,
                 cell_height: 17,
             };
-            let mut term = Term::new(Config::default(), &size, VoidListener);
+            let (listener, events) = local_event_channel();
+            let mut term = Term::new(Config::default(), &size, listener);
             let mut parser = TerminalParser::new();
             let mut integration = crate::shell_integration::TerminalShellIntegration::default();
             let bytes = format!(
@@ -1559,6 +1587,14 @@ wait"#;
             for byte in bytes.as_bytes().chunks(1) {
                 integration.advance(&mut parser, &mut term, byte, |_| {});
             }
+            let activity = events.rx.try_iter().find_map(|event| match event {
+                AlacEvent::Activity(signals) => Some(signals.take_snapshot()),
+                _ => None,
+            });
+            assert!(
+                activity.is_none(),
+                "ordinary shell integration must not publish activity badges ({protocol})"
+            );
             let marks = integration.command_marks();
             assert_eq!(marks.len(), 1, "{protocol}");
             assert_eq!(marks[0].command.as_deref(), Some("echo hi"), "{protocol}");
@@ -1662,7 +1698,8 @@ wait"#;
                 integration.advance(&mut parser, &mut term, chunk, |event| {
                     if let TerminalEvent::CommandMark(event) = event {
                         match event {
-                            TerminalCommandMarkEvent::Created(mark) => projected.push(mark),
+                            TerminalCommandMarkEvent::Bookmark(mark)
+                            | TerminalCommandMarkEvent::Created(mark) => projected.push(mark),
                             TerminalCommandMarkEvent::Closed(mark) => {
                                 let existing = projected
                                     .iter_mut()
@@ -1723,10 +1760,13 @@ wait"#;
         );
         // U+725B ends in 0x9B, not a standalone CSI introducer.
         let before = integration.command_marks();
-        integration.advance(&mut parser, &mut term, "牛3J".as_bytes(), |event| events.push(event));
+        integration.advance(&mut parser, &mut term, "牛3J".as_bytes(), |event| {
+            events.push(event)
+        });
         assert_eq!(integration.command_marks(), before);
         assert!(!events.iter().any(|event| matches!(
-            event, TerminalEvent::CommandMark(TerminalCommandMarkEvent::Reset)
+            event,
+            TerminalEvent::CommandMark(TerminalCommandMarkEvent::Reset)
         )));
         integration.advance(
             &mut parser,
@@ -1794,6 +1834,44 @@ wait"#;
     }
 
     #[test]
+    fn osc_prompt_fragments_quoted_commands_and_bookmarks_do_not_forge_execution() {
+        let size = TerminalSize {
+            cols: 80,
+            rows: 8,
+            cell_width: 8,
+            cell_height: 17,
+        };
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let mut parser = TerminalParser::new();
+        let mut integration = crate::shell_integration::TerminalShellIntegration::default();
+        let mut events = Vec::new();
+        let data =
+            b"\x1b]133;N\x07$ \x1b]133;B\x07echo ok\x1b]133;P;k=r\x07RIGHT\x1b]133;B\x07\r\n\
+            \x1b]133;C\x07ok\r\n\x1b]133;D;0\x07\x1b]1337;SetMark\x07\
+            \x1b]133;P;k=i\x07$ \x1b]133;B\x07ignored\r\n\x1b]133;C;cmdline=echo\\ hello\x1b\\\
+            \x1b]133;D;7\x07\x1b]1337;SetUserVar=build=Y2k=\x07";
+        for byte in data.chunks(1) {
+            integration.advance(&mut parser, &mut term, byte, |e| events.push(e));
+        }
+        let commands = events
+            .iter()
+            .filter_map(|event| match event {
+                TerminalEvent::CommandMark(crate::TerminalCommandMarkEvent::Closed(mark)) => {
+                    Some((mark.command.as_deref(), mark.exit_code))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            commands,
+            [(Some("echo ok"), Some(0)), (Some("echo hello"), Some(7))]
+        );
+        assert!(events.iter().any(|e| matches!(e, TerminalEvent::CommandMark(
+            crate::TerminalCommandMarkEvent::Bookmark(mark)) if mark.command.is_none() && mark.start_line == 2)));
+        assert!(events.iter().any(|e| matches!(e, TerminalEvent::ShellProperty(k,v) if k=="user.build" && v.as_str()=="ci")));
+    }
+
+    #[test]
     fn shell_integration_cwd_protocols_emit_metadata_without_visible_payloads() {
         let size = TerminalSize {
             cols: 80,
@@ -1802,6 +1880,30 @@ wait"#;
             cell_height: 17,
         };
         let cases = [
+            (
+                "Kitty literal directory",
+                "\x1b]7;kitty-shell-cwd://box/tmp/100% ready\x1b\\",
+                "/tmp/100% ready",
+                Some("box"),
+            ),
+            (
+                "Windows Terminal",
+                "\x1b]9;9;\"C:\\Users\\A;B\"\x07",
+                "C:\\Users\\A;B",
+                None,
+            ),
+            (
+                "VS Code escaped directory",
+                "\x1b]633;P;Cwd=C:\\\\A\\x3bB\x07",
+                "C:\\A;B",
+                None,
+            ),
+            (
+                "iTerm host and cwd",
+                "\x1b]1337;RemoteHost=dev@box\x07\x1b]1337;CurrentDir=/tmp\x07",
+                "/tmp",
+                Some("box"),
+            ),
             (
                 "OSC 7 URI",
                 "\x1b]7;file://build-host/home/dev/Oxide%20Term\x07",
@@ -2097,7 +2199,9 @@ wait"#;
     fn terminal_recording_bytes_exclude_private_osc_across_chunks() {
         for terminator in ["\x07", "\x1b\\"] {
             let input = format!(
-                "before\x1b]7719;v=3;kind=editor-clipboard;app=vim;op=copy;data=%73%65%63%72%65%74{terminator}after\x1b]0;title\x07"
+                "before\x1b]7719;v=3;kind=editor-clipboard;app=vim;op=copy;data=%73%65%63%72%65%74{terminator}\
+                \x1b]1337;SetUserVar=test=YWJj{terminator}\x1b]633;E;echo;nonce{terminator}\
+                \x1b]633;P;Prompt=test{terminator}\x1b]133;C;cmdline=echo{terminator}after\x1b]0;title\x07"
             );
             for split in 0..=input.len() {
                 let size = TerminalSize {
@@ -2122,7 +2226,7 @@ wait"#;
                 }
                 assert_eq!(recorded, b"beforeafter\x1b]0;title\x07", "split {split}");
                 // Exercise the framed path too: graphics can lend a complete
-                // OSC, assemble a split one or normalize its terminator.
+                // OSC or assemble a split one with its original terminator.
                 let mut engine = TerminalEngine::new(GraphicsOptions::default());
                 let mut shell = crate::shell_integration::TerminalShellIntegration::default();
                 let mut framed = Vec::new();
@@ -2130,13 +2234,25 @@ wait"#;
                 let mut screen = Term::new(Config::default(), &size, VoidListener);
                 for part in [&input.as_bytes()[..split], &input.as_bytes()[split..]] {
                     engine.dispatch(
-                        &mut screen, size, Input::Bytes(part), GraphicsTarget::Deferred(&mut Vec::new()),
+                        &mut screen,
+                        size,
+                        Input::Bytes(part),
+                        GraphicsTarget::Deferred(&mut Vec::new()),
                         |segment| {
-                            let Dispatch::Text { parser, term, bytes, proof } = segment else {
+                            let Dispatch::Text {
+                                parser,
+                                term,
+                                bytes,
+                                proof,
+                            } = segment
+                            else {
                                 panic!("OSC routing produced a graphics reply");
                             };
                             let (_, wire) = shell.advance_with_recording(
-                                parser, term, ShellInput::new(bytes, None, proof), |event| {
+                                parser,
+                                term,
+                                ShellInput::new(bytes, None, proof),
+                                |event| {
                                     if matches!(event, TerminalEvent::EditorClipboard(_)) {
                                         routed += 1;
                                     }
@@ -2146,7 +2262,10 @@ wait"#;
                         },
                     );
                 }
-                assert_eq!(framed, b"beforeafter\x1b]0;title\x07", "framed split {split}");
+                assert_eq!(
+                    framed, b"beforeafter\x1b]0;title\x07",
+                    "framed split {split}"
+                );
                 assert_eq!(routed, 1, "framed split {split}");
                 assert_eq!(
                     events
@@ -2175,8 +2294,12 @@ wait"#;
             let mut integration = crate::shell_integration::TerminalShellIntegration::default();
             let mut recorded = Vec::new();
             for chunk in [&input[..split], &input[split..]] {
-                let (_, bytes) =
-                    integration.advance_with_recording(&mut parser, &mut term, ShellInput::new(chunk, None, None), |_| {});
+                let (_, bytes) = integration.advance_with_recording(
+                    &mut parser,
+                    &mut term,
+                    ShellInput::new(chunk, None, None),
+                    |_| {},
+                );
                 recorded.extend(bytes);
             }
             assert_eq!(recorded, input, "split {split}");
@@ -2219,8 +2342,12 @@ wait"#;
             oxideterm_terminal_engine::EDITOR_PROTOCOL_PAYLOAD_LIMIT + 128,
         ));
 
-        let (_, first) =
-            integration.advance_with_recording(&mut parser, &mut term, ShellInput::new(&oversized, None, None), |_| {});
+        let (_, first) = integration.advance_with_recording(
+            &mut parser,
+            &mut term,
+            ShellInput::new(&oversized, None, None),
+            |_| {},
+        );
         let (_, second) = integration.advance_with_recording(
             &mut parser,
             &mut term,
@@ -2234,19 +2361,28 @@ wait"#;
         // A non-private frame hands off to ANSI instead. The first byte of
         // ST still belongs to the recording when it ends that same read.
         let mut ordinary = b"\x1b]999;".to_vec();
-        ordinary.resize(oxideterm_terminal_engine::EDITOR_PROTOCOL_PAYLOAD_LIMIT + 128, b'x');
+        ordinary.resize(
+            oxideterm_terminal_engine::EDITOR_PROTOCOL_PAYLOAD_LIMIT + 128,
+            b'x',
+        );
         ordinary.push(0x1b);
         let mut wire = Vec::new();
         for chunk in [&ordinary[..], b"\\visible"] {
             let (_, bytes) = integration.advance_with_recording(
-                &mut parser, &mut term, ShellInput::new(chunk, None, None), |_| {},
+                &mut parser,
+                &mut term,
+                ShellInput::new(chunk, None, None),
+                |_| {},
             );
             wire.extend(bytes);
         }
         ordinary.extend_from_slice(b"\\visible");
         assert!(wire == ordinary, "lost bytes during OSC handoff");
         let snapshot = snapshot_from_term(
-            &term, size, &TerminalGraphicsState::default(), &TerminalPalette::default(),
+            &term,
+            size,
+            &TerminalGraphicsState::default(),
+            &TerminalPalette::default(),
         );
         assert_eq!(snapshot.lines[0].text().trim_end(), "aftervisible");
     }

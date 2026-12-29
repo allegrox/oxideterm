@@ -67,7 +67,7 @@ const SFTP_CONTEXT_MENU_ITEM_HEIGHT: f32 = 30.0; // Tauri px-3 py-1.5 text-xs
 
 pub enum SftpBrowserRequest {
     Focus,
-    CloseSidebar(NodeId),
+    CloseSidebar(Option<NodeId>),
     OpenTab(NodeId, String),
     TogglePin,
     BrowseUploads,
@@ -80,6 +80,11 @@ pub enum SftpBrowserRequest {
     OpenElevate(SftpPane),
     ExitElevate(SftpPane),
     ToggleTreeMode,
+    SetSortPreferences {
+        field: SftpSortField,
+        direction: SftpSortDirection,
+    },
+    ToggleSortCaseSensitive,
     EnsureConnection(NodeId),
     QuickDownload,
     LoadPairPrimary,
@@ -87,6 +92,7 @@ pub enum SftpBrowserRequest {
     Transfer(SftpPane, SftpTransferDirection),
     TreeDownload(SftpFileEntry),
     Preview(SftpPane, SftpFileEntry),
+    OpenInSqlite(SftpPane, SftpFileEntry),
     EditFile(SftpPane, SftpFileEntry),
     EditFileBuiltIn(SftpPane, SftpFileEntry),
     EditFileExternal(
@@ -141,6 +147,9 @@ pub struct SftpBrowserFrame {
     pub sftp_console_enabled: bool,
     pub external_editors: Vec<oxideterm_settings::SftpExternalEditor>,
     pub tree_enabled: bool,
+    pub sidebar_sort_field: SftpSortField,
+    pub sidebar_sort_direction: SftpSortDirection,
+    pub sort_case_sensitive: bool,
     pub bookmarks: Entity<SftpBookmarks>,
     pub bookmark_remote_key: Option<String>,
     pub tokens: ThemeTokens,
@@ -176,6 +185,14 @@ impl SftpBrowserView {
     ) -> AnyElement {
         source.update(cx, |state, _| {
             state.ime_overrides.retain(|input, _| input.is_dialog());
+            state.set_sort_case_sensitive(frame.sort_case_sensitive);
+            if frame.sidebar {
+                state.set_sort(
+                    SftpPane::Remote,
+                    frame.sidebar_sort_field,
+                    frame.sidebar_sort_direction,
+                );
+            }
         });
         if let Some(view) = source.read(cx).feature_views.browser.clone() {
             view.update(cx, |view, cx| view.configure(frame, cx));
@@ -1051,6 +1068,9 @@ mod tests {
             sftp_console_enabled: false,
             external_editors: Vec::new(),
             tree_enabled: false,
+            sidebar_sort_field: SftpSortField::Name,
+            sidebar_sort_direction: SftpSortDirection::Asc,
+            sort_case_sensitive: false,
             bookmarks,
             bookmark_remote_key: None,
             tokens: ThemeTokens::from_builtin(oxideterm_theme::DEFAULT_THEME),

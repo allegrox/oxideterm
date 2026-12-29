@@ -69,6 +69,15 @@ pub trait Handler {
     /// A character to be displayed.
     fn input(&mut self, _c: char) {}
 
+    /// Capture the designation before a single shift is consumed.
+    fn graphic(&self, c: char, _single: bool) -> (StandardCharset, char) {
+        (StandardCharset::Ascii, c)
+    }
+
+    fn repeat_graphic(&mut self, (set, c): (StandardCharset, char), count: usize) {
+        self.repeat_character(set.map(c), count);
+    }
+
     /// REP replays a graphic character, not new bytes on the input stream.
     fn repeat_character(&mut self, c: char, count: usize) {
         for _ in 0..count {
@@ -140,6 +149,7 @@ pub trait Handler {
     fn report_version(&mut self) {}
     fn request_status_string(&mut self, _selector: &[u8]) {}
     fn request_termcap(&mut self, _names: &[u8]) {}
+    fn request_resources(&mut self, _names: &[u8]) {}
 
     /// Report device status.
     fn device_status(&mut self, _: usize) {}
@@ -322,6 +332,8 @@ pub trait Handler {
 
     /// Set an indexed color value.
     fn set_color(&mut self, _: usize, _: Rgb) {}
+    fn special_color_mode(&mut self, _slot: u8, _enabled: bool) {}
+    fn kitty_colors(&mut self, _fields: &[&[u8]], _bell: bool) {}
 
     /// Respond to a color query escape sequence.
     fn dynamic_color_sequence(&mut self, _: String, _: usize, _: &str) {}
@@ -348,6 +360,7 @@ pub trait Handler {
     fn text_area_size_pixels(&mut self) {}
 
     fn cell_size_pixels(&mut self) {}
+    fn report_iterm_cell(&mut self, _terminator: &str) {}
 
     /// Report text area size in characters.
     fn text_area_size_chars(&mut self) {}
@@ -382,6 +395,10 @@ pub trait Handler {
 
     /// Set XTerm's [`ModifyOtherKeys`] option.
     fn set_modify_other_keys(&mut self, _mode: ModifyOtherKeys) {}
+
+    fn set_other_keys_mask(&mut self, _mask: u8) {}
+    fn set_other_keys_format(&mut self, _csi_u: bool) {}
+    fn report_other_keys_format(&mut self) {}
 
     /// Report XTerm's [`ModifyOtherKeys`] state.
     ///

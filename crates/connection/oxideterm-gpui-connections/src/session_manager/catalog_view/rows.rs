@@ -519,6 +519,7 @@ impl CatalogView {
                         MANAGER_RECENT_ICON_GLYPH_SIZE,
                         rgb(theme.accent),
                         true,
+                        crate::icons::is_dark_surface(theme.bg_card),
                     )),
             )
             .child(
@@ -2152,19 +2153,21 @@ impl CatalogView {
             SessionManagerOpenTarget::Telnet(_)
             | SessionManagerOpenTarget::Ftp(_)
             | SessionManagerOpenTarget::StandaloneSftp(_) => ui.success,
-            SessionManagerOpenTarget::Mosh(_) | SessionManagerOpenTarget::Et(_) => ui.accent,
+            SessionManagerOpenTarget::Mosh(_)
+            | SessionManagerOpenTarget::Et(_)
+            | SessionManagerOpenTarget::Sqlite(_) => ui.accent,
         };
         let (default_background, default_foreground) =
             ((semantic_color << 8) | 0x26, semantic_color);
         let configured_foreground = item.icon_color().and_then(parse_hex_color);
         // Older assets used one accent for both layers; keep that appearance
         // until an explicit background is selected.
-        let bg = item
-            .icon_background_color()
-            .and_then(parse_hex_color)
+        let explicit_bg = item.icon_background_color().and_then(parse_hex_color);
+        let bg = explicit_bg
             .map(rgb)
             .or_else(|| configured_foreground.map(|color| rgba((color << 8) | 0x33)))
             .unwrap_or_else(|| rgba(default_background));
+        let dark_surface = crate::icons::is_dark_surface(explicit_bg.unwrap_or(ui.bg_card));
         let fg = configured_foreground
             .map(rgb)
             .unwrap_or_else(|| rgb(default_foreground));
@@ -2177,7 +2180,7 @@ impl CatalogView {
             .items_center()
             .justify_center()
             .bg(bg)
-            .child(item.icon.render(glyph_size, fg, true))
+            .child(item.icon.render(glyph_size, fg, true, dark_surface))
             .when(
                 matches!(
                     &item.target,
@@ -2587,6 +2590,72 @@ impl CatalogView {
                         move |this, event, _window, cx| {
                             this.open_session_manager_row_action_menu(
                                 SessionManagerRowActionTarget::Container(menu_id.clone()),
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        },
+                        cx,
+                    ))
+            }
+            SessionManagerOpenTarget::Sqlite(id) => {
+                let open_id = id.clone();
+                let edit_id = id.clone();
+                let menu_id = id.clone();
+                div()
+                    .w(px(MANAGER_ROW_ACTIONS_WIDTH))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(MANAGER_ROW_ACTION_GAP))
+                    .child(self.render_row_icon_button(
+                        LucideIcon::Play,
+                        MANAGER_ROW_ACTION_BUTTON,
+                        MANAGER_ROW_ACTION_ICON_SIZE,
+                        rgb(self.tokens.ui.accent),
+                        has_background,
+                        move |this, _event, window, cx| {
+                            this.action(
+                                CatalogAction::Open {
+                                    target: SessionManagerOpenTarget::Sqlite(open_id.to_owned()),
+                                    open_sftp: false,
+                                },
+                                Some(window),
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        },
+                        cx,
+                    ))
+                    .child(self.render_row_icon_button(
+                        LucideIcon::Pencil,
+                        MANAGER_ROW_ACTION_BUTTON,
+                        MANAGER_ROW_ACTION_ICON_SIZE,
+                        rgb(self.tokens.ui.text),
+                        has_background,
+                        move |this, _event, window, cx| {
+                            this.action(
+                                CatalogAction::Edit(SessionManagerOpenTarget::Sqlite(
+                                    edit_id.to_owned(),
+                                )),
+                                Some(window),
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        },
+                        cx,
+                    ))
+                    .child(self.render_row_icon_button(
+                        LucideIcon::MoreVertical,
+                        MANAGER_ROW_ACTION_BUTTON,
+                        MANAGER_ROW_ACTION_ICON_SIZE,
+                        rgb(self.tokens.ui.text),
+                        has_background,
+                        move |this, event, _window, cx| {
+                            this.open_session_manager_row_action_menu(
+                                SessionManagerRowActionTarget::Sqlite(menu_id.clone()),
                                 f32::from(event.position.x),
                                 f32::from(event.position.y),
                                 cx,
@@ -3091,7 +3160,8 @@ impl CatalogView {
             | SessionManagerRowActionTarget::Ftp(_)
             | SessionManagerRowActionTarget::Mosh(_)
             | SessionManagerRowActionTarget::Et(_)
-            | SessionManagerRowActionTarget::RemoteDesktop(_) => {
+            | SessionManagerRowActionTarget::RemoteDesktop(_)
+            | SessionManagerRowActionTarget::Sqlite(_) => {
                 MANAGER_ROW_ACTION_MENU_EDITABLE_PROFILE_HEIGHT
             }
             SessionManagerRowActionTarget::SshConfig(_) => {
@@ -3730,6 +3800,35 @@ impl CatalogView {
                 .child(dropdown_menu_separator(&self.tokens));
         }
 
+        if let SessionManagerRowActionTarget::Sqlite(id) = &menu.target {
+            let edit_id = id.clone();
+            popup = popup
+                .child(self.render_session_manager_menu_action(
+                    oxideterm_gpui_ui::dropdown_menu::dropdown_menu_item_with_icon(
+                        &self.tokens,
+                        "lucide/pencil.svg",
+                        self.i18n.t("sessionManager.actions.edit"),
+                        false,
+                        false,
+                    ),
+                    false,
+                    false,
+                    has_background,
+                    move |this, _event, window, cx| {
+                        this.action(
+                            CatalogAction::Edit(SessionManagerOpenTarget::Sqlite(
+                                edit_id.to_owned(),
+                            )),
+                            Some(window),
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    },
+                    cx,
+                ))
+                .child(dropdown_menu_separator(&self.tokens));
+        }
+
         if let SessionManagerRowActionTarget::Ble(id) = &menu.target {
             let edit_id = id.clone();
             popup = popup
@@ -3901,6 +4000,10 @@ impl CatalogView {
                 id.clone(),
                 self.i18n.t("sessionManager.container_profiles.delete"),
             )),
+            SessionManagerRowActionTarget::Sqlite(id) => Some((
+                id.clone(),
+                self.i18n.t("sessionManager.sqlite_profiles.delete"),
+            )),
             SessionManagerRowActionTarget::Ble(id) => Some((
                 id.clone(),
                 self.i18n.t("sessionManager.ble_profiles.delete"),
@@ -4019,6 +4122,13 @@ impl CatalogView {
                         ),
                         SessionManagerRowActionTarget::Container(_) => this.action(
                             CatalogAction::Delete(SessionManagerRowActionTarget::Container(
+                                delete_id.clone(),
+                            )),
+                            None,
+                            cx,
+                        ),
+                        SessionManagerRowActionTarget::Sqlite(_) => this.action(
+                            CatalogAction::Delete(SessionManagerRowActionTarget::Sqlite(
                                 delete_id.clone(),
                             )),
                             None,

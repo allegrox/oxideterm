@@ -259,14 +259,14 @@ fn context_text(value: &str) -> Option<Text> {
     ))
 }
 
-pub(crate) fn update(slot: &mut Option<Signals>, listener: &impl EventListener, params: &[&[u8]]) {
+pub(crate) fn update(slot: &std::sync::OnceLock<Signals>, listener: &impl EventListener, params: &[&[u8]]) {
     match params {
         [b"7501", b"?"] => listener.send_event(Event::PtyWrite("\x1b]7501;?\x1b\\".into())),
         [b"7501", payload] => {
             let Some((record, clear)) = report(payload) else {
                 return;
             };
-            slot.get_or_insert_default().change(listener, |d| {
+            slot.get_or_init(Signals::default).change(listener, |d| {
                 if !d.native {
                     d.value.records.clear();
                 }
@@ -305,7 +305,7 @@ pub(crate) fn update(slot: &mut Option<Signals>, listener: &impl EventListener, 
             if params[2] == b"1" && progress.is_none() {
                 return;
             }
-            slot.get_or_insert_default().change(listener, |d| {
+            slot.get_or_init(Signals::default).change(listener, |d| {
                 if d.native {
                     return false;
                 }
@@ -359,7 +359,7 @@ pub(crate) fn update(slot: &mut Option<Signals>, listener: &impl EventListener, 
                     _ => (),
                 }
             }
-            slot.get_or_insert_default().change(listener, |d| {
+            slot.get_or_init(Signals::default).change(listener, |d| {
                 let stack = &mut d.value.contexts;
                 if let Some(index) = stack.iter().position(|c| c.id == ctx.id) {
                     stack.truncate(index);

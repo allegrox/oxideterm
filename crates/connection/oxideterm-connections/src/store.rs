@@ -33,6 +33,8 @@ include!("store/privilege_sync.rs");
 #[cfg(test)]
 include!("store/tests.rs");
 
+mod batch_edit;
+pub use batch_edit::ProfileEdit;
 mod credential_sync;
 mod deletion;
 pub use deletion::ProfileKind;
@@ -68,6 +70,7 @@ pub enum UsageKind {
     Ftp,
     Desktop,
     Plugin,
+    Sqlite,
 }
 pub use credential_sync::{
     CLEARED_PROFILE_CREDENTIAL_KIND, CredentialOwner, CredentialSlot, CredentialSyncSelection,

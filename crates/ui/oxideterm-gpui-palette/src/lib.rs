@@ -72,6 +72,8 @@ pub enum PaletteAction {
     OpenTopology,
     OpenPluginManager,
     OpenCloudSync,
+    OpenSqliteWorkbench,
+    CreateSqliteDatabase,
     ManageTerminalTriggers,
     ReloadWindow,
     CloseTab,
@@ -94,6 +96,9 @@ pub enum PaletteAction {
     ShowWelcome,
     ShowVersionMigration,
     ShowUiStylePrompt,
+    TogglePrivacyCurtain,
+    ToggleScreenCaptureProtection,
+    ToggleTerminalCommandBar,
     RuntimePluginCommand {
         plugin_id: String,
         command: String,

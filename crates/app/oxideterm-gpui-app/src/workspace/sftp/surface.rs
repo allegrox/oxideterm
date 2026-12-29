@@ -147,11 +147,11 @@ impl WorkspaceApp {
                 0.0
             },
             sidebar_target: target,
-            sidebar_open: self.embedded_sftp_node_id.clone(),
+            sidebar_open: self.embedded_sftp.bound_node().cloned(),
             active_sftp_tab: self
                 .active_tab(cx)
                 .is_some_and(|tab| tab.kind == TabKind::Sftp),
-            embedded_sftp_pinned: self.embedded_sftp_pinned,
+            embedded_sftp_pinned: self.embedded_sftp.is_pinned(),
             remote_title,
             pair_primary_title,
             terminal_directory: self.sftp_terminal_directory(cx),
@@ -167,6 +167,13 @@ impl WorkspaceApp {
             has_background,
             tree_enabled: self.settings_store.settings().sftp.sidebar_view_mode
                 == oxideterm_settings::SftpSidebarViewMode::Tree,
+            sidebar_sort_field: oxideterm_gpui_sftp::sftp_sort_field_from_pref(
+                self.settings_store.settings().sftp.sort_field,
+            ),
+            sidebar_sort_direction: oxideterm_gpui_sftp::sftp_sort_direction_from_pref(
+                self.settings_store.settings().sftp.sort_direction,
+            ),
+            sort_case_sensitive: self.settings_store.settings().sftp.sort_case_sensitive,
             bookmarks: self.sftp_bookmarks.clone(),
             bookmark_remote_key,
             tokens: self.tokens,
@@ -223,13 +230,15 @@ impl WorkspaceApp {
         match request {
             SftpBrowserRequest::Focus => self.focus_sftp_surface(surface, cx),
             SftpBrowserRequest::CloseSidebar(node) => {
-                self.close_embedded_sftp_for_node(&node, cx);
+                if self.embedded_sftp.bound_node() == node.as_ref() {
+                    self.close_embedded_sftp(cx);
+                }
             }
             SftpBrowserRequest::OpenTab(node, path) => {
                 self.open_sftp_tab_surface(node, Some(path), cx)
             }
             SftpBrowserRequest::TogglePin => {
-                self.embedded_sftp_pinned = !self.embedded_sftp_pinned;
+                self.embedded_sftp.toggle_pin();
                 self.activate_embedded_sftp_sidebar_if_visible(cx);
                 cx.notify();
             }
@@ -270,6 +279,20 @@ impl WorkspaceApp {
                 },
                 cx,
             ),
+            SftpBrowserRequest::SetSortPreferences { field, direction } => self.edit_settings(
+                |settings| {
+                    settings.sftp.sort_field = oxideterm_gpui_sftp::sftp_sort_field_to_pref(field);
+                    settings.sftp.sort_direction =
+                        oxideterm_gpui_sftp::sftp_sort_direction_to_pref(direction);
+                },
+                cx,
+            ),
+            SftpBrowserRequest::ToggleSortCaseSensitive => self.edit_settings(
+                |settings| {
+                    settings.sftp.sort_case_sensitive = !settings.sftp.sort_case_sensitive;
+                },
+                cx,
+            ),
             SftpBrowserRequest::EnsureConnection(node) => {
                 self.ensure_node_connection_started(&node, cx);
             }
@@ -282,6 +305,11 @@ impl WorkspaceApp {
             SftpBrowserRequest::TreeDownload(file) => self.queue_sftp_tree_download(file, cx),
             SftpBrowserRequest::Preview(pane, file) => {
                 self.open_or_preview_sftp_file(pane, &file, cx)
+            }
+            SftpBrowserRequest::OpenInSqlite(pane, file) => {
+                if let Some(window) = window {
+                    self.open_sftp_file_in_sqlite(pane, &file, window, cx);
+                }
             }
             SftpBrowserRequest::EditFile(pane, file) => {
                 self.open_sftp_file_with_default_editor(pane, &file, cx)

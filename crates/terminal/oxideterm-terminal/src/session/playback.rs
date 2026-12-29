@@ -504,11 +504,18 @@ impl TerminalSessionBackend for PlaybackTerminalSession {
         &self,
         request: crate::LogicalViewportRequest,
     ) -> Option<crate::LogicalViewport> {
-        Some(crate::capture_logical_viewport_from_term(
+        Some(oxideterm_terminal_emulator::logical_viewport::capture_logical_viewport_with_graphics(
             &self.term.lock(),
             &self.palette,
             request,
+            &self.graphics,
         ))
+    }
+
+    fn try_fold_access(&self, access: FoldAccess<'_>) -> Option<()> {
+        let mut term = self.term.try_lock_unfair()?;
+        access.visit(&mut term, self.size, &self.graphics, &self.palette);
+        Some(())
     }
 
     fn snapshot_with_display_offset(

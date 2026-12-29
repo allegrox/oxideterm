@@ -364,6 +364,7 @@ impl TerminalUiPreferences {
             open_links_with_modifier: terminal.open_links_with_modifier,
             detect_file_paths_as_links: terminal.detect_file_paths_as_links,
             timestamp_hover: terminal.timestamp_hover,
+            timestamp_precision: terminal.timestamp_precision,
             semantic_coloring: terminal.semantic_coloring,
             selection_highlighting: terminal.selection_highlighting,
             semantic_scheme: TerminalSemanticSchemeSource::new(
@@ -391,6 +392,7 @@ impl TerminalUiPreferences {
                 }
             },
             current_directory_awareness_enabled: terminal.command_bar.current_directory_awareness,
+            command_bar_enabled: terminal.command_bar.enabled,
             command_marks_enabled: terminal.command_marks.enabled,
             command_folding_enabled: terminal.command_marks.folding_enabled,
             command_marks_user_input_observed: terminal.command_marks.user_input_observed,
@@ -414,6 +416,7 @@ impl TerminalUiPreferences {
                 actions: i18n.t("terminal.command_selection.actions"),
                 open_link: i18n.t("terminal.command_selection.open_link"),
                 copy: i18n.t("terminal.command_selection.copy"),
+                copy_redacted: i18n.t("terminal.command_selection.copy_redacted"),
                 select_all: i18n.t("settings_view.keybindings.actions.terminal.selectAll"),
                 select_all_shortcut,
                 copy_all: i18n.t("settings_view.keybindings.actions.terminal.copyAll"),
@@ -442,6 +445,7 @@ impl TerminalUiPreferences {
                 clear_screen: i18n.t("terminal.command_selection.clear_screen"),
                 clear_screen_shortcut,
                 long_line_view: i18n.t("terminal.long_line_view.menu"),
+                toggle_command_bar: i18n.t("terminal.command_selection.toggle_command_bar"),
                 save_output_to_file: i18n.t("terminal.session_log.save_output_to_file"),
                 copy_edit_submenu: i18n.t("terminal.command_selection.copy_edit_submenu"),
                 commands_submenu: i18n.t("terminal.command_selection.commands_submenu"),

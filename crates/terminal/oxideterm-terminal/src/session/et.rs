@@ -520,11 +520,27 @@ macro_rules! stream_grid_methods {
             &self,
             request: crate::LogicalViewportRequest,
         ) -> Option<crate::LogicalViewport> {
-            Some(crate::capture_logical_viewport_from_term(
-                &self.parser_state.display_term().lock(),
+            if let Some(view) = self.parser_state.tmux_display.logical_viewport(request) {
+                return Some(view);
+            }
+            Some(oxideterm_terminal_emulator::logical_viewport::capture_logical_viewport_with_graphics(
+                &self.parser_state.term.lock(),
                 &self.parser_state.palette,
                 request,
+                &self.parser_state.graphics,
             ))
+        }
+
+        fn try_fold_access(&self, access: FoldAccess<'_>) -> Option<()> {
+            if self.parser_state.tmux_display.is_active() {
+                return None;
+            }
+            access.stream(
+                &self.parser_state.term,
+                &self.parser_state.resize,
+                &self.parser_state.graphics,
+                &self.parser_state.palette,
+            )
         }
 
         fn snapshot_with_display_offset(
@@ -693,6 +709,14 @@ impl TerminalSessionBackend for EtTerminalSession {
 
     fn write_input(&mut self, bytes: &[u8]) -> Result<()> {
         self.parser_state.write_input(bytes)
+    }
+
+    fn reply_to_tmux(
+        &mut self,
+        origin: crate::TmuxReplyTarget,
+        bytes: zeroize::Zeroizing<Vec<u8>>,
+    ) -> Result<()> {
+        self.parser_state.reply_to_tmux(origin, bytes)
     }
 
     fn write_protocol_bytes(&mut self, bytes: &[u8]) -> Result<()> {
@@ -901,12 +925,16 @@ async fn run_et_terminal_worker(
                         activity.notify();
                         let result = match command {
                             Some(SshTransportCommand::Data(bytes)) => client.send_input(bytes).await,
-                            Some(SshTransportCommand::TrackedData { mut bytes, guard: None, completed }) => {
+                            Some(SshTransportCommand::TrackedData { mut bytes, guard, completed }) => {
+                                if let Some((cancel, mut check)) = guard
+                                    && (cancel.is_cancelled() || !check(&mut || true)) {
+                                    completed(oxideterm_ssh::SshTrackedWriteOutcome::Rejected);
+                                    continue;
+                                }
                                 let result = client.send_input(std::mem::take(&mut *bytes)).await;
                                 completed(if result.is_ok() { oxideterm_ssh::SshTrackedWriteOutcome::Completed } else { oxideterm_ssh::SshTrackedWriteOutcome::Rejected });
                                 result
                             }
-                            Some(SshTransportCommand::TrackedData { completed, .. }) => { completed(oxideterm_ssh::SshTrackedWriteOutcome::Rejected); continue; }
                             Some(SshTransportCommand::Resize { cols, rows }) => client.resize(cols, rows).await,
                             Some(SshTransportCommand::Close) | None => return true,
                         };

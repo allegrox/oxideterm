@@ -13,6 +13,7 @@ pub const COMMAND_BAR_BORDER_ALPHA: u32 = oxideterm_gpui_ui::CHROME_SEAM_ALPHA;
 pub const TERMINAL_COMMAND_CONTEXT_CHIP_MAX_WIDTH: f32 = 260.0; // Keep context chips compact beside command-bar actions.
 pub const TERMINAL_COMMAND_PROJECT_CHIP_MAX_WIDTH: f32 = 240.0; // Project labels are shorter than cwd/git labels in Tauri.
 pub const TERMINAL_COMMAND_TOOLBAR_HEIGHT: f32 = 32.0;
+const TOOLBAR_BUTTON_SIZE: f32 = 24.0;
 /// Consistent vertical gap between the 32px terminal command bar and popovers anchored above it.
 pub const TERMINAL_COMMAND_BAR_POPOVER_GAP: f32 = 4.0;
 pub const TERMINAL_COMMAND_BAR_POPOVER_BOTTOM: f32 =
@@ -57,7 +58,7 @@ pub fn action_button<H: 'static>(
         } else {
             rgb(tokens.ui.bg_hover)
         }),
-        ..IconButtonOptions::opaque_toolbar(24.0, ButtonRadius::Md)
+        ..IconButtonOptions::opaque_toolbar(TOOLBAR_BUTTON_SIZE, ButtonRadius::Md)
     };
     let button = icon_button(tokens, icon(glyph, 14., icon_color), options);
     let button = if disabled {
@@ -105,7 +106,7 @@ pub enum BarButton {
     Directory,
     Git,
     Project,
-    Latency,
+    QuickMonitor,
     Horizontal,
     Vertical,
     Expand,
@@ -122,7 +123,7 @@ impl BarButton {
         Self::Directory,
         Self::Git,
         Self::Project,
-        Self::Latency,
+        Self::QuickMonitor,
         Self::Horizontal,
         Self::Vertical,
         Self::Expand,
@@ -139,7 +140,7 @@ impl BarButton {
             Self::Directory => "directory",
             Self::Git => "git",
             Self::Project => "project",
-            Self::Latency => "latency",
+            Self::QuickMonitor => "quick_monitor",
             Self::Horizontal => "split_horizontal",
             Self::Vertical => "split_vertical",
             Self::Expand => "expand",
@@ -157,7 +158,7 @@ impl BarButton {
             Self::Directory => "terminal.toolbar_customize.directory",
             Self::Git => "terminal.toolbar_customize.git",
             Self::Project => "terminal.toolbar_customize.project",
-            Self::Latency => "terminal.toolbar_customize.latency",
+            Self::QuickMonitor => "settings_view.connections.host_tools.quick_monitor",
             Self::Horizontal => "command_palette.cmd_split_horizontal",
             Self::Vertical => "command_palette.cmd_split_vertical",
             Self::Expand => "terminal.toolbar_customize.sender_expand",
@@ -171,7 +172,13 @@ impl BarButton {
 
     /// Logical menu groups for the terminal bottom bar customization menu.
     pub const MENU_GROUPS: &'static [&'static [Self]] = &[
-        &[Self::Directory, Self::Git, Self::Project, Self::Latency],
+        &[
+            Self::Directory,
+            Self::Git,
+            Self::Project,
+            #[cfg(not(target_family = "wasm"))]
+            Self::QuickMonitor,
+        ],
         &[Self::Sender, Self::Expand, Self::Horizontal, Self::Vertical],
         &[
             Self::Quick,
@@ -204,15 +211,51 @@ impl Buttons {
     }
 }
 
+pub fn program_context_chip(tokens: &ThemeTokens, label: String) -> Stateful<Div> {
+    let theme = tokens.ui;
+    let modern = tokens.is_modern_shell();
+    let bg = if modern {
+        crate::dock::modern_context_chip_fill(tokens, false)
+    } else {
+        rgba((theme.accent << 8) | 0x16)
+    };
+    let border = rgba((theme.accent << 8) | if modern { 0x38 } else { 0x40 });
+    let chip = oxideterm_gpui_ui::button::context_chip(
+        tokens,
+        oxideterm_gpui_ui::button::ContextChipOptions::new()
+            .height(if modern { 22.0 } else { 20.0 })
+            .padding_x(if modern { 8.0 } else { 6.0 })
+            .max_width(TERMINAL_COMMAND_CONTEXT_CHIP_MAX_WIDTH)
+            .radius(ButtonRadius::Sm)
+            .border_color(border)
+            .background_color(bg)
+            .text_color(rgb(theme.text))
+            .hover_background_color(bg),
+        Some(icon(LucideIcon::Layers, 12.0, rgb(theme.accent))),
+        div()
+            .min_w(px(0.0))
+            .truncate()
+            .child(label)
+            .into_any_element(),
+        Vec::new(),
+    );
+    chip.cursor_default()
+        .when(modern, |chip| {
+            chip.rounded(px(tokens.radii.modern_capsule(22.0)))
+        })
+        .id("terminal-context-chip")
+}
+
 pub struct Toolbar<'a> {
     pub buttons: Buttons,
     pub tokens: &'a ThemeTokens,
     pub i18n: &'a I18n,
     pub divider: Rgba,
+    pub context: Option<AnyElement>,
     pub directory: Option<AnyElement>,
     pub git: Option<AnyElement>,
     pub project: Option<AnyElement>,
-    pub latency: Option<AnyElement>,
+    pub quick_monitor: Option<AnyElement>,
     pub split: Option<bool>,
     pub quick: Option<bool>,
     pub broadcast: Option<AnyElement>,
@@ -266,7 +309,7 @@ impl Toolbar<'_> {
         let has_actions = show_expand || show_quick || self.broadcast.is_some() || show_search;
         let has_split = self.split.is_some()
             && (buttons.shows(BarButton::Horizontal) || buttons.shows(BarButton::Vertical));
-        let has_left_group = self.latency.is_some() || has_split;
+        let has_left_group = has_split;
         let button = |icon, color, disabled, background, id, title, action| {
             action_button(
                 self.tokens,
@@ -295,37 +338,43 @@ impl Toolbar<'_> {
                 .bg(divider)
         };
         let mut has_left_item = buttons.shows(BarButton::Sender);
+        let reserve_sender = self.quick_monitor.is_some() && has_left_item;
         let mut left = div()
             .flex()
             .items_center()
             .gap(px(if modern { 6.0 } else { 4.0 }))
             .flex_1()
             .min_w(px(0.0))
+            .when(reserve_sender, |row| row.min_w(px(TOOLBAR_BUTTON_SIZE)))
             .overflow_hidden()
             .when(buttons.shows(BarButton::Sender), |row| {
-                row.child(button(
-                    if command_sender_visible {
-                        LucideIcon::ChevronDown
-                    } else {
-                        LucideIcon::ChevronRight
-                    },
-                    rgb(theme.text_muted),
-                    false,
-                    Some(if command_sender_visible {
-                        rgba(0x00000000)
-                    } else {
-                        rgba((theme.bg_hover << 8) | 0x99)
-                    }),
-                    "terminal-command-sender-visibility",
-                    if command_sender_visible {
-                        self.i18n.t("terminal.sender.hide")
-                    } else {
-                        self.i18n.t("terminal.sender.show")
-                    },
-                    ToolbarAction::Visibility,
-                ))
+                row.child(
+                    button(
+                        if command_sender_visible {
+                            LucideIcon::ChevronDown
+                        } else {
+                            LucideIcon::ChevronRight
+                        },
+                        rgb(theme.text_muted),
+                        false,
+                        Some(if command_sender_visible {
+                            rgba(0x00000000)
+                        } else {
+                            rgba((theme.bg_hover << 8) | 0x99)
+                        }),
+                        "terminal-command-sender-visibility",
+                        if command_sender_visible {
+                            self.i18n.t("terminal.sender.hide")
+                        } else {
+                            self.i18n.t("terminal.sender.show")
+                        },
+                        ToolbarAction::Visibility,
+                    )
+                    .when(reserve_sender, |button| button.flex_none()),
+                )
             });
         for (max_width, chip) in [
+            (TERMINAL_COMMAND_CONTEXT_CHIP_MAX_WIDTH, self.context.take()),
             (
                 TERMINAL_COMMAND_CONTEXT_CHIP_MAX_WIDTH,
                 self.directory.take(),
@@ -343,7 +392,6 @@ impl Toolbar<'_> {
             .flex_none()
             .items_center()
             .gap(px(4.0))
-            .children(self.latency)
             .when_some(self.split.filter(|_| has_split), |actions, can_split| {
                 // Transport readiness controls the disabled state; keeping SSH
                 // actions visible makes their placement match local terminals.
@@ -496,6 +544,7 @@ impl Toolbar<'_> {
                 .justify_between()
                 .gap(px(8.0))
                 .child(left)
+                .children(self.quick_monitor)
                 .child(actions),
         )
     }

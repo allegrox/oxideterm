@@ -267,6 +267,8 @@ impl WorkspaceApp {
 
     pub(in crate::workspace) fn suspend_public_mcp_runtime(&mut self, cx: &mut Context<Self>) {
         self.public_mcp.set_suspended(true);
+        self.public_mcp.dismiss_revealed_credential();
+        self.close_public_mcp_client_editor(cx);
         for client in self.public_mcp.clients() {
             let effects = self
                 .public_mcp
@@ -390,7 +392,7 @@ impl WorkspaceApp {
     fn workspace_needs_node_connection(&self, node: &NodeId) -> bool {
         self.ssh_tunnels.has_pending_start(node)
             || self.sftp_tab_nodes.values().any(|bound| bound == node)
-            || self.embedded_sftp_node_id.as_ref() == Some(node)
+            || self.embedded_sftp.bound_node() == Some(node)
             || self
                 .sftp_transfer_manager
                 .has_unfinished_transfer_for_node(&node.0)

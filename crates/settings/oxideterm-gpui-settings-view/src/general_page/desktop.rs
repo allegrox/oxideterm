@@ -211,6 +211,7 @@ impl GeneralPage<'_> {
     pub fn settings_general_section(&self, section: SettingsSectionId, cx: &App) -> AnyElement {
         match section {
             SettingsSectionId::GeneralLanguage
+            | SettingsSectionId::GeneralPrivacy
             | SettingsSectionId::GeneralOfflineMode
             | SettingsSectionId::GeneralExternalConnectionUris => {
                 self.general_preference_section(section, false, cx)
@@ -308,7 +309,7 @@ impl GeneralPage<'_> {
                 let mut rows = vec![
                     self.card_subsection_header(
                         self.i18n.t("settings_view.general.cli_tool"),
-                        Some(self.i18n.t("settings_view.general.cli_tool_hint")),
+                        None,
                     ),
                     div()
                         .w_full()

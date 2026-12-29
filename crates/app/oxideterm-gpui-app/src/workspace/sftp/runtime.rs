@@ -1,7 +1,8 @@
 use super::*;
 use oxideterm_environment::CurrentDirectoryScope;
+use oxideterm_gpui_terminal::DirectorySyncStatus;
 
-use oxideterm_gpui_sftp::{sftp_open_presentation, sidebar_sftp_target};
+use oxideterm_gpui_sftp::{EmbeddedSftpSidebar, sftp_open_presentation};
 
 use oxideterm_gpui_sftp::native::{BrowserEffect, BrowserPolicy, BrowserRoutes, SurfaceBinding};
 impl BrowserPolicy for WorkspaceApp {
@@ -228,14 +229,26 @@ impl WorkspaceApp {
         let Some(pane) = self.tab_host.read(cx).panes().get(&pane_id).cloned() else {
             return;
         };
-        if !pane.read(cx).can_sync_working_directory() {
-            self.push_sftp_toast(
-                self.i18n.t("sftp.toast.sync_terminal_busy"),
-                None,
-                TerminalNoticeVariant::Error,
-                cx,
-            );
-            return;
+        match pane.read(cx).directory_sync_status() {
+            DirectorySyncStatus::Ready => {}
+            DirectorySyncStatus::Busy => {
+                self.push_sftp_toast(
+                    self.i18n.t("sftp.toast.sync_terminal_busy"),
+                    None,
+                    TerminalNoticeVariant::Error,
+                    cx,
+                );
+                return;
+            }
+            DirectorySyncStatus::PromptUnknown => {
+                self.push_sftp_toast(
+                    self.i18n.t("sftp.toast.sync_prompt_unknown"),
+                    None,
+                    TerminalNoticeVariant::Warning,
+                    cx,
+                );
+                return;
+            }
         }
         // The SFTP path bar may still look focused after the terminal takes over.
         self.sftp_view().update(cx, |sftp, cx| {
@@ -294,14 +307,11 @@ impl WorkspaceApp {
             .settings()
             .sftp
             .follow_terminal_directory;
-        if !enabled
-            || !self.terminal_current_directory_awareness_enabled()
-            || !self.embedded_sftp_sidebar_is_visible(cx)
-        {
+        if !enabled || !self.embedded_sftp_sidebar_is_visible(cx) {
             return;
         }
         let _scope = self.enter_sftp_surface(SftpSurfaceId::Sidebar);
-        let Some(node) = self.embedded_sftp_node_id.as_ref() else {
+        let Some(node) = self.embedded_sftp.bound_node() else {
             return;
         };
 
@@ -311,7 +321,26 @@ impl WorkspaceApp {
             self.embedded_sftp_target(cx).as_ref(),
             triggering_pane,
             || self.sftp_terminal_target_pane(cx),
-            |scope, pane| self.terminal_cwd_snapshot_for_pane(scope, pane, cx),
+            |pane_id| {
+                let pane = self.tab_host.read(cx).panes().get(&pane_id)?.read(cx);
+                let directory = pane
+                    .confirmed_working_directory()
+                    .filter(|_| self.terminal_current_directory_awareness_enabled());
+                // Only explicit opt-in warrants a hint, never a background
+                // directory event, a pending command or a focus transition.
+                if triggering_pane.is_none()
+                    && directory.is_none()
+                    && !pane.current_working_directory_is_pending()
+                {
+                    self.push_sftp_toast(
+                        self.i18n.t("sftp.toolbar.follow_terminal_directory_hint"),
+                        None,
+                        TerminalNoticeVariant::Default,
+                        cx,
+                    );
+                }
+                directory
+            },
         ) {
             self.set_sftp_path(SftpPane::Remote, path, cx);
         }
@@ -612,9 +641,12 @@ impl WorkspaceApp {
         });
         let _scope = self.enter_sftp_surface(SftpSurfaceId::Sidebar);
         // An explicit request for another server stays visible until the user enables following.
-        self.embedded_sftp_pinned = self.active_ssh_terminal_node_id(cx).as_ref() != Some(&node_id);
+        self.embedded_sftp = if self.active_ssh_terminal_node_id(cx).as_ref() == Some(&node_id) {
+            EmbeddedSftpSidebar::FollowFocus(Some(node_id.clone()))
+        } else {
+            EmbeddedSftpSidebar::Pinned(node_id.clone())
+        };
         self.bind_sftp_surface_lease(SftpSurfaceId::Sidebar, &node_id);
-        self.embedded_sftp_node_id = Some(node_id.clone());
         self.active_ssh_node_id = Some(node_id.clone());
         self.expanded_ssh_nodes.insert(node_id.clone());
         self.sftp_view().update(cx, |sftp, cx| {
@@ -642,51 +674,54 @@ impl WorkspaceApp {
         cx.notify();
     }
 
+    pub(in crate::workspace) fn close_embedded_sftp(&mut self, cx: &mut Context<Self>) {
+        let previous = std::mem::take(&mut self.embedded_sftp);
+        if previous.is_open() {
+            self.retire_embedded_sftp(previous.bound_node(), cx);
+        }
+    }
+
     pub(in crate::workspace) fn close_embedded_sftp_for_node(
         &mut self,
         node_id: &NodeId,
         cx: &mut Context<Self>,
-    ) -> bool {
-        let _scope = self.enter_sftp_surface(SftpSurfaceId::Sidebar);
-        if self.embedded_sftp_node_id.as_ref() != Some(node_id) {
-            return false;
+    ) {
+        let other_terminals = self
+            .workspace_runtime
+            .read(cx)
+            .has_ssh_terminal_outside_node(node_id);
+        if self.embedded_sftp.release_node(node_id, other_terminals) {
+            self.retire_embedded_sftp(Some(node_id), cx);
         }
+    }
 
+    fn retire_embedded_sftp(&mut self, node_id: Option<&NodeId>, cx: &mut Context<Self>) {
+        let _scope = self.enter_sftp_surface(SftpSurfaceId::Sidebar);
         self.sftp_surface_leases.remove(&SftpSurfaceId::Sidebar);
-        self.embedded_sftp_node_id = None;
-        self.embedded_sftp_pinned = false;
         self.embedded_sftp_sidebar_resizing = false;
         if self
             .sftp_presentation_request
             .as_ref()
-            .is_some_and(|request| &request.node_id == node_id)
+            .is_some_and(|request| Some(&request.node_id) == node_id)
         {
             self.sftp_presentation_request = None;
         }
-        let deactivated = self.sftp_view().update(cx, |sftp, cx| {
-            sftp.deactivate_view(
-                SftpSurfaceId::Sidebar,
-                &SftpRemoteId::Node(node_id.clone()),
-                cx,
-            )
-        });
-        if deactivated {
+        if self
+            .sftp_view()
+            .update(cx, |sftp, cx| sftp.retire_sidebar(None, cx))
+        {
             self.ime_marked_text = None;
         }
         // Removing the embedded view releases only its presentation identity.
         // NodeRouter and any transfers, forwards, or sibling terminals retain
         // their independent ownership until their own lifecycle ends.
         cx.notify();
-        true
     }
 
     pub(in crate::workspace) fn embedded_sftp_target(&self, cx: &App) -> Option<NodeId> {
-        sidebar_sftp_target(
-            self.embedded_sftp_node_id.as_ref(),
-            self.embedded_sftp_pinned,
-            self.active_ssh_terminal_node_id(cx),
-        )
-        .filter(|node| self.node_allows_sftp(node))
+        self.embedded_sftp
+            .target(|| self.active_ssh_terminal_node_id(cx))
+            .filter(|node| self.node_allows_sftp(node))
     }
 
     pub(in crate::workspace) fn embedded_sftp_sidebar_dialog_view<'a>(
@@ -701,7 +736,7 @@ impl WorkspaceApp {
         let sftp = self.sftp_view.read(cx);
         !self.rails.left.collapsed()
             && self.sidebar_hosts_embedded_sftp()
-            && self.embedded_sftp_node_id.is_some()
+            && self.embedded_sftp.bound_node().is_some()
             && sftp.current_surface_id == Some(SftpSurfaceId::Sidebar)
             && self
                 .active_content_tab(cx)
@@ -740,6 +775,7 @@ impl WorkspaceApp {
             return;
         }
         let target = self.embedded_sftp_target(cx);
+        self.embedded_sftp.follow(target.as_ref());
 
         if self
             .sftp_view()
@@ -752,7 +788,6 @@ impl WorkspaceApp {
             return;
         };
         self.bind_sftp_surface_lease(SftpSurfaceId::Sidebar, &node_id);
-        self.embedded_sftp_node_id = Some(node_id.clone());
         self.sftp_view()
             .update(cx, |sftp, cx| sftp.resume_sidebar(node_id, cx));
         // Hidden views may already be active while retaining a queued load;

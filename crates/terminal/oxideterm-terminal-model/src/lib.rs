@@ -61,12 +61,22 @@ impl std::ops::DerefMut for TerminalCell {
 }
 
 /// Heap-backed metadata omitted from the common single-codepoint, non-hyperlink cell.
-#[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
+#[derive(Clone, Default, Hash, PartialEq, Eq)]
 pub struct TerminalCellExtra {
     pub sized: Option<oxideterm_terminal_attributes::SizedCell>,
     zerowidth: String,
     hyperlink: Option<String>,
+    hyperlink_id: Option<Box<str>>,
     underline_color: Option<TerminalColor>,
+}
+
+impl std::fmt::Debug for TerminalCellExtra {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TerminalCellExtra")
+            .field("hyperlink", &self.hyperlink.is_some())
+            .field("underline_color", &self.underline_color)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TerminalCell {
@@ -102,8 +112,34 @@ impl TerminalCell {
         self.extra().map_or("", |extra| extra.zerowidth.as_str())
     }
 
+    #[inline]
+    pub fn sized(&self) -> Option<&oxideterm_terminal_attributes::SizedCell> {
+        self.extra()?.sized.as_ref()
+    }
+
+    /// The grid already resolved width, including variation selectors and OSC 66.
+    #[inline]
+    pub fn span(&self) -> usize {
+        self.sized()
+            .map_or(1 + usize::from(self.wide), |s| usize::from(s.cols).max(1))
+    }
+
+    #[inline]
+    pub fn is_padding(&self) -> bool {
+        self.style_origin.leading_wide_spacer()
+            || self.sized().is_some_and(|s| s.x != 0 || s.y != 0)
+    }
+
     pub fn hyperlink(&self) -> Option<&str> {
         self.extra().and_then(|extra| extra.hyperlink.as_deref())
+    }
+
+    pub fn hyperlink_id(&self) -> Option<&str> {
+        self.extra().and_then(|extra| extra.hyperlink_id.as_deref())
+    }
+
+    pub fn set_hyperlink_id(&mut self, id: &str) {
+        self.update_extra(|extra| extra.hyperlink_id = Some(id.into()));
     }
 
     pub fn underline_color(&self) -> Option<TerminalColor> {
@@ -127,6 +163,7 @@ impl TerminalCell {
                 sized: None,
                 zerowidth,
                 hyperlink,
+                hyperlink_id: None,
                 underline_color,
             }));
         }
@@ -159,7 +196,10 @@ impl TerminalCell {
     }
 
     pub fn set_hyperlink(&mut self, hyperlink: Option<String>) {
-        self.update_extra(|extra| extra.hyperlink = hyperlink);
+        self.update_extra(|extra| {
+            extra.hyperlink = hyperlink;
+            extra.hyperlink_id = None;
+        });
     }
 
     pub fn set_underline_color(&mut self, underline_color: Option<TerminalColor>) {
@@ -360,9 +400,10 @@ impl TerminalAttrs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowContentSignature {
     pub digest: u64,
-    // The niche keeps the optional digest at two words; partial edits can
-    // reuse the known right edge without scanning the whole padding suffix.
-    end: std::num::NonZeroUsize,
+    // Match the grid's u32 column bounds. The niche keeps the optional
+    // digest, right edge and output time together in sixteen bytes.
+    end: std::num::NonZeroU32,
+    output_millis_plus_one: Option<std::num::NonZeroU32>,
 }
 
 /// Negative results are authoritative only for the current cell buffer.
@@ -483,6 +524,17 @@ pub struct TerminalRow {
 }
 
 impl TerminalRow {
+    pub fn output_millis(&self) -> Option<u32> {
+        Some(self.timestamp_signature?.output_millis_plus_one?.get() - 1)
+    }
+
+    pub fn set_output_millis(&mut self, millis: Option<u32>) {
+        if let Some(stamp) = &mut self.timestamp_signature {
+            stamp.output_millis_plus_one =
+                millis.and_then(|ms| std::num::NonZeroU32::new(ms.saturating_add(1)));
+        }
+    }
+
     /// Count the owned paint storage once per shared row. Hyperlink and combining
     /// metadata can be shared across rows and are not exclusive to this buffer.
     pub fn cell_storage_bytes(&self) -> usize {
@@ -495,6 +547,15 @@ impl TerminalRow {
             + decorated * std::mem::size_of::<(TerminalPaint, Arc<TerminalCellExtra>)>()
     }
 
+    /// Keep the physical index for callers mapping text back to the screen.
+    pub fn text_cells(&self) -> impl DoubleEndedIterator<Item = (usize, &TerminalCell)> {
+        self.cells
+            .iter()
+            .enumerate()
+            .filter(|(col, cell)| !cell.is_padding() && (*col == 0 || !self.cells[*col - 1].wide))
+    }
+
+    /// Physical text retains padding for consumers that count grid columns.
     pub fn text(&self) -> String {
         let mut text = String::new();
         for cell in self.cells.iter() {
@@ -534,9 +595,12 @@ impl TerminalRow {
         if self.hints.rendition() != 0 {
             self.hints.rendition().hash(&mut header);
         }
-        let timestamp = std::num::NonZeroUsize::new(end).map(|end| RowContentSignature {
+        let timestamp = std::num::NonZeroU32::new(end as u32).map(|end| RowContentSignature {
             digest: content ^ header.finish(),
             end,
+            output_millis_plus_one: self
+                .timestamp_signature
+                .and_then(|s| s.output_millis_plus_one),
         });
         self.cells.len().hash(&mut header);
         if uniform && end < self.cells.len() {
@@ -593,6 +657,7 @@ impl TerminalRow {
                         i.hash(&mut hash);
                         extra.zerowidth.hash(&mut hash);
                         extra.hyperlink.hash(&mut hash);
+                        extra.hyperlink_id.hash(&mut hash);
                     }
                 }
                 origins = (origins << 8) | u128::from(cell.style_origin.0);
@@ -617,7 +682,7 @@ impl TerminalRow {
     ) {
         // Cursor travel can span a full row even for a short edit. When
         // touching most blocks, one complete hash costs less than two deltas.
-        let old_end = self.timestamp_signature.map_or(0, |s| s.end.get());
+        let old_end = self.timestamp_signature.map_or(0, |s| s.end.get() as usize);
         let uniform = self.hints.0 & RowHints::MIXED_TAIL == 0;
         if self.hints.0 & RowHints::KNOWN == 0
             || (columns.end >= old_end && (!uniform || columns.end == self.cells.len()))
@@ -666,7 +731,7 @@ impl TerminalRow {
             self.signature ^= paint ^ new_paint;
             if let (Some(timestamp), Some(end)) = (
                 &mut self.timestamp_signature,
-                std::num::NonZeroUsize::new(end),
+                std::num::NonZeroU32::new(end as u32),
             ) {
                 timestamp.digest ^= content ^ new_content;
                 timestamp.end = end;

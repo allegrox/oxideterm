@@ -1,4 +1,5 @@
 mod selector;
+mod switcher;
 
 use super::*;
 use crate::notice::i18n_replace;
@@ -178,6 +179,7 @@ pub struct HostToolsToolbar {
     refresh_focus: FocusHandle,
     row_control: Option<Control>,
     menu: Option<Menu>,
+    tool_switcher_open: bool,
     countdown: Option<Task<()>>,
 }
 
@@ -195,13 +197,19 @@ impl HostToolsToolbar {
             }
             if !host.visibility.sidebar_is_visible() {
                 this.menu = None;
+                this.tool_switcher_open = false;
                 this.countdown = None;
-            } else if this
-                .menu
-                .as_ref()
-                .is_some_and(|menu| !menu.target.valid(host, menu.control))
-            {
-                this.menu = None;
+            } else {
+                if host.selector_open() {
+                    this.tool_switcher_open = false;
+                }
+                if this
+                    .menu
+                    .as_ref()
+                    .is_some_and(|menu| !menu.target.valid(host, menu.control))
+                {
+                    this.menu = None;
+                }
             }
             cx.notify();
         })
@@ -214,6 +222,7 @@ impl HostToolsToolbar {
             refresh_focus: cx.focus_handle().tab_stop(true),
             row_control: None,
             menu: None,
+            tool_switcher_open: false,
             countdown: None,
         }
     }
@@ -685,7 +694,7 @@ impl HostToolsToolbar {
             .into_any_element()
     }
 }
-fn interval_label(i18n: &I18n, secs: u64) -> String {
+pub(crate) fn interval_label(i18n: &I18n, secs: u64) -> String {
     if secs == 0 {
         i18n.t("sidebar.host_tools_polling.manual")
     } else {
@@ -743,14 +752,24 @@ impl Render for HostToolsToolbar {
             window,
             cx,
         );
+        let divider = oxideterm_gpui_ui::hairline_divider_color(&tokens, false);
         div()
             .flex_1()
             .min_w_0()
             .flex()
             .items_center()
-            .gap_1()
-            .pl_2()
-            .child(div().flex_1().min_w(px(44.)).flex().child(selector))
+            .gap(px(6.0))
+            .pl(px(6.0))
+            .child(div().w(px(1.0)).h(px(12.0)).flex_none().bg(divider))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(44.))
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .child(selector),
+            )
             .child(bar)
     }
 }

@@ -80,6 +80,11 @@ fn filename_match_ranges(name: &str, needle: &str) -> Vec<Range<usize>> {
 }
 
 fn file_label(file: &SftpFileEntry, needle: &str, accent: u32) -> AnyElement {
+    if oxideterm_gpui_ui::privacy_mask_sftp_files() {
+        return div()
+            .child(oxideterm_gpui_ui::mask_filename(&file.name))
+            .into_any_element();
+    }
     let mut label = oxideterm_sftp::display_remote_path(&file.name).into_owned();
     // The filter searches the name, not the appended symlink destination.
     let ranges = (!needle.is_empty()).then(|| filename_match_ranges(&label, needle));
@@ -120,6 +125,7 @@ struct OrderedRows {
     filter: String,
     field: SftpSortField,
     direction: SftpSortDirection,
+    case_sensitive: bool,
     indices: Rc<Vec<usize>>,
 }
 
@@ -130,12 +136,22 @@ impl FileOrder {
         filter: &str,
         field: SftpSortField,
         direction: SftpSortDirection,
+        case_sensitive: bool,
     ) -> Rc<Vec<usize>> {
         let mut cache = self.order.borrow_mut();
         if cache.as_ref().is_none_or(|rows| {
-            rows.sorted.len() != files.len() || rows.field != field || rows.direction != direction
+            rows.sorted.len() != files.len()
+                || rows.field != field
+                || rows.direction != direction
+                || rows.case_sensitive != case_sensitive
         }) {
-            let sorted = Rc::new(sftp_sorted_filtered_indices(files, "", field, direction));
+            let sorted = Rc::new(sftp_sorted_filtered_indices(
+                files,
+                "",
+                field,
+                direction,
+                case_sensitive,
+            ));
             *cache = Some(OrderedRows {
                 indices: sorted.clone(),
                 sorted,
@@ -143,6 +159,7 @@ impl FileOrder {
                 filter: String::new(),
                 field,
                 direction,
+                case_sensitive,
             });
         }
         let rows = cache.as_mut().unwrap();
@@ -178,6 +195,7 @@ pub struct SftpFileListData<'a> {
     pub filter: &'a str,
     pub sort_field: SftpSortField,
     pub sort_direction: SftpSortDirection,
+    pub sort_case_sensitive: bool,
     pub selected: &'a oxideterm_gpui_file_manager::FileSelection,
     pub scroll: &'a UniformListScrollHandle,
     pub compact: bool,
@@ -194,6 +212,7 @@ impl SftpFileListData<'_> {
             self.filter,
             self.sort_field,
             self.sort_direction,
+            self.sort_case_sensitive,
         )
     }
 }

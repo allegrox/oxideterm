@@ -78,6 +78,9 @@ bitflags! {
     pub struct TermMode: u64 {
         const VT52 = 1 << 32;
         const X10_MOUSE = 1 << 36;
+        const MODIFY_OTHER_KEYS_UNMODIFIED = 1 << 37;
+        const FORMAT_OTHER_KEYS_CSI_U = 1 << 38;
+        const OTHER_KEYS_MASK = 15 << 39;
         const REVERSE_VIDEO = 1 << 33;
         const REVERSE_WRAP = 1 << 34;
         const BACKARROW = 1 << 35;
@@ -121,6 +124,12 @@ bitflags! {
                                       | Self::REPORT_ALL_KEYS_AS_ESC.bits()
                                       | Self::REPORT_ASSOCIATED_TEXT.bits();
          const ANY                    = u64::MAX;
+    }
+}
+
+impl TermMode {
+    pub fn other_keys_mask(self) -> u8 {
+        ((self & Self::OTHER_KEYS_MASK).bits() >> Self::OTHER_KEYS_MASK.bits().trailing_zeros()) as u8
     }
 }
 
@@ -189,7 +198,7 @@ pub struct Term<T> {
     sized_bottom: [usize; 2],
     // An off-screen block can return to the viewport on vertical growth.
     sized_used: bool,
-    signals: Option<crate::signals::Signals>,
+    signals: std::sync::OnceLock<crate::signals::Signals>,
     mime: Option<Box<crate::clipboard::Transfer>>,
     #[cfg(feature = "bench")]
     pub batch_stats: BatchStats,
@@ -215,10 +224,10 @@ pub struct Term<T> {
     inactive_grid: Grid<Cell>,
     // Cursor positions and templates live in their respective grids. DECSC
     // also saves the selected charset, origin and wrap modes for each grid.
-    saved_modes: [Option<(CharsetIndex, TermMode)>; 2],
+    saved_modes: [Option<(CharsetIndex, Option<CharsetIndex>, TermMode)>; 2],
     history_identity: u64,
     history_switches: u64,
-    full_damage_revision: u64,
+    display_revision: u64,
     pub(crate) saved_history_clears: usize,
 
     /// Index into `charsets`, pointing to what ASCII is currently being mapped to.
@@ -346,6 +355,57 @@ pub enum Osc52 {
 }
 
 impl<T> Term<T> {
+    /// A capture replaces visible rows, not the shell's modes, cursor template or history.
+    pub fn replace_viewport(&mut self, paint: impl FnOnce(&mut Self)) {
+        let rows = self.screen_lines() as i32;
+        let mode = self.mode;
+        let cursor = std::mem::take(&mut self.grid.cursor);
+        let region = std::mem::replace(&mut self.scroll_region, Line(0)..Line(rows));
+        let cols = self.columns();
+        let horizontal = std::mem::replace(&mut self.horizontal, 0..cols);
+        let charset = std::mem::take(&mut self.active_charset);
+        self.mode.remove(
+            TermMode::ORIGIN
+                | TermMode::INSERT
+                | TermMode::LR_MARGIN
+                | TermMode::VT52
+                | TermMode::LINE_WRAP,
+        );
+        self.clear_grapheme_state();
+        self.grid.erase_rows(Line(0)..Line(rows));
+        paint(self);
+        self.clear_grapheme_state();
+        self.active_charset = charset;
+        self.grid.cursor = cursor;
+        self.scroll_region = region;
+        self.horizontal = horizontal;
+        self.mode = mode;
+        self.mark_fully_damaged();
+    }
+
+    /// Restore only the modes known to the provider of the initial screen.
+    pub fn restore_viewport_modes(&mut self, mask: TermMode, modes: TermMode)
+    where
+        T: EventListener,
+    {
+        if mask.contains(TermMode::ALT_SCREEN)
+            && self.mode.contains(TermMode::ALT_SCREEN) != modes.contains(TermMode::ALT_SCREEN)
+        {
+            self.swap_alt();
+        }
+        self.mode = (self.mode & !mask) | (modes & mask);
+    }
+
+    pub fn position_capture_cursor(&mut self, col: usize, row: usize) {
+        self.damage_cursor();
+        self.grid.cursor.point = Point::new(
+            Line(row.min(self.screen_lines() - 1) as i32),
+            Column(col.min(self.columns() - 1)),
+        );
+        self.grid.cursor.input_needs_wrap = false;
+        self.damage_cursor();
+    }
+
     #[inline]
     fn partial_width(&self) -> bool {
         self.horizontal.start != 0 || self.horizontal.end != self.columns()
@@ -406,13 +466,41 @@ impl<T> Term<T> {
     where
         T: EventListener,
     {
-        for _ in 0..rows {
-            self.linefeed();
+        if rows != 0 && !self.dec.writing_status {
+            self.flush_pending_grapheme_prepend();
+            self.clear_grapheme_state();
+            let line = self.grid.cursor.point.line;
+            let margin = self.scroll_region.end;
+            let bottom = if line < margin { margin.0 as usize } else { self.page_lines() };
+            let distance = bottom.saturating_sub(line.0 as usize + 1);
+            self.damage_cursor();
+            self.grid.cursor.point.line += rows.min(distance);
+            if line < margin && self.horizontal.contains(&self.grid.cursor.point.column.0) {
+                let height = ((margin - self.scroll_region.start).0 as usize).max(1);
+                // Cursor motion beyond the scrolling area is implementation-defined.
+                // Bound work even for a one-line margin and an extremely tall raster.
+                let mut scroll = rows.saturating_sub(distance).min(height.saturating_mul(64));
+                while scroll != 0 {
+                    let n = scroll.min(height);
+                    self.scroll_up(n);
+                    scroll -= n;
+                }
+            }
         }
         self.damage_cursor();
         self.grid.cursor.point.column = Column(column.min(self.columns().saturating_sub(1)));
         self.grid.cursor.input_needs_wrap = false;
         self.damage_cursor();
+    }
+
+    pub fn graphics_position(&self) -> Point {
+        self.grid.cursor.point
+    }
+
+    pub(crate) fn discard_graphics(&self) {
+        self.record_graphics_change(graphics::GraphicsGridChange::DropImages {
+            alternate: self.mode.contains(TermMode::ALT_SCREEN),
+        });
     }
 
     pub fn capture_sixel_background(&self) {
@@ -490,7 +578,7 @@ impl<T> Term<T> {
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             },
             history_switches: 0,
-            full_damage_revision: 0,
+            display_revision: 0,
             saved_history_clears: 0,
             scroll_region,
             horizontal: 0..num_cols,
@@ -502,7 +590,7 @@ impl<T> Term<T> {
             terminal_name:None,
             sized_bottom: [0; 2],
             sized_used: false,
-            signals: None,
+            signals: Default::default(),
             mime: None,
             last_notification: None,
             pending_notifications: Vec::new(),
@@ -618,7 +706,7 @@ impl<T> Term<T> {
     /// Forces the next damage query to report the full viewport, e.g. after palette changes.
     #[inline]
     pub fn mark_fully_damaged(&mut self) {
-        self.full_damage_revision = self.full_damage_revision.wrapping_add(1);
+        self.display_revision = self.display_revision.wrapping_add(1);
         self.damage.full = true;
         if let Some(events) = &self.graphics_events
             && events.has_placeholders()
@@ -650,6 +738,7 @@ impl<T> Term<T> {
         }
 
         if self.config.unicode_width_policy != old_config.unicode_width_policy {
+            self.flush_pending_grapheme_prepend();
             self.apply_unicode_width_policy(self.config.unicode_width_policy);
         }
 
@@ -658,10 +747,11 @@ impl<T> Term<T> {
     }
 
     /// Update the Unicode grapheme width policy without resetting other terminal state.
-    pub fn set_unicode_width_policy(&mut self, policy: UnicodeWidthPolicy) {
+    pub fn set_unicode_width_policy(&mut self, policy: UnicodeWidthPolicy) where T: EventListener {
         if self.config.unicode_width_policy == policy {
             return;
         }
+        self.flush_pending_grapheme_prepend();
         self.config.unicode_width_policy = policy;
         self.apply_unicode_width_policy(policy);
     }
@@ -759,7 +849,16 @@ impl<T> Term<T> {
         let mut text = String::new();
 
         let grid_line = &self.grid[line];
-        let line_length = cmp::min(grid_line.line_length(), cols.end + 1);
+        let columns = self.line_columns(line);
+        let last = Column(columns - 1);
+        let limit = if columns == self.columns() {
+            grid_line.line_length()
+        } else if grid_line.cell(last).flags.contains(Flags::WRAPLINE) {
+            Column(columns)
+        } else {
+            grid_line.line_length().min(Column(columns))
+        };
+        let line_length = cmp::min(limit, cols.end + 1);
 
         // Include wide char when trailing spacer is selected.
         if grid_line.cell(cols.start).flags.contains(Flags::WIDE_CHAR_SPACER) {
@@ -796,7 +895,7 @@ impl<T> Term<T> {
             }
         }
 
-        if cols.end >= self.columns() - 1
+        if cols.end >= last
             && (line_length.0 == 0
                 || !self.grid[line].cell(line_length - 1).flags.contains(Flags::WRAPLINE))
         {
@@ -804,12 +903,16 @@ impl<T> Term<T> {
         }
 
         // If wide char is not part of the selection, but leading spacer is, include it.
-        if line_length == self.columns()
-            && line_length.0 >= 2
+        if line_length.0 == columns
             && grid_line.cell(line_length - 1).flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
             && include_wrapped_wide
+            && line < self.bottommost_line()
         {
-            text.push(self.grid[line - 1i32].cell(Column(0)).c);
+            let next = self.grid[line + 1i32].cell(Column(0));
+            text.push(next.c);
+            if let Some(extra) = next.zerowidth() {
+                text.extend(extra.iter().copied());
+            }
         }
 
         text
@@ -841,7 +944,7 @@ impl<T> Term<T> {
     /// synchronized bytes. None require a new frame until display state moves.
     pub fn display_stamp(&self) -> impl PartialEq + use<T> {
         (
-            self.history_switches, self.grid.history_revision(), self.full_damage_revision,
+            self.history_switches, self.grid.history_revision(), self.display_revision,
             self.grid.display_offset(), self.grid.cursor.point, self.cursor_style(), self.mode,
             self.mouse_cursor(),
         )
@@ -872,7 +975,7 @@ impl<T> Term<T> {
     pub fn finish_peer(&mut self) {
         self.clear_downloads();
         self.mime = None;
-        self.signals = None;
+        self.signals.take();
         self.mode
             .remove(TermMode::IN_BAND_RESIZE | TermMode::MIME_PASTE | TermMode::PIXEL_MOUSE);
     }
@@ -904,6 +1007,7 @@ impl<T> Term<T> {
     where
         T: EventListener,
     {
+        self.clear_grapheme_state();
         if self.mode.contains(TermMode::ALT_SCREEN) {
             self.swap_alt();
         }
@@ -957,7 +1061,16 @@ impl<T> Term<T> {
         let num_cols = size.columns();
         let num_lines = size.screen_lines();
 
+        if old_cols != num_cols || old_lines != num_lines {
+            self.flush_pending_grapheme_prepend();
+            self.clear_grapheme_state();
+        }
         let old_pixels = mem::replace(&mut self.cell_pixels, size.cell_pixels());
+        if old_pixels != self.cell_pixels || old_cols != num_cols || old_lines != num_lines {
+            self.record_graphics_change(graphics::GraphicsGridChange::Geometry {
+                cols: num_cols, rows: num_lines, cells: self.cell_pixels,
+            });
+        }
         if old_cols == num_cols && old_lines == num_lines {
             if old_pixels != self.cell_pixels || old_area != self.area_pixels {
                 self.report_geometry();
@@ -965,8 +1078,6 @@ impl<T> Term<T> {
             debug!("Term::resize dimensions unchanged");
             return;
         }
-        self.clear_grapheme_state();
-
         debug!("New num_cols is {num_cols} and num_lines is {num_lines}");
         let status = self.dec.status;
         let writing_status = self.dec.writing_status;
@@ -1075,22 +1186,24 @@ impl<T> Term<T> {
     }
 
     /// Swap primary and alternate screen buffer.
-    pub fn swap_alt(&mut self) {
+    pub fn swap_alt(&mut self) where T: EventListener {
         self.switch_screen(NamedPrivateMode::SwapScreenAndSetRestoreCursor);
     }
 
     fn save_cursor_modes(&mut self) {
         let index = usize::from(self.mode.contains(TermMode::ALT_SCREEN));
-        self.saved_modes[index] = Some((self.active_charset, self.mode));
+        self.saved_modes[index] = Some((self.active_charset, self.dec.gr, self.mode));
     }
 
     fn restore_cursor_modes(&mut self) {
         let index = usize::from(self.mode.contains(TermMode::ALT_SCREEN));
-        if let Some((charset, modes)) = self.saved_modes[index] {
-            self.active_charset = charset;
-            let mask = TermMode::ORIGIN | TermMode::LINE_WRAP;
-            self.mode = (self.mode & !mask) | (modes & mask);
-        }
+        let (gl, gr, modes) = self.saved_modes[index]
+            .unwrap_or((CharsetIndex::G0, None, TermMode::LINE_WRAP));
+        self.active_charset = gl;
+        self.dec.gr = gr;
+        self.dec.shift = None;
+        let mask = TermMode::ORIGIN | TermMode::LINE_WRAP;
+        self.mode = (self.mode & !mask) | (modes & mask);
         // Margins may have changed while the cursor was saved, including
         // during an alternate-screen session.
         if self.mode.contains(TermMode::ORIGIN) {
@@ -1100,7 +1213,8 @@ impl<T> Term<T> {
         }
     }
 
-    fn switch_screen(&mut self, request: NamedPrivateMode) {
+    fn switch_screen(&mut self, request: NamedPrivateMode) where T: EventListener {
+        self.flush_pending_grapheme_prepend();
         self.address_status(false);
         mem::swap(&mut self.dec.pages, &mut self.dec.inactive);
         self.clear_grapheme_state();
@@ -1122,9 +1236,7 @@ impl<T> Term<T> {
         }
 
         mem::swap(&mut self.keyboard_mode_stack, &mut self.inactive_keyboard_mode_stack);
-        let keyboard_mode =
-            self.keyboard_mode_stack.last().copied().unwrap_or(KeyboardModes::NO_MODE).into();
-        self.set_keyboard_mode(keyboard_mode, KeyboardModesApplyBehavior::Replace);
+        self.refresh_keyboard_mode();
 
         mem::swap(&mut self.grid, &mut self.inactive_grid);
         self.refresh_line_modes();
@@ -1537,16 +1649,11 @@ impl<T> Term<T> {
     }
 
     #[inline]
-    fn set_keyboard_mode(&mut self, mode: TermMode, apply: KeyboardModesApplyBehavior) {
-        let active_mode = self.mode & TermMode::KITTY_KEYBOARD_PROTOCOL;
-        self.mode &= !TermMode::KITTY_KEYBOARD_PROTOCOL;
-        let new_mode = match apply {
-            KeyboardModesApplyBehavior::Replace => mode,
-            KeyboardModesApplyBehavior::Union => active_mode.union(mode),
-            KeyboardModesApplyBehavior::Difference => active_mode.difference(mode),
-        };
-        trace!("Setting keyboard mode to {new_mode:?}");
-        self.mode |= new_mode;
+    fn refresh_keyboard_mode(&mut self) {
+        // The stack owns the flags. Input readers only need the existing mode word.
+        let flags = self.keyboard_mode_stack.last().copied().unwrap_or_default();
+        self.mode.remove(TermMode::KITTY_KEYBOARD_PROTOCOL);
+        self.mode.insert(flags.into());
     }
 }
 

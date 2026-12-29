@@ -23,7 +23,6 @@ impl SessionTree<'_> {
             .selected
             .contains(&ActiveSessionSelectionTarget::Node(row.node_id.clone()));
         let show_bar = self.show_batch_selection_bar(in_selection);
-        let selected = owns_active_tab || show_bar;
         let status = self.session_node_status(row.node_view.status());
         let motion_key = format!("session:{}:children", row.node_id.0);
         let mut children = Vec::new();
@@ -74,6 +73,9 @@ impl SessionTree<'_> {
                 );
             }
         }
+        // Only fill the parent row when collapsed (or empty) or multi-selected;
+        // while expanded, the active child terminal row owns the highlight.
+        let selected = (owns_active_tab && (!expanded || children.is_empty())) || show_bar;
         let header = self.render_session_node_header(
             row.node_id.clone(),
             &row.node_view,
@@ -123,7 +125,6 @@ impl SessionTree<'_> {
             .selected
             .contains(&ActiveSessionSelectionTarget::Node(node_id.clone()));
         let show_bar = self.show_batch_selection_bar(in_selection);
-        let selected = focused || show_bar;
         let status = self.session_node_status(node_view.status());
         let mut children = Vec::new();
 
@@ -144,6 +145,7 @@ impl SessionTree<'_> {
                 cx,
             ));
         }
+        let selected = (focused && (!expanded || children.is_empty())) || show_bar;
 
         let open_pages_count = if self.tokens.is_modern_shell() {
             self.metadata.open_node_pages(&node_id, cx).len()
@@ -318,7 +320,6 @@ impl SessionTree<'_> {
         };
         let theme = self.tokens.ui;
         let mono_font_family = settings_mono_font_family(self.settings);
-        let muted_text = rgb(theme.text_muted);
         let row_text = rgb(theme.text);
         // Tab ownership lights the header icon regardless of the accent bar,
         // which now marks row selection. Local rows derive ownership from the
@@ -330,10 +331,12 @@ impl SessionTree<'_> {
         } else {
             self.focus.owns(&node_id)
         };
+        let sidebar_surface = theme.shell_bg();
+        let sidebar_dark_surface = crate::icons::is_dark_surface(sidebar_surface);
         let owned_tab_icon_color = if owns_active_tab {
             rgb(theme.accent)
         } else {
-            muted_text
+            crate::icons::readable_unlit_icon_color(&theme, sidebar_surface)
         };
         let port_text = format!(":{}", node.port);
         let terminal_count = if self.tokens.is_modern_shell() {
@@ -375,12 +378,14 @@ impl SessionTree<'_> {
                 SESSION_TREE_ICON_SIZE,
                 owned_tab_icon_color,
                 owns_active_tab,
+                sidebar_dark_surface,
             )
         } else {
             self.metadata.icon(&node_id).render(
                 SESSION_TREE_ICON_SIZE,
                 owned_tab_icon_color,
                 owns_active_tab,
+                sidebar_dark_surface,
             )
         };
         let show_ssh_badge = !local_group && self.settings.sidebar_ui.show_connection_type_badges;

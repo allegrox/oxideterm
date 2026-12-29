@@ -227,7 +227,13 @@ impl SshPtySession {
         {
             anyhow::bail!("Terminal channel is owned by an IDE");
         }
-        self.enqueue_request(bytes, order, false, apply)
+        let epoch = self.shared.tmux_display.epoch();
+        self.enqueue_request(bytes, order, false, move |core| {
+            if core.parser_state.tmux_display.epoch() != epoch {
+                return Ok(());
+            }
+            apply(core)
+        })
     }
 
     fn enqueue_request(
@@ -907,8 +913,13 @@ fn publish(shared: &Shared, core: &mut SshPtyCore) -> (bool, TermMode) {
 
 pub(crate) fn event_bytes(event: &TerminalEvent) -> usize {
     let bytes = match event {
+        TerminalEvent::TmuxShell(_, _, event) => event_bytes(event),
+        TerminalEvent::TmuxFrame(bytes) => bytes.capacity(),
         TerminalEvent::Output(bytes) | TerminalEvent::PrintableOutput(bytes) => bytes.capacity(),
-        TerminalEvent::TitleChanged(text) | TerminalEvent::ClipboardStore(text) => text.capacity(),
+        TerminalEvent::ShellProperty(key, value) => key.capacity() + value.capacity(),
+        TerminalEvent::TitleChanged(text) | TerminalEvent::ClipboardStore(_, text) => {
+            text.capacity()
+        }
         TerminalEvent::CwdChanged { cwd, host } => {
             cwd.capacity() + host.as_ref().map_or(0, String::capacity)
         }
@@ -919,16 +930,16 @@ pub(crate) fn event_bytes(event: &TerminalEvent) -> usize {
                 + event.command.as_ref().map_or(0, String::capacity)
         }
         TerminalEvent::CommandMark(
-            crate::TerminalCommandMarkEvent::Created(mark)
+            crate::TerminalCommandMarkEvent::Bookmark(mark)
+            | crate::TerminalCommandMarkEvent::Created(mark)
             | crate::TerminalCommandMarkEvent::Closed(mark),
-        ) => mark.command_id.capacity() + mark.command.as_ref().map_or(0, String::capacity),
+        ) => mark.command_id.capacity() + mark.command.as_deref().map_or(0, str::len),
         TerminalEvent::CommandMark(crate::TerminalCommandMarkEvent::Reflowed { marks, .. }) => {
             marks.capacity() * std::mem::size_of::<crate::TerminalCommandMark>()
                 + marks
                     .iter()
                     .map(|mark| {
-                        mark.command_id.capacity()
-                            + mark.command.as_ref().map_or(0, String::capacity)
+                        mark.command_id.capacity() + mark.command.as_deref().map_or(0, str::len)
                     })
                     .sum::<usize>()
         }
@@ -1125,6 +1136,16 @@ impl TerminalSessionBackend for SshPtySession {
         // A reconnect or a mode change can be ahead of this key in the queue.
         self.enqueue_input(approved.len(), Order::ModeDependent, move |core| {
             core.write_function_key(number, shift, alt, approved)
+        })
+    }
+
+    fn reply_to_tmux(
+        &mut self,
+        origin: crate::TmuxReplyTarget,
+        bytes: zeroize::Zeroizing<Vec<u8>>,
+    ) -> Result<()> {
+        self.enqueue_input(bytes.len(), Order::DeviceReply, move |core| {
+            core.parser_state.reply_to_tmux(origin, bytes)
         })
     }
 
@@ -1436,7 +1457,17 @@ impl TerminalSessionBackend for SshPtySession {
             return Ok(false);
         }
         let action = Zeroizing::new(action);
+        let epoch = self.shared.tmux_display.epoch();
         self.enqueue(cost, move |core| {
+            if core.parser_state.tmux_display.epoch() != epoch {
+                audit.finish(
+                    oxideterm_audit::AuditOutcome::Unchanged,
+                    oxideterm_audit::AuditEvidence::Dispatch,
+                    None,
+                    None,
+                );
+                return Ok(());
+            }
             core.parser_state
                 .tmux_action_ref(&action, audit)
                 .map(|_| ())
@@ -1597,6 +1628,10 @@ impl TerminalSessionBackend for SshPtySession {
         request: crate::LogicalViewportRequest,
     ) -> Option<crate::LogicalViewport> {
         self.shared.core.lock().capture_logical_viewport(request)
+    }
+
+    fn try_fold_access(&self, access: FoldAccess<'_>) -> Option<()> {
+        self.shared.core.try_lock_unfair()?.try_fold_access(access)
     }
 
     fn snapshot_with_display_offset(

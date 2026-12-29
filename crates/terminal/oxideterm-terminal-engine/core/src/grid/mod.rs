@@ -19,6 +19,7 @@ mod storage;
 mod tests;
 
 pub use self::row::Row;
+pub(crate) use self::row::OutputBatch;
 pub(crate) use self::row::StyledLine;
 pub use crate::history::{CellView, HistoryCursor, HistoryStorage};
 use self::storage::Storage;
@@ -356,11 +357,12 @@ impl<T: GridCell + Default> Grid<T> {
         T: ResetDiscriminant<D>,
         D: PartialEq,
     {
-        self.scroll_up_packing(region, positions, |row, reuse, _, writer| row.compact_into(reuse, Some(writer)));
+        self.scroll_up_packing(region, positions, &[], |row, reuse, _, writer| row.compact_into(reuse, Some(writer)));
     }
 
     fn scroll_up_packing<D>(
         &mut self, region: &Range<Line>, positions: usize,
+        measured: &[crate::unicode::MeasuredLine<'_>],
         mut pack: impl FnMut(&mut Row<T>, Option<T::History>, usize, &mut crate::history::PageWriter) -> Option<(row::RowData<T>, usize)>,
     )
     where T: ResetDiscriminant<D>, D: PartialEq {
@@ -447,7 +449,7 @@ impl<T: GridCell + Default> Grid<T> {
             self.raw[i].reset(&self.cursor.template);
         }
         writer.publish();
-        if retiring { self.observe_history(positions); }
+        if retiring { self.observe_history(positions, measured); }
     }
 
     pub fn clear_viewport<D>(&mut self) -> usize
@@ -469,7 +471,7 @@ impl<T: GridCell + Default> Grid<T> {
         positions
     }
 
-    fn erase_rows<D>(&mut self, lines: Range<Line>)
+    pub(crate) fn erase_rows<D>(&mut self, lines: Range<Line>)
     where
         T: ResetDiscriminant<D>,
         D: PartialEq,
@@ -519,7 +521,7 @@ impl Grid<crate::screen::cell::Cell> {
     ) {
         let blank = crate::screen::cell::Cell::from(self.cursor.template.bg);
         self.prepare_scroll_up(region, positions);
-        self.scroll_up_packing(region, positions, |row, reuse, index, writer| match line_at(index) {
+        self.scroll_up_packing(region, positions, &[], |row, reuse, index, writer| match line_at(index) {
             Some(line) => row.pack_styled(line, &blank, reuse, writer),
             None => row.compact_into(reuse, Some(writer)),
         });
@@ -531,23 +533,29 @@ impl Grid<crate::screen::cell::Cell> {
     ) {
         self.prepare_scroll_up(region, positions);
         let blank = crate::screen::cell::Cell::from(style.bg);
-        self.scroll_up_packing(region, positions, |row, reuse, index, writer| match text_at(index) {
+        self.scroll_up_packing(region, positions, &[], |row, reuse, index, writer| match text_at(index) {
             Some(line) => Some(row.pack_ascii_with_blank(line, style, &blank, reuse, writer)),
             None => row.compact_into(reuse, Some(writer)),
         });
     }
 
-    pub(crate) fn scroll_up_utf8<'a>(
+    pub(crate) fn scroll_up_utf8(
         &mut self,
         region: &Range<Line>,
         positions: usize,
         style: &crate::screen::cell::Cell,
-        line_at: impl Fn(usize) -> Option<crate::unicode::MeasuredLine<'a>>,
+        measured: &[crate::unicode::MeasuredLine<'_>],
     ) {
         self.prepare_scroll_up(region, positions);
-        self.scroll_up_packing(region, positions, |row, reuse, index, writer| match line_at(index) {
-            Some(line) => Some(row.pack_utf8(line, style, reuse, writer)),
-            None => row.compact_into(reuse, Some(writer)),
+        // Only the newest suffix bypassed the screen; keep the same alignment
+        // for packing and for the draft built after publication.
+        let original = positions - measured.len();
+        self.scroll_up_packing(region, positions, measured, |row, reuse, index, writer| {
+            if index < original {
+                row.compact_into(reuse, Some(writer))
+            } else {
+                Some(row.pack_utf8(measured[index - original], style, reuse, writer))
+            }
         });
     }
 }

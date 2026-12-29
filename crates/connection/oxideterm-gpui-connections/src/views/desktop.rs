@@ -88,6 +88,7 @@ pub enum ConnectionsWindowRequest {
         configured_credentials_confirmed: bool,
     },
     FocusForm,
+    InsertLoginVariable(String),
     ToggleCatalogSidebarSearch,
     FocusSessionInput(SessionManagerInput, MouseDownEvent),
     Oxide(OxideDialogAction),
@@ -108,6 +109,8 @@ pub enum ConnectionsWindowRequest {
     SubmitForm(NewConnectionSubmitAction),
     TestForm(SshConnectionIntent),
     OpenTunnel,
+    BrowseSqliteFile,
+    CreateSqliteFile,
     LeaveTunnel,
     CloseTunnel,
     SaveTunnel {
@@ -119,6 +122,11 @@ pub enum ConnectionsWindowRequest {
     OpenPluginForm {
         plugin: String,
         type_id: String,
+    },
+    LeavePluginForm,
+    ClosePluginForm,
+    SavePluginForm {
+        connect: bool,
     },
     OpenMoshPlugin,
     OpenEtPlugin,
@@ -160,6 +168,9 @@ pub(super) fn form_dispatch(dispatch: &ConnectionsDispatch) -> FormDispatch {
     let dispatch = dispatch.clone();
     Rc::new(move |action, window, cx| {
         let request = match action {
+            FormAction::InsertLoginVariable(value) => {
+                ConnectionsWindowRequest::InsertLoginVariable(value)
+            }
             FormAction::FocusForm => ConnectionsWindowRequest::FocusForm,
             FormAction::FocusFormSelect => ConnectionsWindowRequest::FocusFormSelect,
             FormAction::FocusInput(a, b) => ConnectionsWindowRequest::FocusInput(a, b),
@@ -169,6 +180,8 @@ pub(super) fn form_dispatch(dispatch: &ConnectionsDispatch) -> FormDispatch {
             FormAction::CloseForm => ConnectionsWindowRequest::CloseForm,
             FormAction::SubmitForm(a) => ConnectionsWindowRequest::SubmitForm(a),
             FormAction::OpenTunnel => ConnectionsWindowRequest::OpenTunnel,
+            FormAction::BrowseSqliteFile => ConnectionsWindowRequest::BrowseSqliteFile,
+            FormAction::CreateSqliteFile => ConnectionsWindowRequest::CreateSqliteFile,
             FormAction::LeaveTunnel => ConnectionsWindowRequest::LeaveTunnel,
             FormAction::CloseTunnel => ConnectionsWindowRequest::CloseTunnel,
             FormAction::SaveTunnel { start } => ConnectionsWindowRequest::SaveTunnel { start },
@@ -177,6 +190,11 @@ pub(super) fn form_dispatch(dispatch: &ConnectionsDispatch) -> FormDispatch {
             FormAction::SelectTunnelHost(a) => ConnectionsWindowRequest::SelectTunnelHost(a),
             FormAction::OpenPluginForm { plugin, type_id } => {
                 ConnectionsWindowRequest::OpenPluginForm { plugin, type_id }
+            }
+            FormAction::LeavePluginForm => ConnectionsWindowRequest::LeavePluginForm,
+            FormAction::ClosePluginForm => ConnectionsWindowRequest::ClosePluginForm,
+            FormAction::SavePluginForm { connect } => {
+                ConnectionsWindowRequest::SavePluginForm { connect }
             }
             FormAction::OpenMoshPlugin => ConnectionsWindowRequest::OpenMoshPlugin,
             FormAction::OpenEtPlugin => ConnectionsWindowRequest::OpenEtPlugin,
@@ -228,6 +246,7 @@ pub struct ConnectionsViewBindings {
     pub selectable_text: ConnectionsSelectableText,
     pub dispatch: ConnectionsDispatch,
     pub form_environment: Rc<dyn Fn(&App) -> Option<ConnectionFormEnvironment>>,
+    pub plugin_form_body: Rc<dyn Fn(&mut App) -> Option<AnyElement>>,
     pub form_selectable_text: Rc<dyn Fn(&str, (&str, &str), String, u32, &mut App) -> AnyElement>,
     pub manager: SessionManagerViewBindings,
 }

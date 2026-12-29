@@ -558,6 +558,7 @@ impl ShellHost for WorkspaceApp {
                 let mut menu = ToolbarMenu::new(area, position);
                 menu.allow_swap =
                     area != Area::Terminal && !self.settings_store.settings().sidebar_ui.zen_mode;
+                menu.allow_hide = area == Area::Terminal;
                 match area {
                     Area::Navigation => {
                         menu.navigation(|section| Some(self.activity_icon_tooltip(section)));
@@ -588,6 +589,7 @@ impl ShellHost for WorkspaceApp {
                         &self.i18n,
                         true,
                         true,
+                        self.settings_store.settings().sidebar_ui.group_host_tools,
                     ),
                     Area::Terminal => {
                         for (group_index, group) in
@@ -611,10 +613,17 @@ impl ShellHost for WorkspaceApp {
                 if matches!(choice, Choice::SwapSides) {
                     self.rails.toolbar_menu = None;
                     self.swap_sidebars(cx);
+                } else if matches!(choice, Choice::HideBar) {
+                    self.rails.toolbar_menu = None;
+                    self.toggle_terminal_command_bar(cx);
                 } else if matches!(choice, Choice::Dismiss) {
                     self.rails.toolbar_menu = None;
                 } else if let Some(menu) = &self.rails.toolbar_menu {
+                    let close_after = menu.is_group_host_tools_toggle(choice);
                     menu.apply(choice, &mut self.settings_store.settings_mut().sidebar_ui);
+                    if close_after {
+                        self.rails.toolbar_menu = None;
+                    }
                     self.persist_sidebar_settings_store(cx);
                     App::notify(cx, self.terminal_command_sender.entity_id());
                 }

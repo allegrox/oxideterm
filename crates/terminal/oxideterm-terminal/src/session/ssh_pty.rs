@@ -841,6 +841,14 @@ impl TerminalSessionBackend for SshPtyCore {
         self.parser_state.write_input(bytes)
     }
 
+    fn reply_to_tmux(
+        &mut self,
+        origin: crate::TmuxReplyTarget,
+        bytes: zeroize::Zeroizing<Vec<u8>>,
+    ) -> Result<()> {
+        self.parser_state.reply_to_tmux(origin, bytes)
+    }
+
     fn write_protocol_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         self.cancel_login();
         self.parser_state.write_protocol_bytes(bytes)
@@ -1206,11 +1214,27 @@ impl TerminalSessionBackend for SshPtyCore {
         &self,
         request: crate::LogicalViewportRequest,
     ) -> Option<crate::LogicalViewport> {
-        Some(crate::capture_logical_viewport_from_term(
-            &self.parser_state.display_term().lock(),
+        if let Some(view) = self.parser_state.tmux_display.logical_viewport(request) {
+            return Some(view);
+        }
+        Some(oxideterm_terminal_emulator::logical_viewport::capture_logical_viewport_with_graphics(
+            &self.parser_state.term.lock(),
             &self.parser_state.palette,
             request,
+            &self.parser_state.graphics,
         ))
+    }
+
+    fn try_fold_access(&self, access: FoldAccess<'_>) -> Option<()> {
+        if self.parser_state.tmux_display.is_active() {
+            return None;
+        }
+        access.stream(
+            &self.parser_state.term,
+            &self.parser_state.resize,
+            &self.parser_state.graphics,
+            &self.parser_state.palette,
+        )
     }
 
     fn snapshot_with_display_offset(

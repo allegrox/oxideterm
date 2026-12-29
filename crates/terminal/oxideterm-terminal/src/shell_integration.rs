@@ -82,10 +82,51 @@ pub enum TerminalCommandMarkConfidence {
     Unknown,
 }
 
+/// Coordinates belong to the primary screen, not to the currently displayed page.
+#[derive(Clone, Debug)]
+pub struct CommandGrid {
+    identity: u64,
+    resize: u64,
+    cleared: u64,
+    evicted: usize,
+    // Only the parser owns a running ID. Once it closes, a queued UI
+    // "running" copy must not read through to the next prompt.
+    running: Option<std::sync::Weak<str>>,
+}
+
+impl PartialEq for CommandGrid {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+            && self.resize == other.resize
+            && self.cleared == other.cleared
+            && self.evicted == other.evicted
+    }
+}
+
+impl Eq for CommandGrid {}
+
+impl CommandGrid {
+    pub(crate) fn expired(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|id| id.strong_count() == 0)
+    }
+    pub(crate) fn capture<T: EventListener>(term: &Term<T>) -> Self {
+        Self {
+            identity: term.history_identity(),
+            resize: term.resize_generation(),
+            cleared: term.primary_grid().history_cleared(),
+            evicted: term.primary_scrolled_out_lines(),
+            running: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TerminalCommandMark {
     pub command_id: String,
-    pub command: Option<String>,
+    pub command: Option<std::sync::Arc<str>>,
+    pub grid: Option<CommandGrid>,
     pub start_line: usize,
     pub command_line: usize,
     /// A clipped command still owns retained output, but no longer has an input row.
@@ -115,6 +156,8 @@ pub struct TerminalCommandPosition {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalCommandMarkEvent {
+    /// Navigation only: a remote bookmark is not an executed command.
+    Bookmark(TerminalCommandMark),
     Created(TerminalCommandMark),
     Closed(TerminalCommandMark),
     HistoryTrimmed {
@@ -130,10 +173,47 @@ pub enum TerminalCommandMarkEvent {
 }
 
 impl TerminalCommandMark {
+    pub fn is_bookmark(&self) -> bool {
+        self.closed_by == Some(TerminalCommandMarkClosedBy::Manual) && self.command.is_none()
+    }
+
+    pub fn copyable_command(&self) -> Option<&str> {
+        if self.stale || self.confidence != TerminalCommandMarkConfidence::High {
+            return None;
+        }
+        self.command
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+    }
+
+    // Keep stored positions in one increasing coordinate space until a reflow.
+    fn store_at_origin(&mut self, origin: usize) {
+        if origin == 0 {
+            return;
+        }
+        self.start_line += origin;
+        self.command_line += origin;
+        if let Some(end) = &mut self.end_line {
+            *end += origin;
+        }
+        for point in [&mut self.output_start, &mut self.output_end]
+            .into_iter()
+            .flatten()
+        {
+            point.line += origin;
+        }
+        if let Some(grid) = &mut self.grid {
+            grid.evicted = grid.evicted.wrapping_sub(origin);
+        }
+    }
+
     /// Rebase retained visual ranges without discarding the running command's identity.
     pub fn trim_history(&mut self, lines: usize) -> bool {
         if self.end_line.is_some_and(|end| end < lines) {
             return false;
+        }
+        if let Some(grid) = &mut self.grid {
+            grid.evicted = grid.evicted.wrapping_add(lines);
         }
         self.command_line_clipped |= self.command_line < lines;
         self.command_line = self.command_line.saturating_sub(lines);
@@ -174,14 +254,18 @@ pub struct ShellIntegrationStatus {
 struct ShellIntegrationState {
     lifecycle: ShellIntegrationLifecycleState,
     integration_source: Option<ShellIntegrationSource>,
-    injected: bool,
+    aid: Option<Box<str>>,
+    unverified_nonce: bool,
     secondary_prompt: bool,
+    prompt_fragment: Option<TerminalCommandPosition>,
+    excluded: Vec<(TerminalCommandPosition, TerminalCommandPosition)>,
+    reported_host: Option<String>,
     last_seen_at: Option<u64>,
     prompt_start: Option<TerminalCommandPosition>,
     command_start: Option<TerminalCommandPosition>,
     pending_command_text: Option<String>,
     pending_command_text_from_protocol: bool,
-    active_command_id: Option<String>,
+    active_command_id: Option<std::sync::Arc<str>>,
     active_start_line: Option<usize>,
     started_at: Option<u64>,
 }
@@ -191,8 +275,12 @@ impl Default for ShellIntegrationState {
         Self {
             lifecycle: ShellIntegrationLifecycleState::Idle,
             integration_source: None,
-            injected: false,
+            aid: None,
+            unverified_nonce: false,
             secondary_prompt: false,
+            prompt_fragment: None,
+            excluded: Vec::new(),
+            reported_host: None,
             last_seen_at: None,
             prompt_start: None,
             command_start: None,
@@ -209,8 +297,8 @@ impl Default for ShellIntegrationState {
 pub(crate) struct TerminalShellIntegration {
     capture_buffer: Vec<u8>,
     state: ShellIntegrationState,
-    marks: Vec<TerminalCommandMark>,
-    next_command_sequence: u64,
+    marks: std::collections::VecDeque<TerminalCommandMark>,
+    mark_origin: usize,
     reflow: reflow::ShellReflow,
 }
 
@@ -331,17 +419,46 @@ impl TerminalShellIntegration {
         emit: &mut impl FnMut(crate::TerminalEvent),
     ) -> bool {
         self.reflow_command_marks(term, &mut *emit);
+        let mut anchors_changed = false;
         let changed =
             parser.advance_shell_observed(term, bytes, recordable, observer, &mut |term, event| {
                 match event {
                     ShellEvent::Osc { payload, handled } => {
                         *handled = self.handle_osc_payload(term, payload, emit);
+                        anchors_changed |= *handled;
                     }
                     ShellEvent::HistoryTrimmed(trimmed) => {
-                        self.marks.retain_mut(|mark| mark.trim_history(trimmed));
-                        for position in
-                            [&mut self.state.prompt_start, &mut self.state.command_start]
-                        {
+                        anchors_changed = true;
+                        self.mark_origin += trimmed;
+                        // A running command can precede bookmarks inside its output.
+                        // Each expired entry is removed once, without rebasing survivors.
+                        while let Some(first) = self.marks.front() {
+                            let at = usize::from(!first.is_closed);
+                            if !self
+                                .marks
+                                .get(at)
+                                .and_then(|m| m.end_line)
+                                .is_some_and(|end| end < self.mark_origin)
+                            {
+                                break;
+                            }
+                            if let Some(old) = self.marks.remove(at) {
+                                self.reflow.forget(&old.command_id);
+                            }
+                        }
+                        self.state.excluded.retain_mut(|(start, end)| {
+                            if start.line < trimmed {
+                                return false;
+                            }
+                            start.line -= trimmed;
+                            end.line -= trimmed;
+                            true
+                        });
+                        for position in [
+                            &mut self.state.prompt_start,
+                            &mut self.state.command_start,
+                            &mut self.state.prompt_fragment,
+                        ] {
                             if let Some(cursor) = position {
                                 if let Some(line) = cursor.line.checked_sub(trimmed) {
                                     cursor.line = line;
@@ -363,7 +480,9 @@ impl TerminalShellIntegration {
                     }
                 }
             });
-        self.capture_prompt_anchors(term);
+        if anchors_changed {
+            self.capture_prompt_anchors(term);
+        }
         changed
     }
 
@@ -386,9 +505,11 @@ impl TerminalShellIntegration {
             .and_then(|command_id| {
                 self.marks
                     .iter_mut()
-                    .find(|mark| mark.command_id == command_id && !mark.is_closed)
+                    .rev()
+                    .find(|mark| mark.command_id == command_id.as_ref() && !mark.is_closed)
             })
             .map(|mark| {
+                mark.trim_history(self.mark_origin);
                 mark.is_closed = true;
                 mark.closed_by = Some(TerminalCommandMarkClosedBy::TerminalReset);
                 mark.output_confidence = TerminalCommandMarkConfidence::Unknown;
@@ -409,9 +530,12 @@ impl TerminalShellIntegration {
         }
 
         self.marks.clear();
+        self.mark_origin = 0;
         self.reflow.clear_anchors();
         self.state.lifecycle = ShellIntegrationLifecycleState::Closed;
         self.state.secondary_prompt = false;
+        self.state.prompt_fragment = None;
+        self.state.excluded.clear();
         self.state.prompt_start = None;
         self.state.command_start = None;
         self.state.pending_command_text = None;
@@ -433,9 +557,14 @@ impl TerminalShellIntegration {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn command_marks(&self) -> Vec<TerminalCommandMark> {
-        self.marks.clone()
+        self.marks
+            .iter()
+            .filter_map(|stored| {
+                let mut mark = stored.clone();
+                mark.trim_history(self.mark_origin).then_some(mark)
+            })
+            .collect()
     }
 
     fn handle_osc_payload<T: EventListener>(
@@ -479,17 +608,118 @@ impl TerminalShellIntegration {
             }
             return false;
         }
-        if code == "633"
-            && let Some((cwd, host)) = parse_osc633_cwd(data)
+        if code == "9"
+            && let Some(raw) = data.strip_prefix("9;")
         {
-            emit(crate::TerminalEvent::CwdChanged { cwd, host });
+            let path = raw
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(raw);
+            if (is_absolute_remote_cwd(path) || path.starts_with(r"\\"))
+                && !path.chars().any(char::is_control)
+            {
+                emit(crate::TerminalEvent::CwdChanged {
+                    cwd: path.to_owned(),
+                    host: None,
+                });
+            }
             return true;
         }
-        if code == "1337"
-            && let Some((cwd, host)) = parse_osc1337_cwd(data)
-        {
-            emit(crate::TerminalEvent::CwdChanged { cwd, host });
+        if code == "633" && data.starts_with("P;") {
+            if let Some((cwd, host)) = parse_osc633_cwd(data) {
+                emit(crate::TerminalEvent::CwdChanged { cwd, host });
+            }
+            for field in data.split(';').skip(1) {
+                if let Some((name, value)) = field.split_once('=')
+                    && matches!(
+                        name,
+                        "IsWindows"
+                            | "HasRichCommandDetection"
+                            | "PromptType"
+                            | "ContinuationPrompt"
+                            | "Prompt"
+                    )
+                    && value.len() <= 1024
+                    && let Some(value) = decode_osc633_text(value)
+                    && !value.chars().any(char::is_control)
+                {
+                    emit(crate::TerminalEvent::ShellProperty(
+                        format!("633.{name}"),
+                        Zeroizing::new(value),
+                    ));
+                }
+            }
             return true;
+        }
+        if code == "1337" {
+            if let Some(raw) = data.strip_prefix("SetUserVar=") {
+                use base64::Engine as _;
+                if let Some((name, value)) = raw.split_once('=')
+                    && (1..=64).contains(&name.len())
+                    && name
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                    && value.len() <= 8192
+                    && let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(value)
+                {
+                    let bytes = Zeroizing::new(decoded);
+                    if let Ok(text) = std::str::from_utf8(&bytes) {
+                        emit(crate::TerminalEvent::ShellProperty(
+                            format!("user.{name}"),
+                            Zeroizing::new(text.to_owned()),
+                        ));
+                    }
+                }
+                return true;
+            }
+            if let Some(version) = data.strip_prefix("ShellIntegrationVersion=") {
+                if version.len() <= 128 && !version.chars().any(char::is_control) {
+                    emit(crate::TerminalEvent::ShellProperty(
+                        "1337.version".into(),
+                        Zeroizing::new(version.into()),
+                    ));
+                }
+                return true;
+            }
+            if let Some(value) = data.strip_prefix("RemoteHost=") {
+                self.state.reported_host = value
+                    .rsplit('@')
+                    .next()
+                    .filter(|h| {
+                        (1..=255).contains(&h.len())
+                            && !h.contains(['/', '\\'])
+                            && !h.chars().any(char::is_control)
+                    })
+                    .map(str::to_owned);
+                return true;
+            }
+            if let Some((cwd, host)) = parse_osc1337_cwd(data) {
+                emit(crate::TerminalEvent::CwdChanged {
+                    cwd,
+                    host: host.or_else(|| self.state.reported_host.clone()),
+                });
+                return true;
+            }
+            if data == "SetMark" && !term.mode().contains(TermMode::ALT_SCREEN) {
+                let position = cursor_position(term);
+                let mut mark = self.create_shell_integrated_mark(
+                    CommandGrid::capture(term),
+                    None,
+                    false,
+                    position.line,
+                    position.line,
+                    position,
+                );
+                mark.is_closed = true;
+                mark.end_line = Some(position.line);
+                mark.output_end = Some(position);
+                mark.closed_by = Some(TerminalCommandMarkClosedBy::Manual);
+                self.store_mark(&mark);
+                let event = TerminalCommandMarkEvent::Bookmark(mark);
+                self.capture_command_anchors(term, std::slice::from_ref(&event));
+                emit(crate::TerminalEvent::CommandMark(event));
+                return true;
+            }
         }
         let source = match code {
             "133" => ShellIntegrationSource::Osc133,
@@ -499,44 +729,106 @@ impl TerminalShellIntegration {
         if term.mode().contains(TermMode::ALT_SCREEN) {
             return true;
         }
-        let sequence = data.split(';').next().unwrap_or_default();
-        let injected = source == ShellIntegrationSource::Osc133
-            && data
-                .split(';')
-                .skip(1)
-                .any(|field| field == "aid=oxideterm");
+        let (tag, args) = data.split_once(';').unwrap_or((data, ""));
+        let sequence = match (code, tag) {
+            ("133", "L") => return false,
+            ("133", "N" | "P") => "A",
+            _ => tag,
+        };
+        let mut aid = None;
+        let mut command = None;
+        let mut secondary = false;
+        if source == ShellIntegrationSource::Osc133 {
+            let mut rest = args;
+            while !rest.is_empty() {
+                if sequence == "C"
+                    && let Some(word) = rest.strip_prefix("cmdline=")
+                {
+                    let Some((text, tail)) = decode_shell_quoted(word) else {
+                        break;
+                    };
+                    command = sanitize_shell_integration_command_text(text);
+                    rest = tail;
+                    continue;
+                }
+                let (field, tail) = rest.split_once(';').unwrap_or((rest, ""));
+                rest = tail;
+                if let Some(id) = field.strip_prefix("aid=") {
+                    if aid.is_some() || id.len() > 256 || id.chars().any(char::is_control) {
+                        return true;
+                    }
+                    aid = Some(id);
+                } else if sequence == "C"
+                    && let Some(raw) = field.strip_prefix("cmdline_url=")
+                {
+                    command = percent_decode(raw).and_then(sanitize_shell_integration_command_text);
+                } else if matches!(field, "k=s" | "k=c" | "k=r") {
+                    secondary = true;
+                }
+            }
+        }
         let same_producer =
-            self.state.integration_source == Some(source) && self.state.injected == injected;
+            self.state.integration_source == Some(source) && self.state.aid.as_deref() == aid;
         let position = cursor_position(term);
         // Duplicate execution/end marks and prompt repaints cannot mutate a
         // running command. A new prompt below its output can be a nested shell.
-        if (sequence == "C" && self.state.active_command_id.is_some())
-            || (sequence == "D" && self.state.active_command_id.is_none())
-        {
+        if sequence == "D" && self.state.active_command_id.is_none() {
+            // A cancelled edit has no output or exit status to publish.
+            if same_producer {
+                self.state.command_start = None;
+                self.state.pending_command_text = None;
+                self.state.pending_command_text_from_protocol = false;
+                self.state.excluded.clear();
+                self.state.prompt_fragment = None;
+                self.state.secondary_prompt = false;
+            }
+            return true;
+        }
+        if sequence == "C" && self.state.active_command_id.is_some() {
             return true;
         }
         if matches!(sequence, "A" | "B")
             && self.state.active_command_id.is_some()
             && self
                 .marks
-                .last()
-                .is_some_and(|mark| mark.output_start.is_some_and(|start| position < start))
+                .iter()
+                .rev()
+                .find(|mark| {
+                    Some(mark.command_id.as_str()) == self.state.active_command_id.as_deref()
+                })
+                .is_some_and(|mark| {
+                    mark.output_start.is_some_and(|start| {
+                        (position.line + self.mark_origin, position.column)
+                            < (start.line, start.column)
+                    })
+                })
         {
             return true;
         }
-        if sequence == "A" && data.split(';').skip(1).any(|field| field == "k=s") {
+        if (sequence == "A" && secondary) || (code == "633" && matches!(sequence, "F" | "H")) {
             if same_producer {
                 self.state.secondary_prompt = true;
+                self.state.prompt_fragment = Some(position);
             }
             return true;
         }
-        if sequence == "B" && same_producer && self.state.secondary_prompt {
+        if (sequence == "B" || (code == "633" && matches!(sequence, "G" | "I")))
+            && same_producer
+            && self.state.secondary_prompt
+        {
+            if let Some(start) = self.state.prompt_fragment.take()
+                && start < position
+                && self.state.excluded.len() < 64
+            {
+                self.state.excluded.push((start, position));
+            }
+            self.state.secondary_prompt = false;
             return true;
         }
         // Native producers take precedence while the prompt is being drawn.
         // The aid tag distinguishes our hooks even when both emit OSC 133.
-        let native_takeover = self.state.injected
-            && !injected
+        let native_takeover = self.state.aid.as_deref() == Some("oxideterm")
+            && aid != Some("oxideterm")
             && matches!(sequence, "A" | "B")
             && matches!(
                 self.state.lifecycle,
@@ -560,16 +852,16 @@ impl TerminalShellIntegration {
             // E supplies text only; C is the execution boundary. The optional
             // nonce is neither command text nor authenticated by this receiver.
             if self.state.active_command_id.is_none() {
-                self.state.pending_command_text = arguments
-                    .split(';')
-                    .next()
-                    .and_then(decode_osc633_text)
-                    .and_then(sanitize_shell_integration_command_text);
+                let (text, nonce) = arguments.split_once(';').unwrap_or((arguments, ""));
+                self.state.unverified_nonce = !nonce.is_empty();
+                self.state.pending_command_text =
+                    decode_osc633_text(text).and_then(sanitize_shell_integration_command_text);
                 self.state.pending_command_text_from_protocol = true;
             }
             return true;
         }
-        let Some(event) = parse_shell_integration_event(source, data, position) else {
+        let Some(event) = parse_shell_integration_event(source, data, tag, args, command, position)
+        else {
             return true;
         };
         if native_takeover {
@@ -577,9 +869,18 @@ impl TerminalShellIntegration {
             self.state.prompt_start = None;
             self.state.command_start = None;
         }
-        self.state.injected = injected;
+        if !same_producer {
+            self.state.aid = aid.map(Into::into);
+            self.state.excluded.clear();
+            self.state.secondary_prompt = false;
+            self.state.prompt_fragment = None;
+        }
         if matches!(sequence, "A" | "C" | "D") {
             self.state.secondary_prompt = false;
+            self.state.prompt_fragment = None;
+            if sequence != "C" {
+                self.state.excluded.clear();
+            }
         }
         let command_events = self.handle_shell_event(term, &event);
         self.capture_command_anchors(term, &command_events);
@@ -655,10 +956,6 @@ impl TerminalShellIntegration {
                 self.state.started_at = None;
             }
             ShellIntegrationEventKind::OutputStart => {
-                if event.command.is_some() {
-                    self.state.pending_command_text = event.command.clone();
-                    self.state.pending_command_text_from_protocol = true;
-                }
                 if self.state.active_command_id.is_some() {
                     return command_events;
                 }
@@ -691,20 +988,27 @@ impl TerminalShellIntegration {
                             .map(|position| position.line)
                     })
                     .unwrap_or(start_line);
-                let command = if self.state.pending_command_text_from_protocol {
-                    self.state.pending_command_text.clone()
+                let unverified =
+                    self.state.pending_command_text_from_protocol && self.state.unverified_nonce;
+                let command = if event.command.is_some() {
+                    event.command.clone()
+                } else if self.state.pending_command_text_from_protocol {
+                    self.state.pending_command_text.take()
                 } else {
                     extract_command_from_visible_buffer(
                         term,
                         self.state.command_start,
+                        &self.state.excluded,
                         TerminalCommandPosition {
                             line: event.line,
                             column: event.col,
                         },
                     )
                 };
-                let mark = self.create_shell_integrated_mark(
+                let mut mark = self.create_shell_integrated_mark(
+                    CommandGrid::capture(term),
                     command,
+                    unverified,
                     start_line,
                     command_line,
                     TerminalCommandPosition {
@@ -712,9 +1016,16 @@ impl TerminalShellIntegration {
                         column: event.col,
                     },
                 );
-                self.state.active_command_id = Some(mark.command_id.clone());
+                let active = std::sync::Arc::from(mark.command_id.as_str());
+                if let Some(grid) = &mut mark.grid {
+                    grid.running = Some(std::sync::Arc::downgrade(&active));
+                }
+                self.store_mark(&mark);
+                self.state.active_command_id = Some(active);
                 self.state.active_start_line = Some(start_line);
                 self.state.prompt_start = None;
+                self.state.command_start = None;
+                self.state.excluded.clear();
                 command_events.push(TerminalCommandMarkEvent::Created(mark));
             }
             ShellIntegrationEventKind::CommandEnd => {
@@ -766,16 +1077,21 @@ impl TerminalShellIntegration {
 
     fn create_shell_integrated_mark(
         &mut self,
+        grid: CommandGrid,
         command: Option<String>,
+        unverified: bool,
         start_line: usize,
         command_line: usize,
         output_start: TerminalCommandPosition,
     ) -> TerminalCommandMark {
-        self.next_command_sequence = self.next_command_sequence.saturating_add(1);
+        // Several panes may start commands in the same millisecond.
+        static NEXT_COMMAND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let sequence = NEXT_COMMAND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let now = now_millis();
-        let mark = TerminalCommandMark {
-            command_id: format!("term-cmd-{}-{}", now, self.next_command_sequence),
-            command,
+        TerminalCommandMark {
+            command_id: format!("term-cmd-{now}-{sequence}"),
+            command: command.map(Into::into),
+            grid: Some(grid),
             start_line,
             command_line: command_line.max(start_line),
             command_line_clipped: false,
@@ -788,17 +1104,31 @@ impl TerminalShellIntegration {
             duration_ms: None,
             detection_source: TerminalCommandMarkDetectionSource::ShellIntegration,
             submitted_by: None,
-            confidence: TerminalCommandMarkConfidence::High,
+            confidence: if unverified {
+                TerminalCommandMarkConfidence::Medium
+            } else {
+                TerminalCommandMarkConfidence::High
+            },
             output_confidence: TerminalCommandMarkConfidence::Unknown,
             stale: false,
             started_at: self.state.started_at.unwrap_or(now),
             finished_at: None,
-        };
-        self.marks.push(mark.clone());
-        if self.marks.len() > MAX_MARKS {
-            self.marks.drain(0..self.marks.len() - MAX_MARKS);
         }
-        mark
+    }
+
+    fn store_mark(&mut self, mark: &TerminalCommandMark) {
+        if self.marks.len() == MAX_MARKS {
+            // Bookmarks may outnumber the ring while a long command is running.
+            let running = self.marks.front().is_some_and(|old| {
+                self.state.active_command_id.as_deref() == Some(old.command_id.as_str())
+            });
+            if let Some(old) = self.marks.remove(usize::from(running)) {
+                self.reflow.forget(&old.command_id);
+            }
+        }
+        let mut stored = mark.clone();
+        stored.store_at_origin(self.mark_origin);
+        self.marks.push_back(stored);
     }
 
     fn close_active_mark_before(
@@ -826,7 +1156,12 @@ impl TerminalShellIntegration {
         let mark = self
             .marks
             .iter_mut()
-            .find(|mark| mark.command_id == command_id && !mark.is_closed)?;
+            .rev()
+            .find(|mark| mark.command_id == command_id.as_ref() && !mark.is_closed)?;
+        if let Some(grid) = &mut mark.grid {
+            grid.running = None;
+        }
+        mark.trim_history(self.mark_origin);
         mark.is_closed = true;
         mark.closed_by = Some(closed_by);
         let valid_range = mark.output_start.is_some_and(|start| boundary >= start);
@@ -842,7 +1177,9 @@ impl TerminalShellIntegration {
         mark.finished_at = Some(now);
         mark.duration_ms = Some(now.saturating_sub(mark.started_at));
         self.state.active_start_line = None;
-        Some(mark.clone())
+        let closed = mark.clone();
+        mark.store_at_origin(self.mark_origin);
+        Some(closed)
     }
 }
 
@@ -857,11 +1194,15 @@ fn is_absolute_remote_cwd(path: &str) -> bool {
 fn parse_shell_integration_event(
     source: ShellIntegrationSource,
     data: &str,
+    sequence: &str,
+    args: &str,
+    command: Option<String>,
     position: TerminalCommandPosition,
 ) -> Option<ShellIntegrationEvent> {
-    let (sequence, args) = split_sequence(data);
-    let kind = match (source, sequence.as_str()) {
-        (_, "A") => ShellIntegrationEventKind::PromptStart,
+    let kind = match (source, sequence) {
+        (_, "A") | (ShellIntegrationSource::Osc133, "N" | "P") => {
+            ShellIntegrationEventKind::PromptStart
+        }
         (_, "B") => ShellIntegrationEventKind::CommandStart,
         (ShellIntegrationSource::Osc133, "C") => ShellIntegrationEventKind::OutputStart,
         (ShellIntegrationSource::Osc133, "D") => ShellIntegrationEventKind::CommandEnd,
@@ -869,25 +1210,18 @@ fn parse_shell_integration_event(
         (ShellIntegrationSource::Osc633, "D") => ShellIntegrationEventKind::CommandEnd,
         _ => return None,
     };
-    let command = match (source, sequence.as_str()) {
-        // Fish exposes the submitted command as a percent-encoded C property.
-        (ShellIntegrationSource::Osc133, "C") => args
-            .iter()
-            .find_map(|arg| arg.strip_prefix("cmdline_url="))
-            .and_then(percent_decode)
-            .and_then(sanitize_shell_integration_command_text),
-        _ => None,
+    let exit_code = if kind == ShellIntegrationEventKind::CommandEnd {
+        args.split(';').next()?.trim().parse::<i32>().ok()
+    } else {
+        None
     };
-    let exit_code = (kind == ShellIntegrationEventKind::CommandEnd)
-        .then(|| parse_exit_code(&args))
-        .flatten();
 
     Some(ShellIntegrationEvent {
         kind,
         source,
         line: position.line,
         col: position.column,
-        sequence,
+        sequence: sequence.to_owned(),
         raw: data.to_string(),
         command,
         exit_code,
@@ -895,16 +1229,30 @@ fn parse_shell_integration_event(
 }
 
 fn parse_osc7_cwd(data: &str) -> Option<(String, Option<String>)> {
+    if let Some(raw) = data.strip_prefix("kitty-shell-cwd://") {
+        // Kitty writes the literal PWD, including literal percent sequences.
+        let (host, path) = raw.split_at(raw.find('/')?);
+        if host.len() > 255 || raw.chars().any(char::is_control) {
+            return None;
+        }
+        return Some((path.to_owned(), (!host.is_empty()).then(|| host.to_owned())));
+    }
+    if !data.starts_with("file://") && !is_absolute_remote_cwd(data) {
+        return None;
+    }
     parse_cwd_payload(data)
 }
 
 fn parse_osc633_cwd(data: &str) -> Option<(String, Option<String>)> {
-    let (sequence, args) = split_sequence(data);
-    if sequence != "P" {
-        return None;
+    let raw = data
+        .strip_prefix("P;")?
+        .split(';')
+        .find_map(|arg| arg.strip_prefix("Cwd="))?;
+    if raw.contains("\\x") || raw.contains("\\\\") {
+        let cwd = decode_osc633_text(raw)?;
+        return (!cwd.is_empty() && !cwd.chars().any(char::is_control)).then_some((cwd, None));
     }
-    args.iter()
-        .find_map(|arg| arg.strip_prefix("Cwd=").and_then(parse_cwd_payload))
+    parse_cwd_payload(raw)
 }
 
 fn parse_osc1337_cwd(data: &str) -> Option<(String, Option<String>)> {
@@ -949,24 +1297,13 @@ fn parse_cwd_payload(data: &str) -> Option<(String, Option<String>)> {
     let cwd = percent_decode(data)?;
     // Preserve historical raw-path handling used by OSC 633/1337 producers;
     // strict URI validation above applies to the new remote OSC 7 package.
-    (!cwd.is_empty()).then_some((cwd, None))
-}
-
-fn split_sequence(data: &str) -> (String, Vec<String>) {
-    let mut parts = data.split(';');
-    let sequence = parts.next().unwrap_or_default().to_string();
-    let args = parts.map(ToOwned::to_owned).collect();
-    (sequence, args)
+    (!cwd.is_empty() && !cwd.chars().any(char::is_control)).then_some((cwd, None))
 }
 
 fn parse_key_value_fields(data: &str) -> Vec<(&str, &str)> {
     data.split(';')
         .filter_map(|field| field.split_once('='))
         .collect()
-}
-
-fn parse_exit_code(args: &[String]) -> Option<i32> {
-    args.first()?.trim().parse::<i32>().ok()
 }
 
 fn sanitize_shell_integration_command_text(value: String) -> Option<String> {
@@ -979,8 +1316,93 @@ fn sanitize_shell_integration_command_text(value: String) -> Option<String> {
             || (0x0e..=0x1f).contains(&code)
             || code == 0x7f)
     });
-    let value = value.trim().to_string();
-    (!value.is_empty() && value.len() <= MAX_COMMAND_TEXT_LENGTH).then_some(value)
+    let len = value.trim().len();
+    if !(1..=MAX_COMMAND_TEXT_LENGTH).contains(&len) {
+        return None;
+    }
+    let start = value.len() - value.trim_start().len();
+    value.truncate(start + len);
+    value.drain(..start);
+    Some(std::mem::take(&mut *value))
+}
+
+// Decode the single %q word used by Kitty, without expansion or execution.
+fn decode_shell_quoted(raw: &str) -> Option<(String, &str)> {
+    let mut bytes = raw.bytes().peekable();
+    let mut out = Zeroizing::new(Vec::with_capacity(raw.len().min(MAX_COMMAND_TEXT_LENGTH)));
+    let mut quote = None;
+    let mut ansi = false;
+    while let Some(b) = bytes.next() {
+        if b == b';' && quote.is_none() {
+            break;
+        }
+        if raw.len() - bytes.len() > MAX_COMMAND_TEXT_LENGTH * 4 {
+            return None;
+        }
+        match b {
+            b'$' if quote.is_none() && bytes.peek() == Some(&b'\'') => {
+                quote = bytes.next();
+                ansi = true;
+            }
+            b'\'' | b'"' if quote.is_none() => quote = Some(b),
+            _ if quote == Some(b) => {
+                quote = None;
+                ansi = false;
+            }
+            b'\\' if ansi => match bytes.next()? {
+                b'n' => out.push(b'\n'),
+                b't' => out.push(b'\t'),
+                b'r' => out.push(b'\r'),
+                escaped @ (b'\\' | b'\'' | b'"' | b'?') => out.push(escaped),
+                b'a' | b'b' | b'e' | b'E' | b'f' | b'v' => (),
+                kind @ (b'x' | b'u' | b'U' | b'0'..=b'7') => {
+                    let (base, width) = match kind {
+                        b'x' => (16, 2),
+                        b'u' => (16, 4),
+                        b'U' => (16, 8),
+                        _ => (8, 3),
+                    };
+                    let mut n = (kind as char).to_digit(base);
+                    for _ in usize::from(n.is_some())..width {
+                        let Some(digit) = bytes.peek().and_then(|b| (*b as char).to_digit(base))
+                        else {
+                            break;
+                        };
+                        bytes.next();
+                        n = Some(n.unwrap_or(0) * base + digit);
+                    }
+                    if matches!(kind, b'u' | b'U') {
+                        out.extend_from_slice(
+                            char::from_u32(n?)?.encode_utf8(&mut [0; 4]).as_bytes(),
+                        );
+                    } else {
+                        out.push(u8::try_from(n?).ok()?);
+                    }
+                }
+                _ => return None,
+            },
+            b'\\' if quote != Some(b'\'') => {
+                let next = bytes.next()?;
+                if quote == Some(b'"') && !matches!(next, b'\\' | b'"' | b'$' | 96) {
+                    out.push(b'\\');
+                }
+                out.push(next);
+            }
+            _ => out.push(b),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    Some((decoded_string(out)?, &raw[raw.len() - bytes.len()..]))
+}
+
+fn decoded_string(mut bytes: Zeroizing<Vec<u8>>) -> Option<String> {
+    String::from_utf8(std::mem::take(&mut *bytes))
+        .map_err(|err| {
+            drop(Zeroizing::new(err.into_bytes()));
+        })
+        .ok()
 }
 
 fn decode_osc633_text(raw: &str) -> Option<String> {
@@ -1004,7 +1426,7 @@ fn decode_osc633_text(raw: &str) -> Option<String> {
             _ => return None,
         }
     }
-    std::str::from_utf8(&bytes).ok().map(str::to_owned)
+    decoded_string(bytes)
 }
 
 fn percent_decode(raw: &str) -> Option<String> {
@@ -1039,7 +1461,10 @@ pub(crate) fn cursor_position<T: EventListener>(term: &Term<T>) -> TerminalComma
     }
 }
 
-fn prompt_block_start_line<T: EventListener>(term: &Term<T>, command_line: usize) -> usize {
+pub(crate) fn prompt_block_start_line<T: EventListener>(
+    term: &Term<T>,
+    command_line: usize,
+) -> usize {
     if !is_likely_prompt_input_line(&line_text(term, command_line)) {
         return command_line;
     }
@@ -1058,15 +1483,18 @@ fn prompt_block_start_line<T: EventListener>(term: &Term<T>, command_line: usize
 fn extract_command_from_visible_buffer<T: EventListener>(
     term: &Term<T>,
     command_start: Option<TerminalCommandPosition>,
+    excluded: &[(TerminalCommandPosition, TerminalCommandPosition)],
     output_start: TerminalCommandPosition,
 ) -> Option<String> {
     let start = command_start?;
-    sanitize_shell_integration_command_text(text_between_positions(
+    sanitize_shell_integration_command_text(text_between_excluding(
         term,
         start,
         output_start,
         MAX_COMMAND_TEXT_LENGTH,
         MAX_COMMAND_TEXT_LENGTH + 1,
+        excluded,
+        None,
     ))
 }
 
@@ -1074,18 +1502,37 @@ pub(crate) fn text_between_positions<T: EventListener>(
     term: &Term<T>,
     start: TerminalCommandPosition,
     end: TerminalCommandPosition,
+    prefix: Option<&str>,
+) -> String {
+    text_between_excluding(term, start, end, usize::MAX, usize::MAX, &[], prefix)
+}
+
+fn text_between_excluding<T: EventListener>(
+    term: &Term<T>,
+    start: TerminalCommandPosition,
+    end: TerminalCommandPosition,
     max_lines: usize,
     max_bytes: usize,
+    excluded: &[(TerminalCommandPosition, TerminalCommandPosition)],
+    prefix: Option<&str>,
 ) -> String {
+    let mut text = String::new();
+    if let Some(command) = prefix {
+        text.push_str(command);
+    }
     if end <= start {
-        return String::new();
+        return text;
     }
     let scrollback = term.total_lines().saturating_sub(term.screen_lines());
     let last_line = end
         .line
         .saturating_sub(usize::from(end.column == 0))
         .min(term.total_lines().saturating_sub(1));
-    let mut text = String::new();
+    let prefix_len = text.len();
+    if prefix_len > 0 && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let output_start = text.len();
     for line in start.line..=last_line {
         if line - start.line >= max_lines || text.len() >= max_bytes {
             break;
@@ -1097,37 +1544,38 @@ pub(crate) fn text_between_positions<T: EventListener>(
         } else {
             term.columns()
         };
-        let mut segment = Zeroizing::new(String::new());
-        for cell in row.iter().take(last_col).skip(first_col) {
-            if cell
-                .flags
-                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-            {
+        let segment = text.len();
+        for (column, cell) in row.iter().enumerate().take(last_col).skip(first_col) {
+            let at = TerminalCommandPosition { line, column };
+            if excluded.iter().any(|(from, to)| *from <= at && at < *to) {
                 continue;
             }
-            segment.push(if cell.c == '\0' { ' ' } else { cell.c });
-            for ch in cell.zerowidth().into_iter().flatten() {
-                segment.push(*ch);
+            if cell.flags.intersects(
+                Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER | Flags::MULTI_SPACER,
+            ) {
+                continue;
+            }
+            let base = if cell.c == '\0' { ' ' } else { cell.c };
+            for ch in std::iter::once(base).chain(cell.zerowidth().into_iter().flatten().copied()) {
+                if text.len() + ch.len_utf8() > max_bytes {
+                    return text;
+                }
+                text.push(ch);
             }
         }
         let wrapped = row
             .cell(oxideterm_terminal_engine::index::Column(term.columns() - 1))
             .flags
             .contains(Flags::WRAPLINE);
-        let segment = if wrapped {
-            segment.as_str()
-        } else {
-            segment.trim_end()
-        };
-        for ch in segment.chars() {
-            if text.len() + ch.len_utf8() > max_bytes {
-                return text;
-            }
-            text.push(ch);
+        if !wrapped {
+            text.truncate(segment + text[segment..].trim_end().len());
         }
         if line < last_line && !wrapped && text.len() < max_bytes {
             text.push('\n');
         }
+    }
+    if text.len() == output_start {
+        text.truncate(prefix_len);
     }
     text
 }
@@ -1145,10 +1593,9 @@ pub(crate) fn line_text<T: EventListener>(term: &Term<T>, absolute_line: usize) 
     let row = &grid[Line(line)];
     let mut text = String::new();
     for cell in row.iter().take(term.columns()) {
-        if cell
-            .flags
-            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-        {
+        if cell.flags.intersects(
+            Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER | Flags::MULTI_SPACER,
+        ) {
             continue;
         }
         text.push(if cell.c == '\0' { ' ' } else { cell.c });
@@ -1156,7 +1603,8 @@ pub(crate) fn line_text<T: EventListener>(term: &Term<T>, absolute_line: usize) 
             text.push(*ch);
         }
     }
-    text.trim_end().to_string()
+    text.truncate(text.trim_end().len());
+    text
 }
 
 fn is_likely_prompt_input_line(text: &str) -> bool {

@@ -9,7 +9,8 @@
       "git": "Trạng thái Git",
       "project": "Tác vụ dự án",
       "latency": "Độ trễ SSH",
-      "search": "Tìm kiếm"
+      "search": "Tìm kiếm",
+      "hide_bar": "Ẩn thanh dưới terminal"
     },
     "function_key_confirm": "Gửi nội dung chương trình đã gán cho phím chức năng này? Lệnh có thể chạy ngay lập tức.",
     "function_key_send": "Gửi một lần",
@@ -160,7 +161,9 @@
       "copy_edit_submenu": "Sao chép & chỉnh sửa",
       "commands_submenu": "Khối lệnh",
       "session_view_submenu": "Phiên & hiển thị",
-      "encoding_submenu": "Mã hóa"
+      "encoding_submenu": "Mã hóa",
+      "copy_redacted": "Sao chép đã ẩn danh",
+      "toggle_command_bar": "Thanh dưới terminal"
     },
     "modem": {
       "timeout": "Thiết bị bên kia không phản hồi kịp thời. Hãy khởi động chương trình truyền tệp trên thiết bị đó rồi thử lại.",
@@ -793,6 +796,7 @@
       "section_view": "Hiển thị",
       "section_rules": "Quy tắc",
       "timestamps": "Dấu thời gian dòng",
+      "line_numbers": "Số dòng",
       "long_line": "Xem dòng dài",
       "back": "Quay lại",
       "emulation_submenu": "Chế độ thiết bị đầu cuối",

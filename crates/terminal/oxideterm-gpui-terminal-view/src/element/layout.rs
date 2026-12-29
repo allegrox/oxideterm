@@ -55,14 +55,30 @@ pub fn search_scrollbar_markers(
     track_height: f32,
     selected_match: Option<usize>,
 ) -> Vec<(f32, bool)> {
+    line_markers(
+        matches.iter().map(|hit| hit.line),
+        history,
+        viewport_rows,
+        track_height,
+        selected_match,
+    )
+}
+
+pub(super) fn line_markers(
+    lines: impl Iterator<Item = i32>,
+    history: usize,
+    viewport_rows: usize,
+    track_height: f32,
+    selected_match: Option<usize>,
+) -> Vec<(f32, bool)> {
     let total_lines = history.saturating_add(viewport_rows);
-    if total_lines == 0 || track_height <= 0.0 || matches.is_empty() {
+    if total_lines == 0 || track_height <= 0.0 {
         return Vec::new();
     }
     let mut positions = std::collections::BTreeMap::new();
-    for (index, found) in matches.iter().enumerate() {
+    for (index, line) in lines.enumerate() {
         // Positions are non-negative, so bit order is also numeric order.
-        let key = marker_top(found.line, history, viewport_rows, track_height).to_bits();
+        let key = marker_top(line, history, viewport_rows, track_height).to_bits();
         *positions.entry(key).or_insert(false) |= selected_match == Some(index);
     }
     positions
@@ -170,23 +186,20 @@ pub fn search_match_rects_for_rows(
     let Some(query) = query.filter(|query| !query.is_empty()) else {
         return Vec::new();
     };
-    let query_len = query.chars().count();
-    if query_len == 0 {
-        return Vec::new();
-    }
-
     let mut rects = Vec::new();
     for row_index in rows {
-        let Some(row) = snapshot.lines.get(row_index) else {
-            continue;
-        };
-        let text = row.text();
-        for start_byte in text.match_indices(query).map(|(index, _)| index) {
-            let start_col = text[..start_byte].chars().count();
-            if start_col >= snapshot.cols {
+        if row_index >= snapshot.lines.len() {
+            break;
+        }
+        let line =
+            crate::highlight::build_line_with_context(snapshot, row_index..row_index + 1, None);
+        for (start, matched) in line.text.match_indices(query) {
+            let anchors = line.bytes(start..start + matched.len());
+            let (Some(first), Some(last)) = (anchors.first(), anchors.last()) else {
                 continue;
-            }
-            let cells = query_len.min(snapshot.cols.saturating_sub(start_col));
+            };
+            let start_col = first.col;
+            let cells = last.col + last.cells - start_col;
             rects.push(TerminalRect {
                 row: row_index,
                 col: start_col,

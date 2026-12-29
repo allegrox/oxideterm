@@ -110,6 +110,7 @@ pub struct ConnectionFlowEntity {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConnectionFlowEvent {
     ConnectionFormClosed,
+    LoginInputFocusChanged,
     WorkerResultsReady,
     ModalBoundaryChanged,
     /// The host renders container engine socket permission failures as an
@@ -886,6 +887,7 @@ impl ConnectionFlowEntity {
 
     pub fn focus_form_input(&mut self, field: crate::NewConnectionField, cx: &mut Context<Self>) {
         if let Some(form) = self.form.form.as_mut() {
+            form.login_editor.variable_menu = false;
             form.field_focused = true;
             form.focused_field = field;
             crate::form_state::clear_connection_selection(form);
@@ -895,6 +897,9 @@ impl ConnectionFlowEntity {
     }
 
     pub(crate) fn clear_form_after_submit(&mut self, cx: &mut Context<Self>) {
+        if self.form.staging_profile {
+            return;
+        }
         let was_open = self.form.form.is_some();
         self.form.clear();
         if was_open {

@@ -263,10 +263,7 @@ fn logical_line_cells(
     let mut row_index = start_row;
     loop {
         let row = snapshot.lines.get(row_index)?;
-        for (col, cell) in row.cells.iter().take(snapshot.cols).enumerate() {
-            if cell.style_origin.leading_wide_spacer() {
-                continue;
-            }
+        for (col, cell) in row.text_cells().take_while(|(col, _)| *col < snapshot.cols) {
             cells.push((
                 TerminalPoint {
                     row: row_index,
@@ -301,10 +298,13 @@ fn url_selection_at_point(
     point: TerminalPoint,
 ) -> Option<TerminalSelection> {
     let mut start = point;
+    let mut offset = 0;
     while let Some(previous) = previous_logical_cell(snapshot, start)
         && is_url_selection_char(snapshot.lines[previous.row].cells[previous.col].ch)
     {
         start = previous;
+        // The URL selection alphabet is ASCII, so each logical cell adds one byte.
+        offset += 1;
     }
 
     let mut end = point;
@@ -315,11 +315,28 @@ fn url_selection_at_point(
     }
 
     let candidate = text_for_logical_range(snapshot, start, end)?;
-    if !candidate.contains("://") {
-        return None;
+    let (prefix, _) = candidate.split_once("://")?;
+    // Map clicks on trailing prose back to the preceding URL. Only the hit
+    // position moves; the scanner still decides which balanced delimiters belong.
+    let offset = crate::links::trim_target(&candidate[..=offset])
+        .len()
+        .saturating_sub(1);
+    // An assignment such as URL=https://... is part of the shell token, not the URL.
+    let range = if prefix.ends_with("http") || prefix.ends_with("https") {
+        crate::links::http_url_ranges(&candidate).find(|range| range.contains(&offset))?
+    } else {
+        let skip = prefix.rfind(['(', '[']).map_or(0, |i| i + 1);
+        let url = crate::links::trim_url_end(&candidate[skip..]);
+        let range = skip..skip + url.len();
+        if !range.contains(&offset) {
+            return None;
+        }
+        range
+    };
+    for _ in 0..range.start {
+        start = next_logical_cell(snapshot, start)?;
     }
-
-    while end != start && is_trailing_url_punctuation(snapshot.lines[end.row].cells[end.col].ch) {
+    for _ in range.end..candidate.len() {
         end = previous_logical_cell(snapshot, end)?;
     }
     end.col = include_trailing_wide_spacer(&snapshot.lines[end.row], end.col);
@@ -355,6 +372,8 @@ fn is_trailing_wide_spacer(row: &oxideterm_terminal_emulator::TerminalRow, col: 
 fn normalize_wide_spacer_col(row: &oxideterm_terminal_emulator::TerminalRow, col: usize) -> usize {
     if is_trailing_wide_spacer(row, col) {
         col - 1
+    } else if let Some(block) = row.cells.get(col).and_then(TerminalCell::sized) {
+        col.saturating_sub(usize::from(block.x))
     } else {
         col
     }
@@ -364,11 +383,10 @@ fn include_trailing_wide_spacer(
     row: &oxideterm_terminal_emulator::TerminalRow,
     col: usize,
 ) -> usize {
-    if row.cells.get(col).is_some_and(|cell| cell.wide) && col + 1 < row.cells.len() {
-        col + 1
-    } else {
-        col
-    }
+    let Some(cell) = row.cells.get(col) else {
+        return col;
+    };
+    (col + cell.span() - 1).min(row.cells.len() - 1)
 }
 
 pub fn previous_logical_cell(
@@ -398,7 +416,7 @@ pub fn previous_logical_cell(
         let row = snapshot.lines.get(candidate.row)?;
         let col = normalize_wide_spacer_col(row, candidate.col);
         let cell = row.cells.get(col)?;
-        if cell.style_origin.leading_wide_spacer() {
+        if cell.is_padding() {
             current = TerminalPoint {
                 row: candidate.row,
                 col,
@@ -420,11 +438,7 @@ pub fn next_logical_cell(
     loop {
         let row = snapshot.lines.get(current.row)?;
         let row_cols = row.cells.len().min(snapshot.cols);
-        let mut col = current.col;
-        if row.cells.get(col).is_some_and(|cell| cell.wide) {
-            // Step past the trailing spacer cell belonging to the current wide glyph.
-            col += 1;
-        }
+        let col = include_trailing_wide_spacer(row, normalize_wide_spacer_col(row, current.col));
         let next = if col + 1 < row_cols {
             TerminalPoint {
                 row: current.row,
@@ -449,7 +463,7 @@ pub fn next_logical_cell(
             .lines
             .get(next.row)
             .and_then(|next_row| next_row.cells.get(next.col))
-            .is_some_and(|cell| cell.style_origin.leading_wide_spacer())
+            .is_some_and(TerminalCell::is_padding)
         {
             current = next;
             continue;
@@ -584,11 +598,12 @@ pub fn cell_text(cell: &TerminalCell) -> String {
 fn text_for_cell_range(cells: &[TerminalCell], start: usize, end: usize) -> String {
     let mut text = String::new();
     for index in start..end.min(cells.len()) {
-        if (index > 0 && cells[index - 1].wide) || cells[index].style_origin.leading_wide_spacer() {
+        if (index > 0 && cells[index - 1].wide) || cells[index].is_padding() {
             // Trailing and row-end leading wide spacers are layout state, not text.
             continue;
         }
-        text.push_str(&cell_text(&cells[index]));
+        text.push(cells[index].ch);
+        text.push_str(cells[index].zerowidth());
     }
     text
 }
@@ -641,11 +656,4 @@ fn is_url_selection_char(ch: char) -> bool {
                 | '~'
                 | '%'
         )
-}
-
-fn is_trailing_url_punctuation(ch: char) -> bool {
-    matches!(
-        ch,
-        '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '>'
-    )
 }

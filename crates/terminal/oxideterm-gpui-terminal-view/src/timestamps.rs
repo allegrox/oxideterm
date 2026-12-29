@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 
 use crate::metrics::terminal_row_timestamp_identity;
-use oxideterm_terminal_emulator::{TerminalRow, TerminalSnapshot};
+pub use oxideterm_settings::TerminalTimestampPrecision;
+use oxideterm_terminal_emulator::TerminalRow;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TerminalRowTimestamp {
@@ -13,14 +14,43 @@ pub struct TerminalRowTimestamp {
 
 impl TerminalRowTimestamp {
     pub fn label(&self) -> String {
+        self.label_with_precision(TerminalTimestampPrecision::Milliseconds)
+    }
+
+    pub fn label_with_precision(&self, precision: TerminalTimestampPrecision) -> String {
+        match precision {
+            TerminalTimestampPrecision::Minutes => self.minutes_label(),
+            TerminalTimestampPrecision::Seconds => self.main_label(),
+            TerminalTimestampPrecision::Milliseconds => {
+                let seconds = self.millis / 1_000;
+                format!(
+                    "{:02}:{:02}:{:02}.{:03}",
+                    seconds / 3_600,
+                    seconds / 60 % 60,
+                    seconds % 60,
+                    self.millis % 1_000
+                )
+            }
+        }
+    }
+
+    pub fn minutes_label(&self) -> String {
+        let seconds = self.millis / 1_000;
+        format!("{:02}:{:02}", seconds / 3_600, seconds / 60 % 60)
+    }
+
+    pub fn main_label(&self) -> String {
         let seconds = self.millis / 1_000;
         format!(
-            "[{:02}:{:02}:{:02}.{:03}]",
+            "{:02}:{:02}:{:02}",
             seconds / 3_600,
             seconds / 60 % 60,
             seconds % 60,
-            self.millis % 1_000
         )
+    }
+
+    pub fn millis_label(&self) -> String {
+        format!(".{:03}", self.millis % 1_000)
     }
 }
 
@@ -31,6 +61,16 @@ pub struct StoredTimestamp {
     millis: u32,
     signature: [u8; 8],
     source_signature: [u8; 8],
+}
+
+impl StoredTimestamp {
+    fn from_row(row: &TerminalRow) -> Option<Self> {
+        Some(Self {
+            millis: row.output_millis()?,
+            signature: row.timestamp_signature?.digest.to_ne_bytes(),
+            source_signature: row.signature.to_ne_bytes(),
+        })
+    }
 }
 
 /// Visual metadata follows the emulator row, independent of viewport coordinates.
@@ -63,6 +103,9 @@ impl TerminalRowTimestampStore {
                 self.entries
                     .get(&key)
                     .copied()
+                    // Fold gaps and logical viewports can include history that
+                    // has never passed through the pane's live frame cache.
+                    .or_else(|| StoredTimestamp::from_row(row))
                     .map(|timestamp| (key, timestamp))
             })
             .collect();
@@ -82,19 +125,7 @@ impl TerminalRowTimestampStore {
     }
 }
 
-pub fn record_timestampable_snapshot_rows(
-    store: &mut TerminalRowTimestampStore,
-    snapshot: &TerminalSnapshot,
-    millis: u32,
-) {
-    record_timestampable_rows(store, &snapshot.lines, millis);
-}
-
-pub fn record_timestampable_rows(
-    store: &mut TerminalRowTimestampStore,
-    rows: &[TerminalRow],
-    millis: u32,
-) {
+pub fn record_timestampable_rows(store: &mut TerminalRowTimestampStore, rows: &[TerminalRow]) {
     for row in rows {
         let key = terminal_row_timestamp_identity(row);
         if key == 0 {
@@ -114,23 +145,19 @@ pub fn record_timestampable_rows(
                     timestamp.source_signature = row.signature.to_ne_bytes();
                     continue;
                 }
-                if let Some(signature) = row.timestamp_signature.map(|s| s.digest) {
-                    if timestamp.signature != signature.to_ne_bytes() {
-                        timestamp.millis = millis;
-                        timestamp.signature = signature.to_ne_bytes();
+                if let Some(next) = StoredTimestamp::from_row(row) {
+                    if timestamp.signature != next.signature {
+                        *timestamp = next;
+                    } else {
+                        timestamp.source_signature = next.source_signature;
                     }
-                    timestamp.source_signature = row.signature.to_ne_bytes();
                 } else {
                     slot.remove();
                 }
             }
             Entry::Vacant(slot) => {
-                if let Some(signature) = row.timestamp_signature.map(|s| s.digest) {
-                    slot.insert(StoredTimestamp {
-                        millis,
-                        signature: signature.to_ne_bytes(),
-                        source_signature: row.signature.to_ne_bytes(),
-                    });
+                if let Some(stamp) = StoredTimestamp::from_row(row) {
+                    slot.insert(stamp);
                 }
             }
         }

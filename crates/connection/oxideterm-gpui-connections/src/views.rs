@@ -51,14 +51,14 @@ mod form;
 pub mod portable_form;
 pub use form::{
     BrowserConnectionCapabilities, ConnectionFormEnvironment, FormCredentialOption, FormKeyAction,
-    FormPluginType, NEW_CONNECTION_TYPE_SIDEBAR_WIDTH, RemoteDesktopPluginStatus,
-    TunnelFormEnvironment, TunnelKind,
+    FormPluginType, NEW_CONNECTION_TYPE_SIDEBAR_WIDTH, PluginFormEnvironment,
+    RemoteDesktopPluginStatus, TunnelFormEnvironment, TunnelKind,
 };
 pub use portable_form::{
     PortableConnectionDraft, PortableConnectionFormEnvironment, PortableConnectionFormEvent,
     PortableConnectionFormView,
 };
 #[cfg(not(target_family = "wasm"))]
-mod ftp;
+pub(crate) mod ftp;
 #[cfg(not(target_family = "wasm"))]
 pub use ftp::{ConnectedFtp, ftp_connection_error};

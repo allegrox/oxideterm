@@ -56,6 +56,9 @@ pub(crate) fn replace_text(
     let Some(form) = state.form.as_mut() else {
         return false;
     };
+    if !text.is_empty() && !protected(field) {
+        form.assign(field.batch_key());
+    }
     if form.selected_field == Some(field) && replacement_range.is_none() {
         // A revealed password may own the old allocation; scrub before replacement.
         connection_field_value_mut(form, field).zeroize();
@@ -89,6 +92,7 @@ pub(crate) fn field_value(form: &NewConnectionForm, field: NewConnectionField) -
     Some(match field {
         NewConnectionField::Name => &form.name,
         NewConnectionField::LocalCwd => &form.local_cwd,
+        NewConnectionField::SqlitePath => &form.sqlite_path,
         NewConnectionField::Host => &form.host,
         NewConnectionField::TunnelTargetHost => &form.tunnel_target_host,
         NewConnectionField::TunnelTargetPort => &form.tunnel_target_port,
@@ -124,6 +128,12 @@ pub(crate) fn field_value(form: &NewConnectionForm, field: NewConnectionField) -
         NewConnectionField::PostConnectCommand => &form.post_connect_command,
         #[cfg(not(target_family = "wasm"))]
         NewConnectionField::LoginExpect => &form.login_editor.current().expect,
+        #[cfg(not(target_family = "wasm"))]
+        NewConnectionField::LoginPreviousPattern => {
+            &form.login_editor.current().history.matcher.pattern
+        }
+        #[cfg(not(target_family = "wasm"))]
+        NewConnectionField::LoginPreviousLines => &form.login_editor.current().lookback,
         #[cfg(not(target_family = "wasm"))]
         NewConnectionField::LoginText => &form.login_editor.current().text,
         #[cfg(not(target_family = "wasm"))]
@@ -246,6 +256,7 @@ fn connection_field_value_mut(
     match field {
         NewConnectionField::Name => &mut form.name,
         NewConnectionField::LocalCwd => &mut form.local_cwd,
+        NewConnectionField::SqlitePath => &mut form.sqlite_path,
         NewConnectionField::Host => &mut form.host,
         NewConnectionField::TunnelTargetHost => &mut form.tunnel_target_host,
         NewConnectionField::TunnelTargetPort => &mut form.tunnel_target_port,
@@ -283,6 +294,12 @@ fn connection_field_value_mut(
         NewConnectionField::PostConnectCommand => &mut form.post_connect_command,
         #[cfg(not(target_family = "wasm"))]
         NewConnectionField::LoginExpect => &mut form.login_editor.current_mut().expect,
+        #[cfg(not(target_family = "wasm"))]
+        NewConnectionField::LoginPreviousPattern => {
+            &mut form.login_editor.current_mut().history.matcher.pattern
+        }
+        #[cfg(not(target_family = "wasm"))]
+        NewConnectionField::LoginPreviousLines => &mut form.login_editor.current_mut().lookback,
         #[cfg(not(target_family = "wasm"))]
         NewConnectionField::LoginText => &mut form.login_editor.current_mut().text,
         #[cfg(not(target_family = "wasm"))]

@@ -132,6 +132,12 @@ impl SettingsControls<'_> {
                         |settings, enabled| settings.host_tools.monitor_enabled = enabled,
                     ),
                     row(
+                        "settings_view.connections.host_tools.quick_monitor",
+                        None,
+                        host_tools.quick_monitor_enabled,
+                        |settings, enabled| settings.host_tools.quick_monitor_enabled = enabled,
+                    ),
+                    row(
                         "settings_view.connections.host_tools.gpu_interval",
                         Some((
                             SettingsSelect::GpuSamplingInterval,
@@ -221,7 +227,7 @@ impl SettingsControls<'_> {
                 ];
                 self.settings_card(
                     "settings_view.connections.host_tools.title",
-                    "settings_view.connections.host_tools.description",
+                    "",
                     self.separated_settings_rows(rows),
                 )
             }
@@ -270,7 +276,7 @@ impl SettingsControls<'_> {
 
         self.setting_row(
             "settings_view.connections.idle_timeout.label",
-            "settings_view.connections.idle_timeout.hint",
+            "",
             control,
             cx,
         )

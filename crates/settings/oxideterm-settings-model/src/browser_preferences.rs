@@ -212,6 +212,10 @@ impl Default for CommandBar {
 struct Rails {
     #[serde(default)]
     hidden_toolbar_items: HiddenToolbarItems,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group_host_tools: Option<bool>,
+    #[serde(default)]
+    pinned_host_tools: Vec<String>,
     #[serde(default)]
     navigation_hidden: bool,
     #[serde(default)]
@@ -243,6 +247,12 @@ struct FileBrowser {
     conflict_action: ConflictAction,
     presentation: SftpPresentationPreference,
     view_mode: SftpSidebarViewMode,
+    #[serde(default)]
+    sort_field: SftpSortFieldPreference,
+    #[serde(default)]
+    sort_direction: SftpSortDirectionPreference,
+    #[serde(default)]
+    sort_case_sensitive: bool,
     session_fraction: f32,
 }
 
@@ -257,6 +267,9 @@ impl From<&SftpSettings> for FileBrowser {
             presentation: s.presentation,
             conflict_action: s.conflict_action,
             view_mode: s.sidebar_view_mode,
+            sort_field: s.sort_field,
+            sort_direction: s.sort_direction,
+            sort_case_sensitive: s.sort_case_sensitive,
             session_fraction: s.sidebar_session_fraction,
         }
     }
@@ -321,6 +334,8 @@ impl BrowserPreferences {
             },
             sidebar_ui: Rails {
                 hidden_toolbar_items: settings.sidebar_ui.hidden_toolbar_items.clone(),
+                group_host_tools: Some(settings.sidebar_ui.group_host_tools),
+                pinned_host_tools: settings.sidebar_ui.pinned_host_tools.clone(),
                 navigation_hidden: settings.sidebar_ui.navigation_hidden,
                 tools_hidden: settings.sidebar_ui.tools_hidden,
                 navigation_floating: settings.sidebar_ui.navigation_floating,
@@ -426,6 +441,10 @@ impl BrowserPreferences {
         bar.quick_commands_confirm_before_run = saved.quick_commands_confirm_before_run;
         bar.quick_commands_show_toast = saved.quick_commands_show_toast;
         settings.sidebar_ui.hidden_toolbar_items = self.sidebar_ui.hidden_toolbar_items;
+        if let Some(grouped) = self.sidebar_ui.group_host_tools {
+            settings.sidebar_ui.group_host_tools = grouped;
+        }
+        settings.sidebar_ui.pinned_host_tools = self.sidebar_ui.pinned_host_tools;
         settings.sidebar_ui.navigation_hidden = self.sidebar_ui.navigation_hidden;
         settings.sidebar_ui.tools_hidden = self.sidebar_ui.tools_hidden;
         settings.sidebar_ui.navigation_floating = self.sidebar_ui.navigation_floating;
@@ -449,6 +468,9 @@ impl BrowserPreferences {
         settings.sftp.presentation = self.sftp.presentation;
         settings.sftp.conflict_action = self.sftp.conflict_action;
         settings.sftp.sidebar_view_mode = self.sftp.view_mode;
+        settings.sftp.sort_field = self.sftp.sort_field;
+        settings.sftp.sort_direction = self.sftp.sort_direction;
+        settings.sftp.sort_case_sensitive = self.sftp.sort_case_sensitive;
         settings.sftp.sidebar_session_fraction = self.sftp.session_fraction.clamp(0.2, 0.75);
     }
 
@@ -504,6 +526,9 @@ mod tests {
         settings.sidebar_ui.active_section = "session_manager".into();
         settings.sftp.presentation = SftpPresentationPreference::Sidebar;
         settings.sftp.sidebar_view_mode = SftpSidebarViewMode::Tree;
+        settings.sftp.sort_field = SftpSortFieldPreference::Modified;
+        settings.sftp.sort_direction = SftpSortDirectionPreference::Desc;
+        settings.sftp.sort_case_sensitive = true;
         settings.sftp.sidebar_session_fraction = 0.6;
         settings.sftp.conflict_action = ConflictAction::Rename;
         let secret = "synthetic-private-marker";
@@ -586,6 +611,12 @@ mod tests {
             SftpPresentationPreference::Sidebar
         );
         assert_eq!(restored.sftp.sidebar_view_mode, SftpSidebarViewMode::Tree);
+        assert_eq!(restored.sftp.sort_field, SftpSortFieldPreference::Modified);
+        assert_eq!(
+            restored.sftp.sort_direction,
+            SftpSortDirectionPreference::Desc
+        );
+        assert!(restored.sftp.sort_case_sensitive);
         assert_eq!(restored.sftp.sidebar_session_fraction, 0.6);
         assert_eq!(restored.sftp.conflict_action, ConflictAction::Rename);
         assert_eq!(restored.custom_themes["custom:night"]["name"], "Night");

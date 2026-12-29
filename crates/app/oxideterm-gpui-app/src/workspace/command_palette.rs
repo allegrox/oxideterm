@@ -491,8 +491,9 @@ impl WorkspaceApp {
             PaletteAction::OpenSerialTerminal => self.open_serial_connection_form(window, cx),
             PaletteAction::DeployPublicKey => {
                 if let Some(node_id) = self
-                    .embedded_sftp_node_id
-                    .clone()
+                    .embedded_sftp
+                    .bound_node()
+                    .cloned()
                     .or_else(|| self.active_ssh_node_id.clone())
                     .filter(|id| {
                         self.node_router
@@ -519,8 +520,9 @@ impl WorkspaceApp {
                 // SFTP follows the configured presentation preference; it is
                 // no longer represented by an independent sidebar section.
                 if let Some(node_id) = self
-                    .embedded_sftp_node_id
-                    .clone()
+                    .embedded_sftp
+                    .bound_node()
+                    .cloned()
                     .or_else(|| self.active_ssh_node_id.clone())
                 {
                     self.open_sftp_tab(node_id, window, cx);
@@ -533,8 +535,9 @@ impl WorkspaceApp {
                     return;
                 }
                 if let Some(node_id) = self
-                    .embedded_sftp_node_id
-                    .clone()
+                    .embedded_sftp
+                    .bound_node()
+                    .cloned()
                     .or_else(|| self.active_ssh_node_id.clone())
                 {
                     self.open_sftp_console_for_node(node_id, None, window, cx);
@@ -550,6 +553,8 @@ impl WorkspaceApp {
             PaletteAction::OpenTopology => self.open_topology_tab(window, cx),
             PaletteAction::OpenPluginManager => self.open_plugin_manager_tab(window, cx),
             PaletteAction::OpenCloudSync => self.open_cloud_sync_tab(window, cx),
+            PaletteAction::OpenSqliteWorkbench => self.open_sqlite_file_picker(window, cx),
+            PaletteAction::CreateSqliteDatabase => self.create_sqlite_database_picker(window, cx),
             PaletteAction::ManageTerminalTriggers => {
                 self.open_terminal_trigger_settings(window, cx)
             }
@@ -593,6 +598,13 @@ impl WorkspaceApp {
             PaletteAction::ShowWelcome => self.open_onboarding_from_palette(Some(window), cx),
             PaletteAction::ShowVersionMigration => self.open_version_migration_from_palette(cx),
             PaletteAction::ShowUiStylePrompt => self.open_modern_ui_prompt_from_palette(cx),
+            PaletteAction::TogglePrivacyCurtain => self.toggle_privacy_curtain(cx),
+            PaletteAction::ToggleScreenCaptureProtection => {
+                self.toggle_screen_capture_protection(cx);
+            }
+            PaletteAction::ToggleTerminalCommandBar => {
+                self.toggle_terminal_command_bar(cx);
+            }
             PaletteAction::RuntimePluginCommand { plugin_id, command } => {
                 self.dispatch_native_plugin_command(plugin_id, command, cx);
             }
@@ -1033,8 +1045,8 @@ impl WorkspaceApp {
             auto_load_hosts: settings.ssh_config.auto_load_hosts,
             sftp_disabled: commands
                 && self
-                    .embedded_sftp_node_id
-                    .as_ref()
+                    .embedded_sftp
+                    .bound_node()
                     .or(self.active_ssh_node_id.as_ref())
                     .is_some_and(|node| !self.node_allows_sftp(node)),
             kermit_available: commands

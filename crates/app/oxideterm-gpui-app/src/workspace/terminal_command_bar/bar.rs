@@ -4,7 +4,7 @@ use oxideterm_gpui_terminal_tools::broadcast::{BroadcastAction, BroadcastHost, B
 
 use super::*;
 use oxideterm_gpui_command_sender::toolbar::{
-    COMMAND_BAR_BG_ALPHA, COMMAND_BAR_BORDER_ALPHA, ToolbarAction,
+    BarButton, Buttons, COMMAND_BAR_BG_ALPHA, COMMAND_BAR_BORDER_ALPHA, ToolbarAction,
 };
 use oxideterm_gpui_terminal_tools::{
     bar::{BarContent, BarEvent, BarHost, CaptureAction, TerminalBar, capture_menu},
@@ -83,24 +83,21 @@ impl WorkspaceApp {
         // inference so local shells that are currently inside SSH show the
         // remote identity consistently in both places.
         let target_label = {
-            let mut raw = self.terminal_command_active_target_label(cx);
-            if !self.privacy_mode
-                && !self.app_lock.locked
-                && let Some(pane) = self.active_pane(cx)
-            {
-                let path =
-                    oxideterm_gpui_terminal::activity::context(&pane.read(cx).program_activity);
-                if !path.is_empty() {
-                    raw.push_str(" · ");
-                    raw.push_str(&path);
-                }
-            }
+            let raw = self.terminal_command_active_target_label(cx);
             if self.privacy_mode {
                 oxideterm_gpui_ui::mask_text_endpoints(&raw)
             } else {
                 raw
             }
         };
+        let program_context = (!self.privacy_mode && !self.app_lock.locked)
+            .then(|| {
+                let pane = self.active_pane(cx)?;
+                let path =
+                    oxideterm_gpui_terminal::activity::context(&pane.read(cx).program_activity);
+                (!path.is_empty()).then_some(path)
+            })
+            .flatten();
         let cwd_display_enabled = self.terminal_current_directory_awareness_enabled()
             && self
                 .settings_store
@@ -183,6 +180,7 @@ impl WorkspaceApp {
         let session_log_active =
             self.active_terminal_session_log_status(cx).state != TerminalSessionLogState::Idle;
         let timestamps_active = self.active_terminal_timestamps_enabled(cx);
+        let line_numbers_active = self.active_terminal_line_numbers_enabled(cx);
         let long_line_view_active = self.active_terminal_long_line_view_enabled(cx);
         let highlight_override_active = self.active_terminal_highlight_override(cx);
         let (encoding_override_active, emulation_override_active, term_type_pending_reconnect) =
@@ -203,6 +201,7 @@ impl WorkspaceApp {
         let options_popover_open = self.is_terminal_options_popover_open();
         let options_has_active_indicator = !options_popover_open
             && (timestamps_active
+                || line_numbers_active
                 || highlight_override_active
                 || remote_integration_pending
                 || encoding_override_active
@@ -221,6 +220,18 @@ impl WorkspaceApp {
             (project_tasks_enabled && self.terminal_tools.read(cx).project_panel_open())
                 .then(|| self.tool_panel(PanelKind::Project, cx).into_any_element()),
         ];
+        let buttons = Buttons::new(
+            &self
+                .settings_store
+                .settings()
+                .sidebar_ui
+                .hidden_toolbar_items
+                .terminal,
+        );
+        let quick_monitor = buttons
+            .shows(BarButton::QuickMonitor)
+            .then(|| self.terminal_quick_monitor(latency, target_label, cx))
+            .flatten();
         TerminalBar {
             tokens: self.tokens,
             i18n: self.i18n.clone(),
@@ -232,15 +243,10 @@ impl WorkspaceApp {
             divider: self.workspace_chrome_divider(),
             host: Box::new(ToolWindow(cx.weak_entity())),
             content: BarContent {
-                buttons: oxideterm_gpui_command_sender::toolbar::Buttons::new(
-                    &self
-                        .settings_store
-                        .settings()
-                        .sidebar_ui
-                        .hidden_toolbar_items
-                        .terminal,
-                ),
+                buttons,
+                quick_monitor,
                 overlays,
+                context: program_context,
                 directory: cwd_supported.then(|| {
                     (
                         cwd_snapshot,
@@ -250,8 +256,6 @@ impl WorkspaceApp {
                 }),
                 git: git_snapshot,
                 project: project_snapshot,
-                target_label,
-                latency,
                 split: split_controls_visible.then_some(can_split),
                 quick,
                 search: self.search_visible(cx),

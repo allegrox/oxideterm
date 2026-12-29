@@ -126,6 +126,7 @@ impl TerminalPane {
         self.clear_terminal_hover(cx);
         self.long_line_view = LongLineViewState::default();
         self.long_line_view.enabled = enabled;
+        self.command_marks_render_cache_dirty = true;
         if enabled && self.long_line_view_active() && self.snapshot.display_offset != 0 {
             self.long_line_view.anchor = LogicalViewportAnchor::Physical {
                 grid_line: -(self.snapshot.display_offset as i32),
@@ -286,6 +287,7 @@ impl TerminalPane {
         }
         self.long_line_view.anchor = view.anchor;
         self.long_line_view.snapshot = Some(view.to_terminal_snapshot(self.snapshot.generation));
+        view.images = Vec::new();
         // Selection-only captures keep the same physical-to-logical mapping.
         if self.long_line_view.clipped.is_some()
             && self.long_line_view.viewport.as_ref().is_none_or(|old| {
@@ -303,6 +305,7 @@ impl TerminalPane {
             self.long_line_view.release_search();
         }
         self.long_line_view.viewport = Some(view);
+        self.command_marks_render_cache_dirty = true;
     }
 
     pub(super) fn long_line_scrollbar(&self) -> Option<TerminalScrollbar> {

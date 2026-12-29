@@ -52,7 +52,8 @@ mod shell_integration;
 mod tmux;
 
 pub use tmux::{
-    TmuxAction, TmuxSeparator, TmuxSeparatorDirection, TmuxSessionInfo, TmuxUiState, TmuxWindowInfo,
+    TmuxAction, TmuxReplyTarget, TmuxSeparator, TmuxSeparatorDirection, TmuxSessionInfo,
+    TmuxUiState, TmuxWindowInfo,
 };
 
 pub use activity::TerminalActivityReceiver;
@@ -102,7 +103,7 @@ pub use oxideterm_terminal_encoding::{
 };
 pub use oxideterm_terminal_engine::clipboard as mime_clipboard;
 pub use oxideterm_terminal_engine::screen::{
-    TERMINAL_EMULATION_MODES, TermMode, TerminalEmulationMode, UnicodeWidthPolicy,
+    ClipboardType, TERMINAL_EMULATION_MODES, TermMode, TerminalEmulationMode, UnicodeWidthPolicy,
 };
 pub use oxideterm_terminal_engine::signals;
 pub use oxideterm_terminal_graphics::GraphicsLimits;
@@ -127,7 +128,7 @@ pub use selection::TerminalSelectionRange;
 pub use oxideterm_ble::BleAdapterGuard;
 pub use session::{
     BLE_GATT_PROPERTY_INDICATE, BLE_GATT_PROPERTY_NOTIFY, BLE_GATT_PROPERTY_READ,
-    BLE_GATT_PROPERTY_WRITE, BLE_GATT_PROPERTY_WRITE_WITHOUT_RESPONSE, InProcessInput,
+    BLE_GATT_PROPERTY_WRITE, BLE_GATT_PROPERTY_WRITE_WITHOUT_RESPONSE, FoldAccess, InProcessInput,
     InProcessOutput, InProcessTerminalHandle, InProcessTerminalSession,
 };
 pub use session::{
@@ -142,7 +143,8 @@ pub use session::{
     TelnetLineEndings, TelnetLoginCredentials, TelnetSessionConfig, TerminalDrainBudget,
     TerminalDrainReport, TerminalMagicKind, TerminalOutputProcessor, TerminalResize,
     TerminalSession, TerminalSessionBackend, TerminalSessionKind, TerminalSessionStatus,
-    ble_device_reservation_label, ble_resolve_profile_to_session, serial_list_ports,
+    ble_device_reservation_label, ble_inspect_discovered_device, ble_resolve_profile_to_session,
+    serial_list_ports,
 };
 pub use shell_completion::{
     LocalShellHistoryFile, TerminalShellParseResult, TerminalShellToken,
@@ -150,7 +152,7 @@ pub use shell_completion::{
     terminal_autosuggest_fuzzy_score, tokenize_terminal_command_line,
 };
 pub use shell_integration::{
-    ShellIntegrationEvent, ShellIntegrationEventKind, ShellIntegrationLifecycleState,
+    CommandGrid, ShellIntegrationEvent, ShellIntegrationEventKind, ShellIntegrationLifecycleState,
     ShellIntegrationSource, ShellIntegrationStatus, TerminalCommandMark,
     TerminalCommandMarkClosedBy, TerminalCommandMarkConfidence, TerminalCommandMarkDetectionSource,
     TerminalCommandMarkEvent, TerminalCommandPosition,

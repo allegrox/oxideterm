@@ -1242,7 +1242,10 @@ impl WorkspaceApp {
             self.connections.notify_manager_input(input, cx);
             return;
         }
-        if matches!(target, WorkspaceImeTarget::NewConnection(_)) {
+        if matches!(target, WorkspaceImeTarget::NewConnection(_))
+            || (matches!(target, WorkspaceImeTarget::PluginControl { .. })
+                && self.plugin_entity.read(cx).connections.form.is_some())
+        {
             self.connections.notify_form_input(cx);
             return;
         }

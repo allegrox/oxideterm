@@ -430,6 +430,7 @@ pub struct RemoteDesktopSessionEntity {
     vnc_files: RemoteDesktopVncFileBrowserState,
     spice: RemoteDesktopSpiceRuntimeState,
     decode: decode::DecodeSession,
+    vnc_performance: Option<oxideterm_remote_desktop::VncPerformance>,
 }
 
 impl RemoteDesktopSessionEntity {
@@ -545,6 +546,7 @@ impl RemoteDesktopSessionEntity {
                 ..RemoteDesktopSpiceRuntimeState::default()
             },
             decode: Default::default(),
+            vnc_performance: None,
         }
     }
 
@@ -624,12 +626,6 @@ impl RemoteDesktopWorkspaceEntity {
                         .as_mut()
                         .and_then(RemoteDesktopWorkerOwner::close_and_take_thread);
                     session.shutdown(None, cx);
-                    session.worker_generation =
-                        next_remote_desktop_worker_generation(session.worker_generation);
-                    session.state.apply_event(RemoteDesktopHelperEvent::Status {
-                        status: RemoteDesktopSessionStatus::Disconnected,
-                        message: None,
-                    });
                     cx.notify();
                     worker_thread
                 })
@@ -649,12 +645,6 @@ impl RemoteDesktopWorkspaceEntity {
             }
             session.update(cx, |session, cx| {
                 session.shutdown(None, cx);
-                session.worker_generation =
-                    next_remote_desktop_worker_generation(session.worker_generation);
-                session.state.apply_event(RemoteDesktopHelperEvent::Status {
-                    status: RemoteDesktopSessionStatus::Disconnected,
-                    message: None,
-                });
                 cx.notify();
             });
         }

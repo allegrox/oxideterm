@@ -55,6 +55,7 @@ pub struct LogicalPhysicalSegment {
 
 #[derive(Clone, Debug)]
 pub struct LogicalDisplayRow {
+    pub output_millis: Option<u32>,
     pub segments: Range<usize>,
     pub total_width: usize,
     pub kind: LogicalRowKind,
@@ -98,6 +99,8 @@ pub struct LogicalViewport {
     /// Inclusive physical coordinates, before horizontal clipping.
     pub selection: Option<TerminalSelectionRange>,
     pub inspected_segments: usize,
+    pub images: Vec<crate::TerminalImageSnapshot>,
+    visible_cols: usize,
 }
 
 struct Span {
@@ -359,6 +362,8 @@ pub fn capture_logical_viewport_from_term<T: EventListener>(
         mode,
         selection,
         inspected_segments: planner.seen.len(),
+        images: Vec::new(),
+        visible_cols: request.visible_cols,
     };
     let blank = Cell::default();
     for span in spans {
@@ -426,6 +431,7 @@ pub fn capture_logical_viewport_from_term<T: EventListener>(
         }
         view.max_logical_cols = view.max_logical_cols.max(width);
         view.rows.push(LogicalDisplayRow {
+            output_millis: planner.seen[&first].output_millis(),
             segments: segment_start..view.segments.len(),
             total_width: width,
             kind: span.kind,
@@ -448,7 +454,87 @@ pub fn capture_logical_viewport_from_term<T: EventListener>(
     view
 }
 
+pub fn capture_logical_viewport_with_graphics<T: EventListener>(
+    term: &Term<T>,
+    palette: &TerminalPalette,
+    request: LogicalViewportRequest,
+    graphics: &crate::TerminalGraphicsState,
+) -> LogicalViewport {
+    let mut view = capture_logical_viewport_from_term(term, palette, request);
+    view.images = graphics.view().images_from(
+        i64::from(view.physical_top_line),
+        view.segments.len(),
+        view.physical_cols,
+        term.visible_graphics_page(),
+    );
+    crate::graphics::resolve_sixel_backgrounds(&mut view.images, palette, term.colors());
+    view
+}
+
 impl LogicalViewport {
+    // Only the snapshot needs the projected strips. Keep pixel owners shared,
+    // and do the coordinate work after the session guard has been released.
+    fn display_images(&self) -> Vec<crate::TerminalImageSnapshot> {
+        let mut images = Vec::with_capacity(self.images.len());
+        for image in &self.images {
+            let end = image
+                .row
+                .saturating_add(image.rows.saturating_sub(image.clipped_rows))
+                .min(self.segments.len());
+            let mut start = image.row;
+            while start < end {
+                let segment = &self.segments[start];
+                let Some((row_index, _)) = self.locate(segment.grid_line) else {
+                    break;
+                };
+                let row = &self.rows[row_index];
+                let pinned = row.kind == LogicalRowKind::ActivePhysical;
+                let mut next = start + 1;
+                // Adjacent unwrapped rows with the same translation need just one draw.
+                if row.segments.len() == 1 {
+                    while next < end
+                        && self.rows.get(row_index + next - start).is_some_and(|r| {
+                            r.segments.len() == 1
+                                && r.visible_col_start == row.visible_col_start
+                                && (r.kind == LogicalRowKind::ActivePhysical) == pinned
+                        })
+                    {
+                        next += 1;
+                    }
+                }
+                let mut strip = image.clone();
+                let width = if row.segments.end > start + 1 {
+                    segment.width
+                } else {
+                    self.physical_cols
+                };
+                if strip.clip_to_cells(start, next, width) {
+                    let shift = segment.logical_start_col as i64 - row.visible_col_start as i64;
+                    if let Some(k) = &mut strip.kitty {
+                        k.column_offset += shift;
+                    }
+                    if let Some(s) = &mut strip.sixel {
+                        s.column_offset += shift;
+                    }
+                    let origin = row_index + image.row;
+                    let hidden = start + image.clipped_rows;
+                    strip.row = origin.saturating_sub(hidden);
+                    strip.clipped_rows = hidden.saturating_sub(origin);
+                    let cols = if pinned {
+                        self.physical_cols
+                    } else {
+                        self.visible_cols
+                    };
+                    if strip.clip_to_cells(row_index, row_index + next - start, cols) {
+                        images.push(strip);
+                    }
+                }
+                start = next;
+            }
+        }
+        images
+    }
+
     pub fn visual_to_physical(
         &self,
         display_row: usize,
@@ -510,6 +596,7 @@ impl LogicalViewport {
                 cells: row.cells.clone(),
             };
             line.refresh_signature();
+            line.set_output_millis(row.output_millis);
             lines.push(line);
         }
         TerminalSnapshot {
@@ -526,7 +613,7 @@ impl LogicalViewport {
             lines: lines.into(),
             row_reuse: None,
             logical_context: Vec::new(),
-            images: Vec::new(),
+            images: self.display_images(),
         }
     }
 
@@ -696,6 +783,13 @@ mod tests {
         assert_eq!(view.rows[0].kind, LogicalRowKind::Unwrapped);
         assert_eq!(view.max_logical_cols, 240);
         assert_eq!(text(&view.rows[0]), "234567890");
+        let stamp = term.grid()[Line(0)]
+            .output_millis()
+            .expect("first segment time");
+        assert_eq!(
+            view.to_terminal_snapshot(1).lines[0].output_millis(),
+            Some(stamp)
+        );
         assert_eq!(view.rows[0].segments, 0..4);
     }
 

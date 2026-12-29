@@ -81,7 +81,7 @@ pub use crate::style::{
 };
 pub use layout::*;
 use paint::*;
-pub use paint::{TerminalGhostTextSegment, ghost_text_grid_segments};
+pub use paint::{TerminalGhostTextSegment, TerminalPreedit, ghost_text_grid_segments};
 
 type CursorTrailUpdate = Box<dyn FnMut(&Window, &App) -> Option<TerminalCursorTrail>>;
 
@@ -95,11 +95,43 @@ pub struct TerminalLongLineHorizontalScroll {
     pub pinned_offset_px: Pixels,
 }
 
+/// The fold set only changes on a mapping change, not on every paint.
+#[derive(Clone, Default)]
+pub struct CollapsedCommands {
+    ids: Option<Arc<HashSet<String>>>,
+    digest: u64,
+}
+
+impl From<HashSet<String>> for CollapsedCommands {
+    fn from(ids: HashSet<String>) -> Self {
+        if ids.is_empty() {
+            return Self::default();
+        }
+        let digest = ids.iter().fold(0u64, |acc, id| {
+            let mut item = new_cache_key_hasher();
+            id.hash(&mut item);
+            acc.wrapping_add(item.finish())
+        });
+        Self {
+            ids: Some(Arc::new(ids)),
+            digest,
+        }
+    }
+}
+
+impl CollapsedCommands {
+    fn ids(&self) -> &HashSet<String> {
+        static EMPTY: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
+        self.ids.as_deref().unwrap_or(&EMPTY)
+    }
+}
+
 pub struct TerminalElement<H> {
     long_line_horizontal_scroll: Option<TerminalLongLineHorizontalScroll>,
     scrollbar_override: Option<TerminalScrollbar>,
     display_selection_spans: Option<Vec<TerminalSelectionRange>>,
     scrollbar_search_matches: Option<(Arc<[TerminalSearchMatch]>, Option<usize>)>,
+    folded_search_markers: Option<Arc<[i32]>>,
     snapshot: TerminalSnapshot,
     rendered_images: Vec<TerminalRenderedImage>,
     selection: Option<TerminalSelection>,
@@ -110,7 +142,7 @@ pub struct TerminalElement<H> {
     cursor_visible: bool,
     cursor_layer: Option<gpui::PaintVisibility>,
     cursor_trail: Option<(TerminalCursorTrail, CursorTrailUpdate)>,
-    marked_text: Option<String>,
+    marked_text: Option<Arc<TerminalPreedit>>,
     marked_text_caret_utf16: Option<usize>,
     ghost_text: Option<String>,
     search_query: Option<String>,
@@ -132,11 +164,14 @@ pub struct TerminalElement<H> {
     semantic_classification_signature: u64,
     semantic_style_signature: u64,
     hovered_link: Option<TerminalLinkRange>,
+    privacy_peek_cell: Option<(usize, usize)>,
     detect_file_paths_as_links: bool,
     bidi_enabled: bool,
     input: Option<TerminalElementInput<H>>,
     transparent_background: bool,
     row_timestamps: Option<Arc<TerminalRowTimestampStore>>,
+    timestamp_precision: oxideterm_settings::TerminalTimestampPrecision,
+    line_numbers_enabled: bool,
     layout_cache: Option<Rc<RefCell<TerminalLayoutCache>>>,
     performance_metrics_enabled: bool,
     viewport_rows: usize,
@@ -149,7 +184,7 @@ pub struct TerminalElement<H> {
     scroll_x_offset: Pixels,
     command_mark_gutter_width: f32,
     command_mark_decorations: bool,
-    collapsed_commands: HashSet<String>,
+    collapsed_commands: CollapsedCommands,
     fold_rotations: HashMap<String, f32>,
 }
 
@@ -968,7 +1003,7 @@ impl<H: 'static> TerminalElement<H> {
             cursor_visible,
             cursor_layer: None,
             cursor_trail: None,
-            marked_text,
+            marked_text: marked_text.map(|text| Arc::new(TerminalPreedit::new(text))),
             marked_text_caret_utf16: None,
             search_query,
             search_matches: search_matches.into(),
@@ -977,6 +1012,7 @@ impl<H: 'static> TerminalElement<H> {
             scrollbar_override: None,
             display_selection_spans: None,
             scrollbar_search_matches: None,
+            folded_search_markers: None,
             selection_highlight_query: None,
             selected_search_match,
             command_marks: Arc::from([]),
@@ -993,11 +1029,14 @@ impl<H: 'static> TerminalElement<H> {
             semantic_classification_signature: 0,
             semantic_style_signature: 0,
             hovered_link,
+            privacy_peek_cell: None,
             detect_file_paths_as_links: true,
             bidi_enabled,
             input,
             transparent_background: false,
             row_timestamps: None,
+            timestamp_precision: oxideterm_settings::TerminalTimestampPrecision::Milliseconds,
+            line_numbers_enabled: false,
             ghost_text: None,
             layout_cache: None,
             performance_metrics_enabled: false,
@@ -1011,7 +1050,7 @@ impl<H: 'static> TerminalElement<H> {
             scroll_x_offset: px(0.0),
             command_mark_gutter_width: 0.0,
             command_mark_decorations: true,
-            collapsed_commands: HashSet::new(),
+            collapsed_commands: CollapsedCommands::default(),
             fold_rotations: HashMap::new(),
         }
     }
@@ -1027,6 +1066,11 @@ impl<H: 'static> TerminalElement<H> {
 
     pub fn dilation_settle_row(mut self, row: Option<usize>) -> Self {
         self.dilation_settle_row = row;
+        self
+    }
+
+    pub fn privacy_peek_cell(mut self, cell: Option<(usize, usize)>) -> Self {
+        self.privacy_peek_cell = cell;
         self
     }
 
@@ -1124,6 +1168,11 @@ impl<H: 'static> TerminalElement<H> {
     }
 
     /// Places the composition caret inside the marked text; `None` keeps it at the end.
+    pub fn preedit(mut self, text: Option<Arc<TerminalPreedit>>) -> Self {
+        self.marked_text = text;
+        self
+    }
+
     pub fn marked_text_caret(mut self, caret_utf16: Option<usize>) -> Self {
         self.marked_text_caret_utf16 = caret_utf16;
         self
@@ -1153,11 +1202,11 @@ impl<H: 'static> TerminalElement<H> {
 
     pub fn command_folding(
         mut self,
-        collapsed: HashSet<String>,
+        collapsed: impl Into<CollapsedCommands>,
         decorations: bool,
         fold_rotations: HashMap<String, f32>,
     ) -> Self {
-        self.collapsed_commands = collapsed;
+        self.collapsed_commands = collapsed.into();
         self.command_mark_decorations = decorations;
         self.fold_rotations = fold_rotations;
         self
@@ -1204,6 +1253,11 @@ impl<H: 'static> TerminalElement<H> {
         self.search_matches = matches.into();
         self.selected_search_match = selected;
         self.search_matches_precomputed = true;
+        self
+    }
+
+    pub fn folded_search_markers(mut self, lines: Option<Arc<[i32]>>) -> Self {
+        self.folded_search_markers = lines;
         self
     }
 
@@ -1278,6 +1332,19 @@ impl<H: 'static> TerminalElement<H> {
         self
     }
 
+    pub fn timestamp_precision(
+        mut self,
+        precision: oxideterm_settings::TerminalTimestampPrecision,
+    ) -> Self {
+        self.timestamp_precision = precision;
+        self
+    }
+
+    pub fn line_numbers_enabled(mut self, enabled: bool) -> Self {
+        self.line_numbers_enabled = enabled;
+        self
+    }
+
     pub fn selection_highlight_query(mut self, query: Option<Arc<Zeroizing<String>>>) -> Self {
         self.selection_highlight_query = query;
         self
@@ -1304,6 +1371,9 @@ impl<H: 'static> TerminalElement<H> {
 
     #[allow(dead_code)]
     fn cursor_background(&self) -> Hsla {
+        if let Some(color) = self.snapshot.cursor_background_override() {
+            return to_hsla(color);
+        }
         let color = to_hsla(terminal_color_from_hex(self.theme.header_foreground));
         self.transition_colors.as_ref().map_or(color, |transition| {
             transition.resolve_row_color(
@@ -1378,6 +1448,23 @@ impl<H: crate::TerminalCanvasHost> Element for TerminalElement<H> {
         let paint_started = self.performance_metrics_enabled.then(Instant::now);
         let visible = self.visible_rows_for_bounds(bounds);
         let overlay = self.cursor_overlay(visible.clone());
+        // Layouts can be reused while the remaining duration of a frame
+        // changes. Schedule one wakeup from the live playback samples.
+        if !self.rendered_images.is_empty()
+            && window.is_window_active()
+            && let Some(delay) = self
+                .rendered_images
+                .iter()
+                .filter(|i| {
+                    i.render_image.is_some()
+                        && i.snapshot.row < visible.end
+                        && i.snapshot.row.saturating_add(i.snapshot.rows) > visible.start
+                })
+                .filter_map(|i| i.playback.next)
+                .min()
+        {
+            window.request_animation_frame_after(delay, cx);
+        }
         // Never hold a RefCell borrow while painting or dispatching viewport callbacks.
         let mut layers = self
             .layout_cache
@@ -1412,6 +1499,7 @@ impl<H: crate::TerminalCanvasHost> Element for TerminalElement<H> {
         let had_overlays = !interaction.selections.is_empty()
             || !interaction.selection_matches.is_empty()
             || !interaction.search.rects.is_empty();
+        let old_selection_text = interaction.selection_text;
         interaction.update(self, visible, !same_frame);
         let simple_patch = patch.filter(|_| {
             !had_overlays
@@ -1431,8 +1519,15 @@ impl<H: crate::TerminalCanvasHost> Element for TerminalElement<H> {
         if !self.transparent_background {
             window.paint_quad(fill(bounds, rgb(self.theme.background)));
         }
-        let timestamp_gutter_width =
-            terminal_timestamp_gutter_width(&self.metrics, self.row_timestamps.is_some());
+        let timestamp_gutter_width = terminal_gutter_width(
+            &self.metrics,
+            self.row_timestamps.is_some(),
+            self.timestamp_precision,
+            self.line_numbers_enabled,
+            self.snapshot
+                .scrollback_lines
+                .saturating_add(self.snapshot.rows),
+        );
         let viewport_timestamp_origin =
             bounds.origin + point(px(TERMINAL_CONTENT_PADDING), px(TERMINAL_CONTENT_PADDING));
         // Snap sub-pixel animation offsets to integer device pixels so text
@@ -1551,6 +1646,13 @@ impl<H: crate::TerminalCanvasHost> Element for TerminalElement<H> {
                         && layers.spare_edges.row(row.row) != layers.edges.row(row.row));
             }
         }
+        if old_selection_text != interaction.selection_text {
+            interaction.damage.fill(true);
+        } else if !same_frame && interaction.selection_text.is_some() {
+            for rect in &interaction.selections {
+                interaction.damage[rect.row] = true;
+            }
+        }
         if let Some(ranges) = patch {
             for i in ranges.iter().cloned().flatten() {
                 layers.rows[i] = Arc::downgrade(&layout.cached_rows[i].layout);
@@ -1575,6 +1677,19 @@ impl<H: crate::TerminalCanvasHost> Element for TerminalElement<H> {
                 origin
             }
         };
+        let image_origin = |image: &TerminalImageLayout| {
+            if horizontal.is_none() {
+                return origin;
+            }
+            let s = &image.image.snapshot;
+            let top = s
+                .kitty
+                .as_ref()
+                .map(|k| k.clip_top)
+                .or_else(|| s.sixel.as_ref().map(|r| r.clip_top))
+                .unwrap_or(0);
+            row_origin((s.row + top).saturating_sub(s.clipped_rows))
+        };
         let grid_viewport_width = px((f32::from(bounds.size.width) - grid_gutter_width).max(0.0));
         let viewport_mask_bounds = Bounds::new(
             viewport_timestamp_origin,
@@ -1589,45 +1704,31 @@ impl<H: crate::TerminalCanvasHost> Element for TerminalElement<H> {
                 bounds: viewport_mask_bounds,
             }),
             |window| {
-                if self.row_timestamps.is_some() {
-                    if !layout.timestamp_runs.is_empty() {
-                        window.paint_layer(|window| {
-                            let at = timestamp_origin - point(gutter_shift, px(0.0));
-                            let reuse_timestamp = stable && layers.timestamp_origin == Some(at);
-                            layers.timestamp_origin = Some(at);
-                            layers.timestamps.paint(
-                                window,
-                                1,
-                                |_| reuse_timestamp,
-                                |_, window| {
-                                    paint_text_runs_in_layer(
-                                        &layout.timestamp_runs,
-                                        at,
-                                        &self.metrics,
-                                        gpui::GlyphEdgeEnhancement::None,
-                                        None,
-                                        window,
-                                        cx,
-                                    )
-                                },
-                            );
-                        });
-                    }
-                    let divider_x = viewport_timestamp_origin.x - gutter_shift
-                        + px((TERMINAL_TIMESTAMP_LABEL_CELLS as f32
-                            + TERMINAL_TIMESTAMP_GUTTER_GAP_CELLS / 2.0)
-                            * self.metrics.cell_width_f32());
-                    let divider_bounds = Bounds::new(
-                        point(divider_x, viewport_timestamp_origin.y),
-                        size(
-                            px(1.0),
-                            px(self.viewport_rows as f32 * self.metrics.line_height_f32()),
-                        ),
-                    );
-                    window.paint_quad(fill(
-                        divider_bounds,
-                        rgba((self.theme.foreground << 8) | 0x2e),
-                    ));
+                if (self.row_timestamps.is_some() || self.line_numbers_enabled)
+                    && !layout.timestamp_runs.is_empty()
+                {
+                    let ts_metrics = terminal_timestamp_metrics(&self.metrics);
+                    window.paint_layer(|window| {
+                        let at = timestamp_origin - point(gutter_shift, px(0.0));
+                        let reuse_timestamp = stable && layers.timestamp_origin == Some(at);
+                        layers.timestamp_origin = Some(at);
+                        layers.timestamps.paint(
+                            window,
+                            1,
+                            |_| reuse_timestamp,
+                            |_, window| {
+                                paint_text_runs_in_layer(
+                                    &layout.timestamp_runs,
+                                    at,
+                                    &ts_metrics,
+                                    gpui::GlyphEdgeEnhancement::None,
+                                    None,
+                                    window,
+                                    cx,
+                                )
+                            },
+                        );
+                    });
                 }
             },
         );
@@ -1648,7 +1749,7 @@ impl<H: crate::TerminalCanvasHost> Element for TerminalElement<H> {
                     .iter()
                     .filter(|image| image.image.snapshot.z_index < -1_073_741_824)
                 {
-                    paint_terminal_image(image, origin, &self.metrics, window, cx);
+                    paint_terminal_image(image, image_origin(image), &self.metrics, window);
                 }
                 let live_terminal_background = terminal_background(&self.theme);
                 let transition_colors = self.transition_colors.as_ref();
@@ -1703,7 +1804,7 @@ impl<H: crate::TerminalCanvasHost> Element for TerminalElement<H> {
                     .iter()
                     .filter(|image| (-1_073_741_824..0).contains(&image.image.snapshot.z_index))
                 {
-                    paint_terminal_image(image, origin, &self.metrics, window, cx);
+                    paint_terminal_image(image, image_origin(image), &self.metrics, window);
                 }
                 for rect in &interaction.selection_matches {
                     paint_terminal_rect(rect, row_origin(rect.row), &self.metrics, window);
@@ -1717,11 +1818,16 @@ impl<H: crate::TerminalCanvasHost> Element for TerminalElement<H> {
                         viewport_origin + point(px(0.0), scroll_y_offset),
                         grid_viewport_width,
                         &self.metrics,
+                        &self.theme,
                         self.command_mark_decorations,
                         window,
                     );
                 }
-                for rect in &interaction.selections {
+                for rect in interaction
+                    .explicit_links
+                    .iter()
+                    .chain(&interaction.selections)
+                {
                     paint_terminal_rect(rect, row_origin(rect.row), &self.metrics, window);
                 }
                 if let Some((trail, update)) = cursor_trail {
@@ -1770,6 +1876,14 @@ impl<H: crate::TerminalCanvasHost> Element for TerminalElement<H> {
                                     &cached_row.layout.text_runs,
                                     &mut scratch,
                                     hover,
+                                    interaction.selection_text.map(|color| {
+                                        let spans = &interaction.selections;
+                                        let start =
+                                            spans.partition_point(|r| r.row < cached_row.row);
+                                        let end =
+                                            spans.partition_point(|r| r.row <= cached_row.row);
+                                        (&spans[start..end], color)
+                                    }),
                                     row_origin(cached_row.row),
                                     &self.metrics,
                                     glyph_edge_mode,
@@ -1801,24 +1915,34 @@ impl<H: crate::TerminalCanvasHost> Element for TerminalElement<H> {
                             pinned_origin,
                             &self.metrics,
                             self.cursor_background(),
-                            live_terminal_background,
+                            self.snapshot
+                                .cursor_text_override()
+                                .map(to_hsla)
+                                .unwrap_or(live_terminal_background),
                             window,
                             cx,
                         );
                     });
                 }
                 if let Some(ghost_text) = &overlay.ghost_text {
-                    paint_grid_text_run(ghost_text, pinned_origin, &self.metrics, window, cx);
+                    paint_grid_text_run(ghost_text, None, pinned_origin, &self.metrics, window, cx);
                 }
                 if let Some(marked_text) = &overlay.marked_text {
-                    paint_grid_text_run(marked_text, pinned_origin, &self.metrics, window, cx);
+                    paint_grid_text_run(
+                        marked_text,
+                        self.marked_text.as_deref(),
+                        pinned_origin,
+                        &self.metrics,
+                        window,
+                        cx,
+                    );
                 }
                 for image in layout
                     .images
                     .iter()
                     .filter(|image| image.image.snapshot.z_index >= 0)
                 {
-                    paint_terminal_image(image, origin, &self.metrics, window, cx);
+                    paint_terminal_image(image, image_origin(image), &self.metrics, window);
                 }
                 for rect in &layout.highlight_underlines {
                     paint_terminal_underline(rect, row_origin(rect.row), &self.metrics, window);
@@ -1878,7 +2002,11 @@ impl<H: crate::TerminalCanvasHost> Element for TerminalElement<H> {
                             overlay.cells,
                             pinned_origin,
                             &self.metrics,
-                            self.theme.header_foreground,
+                            self.snapshot
+                                .cursor_background_override()
+                                .map_or(self.theme.header_foreground, |c| {
+                                    u32::from_be_bytes([0, c.r, c.g, c.b])
+                                }),
                             window,
                         );
                     });

@@ -197,6 +197,7 @@ pub enum ConnectionRouteTarget {
 pub enum NewConnectionField {
     Name,
     LocalCwd,
+    SqlitePath,
     Host,
     Port,
     Username,
@@ -244,6 +245,10 @@ pub enum NewConnectionField {
     PostConnectCommand,
     #[cfg(not(target_family = "wasm"))]
     LoginExpect,
+    #[cfg(not(target_family = "wasm"))]
+    LoginPreviousPattern,
+    #[cfg(not(target_family = "wasm"))]
+    LoginPreviousLines,
     #[cfg(not(target_family = "wasm"))]
     LoginText,
     #[cfg(not(target_family = "wasm"))]
@@ -438,7 +443,7 @@ pub fn toggle_remote_desktop_feature(
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct NewConnectionProxyHop {
     pub shared_credential_id: Option<String>,
     pub(crate) login_credential_awaits_endpoint: bool,
@@ -938,6 +943,8 @@ pub enum TerminalLaunchOrigin {
 }
 
 pub struct NewConnectionForm {
+    #[cfg(not(target_family = "wasm"))]
+    pub batch_edit: Option<Box<crate::batch_edit::BatchEdit>>,
     pub terminal_origin: TerminalLaunchOrigin,
     #[cfg(not(target_family = "wasm"))]
     pub discovery_origin: Option<oxideterm_discovery::DiscoveryOrigin>,
@@ -947,6 +954,7 @@ pub struct NewConnectionForm {
     pub(crate) ssh_config_auth: Option<Box<oxideterm_connections::SshImportPolicy>>,
     #[cfg(not(target_family = "wasm"))]
     pub(crate) host_tool_source_node: Option<oxideterm_ssh::NodeId>,
+    pub tunnel_startup: bool,
     pub tunnel_target_host: String,
     pub tunnel_target_port: String,
     pub shared_credential_id: Option<String>,
@@ -957,6 +965,9 @@ pub struct NewConnectionForm {
     pub transport: NewConnectionTransport,
     pub local_profile_id: Option<String>,
     pub local_cwd: String,
+    pub sqlite_profile_id: Option<String>,
+    pub sqlite_path: String,
+    pub sqlite_read_only: bool,
     /// Selects a discovered shell without retaining environment credentials.
     pub local_shell_id: Option<String>,
     pub name: String,
@@ -1175,17 +1186,21 @@ pub struct BleFormState {
     pub instance_id: uuid::Uuid,
     #[cfg(not(target_family = "wasm"))]
     pub open_cancel: Option<tokio_util::sync::DropGuard>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) discovery_cancel: Option<tokio_util::sync::DropGuard>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) scan_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub discovery_section_expanded: Option<bool>,
     pub profile_name: String,
     // Set only when the form edits an existing BLE profile; the save request
     // reuses the stored device identity when no live scan selection is made.
     pub profile_id: Option<String>,
     #[cfg(not(target_family = "wasm"))]
-    pub adapters: Vec<oxideterm_ble::BleAdapterInfo>,
+    pub adapters: std::sync::Arc<Vec<oxideterm_ble::BleAdapterInfo>>,
     pub adapters_loading: bool,
     pub selected_adapter_index: usize,
     #[cfg(not(target_family = "wasm"))]
-    pub devices: Vec<oxideterm_ble::BleDeviceInfo>,
+    pub devices: std::sync::Arc<Vec<oxideterm_ble::BleDeviceInfo>>,
     #[cfg(target_family = "wasm")]
     pub web_device_id: Option<String>,
     #[cfg(target_family = "wasm")]
@@ -1206,7 +1221,9 @@ pub struct BleFormState {
     #[cfg(not(target_family = "wasm"))]
     pub selected_device_id: Option<oxideterm_ble::BlePeripheralId>,
     #[cfg(not(target_family = "wasm"))]
-    pub device_details: Option<oxideterm_ble::BleDeviceDetails>,
+    pub device_details: Option<std::sync::Arc<oxideterm_ble::BleDeviceDetails>>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) service_captions: std::sync::Arc<Vec<(String, String)>>,
     pub inspecting: bool,
     // Inspection failure is scoped to the selected device's expanded row, not
     // the whole form, so switching devices drops it instead of leaking across rows.
@@ -1237,15 +1254,21 @@ impl Default for BleFormState {
             instance_id: uuid::Uuid::new_v4(),
             #[cfg(not(target_family = "wasm"))]
             open_cancel: None,
+            #[cfg(not(target_family = "wasm"))]
+            discovery_cancel: None,
+            #[cfg(not(target_family = "wasm"))]
+            scan_gate: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            service_captions: Default::default(),
             discovery_section_expanded: None,
             profile_name: String::new(),
             profile_id: None,
             #[cfg(not(target_family = "wasm"))]
-            adapters: Vec::new(),
+            adapters: Default::default(),
             adapters_loading: false,
             selected_adapter_index: 0,
             #[cfg(not(target_family = "wasm"))]
-            devices: Vec::new(),
+            devices: Default::default(),
             #[cfg(target_family = "wasm")]
             web_device_id: None,
             #[cfg(target_family = "wasm")]
@@ -1273,6 +1296,29 @@ impl Default for BleFormState {
             write_without_response: true,
             transport_section_expanded: None,
         }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl BleFormState {
+    pub(crate) fn clear_inspection(&mut self) {
+        self.scan_generation += 1;
+        self.discovery_cancel = None;
+        self.inspecting = false;
+        self.device_details = None;
+        self.service_captions = Default::default();
+        self.inspect_error = None;
+        self.selected_service_uuid = None;
+    }
+
+    pub(crate) fn clear_discovery(&mut self) {
+        self.clear_inspection();
+        self.adapters_loading = false;
+        self.scanning = false;
+        self.scan_started = false;
+        self.devices = Default::default();
+        self.adapter_guard = None;
+        self.selected_device_id = None;
     }
 }
 
@@ -1797,7 +1843,10 @@ impl fmt::Debug for NewConnectionForm {
 impl Default for NewConnectionForm {
     fn default() -> Self {
         Self {
+            #[cfg(not(target_family = "wasm"))]
+            batch_edit: None,
             terminal_origin: TerminalLaunchOrigin::Manual,
+            tunnel_startup: false,
             tunnel_target_host: String::new(),
             tunnel_target_port: String::new(),
             shared_credential_id: None,
@@ -1808,6 +1857,9 @@ impl Default for NewConnectionForm {
             local_shell_id: None,
             local_profile_id: None,
             local_cwd: String::new(),
+            sqlite_profile_id: None,
+            sqlite_path: String::new(),
+            sqlite_read_only: true,
             name: String::new(),
             host: String::new(),
             port: SSH_DEFAULT_PORT_TEXT.to_string(),
@@ -2002,6 +2054,37 @@ pub(crate) fn is_container_transport(transport: NewConnectionTransport) -> bool 
 }
 
 impl NewConnectionForm {
+    pub(crate) fn toggle_ssh_channel_strategy(&mut self) {
+        if self.ssh_channel_strategy.requires_dedicated_consumers() {
+            self.ssh_channel_strategy = SshChannelStrategy::Multiplexed;
+            return;
+        }
+        self.ssh_channel_strategy = SshChannelStrategy::DedicatedPerConsumer;
+        // A batch applies this policy to each merged row. Keep independent
+        // forwarding edits intact in the draft so undoing the strategy is lossless.
+        #[cfg(not(target_family = "wasm"))]
+        if self.batch_edit.is_some() {
+            return;
+        }
+        self.agent_forwarding = false;
+        self.x11_forwarding.enabled = false;
+    }
+
+    pub(crate) fn apply_serial_ports(&mut self, ports: Vec<form_model::SerialPortInfo>) {
+        // An empty batch field can stand for several different saved devices.
+        #[cfg(not(target_family = "wasm"))]
+        let choose_default = self.batch_edit.is_none();
+        #[cfg(target_family = "wasm")]
+        let choose_default = true;
+        if choose_default
+            && self.serial_port_path.trim().is_empty()
+            && let Some(port) = ports.first()
+        {
+            self.serial_port_path.clone_from(&port.port_path);
+        }
+        self.serial_ports = ports;
+    }
+
     pub(crate) fn normalized_project_directory(&self) -> Option<String> {
         let path = self.default_project_directory.trim();
         (!path.is_empty()).then(|| path.to_owned())
@@ -2040,6 +2123,19 @@ impl NewConnectionForm {
     }
 
     pub fn unbind_credential_before_endpoint_edit(&mut self, field: NewConnectionField) {
+        // Batch drafts only express intent. Re-evaluate binding ownership on
+        // the merged endpoint, never on an intermediate empty input buffer.
+        #[cfg(not(target_family = "wasm"))]
+        if self.batch_edit.is_some()
+            && !matches!(
+                field,
+                NewConnectionField::JumpHost
+                    | NewConnectionField::JumpPort
+                    | NewConnectionField::JumpUsername
+            )
+        {
+            return;
+        }
         // A bound secret must not follow an edited endpoint without a new selection.
         match field {
             NewConnectionField::Host | NewConnectionField::Port | NewConnectionField::Username

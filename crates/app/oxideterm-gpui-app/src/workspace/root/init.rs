@@ -462,6 +462,7 @@ impl WorkspaceApp {
                                     on_mermaid_zoom: Some(
                                         Self::mermaid_zoom_handler_for_workspace(owner),
                                     ),
+                                    ..Default::default()
                                 },
                                 current_version: oxideterm_environment::app_version(),
                             },
@@ -579,6 +580,10 @@ impl WorkspaceApp {
                             workspace.needs_active_pane_focus = true;
                         }
                         cx.notify();
+                    }
+                    ConnectionFlowEvent::LoginInputFocusChanged => {
+                        workspace.clear_ime_selection();
+                        workspace.ime_marked_text = None;
                     }
                     ConnectionFlowEvent::WorkerResultsReady => {
                         workspace.enqueue_connection_flow_window_effect(cx);
@@ -1130,6 +1135,17 @@ impl WorkspaceApp {
             state: knowledge_state,
             view: knowledge_view,
         };
+        let sqlite = sqlite::SqliteWorkbenchHandle::new(
+            settings_store.path().with_file_name("sqlite-library.json"),
+            tokens,
+            i18n.clone(),
+            oxideterm_gpui_settings_view::components::settings_mono_font_family(
+                settings_store.settings(),
+            )
+            .into(),
+            window.window_handle(),
+            cx,
+        );
         let mut make_strip = |right: bool| {
             let host = cx.weak_entity();
             let request_host = host.clone();
@@ -1296,11 +1312,13 @@ impl WorkspaceApp {
             session_search_open: false,
             session_search_query: String::new(),
             privacy_mode: false,
+            privacy_curtain: false,
             session_manager_handoff_to_sidebar: false,
             open_settings_select: None,
             open_settings_select_owner_window_id: None,
             settings_select_focus_origin: None,
             standard_confirm_focused_action: None,
+            pending_program_resume: None,
             skip_future_ssh_close_confirmations: false,
             select_anchors: HashMap::new(),
             settings_select_anchors: HashMap::new(),
@@ -1368,12 +1386,12 @@ impl WorkspaceApp {
             dedicated_sftp_connections: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             ssh_consumer_prompt_handler,
             ssh_consumer_managed_key_resolver,
-            embedded_sftp_node_id: None,
-            embedded_sftp_pinned: false,
+            embedded_sftp: Default::default(),
             sftp_presentation_request: None,
             ide_workspace,
             _ide_workspace_subscription: ide_workspace_subscription,
             knowledge_workspace,
+            sqlite,
             sftp_view,
             sftp_pages: HashMap::new(),
             sftp_dispatch_surface: Rc::new(Cell::new(None)),

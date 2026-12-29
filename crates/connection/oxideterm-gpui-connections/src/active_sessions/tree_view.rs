@@ -11,7 +11,10 @@ use oxideterm_gpui_shell::sessions::{
         self,
         rows::{GroupHeader, MemberLabel},
     },
-    tree::{self, SESSION_TREE_CHILD_ICON_SIZE, SESSION_TREE_ICON_SIZE, SessionActionVariant},
+    tree::{
+        self, SESSION_TREE_CHILD_ICON_SIZE, SESSION_TREE_ICON_SIZE, SessionActionVariant,
+        TerminalRowBadge,
+    },
 };
 use oxideterm_gpui_ui::{
     disclosure_motion::DisclosureMotions,
@@ -30,6 +33,7 @@ use std::{
 mod groups;
 mod nodes;
 mod options;
+mod plugin;
 mod standalone;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -66,6 +70,9 @@ pub trait SessionMetadata {
         index: usize,
         cx: &App,
     ) -> (String, SessionIcon);
+    fn terminal_activity(&self, _id: TerminalSessionId, _cx: &App) -> Option<TerminalRowBadge> {
+        None
+    }
     fn open_node_pages(&self, _id: &NodeId, _cx: &App) -> Vec<OpenNodePage> {
         Vec::new()
     }
@@ -166,6 +173,8 @@ pub enum SessionRequest {
     CloseTab(TabId),
     OpenDesktop(TabId),
     Standalone(String, SessionNodeRowAction),
+    Plugin(String, SessionNodeRowAction),
+    OpenPluginTab(String),
     Lifecycle(NodeId, SessionNodeRowAction),
     Terminal(NodeId),
     Sftp(NodeId),
@@ -261,6 +270,9 @@ impl SessionTree<'_> {
         if row.standalone_session.is_some() {
             return self.render_standalone_session_sidebar_row(row, cx);
         }
+        if row.plugin_session.is_some() {
+            return self.render_plugin_session_sidebar_row(row, rails, cx);
+        }
         self.render_ssh(row, rails, cx)
     }
 
@@ -276,6 +288,7 @@ impl SessionTree<'_> {
             && row.group.is_none()
             && row.terminal_group.is_none()
             && row.standalone_session.is_none()
+            && row.plugin_session.is_none()
         {
             self.metadata
                 .open_node_pages(&row.node_id, cx)
@@ -292,6 +305,7 @@ impl SessionTree<'_> {
         row.is_last.hash(&mut hasher);
         row.has_children.hash(&mut hasher);
         row.standalone_session.hash(&mut hasher);
+        row.plugin_session.hash(&mut hasher);
         row.terminal_group.hash(&mut hasher);
         // Owning a saved connection swaps "save as connection" for the
         // port-forwarding row, so it changes the option stack height.
@@ -321,6 +335,15 @@ impl SessionTree<'_> {
                     .contains(&session.connection_id)
             })
             .hash(&mut hasher);
+        row.plugin_session
+            .as_ref()
+            .is_some_and(|session| {
+                self.plugin_session_owns_active_tab(session)
+                    .hash(&mut hasher);
+                self.expanded_standalone_connections
+                    .contains(&plugin::plugin_expand_key(&session.instance_id))
+            })
+            .hash(&mut hasher);
         self.disclosure_motions
             .signature(&format!("session:{}:", row.node_id.0))
             .hash(&mut hasher);
@@ -342,9 +365,7 @@ impl SessionTree<'_> {
                 .selected
                 .contains(&target)
                 .hash(&mut hasher);
-            if self.tokens.is_modern_shell() {
-                (self.active_sessions.selection.selected.len() > 1).hash(&mut hasher);
-            }
+            (self.active_sessions.selection.selected.len() > 1).hash(&mut hasher);
         }
         if let Some(group) = &row.group {
             group.user_level.hash(&mut hasher);
@@ -389,12 +410,11 @@ impl SessionTree<'_> {
             .unwrap_or(LucideIcon::Terminal.into())
     }
 
-    /// In Modern mode, single-clicking a host row expands/focuses it without
-    /// painting a competing blue batch bar over the active child pill; only
-    /// multi-row selections (`len > 1`) show the batch accent wash and bar.
+    /// Single-clicking a host/group row expands or focuses it without painting a
+    /// competing blue batch bar over the active child row; only multi-row
+    /// selections (`len > 1`) show the batch accent wash and bar.
     pub(super) fn show_batch_selection_bar(&self, in_selection: bool) -> bool {
-        in_selection
-            && (!self.tokens.is_modern_shell() || self.active_sessions.selection.selected.len() > 1)
+        in_selection && self.active_sessions.selection.selected.len() > 1
     }
 
     fn session_sidebar_row(&self, selected: bool, accent_bar: bool, height: f32) -> gpui::Div {
@@ -414,6 +434,13 @@ impl SessionTree<'_> {
             }
             None => false,
         }
+    }
+
+    pub(super) fn plugin_session_owns_active_tab(&self, session: &PluginActiveSession) -> bool {
+        if let Some(terminal) = session.terminal {
+            return self.focus.terminal == Some(terminal);
+        }
+        session.tab.is_some_and(|tab| self.focus.tab == Some(tab))
     }
 
     fn render_session_status_dot(&self, status: SessionStatusStyle) -> AnyElement {

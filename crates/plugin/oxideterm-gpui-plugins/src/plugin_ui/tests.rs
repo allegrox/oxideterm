@@ -19,6 +19,8 @@ fn data_refresh_keeps_visible_row_and_selection_identity(cx: &mut gpui::TestAppC
         list: ListState::new(3, ListAlignment::Top, px(100.0)),
         rows,
         focus: cx.update(|cx| cx.focus_handle()),
+        source_schema: None,
+        source_rows_slice: None,
     };
     data.list.scroll_to(gpui::ListOffset {
         item_ix: 1,
@@ -43,13 +45,59 @@ fn data_refresh_keeps_visible_row_and_selection_identity(cx: &mut gpui::TestAppC
     assert_eq!(data.list.logical_scroll_top().item_ix, 0);
     assert_eq!(data.list.item_count(), 1);
 
-    let control = serde_json::from_value(serde_json::json!({"kind":"table","id":"messages","selectable":true,"rowKey":"id","value":"a"})).unwrap();
+    let schema: Arc<crate::plugin_host::NativePluginDeclarativeUiSchema> = Arc::new(
+        serde_json::from_value(serde_json::json!({
+            "controls": [{
+                "kind": "table",
+                "id": "messages",
+                "selectable": true,
+                "rowKey": "id",
+                "value": "a",
+                "rows": [{"id": "a"}, {"id": "b"}]
+            }]
+        }))
+        .unwrap(),
+    );
+    let control = &schema.controls[0];
     let context =
-        native_plugin_ui_control_context("plugin.test", "tab", "messages", "root", &control);
+        native_plugin_ui_control_context("plugin.test", "tab", "messages", "root", control);
     let mut ui = NativePluginUiState::default();
-    let key = ui.sync_control(context.clone(), &control, 1);
+    let tokens = oxideterm_theme::ThemeTokens::from_builtin(oxideterm_theme::DEFAULT_THEME);
+    let (_, _, first_rows, _) = cx
+        .update(|cx| ui.native_plugin_data_view(context.clone(), &schema, control, 1, &tokens, cx));
+    let (_, _, reused_rows, _) = cx
+        .update(|cx| ui.native_plugin_data_view(context.clone(), &schema, control, 2, &tokens, cx));
+    assert!(Arc::ptr_eq(&first_rows, &reused_rows));
+
+    let next_schema: Arc<crate::plugin_host::NativePluginDeclarativeUiSchema> = Arc::new(
+        serde_json::from_value(serde_json::json!({
+            "controls": [{
+                "kind": "table",
+                "id": "messages",
+                "selectable": true,
+                "rowKey": "id",
+                "value": "a",
+                "rows": [{"id": "a"}, {"id": "b"}, {"id": "c"}]
+            }]
+        }))
+        .unwrap(),
+    );
+    let (_, _, updated_rows, _) = cx.update(|cx| {
+        ui.native_plugin_data_view(
+            context.clone(),
+            &next_schema,
+            &next_schema.controls[0],
+            3,
+            &tokens,
+            cx,
+        )
+    });
+    assert!(!Arc::ptr_eq(&reused_rows, &updated_rows));
+    assert_eq!(updated_rows.len(), 3);
+
+    let key = ui.sync_control(context.clone(), control, 4);
     ui.set_value(key, serde_json::json!("b"));
-    ui.sync_control(context, &control, 2);
+    ui.sync_control(context, control, 5);
     assert_eq!(ui.value(key), Some(serde_json::json!("b")));
     ui.remove_surface("plugin.test", "tab", "messages");
     assert_eq!(ui.value(key), None);
@@ -90,6 +138,86 @@ fn password_event_is_redacted_without_sensitive_approval() {
     assert_eq!(payload["present"], true);
     assert_eq!(payload["redacted"], true);
     assert!(!payload.to_string().contains(representative_secret));
+}
+
+#[gpui::test]
+fn batch_edit_plugin_focus_tracks_visible_actions_and_undo_restores_mixed_fields(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{AppContext, Focusable};
+    let mut ui = NativePluginUiState::default();
+    cx.add_empty_window().update(|window, cx| {
+        let root = cx.focus_handle();
+        let [first, last] = ["host", "group"].map(|id| {
+            let control =
+                serde_json::from_value(serde_json::json!({"kind":"text","id":id})).unwrap();
+            let context = native_plugin_ui_control_context(
+                "provider",
+                "connectionForm",
+                "a",
+                "root",
+                &control,
+            );
+            let key = ui.sync_control(context, &control, 1);
+            ui.batch_field_stop(key, 1, cx);
+            ui.batch_action_handle(key, 1, cx);
+            key
+        });
+        let control =
+            serde_json::from_value(serde_json::json!({"kind":"textarea","id":"notes"})).unwrap();
+        let context =
+            native_plugin_ui_control_context("provider", "connectionForm", "a", "root", &control);
+        let key = ui.sync_control(context, &control, 1);
+        let area = cx.new(|cx| {
+            super::PluginTextArea::new(
+                &control,
+                oxideterm_theme::default_tokens(),
+                &oxideterm_i18n::I18n::default(),
+                cx,
+            )
+        });
+        let editor = area.read(cx).focus_handle(cx);
+        let sub = cx.subscribe(&area, |_, _: &super::TextAreaChanged, _| {});
+        ui.retain_text_area(key, area, sub);
+        ui.batch_field_stop(key, 1, cx);
+        ui.finish_surface_render("provider", "connectionForm", "a", 1);
+        let tab = |ui: &mut NativePluginUiState,
+                   reverse,
+                   window: &mut gpui::Window,
+                   cx: &mut gpui::App| {
+            let next = ui.advance_batch_focus(reverse, window, &root);
+            window.focus(&next, cx);
+        };
+        tab(&mut ui, false, window, cx);
+        assert_eq!(ui.focused_input, Some(first));
+        tab(&mut ui, false, window, cx);
+        assert_eq!(ui.focused_batch_action(window), Some(first));
+        tab(&mut ui, false, window, cx);
+        assert_eq!(ui.focused_input, Some(last));
+        tab(&mut ui, false, window, cx);
+        assert_eq!(ui.focused_batch_action(window), Some(last));
+        tab(&mut ui, false, window, cx);
+        assert!(editor.is_focused(window));
+        tab(&mut ui, true, window, cx);
+        let selected = ui.focused_batch_action(window).unwrap();
+        assert_eq!(selected, last);
+        ui.activate_batch_action(selected);
+        assert_eq!(
+            ui.connection_changes("a"),
+            ["root/group".to_string()].into()
+        );
+        assert_eq!(ui.connection_values("provider", "a").0["root/group"], "");
+        ui.activate_batch_action(selected);
+        assert!(ui.connection_changes("a").is_empty());
+        assert!(ui.focused_batch_action(window).is_none());
+        tab(&mut ui, true, window, cx);
+        assert!(editor.is_focused(window));
+        tab(&mut ui, false, window, cx);
+        assert!(root.is_focused(window) && ui.focused_input.is_none());
+        ui.finish_surface_render("provider", "connectionForm", "a", 2);
+        tab(&mut ui, false, window, cx);
+        assert!(root.is_focused(window) && ui.focused_input.is_none());
+    });
 }
 
 #[test]

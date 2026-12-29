@@ -84,7 +84,7 @@ pub struct TerminalView {
     alt_sends_escape: bool,
     backspace: TerminalBackspaceSequence,
     delete: TerminalDeleteSequence,
-    reported_keys: std::collections::HashSet<String>,
+    reported_keys: crate::input::ReportedKeys,
 }
 
 impl EventEmitter<TerminalViewEvent> for TerminalView {}
@@ -220,6 +220,7 @@ impl TerminalView {
     }
 
     pub fn finish_stream(&mut self, cx: &mut Context<Self>) {
+        self.reported_keys.clear();
         self.program_activity.disconnect();
         cx.emit(TerminalViewEvent::ProgramActivity);
         self.sync_task = None;
@@ -268,9 +269,20 @@ impl TerminalView {
                     cx.emit(TerminalViewEvent::ProgramActivity);
                 }
                 TerminalEmulatorEvent::Bell => cx.emit(TerminalViewEvent::Bell),
-                TerminalEmulatorEvent::ClipboardStore(_, mut text) => {
+                TerminalEmulatorEvent::ClipboardStore(target, mut text) => {
                     if self.options.osc52_copy {
-                        cx.write_to_clipboard(ClipboardItem::new_string(mem::take(&mut *text)));
+                        match target {
+                            oxideterm_terminal_emulator::ClipboardType::Clipboard => cx
+                                .write_to_clipboard(ClipboardItem::new_string(mem::take(
+                                    &mut *text,
+                                ))),
+                            oxideterm_terminal_emulator::ClipboardType::Selection => {
+                                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                                cx.write_to_primary(ClipboardItem::new_string(mem::take(
+                                    &mut *text,
+                                )));
+                            }
+                        }
                     }
                 }
                 // Both are reflected in the post-batch snapshot and cursor state.
@@ -294,7 +306,9 @@ impl TerminalView {
     }
 
     pub fn send_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.send_user_bytes(text.as_bytes().to_vec(), cx);
+        let bytes = crate::input::encoded_commit(self.mode(), text)
+            .map_or_else(|| text.as_bytes().to_vec(), String::into_bytes);
+        self.send_user_bytes(bytes, cx);
     }
 
     fn request_paste(&mut self, text: zeroize::Zeroizing<String>, cx: &mut Context<Self>) {

@@ -179,7 +179,7 @@ fn render_compaction_settings(controls: &SettingsControls<'_>, cx: &App) -> AnyE
             ),
             controls.bool_row(
                 "settings_view.ai.compaction_prune_tools",
-                "settings_view.ai.compaction_prune_tools_hint",
+                "",
                 compaction.prune_old_tool_outputs,
                 |settings, enabled| settings.ai.compaction.prune_old_tool_outputs = enabled,
                 cx,
@@ -212,7 +212,7 @@ fn render_catalog_sync_row(controls: &SettingsControls<'_>, cx: &App) -> AnyElem
     } else {
         controls.bool_row(
             "settings_view.ai.ctx_catalog_sync",
-            "settings_view.ai.ctx_catalog_sync_hint",
+            "",
             enabled,
             |settings, enabled| settings.ai.model_catalog_sync_enabled = enabled,
             cx,
@@ -246,11 +246,7 @@ fn render_model_context_windows(
                 .i18n
                 .t("settings_view.ai.model_context_windows_empty"),
         ));
-        return controls.settings_card(
-            "settings_view.ai.model_context_windows",
-            "settings_view.ai.model_context_windows_hint",
-            card_rows,
-        );
+        return controls.settings_card("settings_view.ai.model_context_windows", "", card_rows);
     };
 
     card_rows.reserve(visible_panels.len() * 2 + 2);
@@ -286,11 +282,7 @@ fn render_model_context_windows(
         }
     }
 
-    controls.settings_card(
-        "settings_view.ai.model_context_windows",
-        "settings_view.ai.model_context_windows_hint",
-        card_rows,
-    )
+    controls.settings_card("settings_view.ai.model_context_windows", "", card_rows)
 }
 
 fn render_filter_bar(

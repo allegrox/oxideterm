@@ -225,8 +225,7 @@ mod terminal_search_tests {
                 ws.set_sidebar_section(SidebarSection::Sessions, cx);
                 ws.node_router
                     .upsert_node(node.clone(), SshConfig::default());
-                ws.embedded_sftp_node_id = Some(node.clone());
-                ws.embedded_sftp_pinned = true;
+                ws.embedded_sftp = oxideterm_gpui_sftp::EmbeddedSftpSidebar::Pinned(node.clone());
                 ws.sftp_view.update(cx, |sftp, cx| {
                     sftp.current_surface_id = Some(SftpSurfaceId::Sidebar);
                     sftp.current_remote_id = Some(SftpRemoteId::Node(node));
@@ -1264,12 +1263,55 @@ impl WorkspaceApp {
         }
         self.privacy_mode = !self.privacy_mode;
         oxideterm_gpui_ui::set_privacy_mode(self.privacy_mode);
+        let privacy = &self.settings_store.settings().privacy;
+        oxideterm_gpui_ui::set_privacy_terminal_redaction(
+            privacy.redact_terminal_secrets,
+            privacy.redact_terminal_endpoints,
+        );
+        oxideterm_gpui_ui::set_privacy_surface_options(
+            privacy.mask_dashboard_names,
+            privacy.mask_sftp_files,
+            privacy.mask_local_files,
+        );
         self.command_palette
             .update(cx, |model, cx| model.invalidate_display(cx));
         self.connections
             .session_manager
             .update(cx, |_, cx| cx.notify());
         cx.notify();
+    }
+
+    pub(super) fn toggle_privacy_curtain(&mut self, cx: &mut Context<Self>) {
+        if self.onboarding_disclaimer_locked() {
+            return;
+        }
+        self.privacy_curtain = !self.privacy_curtain;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_screen_capture_protection(&mut self, cx: &mut Context<Self>) {
+        if self.onboarding_disclaimer_locked() {
+            return;
+        }
+        self.edit_settings(
+            |settings| {
+                settings.privacy.screen_capture_protection =
+                    !settings.privacy.screen_capture_protection;
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn toggle_terminal_command_bar(&mut self, cx: &mut Context<Self>) {
+        if self.onboarding_disclaimer_locked() {
+            return;
+        }
+        self.edit_settings(
+            |settings| {
+                settings.terminal.command_bar.enabled = !settings.terminal.command_bar.enabled;
+            },
+            cx,
+        );
     }
 
     pub(super) fn toggle_zen_mode(&mut self, cx: &mut Context<Self>) {
@@ -3413,6 +3455,18 @@ impl WorkspaceApp {
     pub(super) fn toggle_active_terminal_timestamps(&mut self, cx: &mut Context<Self>) {
         if let Some(pane) = self.active_pane(cx) {
             let _ = pane.update(cx, |pane, cx| pane.toggle_terminal_timestamps(cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn active_terminal_line_numbers_enabled(&self, cx: &mut Context<Self>) -> bool {
+        self.active_pane(cx)
+            .is_some_and(|pane| pane.read(cx).terminal_line_numbers_enabled())
+    }
+
+    pub(super) fn toggle_active_terminal_line_numbers(&mut self, cx: &mut Context<Self>) {
+        if let Some(pane) = self.active_pane(cx) {
+            let _ = pane.update(cx, |pane, cx| pane.toggle_terminal_line_numbers(cx));
         }
         cx.notify();
     }

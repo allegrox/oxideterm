@@ -1,8 +1,11 @@
 use std::cell::Cell;
 
-use oxideterm_terminal_engine_core::{event::EventListener, screen::Term};
+use oxideterm_terminal_engine_core::{
+    ansi::Handler, event::EventListener, grid::Dimensions, screen::Term,
+};
 use oxideterm_terminal_graphics::{
-    GraphicsIngress, GraphicsOptions, TerminalGraphicsEvent, TerminalGraphicsSegment,
+    GraphicsContext, GraphicsIngress, GraphicsOptions, TerminalGraphicsEvent,
+    TerminalGraphicsSegment,
 };
 use web_time::Instant;
 
@@ -84,13 +87,20 @@ impl TerminalEngine {
     /// Replace only parser state; the transport and its file grants survive.
     pub fn replace_capture<T: EventListener>(&mut self, term: &mut Term<T>, lines: &[Vec<u8>]) {
         self.ingress.clear_pending_stream();
+        self.attach_grid(term);
         self.parser = TerminalParser::new();
-        for (index, line) in lines.iter().enumerate() {
-            if index != 0 {
-                self.parser.advance(term, b"\r\n");
+        term.replace_viewport(|term| {
+            for (index, line) in lines.iter().take(term.screen_lines()).enumerate() {
+                if index != 0 {
+                    self.parser.advance(term, b"\r\n");
+                }
+                self.parser.advance(term, line);
             }
-            self.parser.advance(term, line);
-        }
+        });
+    }
+
+    pub fn set_utf8_wire(&mut self, utf8: bool) {
+        self.ingress.set_utf8_wire(utf8);
     }
 
     pub fn options(&self) -> &GraphicsOptions {
@@ -239,6 +249,9 @@ impl TerminalEngine {
         mut emit: impl FnMut(Dispatch<'_, T>),
     ) -> G {
         let term = &mut *initial;
+        if matches!(input, Input::Flush) && self.ingress.expire_upload() && !self.sync_due(false) {
+            return initial;
+        }
         if matches!(input, Input::Flush)
             && self.clipboard_deadline.is_some_and(|d| d <= Instant::now())
         {
@@ -256,7 +269,13 @@ impl TerminalEngine {
         self.attach_grid(term);
         let before = term.display_stamp();
         let mut graphics_changed = false;
-        let cursor = Cell::new(graphics_cursor_from_term(term, size));
+        let context = |term: &Term<T>| GraphicsContext {
+            cursor: graphics_cursor_from_term(term, size),
+            vt52: term.vt52(),
+            c1: term.c1_controls(),
+            substitute: true,
+        };
+        let cursor = Cell::new(context(term));
         let release = lock.is_some()
             && self.parser.deadline().is_none()
             && matches!(&input, Input::Ordered(bytes) if self.ingress.can_release_grid(bytes));
@@ -298,7 +317,7 @@ impl TerminalEngine {
                     }
                 }
             }
-            cursor.set(graphics_cursor_from_term(term, size));
+            cursor.set(context(term));
             if release {
                 held.take();
             }

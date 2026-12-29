@@ -40,7 +40,7 @@ impl<H: Handler, T: Timeout, O: crate::stream::TextObserver> Performer<'_, H, T,
         match (action, intermediates) {
             ('J' | 'K' | 's' | 'r', [b'?'])
             | ('p' | 'q', [b'"'])
-            | ('v' | 'z' | 'x' | '{' | 'r' | 't' | '}' | '~', [b'$'])
+            | ('v' | 'w' | 'z' | 'x' | '{' | 'r' | 't' | '}' | '~', [b'$'])
             | ('P' | 'Q' | 'R', [b' '])
             | ('U' | 'V', [])
             | ('x', [b'*'])
@@ -56,7 +56,7 @@ impl<H: Handler, T: Timeout, O: crate::stream::TextObserver> Performer<'_, H, T,
             ('B', []) | ('e', []) => handler.move_down(count),
             ('b', []) => {
                 if let Some(c) = self.state.preceding_char {
-                    handler.repeat_character(c, count);
+                    handler.repeat_graphic(c, count);
                 } else {
                     debug!("tried to repeat with no preceding char");
                 }
@@ -205,14 +205,30 @@ impl<H: Handler, T: Timeout, O: crate::stream::TextObserver> Performer<'_, H, T,
                     handler.unset_mode(Mode::new(param))
                 }
             },
+            ('f', [b'>']) => match params.plain() {
+                Some([0] | [4] | [4, 0]) => handler.set_other_keys_format(false),
+                Some([4, 1]) => handler.set_other_keys_format(true),
+                _ => unhandled!(),
+            },
+            ('g', [b'>']) if params.plain() == Some(&[4]) => handler.report_other_keys_format(),
             ('m', [b'>']) => {
-                let mode = match (next_param_or(1) == 4).then(|| next_param_or(0)) {
-                    Some(0) => ModifyOtherKeys::Reset,
-                    Some(1) => ModifyOtherKeys::EnableExceptWellDefined,
-                    Some(2) => ModifyOtherKeys::EnableAll,
+                let mask = match params_iter.next() {
+                    Some([4]) => None,
+                    Some([4, mask]) => Some((*mask & 15) as u8),
+                    Some([0]) if params.len() == 1 => return handler.set_modify_other_keys(ModifyOtherKeys::Reset),
                     _ => return unhandled!(),
                 };
-                handler.set_modify_other_keys(mode);
+                let level = match params_iter.next() {
+                    None if mask.is_some() => None,
+                    None | Some([0]) => Some(ModifyOtherKeys::Reset),
+                    Some([1]) => Some(ModifyOtherKeys::EnableExceptWellDefined),
+                    Some([2]) => Some(ModifyOtherKeys::EnableAll),
+                    Some([3]) => Some(ModifyOtherKeys::IncludeUnmodified),
+                    _ => return unhandled!(),
+                };
+                if params_iter.next().is_some() { return unhandled!(); }
+                if let Some(level) = level { handler.set_modify_other_keys(level); }
+                if let Some(mask) = mask { handler.set_other_keys_mask(mask); }
             },
             ('m', [b'?']) => {
                 if params_iter.next() == Some(&[4]) {

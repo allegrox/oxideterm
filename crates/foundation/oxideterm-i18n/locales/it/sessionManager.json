@@ -75,6 +75,22 @@
       "confirm_batch_delete": "Eliminare {{count}} connessioni selezionate?"
     },
     "batch": {
+      "clear_field": "Svuota {{field}}",
+      "undo_field": "Annulla modifiche a {{field}}",
+      "edit": "Modifica in blocco",
+      "edit_title": "Modifica connessioni ({{count}})",
+      "save": "Salva per {{count}} connessioni",
+      "mixed": "Valori diversi",
+      "configs": "Configurazioni diverse",
+      "configure": "Configura insieme",
+      "remove_login": "Rimuovi azioni di accesso",
+      "remove_hops": "Rimuovi catena di host intermedi",
+      "remove_endpoint": "Rimuovi endpoint secondario",
+      "remove_credential": "Scollega o rimuovi credenziali",
+      "confirm": "Confermare le modifiche?",
+      "conflict": "Connessione modificata o eliminata. Riapri l’editor.",
+      "failed": "Impossibile salvare le modifiche",
+      "sync_warning": "Modifiche applicate, ma non è stato possibile confermare il salvataggio su disco.",
       "title": "Azioni in blocco",
       "delete": "Elimina selezione",
       "move_to_group": "Sposta nel gruppo",
@@ -368,6 +384,11 @@
       "container_not_found": "Nessun contenitore corrisponde al nome salvato; potrebbe essere stato rimosso o rinominato.",
       "confirm_delete": "Eliminare il profilo container \"{{name}}\"?",
       "delete_failed": "Eliminazione del profilo container fallita"
+    },
+    "sqlite_profiles": {
+      "delete": "Elimina connessione SQLite",
+      "delete_failed": "Impossibile eliminare la connessione SQLite",
+      "confirm_delete": "Eliminare la connessione SQLite \"{{name}}\"? Il file su disco non verrà rimosso."
     }
   }
 }

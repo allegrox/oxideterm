@@ -45,9 +45,11 @@ impl SftpBrowserView {
                     LucideIcon::X,
                     self.i18n.t("sftp.preview.close"),
                     cx.listener(|this, _event, _window, cx| {
-                        if let Some(node) = this.sidebar_open.clone() {
-                            this.send(SftpBrowserRequest::CloseSidebar(node), None, cx);
-                        }
+                        this.send(
+                            SftpBrowserRequest::CloseSidebar(this.sidebar_open.clone()),
+                            None,
+                            cx,
+                        );
                         cx.stop_propagation();
                     }),
                     cx.entity(),
@@ -147,7 +149,9 @@ impl SftpBrowserView {
                                 self.i18n.t("sftp.preview.close"),
                                 cx.listener(move |this, _event, _window, cx| {
                                     this.send(
-                                        SftpBrowserRequest::CloseSidebar(close_node_id.clone()),
+                                        SftpBrowserRequest::CloseSidebar(Some(
+                                            close_node_id.clone(),
+                                        )),
                                         None,
                                         cx,
                                     );
@@ -314,6 +318,11 @@ impl SftpBrowserView {
                         ),
                 );
         } else {
+            let display_path = if oxideterm_gpui_ui::privacy_mask_sftp_files() {
+                oxideterm_gpui_ui::mask_path(path)
+            } else {
+                path.to_string()
+            };
             path_bar = path_bar
                 .cursor(CursorStyle::IBeam)
                 .child(
@@ -322,7 +331,7 @@ impl SftpBrowserView {
                         .truncate()
                         .text_size(px(ui.text_small))
                         .text_color(rgb(theme.text_muted))
-                        .child(path.to_string()),
+                        .child(display_path),
                 )
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1125,7 +1134,14 @@ impl SftpBrowserView {
                             "sftp-breadcrumb-cell",
                             ("name", pane as u64, segment.full_path.as_str()),
                             0,
-                            segment.name,
+                            if oxideterm_gpui_ui::privacy_mask_sftp_files() {
+                                oxideterm_gpui_ui::mask_path_segment(
+                                    &segment.name,
+                                    index == 0 && segment.name == "/",
+                                )
+                            } else {
+                                segment.name
+                            },
                             segment_text_color,
                             None,
                             cx,
@@ -1321,6 +1337,10 @@ impl SftpBrowserView {
         let focused = focused_input == Some(input);
         let theme = self.tokens.ui;
         let modern = self.tokens.is_modern_shell();
+        let sidebar_sort = self.sidebar.then(|| {
+            let sftp = self.sftp_view().read(cx);
+            (sftp.remote_sort_field, sftp.remote_sort_direction)
+        });
         div()
             .h(px(ui.size(30.0)))
             .flex()
@@ -1372,6 +1392,9 @@ impl SftpBrowserView {
                             }),
                         ),
                 )
+            })
+            .when_some(sidebar_sort, |row, (field, direction)| {
+                row.child(self.render_sftp_sidebar_sort_button(field, direction, cx))
             })
             .on_mouse_down(
                 MouseButton::Left,

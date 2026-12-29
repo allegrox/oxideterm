@@ -18,16 +18,15 @@ pub(crate) struct LocalProtocolReplies {
 }
 
 impl LocalProtocolReplies {
-    pub(crate) fn drain<T>(&self, term: &Term<T>, size: TerminalSize) -> Vec<Cow<'static, [u8]>> {
+    pub(crate) fn drain(&self, size: TerminalSize) -> Vec<Cow<'static, [u8]>> {
         self.rx
             .try_iter()
             .filter_map(|event| {
                 let text = match event {
                     AlacEvent::PtyWriteC1(bytes)=>return Some(Cow::Owned(bytes)),
                     AlacEvent::PtyWrite(text) => text,
-                    AlacEvent::ColorRequest(index, formatter) => formatter(
-                        color_for_alacritty_request(index, &self.palette, term.colors()),
-                    ),
+                    AlacEvent::ColorBatch(batch) => self.palette.color_batch_reply(&batch),
+                    AlacEvent::ColorRequest(index, formatter) => formatter(self.palette.base_color(index)),
                     AlacEvent::TextAreaSizeRequest(formatter) => formatter(window_size(size)),
                     AlacEvent::ColorSchemeRequest => self.palette.color_scheme_report().to_owned(),
                     _ => return None,
@@ -90,6 +89,7 @@ impl EventListener for LocalEventListener {
             AlacEvent::PtyWrite(_)
                 | AlacEvent::PtyWriteC1(_)
                 | AlacEvent::ColorRequest(..)
+                | AlacEvent::ColorBatch(_)
                 | AlacEvent::TextAreaSizeRequest(_)
                 | AlacEvent::ColorSchemeRequest
         ) && let Some(tx) = &self.protocol_tx
@@ -121,9 +121,15 @@ impl EventListener for LocalEventListener {
 
 #[derive(Clone)]
 pub enum TerminalEvent {
+    /// Opaque, untrusted, per-session shell metadata. Never a source of authorization.
+    ShellProperty(String, zeroize::Zeroizing<String>),
     SaveResume(Arc<crate::resume::Update>),
     MimeClipboard(Arc<crate::mime_clipboard::Request>),
     Activity(crate::signals::Signals),
+    TmuxFrame(Vec<u8>),
+    TmuxFocus(u64),
+    TmuxRetired(u64),
+    TmuxShell(u64, bool, Box<TerminalEvent>),
     Output(Vec<u8>),
     /// Classified text only, never used for raw recording or replay.
     PrintableOutput(Vec<u8>),
@@ -166,6 +172,14 @@ pub enum TerminalEvent {
         host: Option<String>,
     },
     EncodingHint(EncodingHint),
-    ClipboardStore(String),
-    ClipboardLoad(Arc<dyn Fn(&str) -> String + Sync + Send + 'static>),
+    ClipboardStore(crate::ClipboardType, String),
+    TmuxClipboardLoad(
+        crate::ClipboardType,
+        Arc<dyn Fn(&str) -> String + Sync + Send + 'static>,
+        crate::TmuxReplyTarget,
+    ),
+    ClipboardLoad(
+        crate::ClipboardType,
+        Arc<dyn Fn(&str) -> String + Sync + Send + 'static>,
+    ),
 }

@@ -297,15 +297,25 @@ pub fn toast(tokens: &ThemeTokens, view: ToastView) -> AnyElement {
                 .text_color(rgb(accent)),
         );
 
+    let title_text = crate::privacy::mask_if_privacy_text(&view.title);
+    let description_text = view
+        .description
+        .as_deref()
+        .map(crate::privacy::mask_if_privacy_text);
+    let status_text = view
+        .status_text
+        .as_deref()
+        .map(crate::privacy::mask_if_privacy_text);
+
     let toast_role = match view.variant {
         ToastVariant::Error | ToastVariant::Warning => gpui::Role::Alert,
         ToastVariant::Default | ToastVariant::Success => gpui::Role::Status,
     };
-    let toast_aria_label = match &view.description {
+    let toast_aria_label = match &description_text {
         Some(description) if !description.trim().is_empty() => {
-            format!("{} — {}", view.title, description)
+            format!("{title_text} — {description}")
         }
-        _ => view.title.clone(),
+        _ => title_text.clone(),
     };
     let toast = surface
         .id(gpui::ElementId::Name(format!("toast-{}", view.id).into()))
@@ -342,11 +352,10 @@ pub fn toast(tokens: &ThemeTokens, view: ToastView) -> AnyElement {
             metrics.content_width,
             accent,
             ToastContentParts {
-                title: div().child(view.title).into_any_element(),
-                description: view
-                    .description
+                title: div().child(title_text).into_any_element(),
+                description: description_text
                     .map(|description| div().child(description).into_any_element()),
-                status_text: view.status_text,
+                status_text,
                 progress: view.progress,
                 actions: view.actions,
             },

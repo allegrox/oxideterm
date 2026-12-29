@@ -203,6 +203,30 @@ impl<T: EventListener> Handler for Term<T> {
         }
     }
 
+    #[inline]
+    fn graphic(&self, c: char, single: bool) -> (StandardCharset, char) {
+        let shift = if single { self.dec.shift } else { None };
+        if self.dec.legacy && ('\u{a0}'..='ÿ').contains(&c) {
+            let set = shift.or(self.dec.gr).map_or(StandardCharset::Latin1, |i| self.grid.cursor.charsets[i]);
+            (set, char::from(c as u8 - 128))
+        } else {
+            (self.grid.cursor.charsets[shift.unwrap_or(self.active_charset)], c)
+        }
+    }
+
+    fn repeat_graphic(&mut self, (set, c): (StandardCharset, char), count: usize) {
+        // Both the bulk writer and scalar fallback must see the original
+        // designation. REP must not consume a pending SS2/SS3.
+        let shift = self.dec.shift.take();
+        let legacy = std::mem::take(&mut self.dec.legacy);
+        let active = self.active_charset;
+        let old = std::mem::replace(&mut self.grid.cursor.charsets[active], set);
+        self.repeat_character(c, count);
+        self.grid.cursor.charsets[active] = old;
+        self.dec.legacy = legacy;
+        self.dec.shift = shift;
+    }
+
     fn repeat_character(&mut self, c: char, mut count: usize) {
         let mapped = self.grid.cursor.charsets[self.active_charset].map(c);
         let width = mapped.width().unwrap_or(0);
@@ -441,6 +465,7 @@ impl<T: EventListener> Handler for Term<T> {
 
     #[inline]
     fn insert_blank(&mut self, count: usize) {
+        self.flush_pending_grapheme_prepend();
         if self.has_sizing() {
             self.edit_sizing(count, true);
         }
@@ -555,13 +580,41 @@ impl<T: EventListener> Handler for Term<T> {
 
     fn set_modify_other_keys(&mut self, mode: ansi::ModifyOtherKeys) {
         use ansi::ModifyOtherKeys::*;
-        self.mode.set(TermMode::MODIFY_OTHER_KEYS, mode == EnableExceptWellDefined);
-        self.mode.set(TermMode::MODIFY_OTHER_KEYS_ALL, mode == EnableAll);
+        self.mode
+            .set(TermMode::MODIFY_OTHER_KEYS, mode == EnableExceptWellDefined);
+        self.mode
+            .set(TermMode::MODIFY_OTHER_KEYS_ALL, mode == EnableAll);
+        self.mode.set(
+            TermMode::MODIFY_OTHER_KEYS_UNMODIFIED,
+            mode == IncludeUnmodified,
+        );
+        self.mode.remove(TermMode::OTHER_KEYS_MASK);
+    }
+
+    fn set_other_keys_mask(&mut self, mask: u8) {
+        self.mode.remove(TermMode::OTHER_KEYS_MASK);
+        self.mode.insert(TermMode::from_bits_retain(
+            u64::from(mask) << TermMode::OTHER_KEYS_MASK.bits().trailing_zeros(),
+        ));
+    }
+
+    fn set_other_keys_format(&mut self, csi_u: bool) {
+        self.mode.set(TermMode::FORMAT_OTHER_KEYS_CSI_U, csi_u);
+    }
+
+    fn report_other_keys_format(&mut self) {
+        let format = u8::from(self.mode.contains(TermMode::FORMAT_OTHER_KEYS_CSI_U));
+        self.send_dec_reply(format!("\x1b[>4;{format}f"));
     }
 
     fn report_modify_other_keys(&mut self) {
         let level = self.modify_other_keys_level();
-        self.send_dec_reply(format!("\x1b[>4;{level}m"));
+        let mask = self.mode.other_keys_mask();
+        self.send_dec_reply(if mask == 0 {
+            format!("\x1b[>4;{level}m")
+        } else {
+            format!("\x1b[>4:{mask};{level}m")
+        });
     }
 
     #[inline]
@@ -571,8 +624,11 @@ impl<T: EventListener> Handler for Term<T> {
         }
 
         trace!("Reporting active keyboard mode");
-        let current_mode =
-            self.keyboard_mode_stack.last().unwrap_or(&KeyboardModes::NO_MODE).bits();
+        let current_mode = self
+            .keyboard_mode_stack
+            .last()
+            .unwrap_or(&KeyboardModes::NO_MODE)
+            .bits();
         let text = format!("\x1b[?{current_mode}u");
         self.send_dec_reply(text);
     }
@@ -594,7 +650,7 @@ impl<T: EventListener> Handler for Term<T> {
         }
 
         self.keyboard_mode_stack.push(mode);
-        self.set_keyboard_mode(mode.into(), KeyboardModesApplyBehavior::Replace);
+        self.refresh_keyboard_mode();
     }
 
     #[inline]
@@ -604,12 +660,13 @@ impl<T: EventListener> Handler for Term<T> {
         }
 
         trace!("Attempting to pop {to_pop} keyboard modes from the stack");
-        let new_len = self.keyboard_mode_stack.len().saturating_sub(to_pop as usize);
+        let new_len = self
+            .keyboard_mode_stack
+            .len()
+            .saturating_sub(to_pop as usize);
         self.keyboard_mode_stack.truncate(new_len);
 
-        // Reload active mode.
-        let mode = self.keyboard_mode_stack.last().copied().unwrap_or(KeyboardModes::NO_MODE);
-        self.set_keyboard_mode(mode.into(), KeyboardModesApplyBehavior::Replace);
+        self.refresh_keyboard_mode();
     }
 
     #[inline]
@@ -618,7 +675,18 @@ impl<T: EventListener> Handler for Term<T> {
             return;
         }
 
-        self.set_keyboard_mode(mode.into(), apply);
+        let current = self.keyboard_mode_stack.last().copied().unwrap_or_default();
+        let next = match apply {
+            KeyboardModesApplyBehavior::Replace => mode,
+            KeyboardModesApplyBehavior::Union => current.union(mode),
+            KeyboardModesApplyBehavior::Difference => current.difference(mode),
+        };
+        if let Some(top) = self.keyboard_mode_stack.last_mut() {
+            *top = next;
+        } else if !next.is_empty() {
+            self.keyboard_mode_stack.push(next);
+        }
+        self.refresh_keyboard_mode();
     }
 
     #[inline]
@@ -672,7 +740,11 @@ impl<T: EventListener> Handler for Term<T> {
     }
 
     fn request_termcap(&mut self, names: &[u8]) {
-        self.send_dec_reply(self.termcap_reply(names));
+        self.send_dec_reply(self.termcap_reply(names, false));
+    }
+
+    fn request_resources(&mut self, names: &[u8]) {
+        self.send_dec_reply(self.termcap_reply(names, true));
     }
 
     #[inline]
@@ -835,6 +907,7 @@ impl<T: EventListener> Handler for Term<T> {
 
     #[inline]
     fn scroll_up(&mut self, lines: usize) {
+        self.flush_pending_grapheme_prepend();
         if self.dec.writing_status { return; }
         let origin = self.scroll_region.start;
         self.scroll_up_relative(origin, lines);
@@ -842,6 +915,7 @@ impl<T: EventListener> Handler for Term<T> {
 
     #[inline]
     fn scroll_down(&mut self, lines: usize) {
+        self.flush_pending_grapheme_prepend();
         if self.dec.writing_status { return; }
         let origin = self.scroll_region.start;
         self.scroll_down_relative(origin, lines);
@@ -849,6 +923,7 @@ impl<T: EventListener> Handler for Term<T> {
 
     #[inline]
     fn insert_blank_lines(&mut self, lines: usize) {
+        self.flush_pending_grapheme_prepend();
         trace!("Inserting blank {lines} lines");
 
         let origin = self.grid.cursor.point.line;
@@ -859,6 +934,7 @@ impl<T: EventListener> Handler for Term<T> {
 
     #[inline]
     fn delete_lines(&mut self, lines: usize) {
+        self.flush_pending_grapheme_prepend();
         let origin = self.grid.cursor.point.line;
         let lines = cmp::min(self.screen_lines() - origin.0 as usize, lines);
 
@@ -871,6 +947,7 @@ impl<T: EventListener> Handler for Term<T> {
 
     #[inline]
     fn erase_chars(&mut self, count: usize) {
+        self.flush_pending_grapheme_prepend();
         if self.has_sizing() {
             let p = self.grid.cursor.point;
             self.erase_sized(
@@ -896,6 +973,7 @@ impl<T: EventListener> Handler for Term<T> {
 
     #[inline]
     fn delete_chars(&mut self, count: usize) {
+        self.flush_pending_grapheme_prepend();
         if self.has_sizing() {
             self.edit_sizing(count, false);
         }
@@ -1003,6 +1081,7 @@ impl<T: EventListener> Handler for Term<T> {
 
     #[inline]
     fn clear_line(&mut self, mode: ansi::LineClearMode) {
+        self.flush_pending_grapheme_prepend();
         self.clear_grapheme_state();
         trace!("Clearing line: {mode:?}");
 
@@ -1030,15 +1109,29 @@ impl<T: EventListener> Handler for Term<T> {
 
     /// Set the indexed color value.
     #[inline]
+    fn special_color_mode(&mut self, slot: u8, enabled: bool) {
+        if slot >= 5 {
+            return;
+        }
+        let old = self.colors.1;
+        self.colors.1 = if enabled {
+            old | (1 << slot)
+        } else {
+            old & !(1 << slot)
+        };
+        if self.colors.1 != old {
+            self.mark_fully_damaged();
+        }
+    }
+
+    fn kitty_colors(&mut self, fields: &[&[u8]], bell: bool) {
+        self.apply_kitty_colors(fields, bell);
+    }
+
     fn set_color(&mut self, index: usize, color: Rgb) {
         trace!("Setting color[{index}] = {color:?}");
 
-        // Damage terminal if the color changed and it's not the cursor.
-        if index != NamedColor::Cursor as usize && self.colors[index] != Some(color) {
-            self.mark_fully_damaged();
-        }
-
-        self.colors[index] = Some(color);
+        self.set_color_override(index, Some(color), false);
     }
 
     /// Respond to a color query escape sequence.
@@ -1047,9 +1140,12 @@ impl<T: EventListener> Handler for Term<T> {
         trace!("Requested write of escape sequence for color code {prefix}: color[{index}]");
 
         let terminator = terminator.to_owned();
+        // The transport may drain replies after a later palette reset.
+        let requested = self.colors[index];
         self.event_proxy.send_event(Event::ColorRequest(
             index,
             Arc::new(move |color| {
+                let color = requested.unwrap_or(color);
                 format!(
                     "\x1b]{};rgb:{1:02x}{1:02x}/{2:02x}{2:02x}/{3:02x}{3:02x}{4}",
                     prefix, color.r, color.g, color.b, terminator
@@ -1063,12 +1159,7 @@ impl<T: EventListener> Handler for Term<T> {
     fn reset_color(&mut self, index: usize) {
         trace!("Resetting color[{index}]");
 
-        // Damage terminal if the color changed and it's not the cursor.
-        if index != NamedColor::Cursor as usize && self.colors[index].is_some() {
-            self.mark_fully_damaged();
-        }
-
-        self.colors[index] = None;
+        self.set_color_override(index, None, false);
     }
 
     /// Store data into clipboard.
@@ -1119,6 +1210,7 @@ impl<T: EventListener> Handler for Term<T> {
 
     #[inline]
     fn clear_screen(&mut self, mode: ansi::ClearMode) {
+        self.flush_pending_grapheme_prepend();
         if self.dec.status != 0 && !matches!(mode, ansi::ClearMode::Saved) {
             self.clear_page(mode);
             return;
@@ -1286,11 +1378,12 @@ impl<T: EventListener> Handler for Term<T> {
     /// Reset all important fields in the term struct.
     #[inline]
     fn reset_state(&mut self) {
+        self.clear_grapheme_state();
         self.restore_first_page();
         self.dec = dec::State::default();
         self.sized_bottom = [0; 2];
         self.mime = None;
-        if let Some(signals) = &self.signals {
+        if let Some(signals) = self.signals.get() {
             signals.reset(&self.event_proxy, false);
         }
         self.pending_notifications.clear();
@@ -1391,15 +1484,28 @@ impl<T: EventListener> Handler for Term<T> {
 
     fn program_activity(&mut self, fields: &[&[u8]]) {
         if matches!(fields[0], b"133" | b"633") {
-            if fields.get(1) == Some(&b"A".as_slice())
-                && !fields.contains(&b"k=s".as_slice())
-                && let Some(signals) = &self.signals
+            if fields.starts_with(&[b"133", b"L"])
+                && !self.mode.contains(TermMode::ALT_SCREEN)
+                && self.grid.cursor.point.column.0 != 0
             {
-                signals.prompt(&self.event_proxy);
+                self.carriage_return();
+                self.linefeed();
+            }
+            // Shell prompts clear stale in-flight OSC 7501/9;4 tasks, but OSC 133/633
+            // command boundaries do not synthesize activity badges on their own.
+            match (fields[0], fields.get(1).copied()) {
+                (_, Some(b"A")) | (b"133", Some(b"N" | b"P"))
+                    if !fields.iter().any(|field| matches!(*field, b"k=s" | b"k=r" | b"k=c")) =>
+                {
+                    if let Some(signals) = self.signals.get() {
+                        signals.prompt(&self.event_proxy);
+                    }
+                }
+                _ => (),
             }
             return;
         }
-        crate::signals::update(&mut self.signals, &self.event_proxy, fields);
+        crate::signals::update(&self.signals, &self.event_proxy, fields);
     }
 
     fn set_mouse_cursor_icon(&mut self, icon: crate::ansi::CursorIcon) {
@@ -1431,7 +1537,7 @@ impl<T: EventListener> Handler for Term<T> {
                 });
             }
             reply.push_str("\x1b\\");
-            self.event_proxy.send_event(Event::PtyWrite(reply));
+            self.send_dec_reply(reply);
         } else if value.starts_with('<') {
             stack.pop();
         } else if let Some(names) = value.strip_prefix('>') {
@@ -1450,7 +1556,7 @@ impl<T: EventListener> Handler for Term<T> {
     }
 
     fn set_hyperlink(&mut self, hyperlink: Option<Hyperlink>) {
-        trace!("Setting hyperlink: {hyperlink:?}");
+        trace!("OSC hyperlink active: {}", hyperlink.is_some());
         self.grid.cursor.template.set_hyperlink(hyperlink.map(|e| e.into()));
     }
 
@@ -1871,7 +1977,7 @@ impl<T: EventListener> Handler for Term<T> {
 
     #[inline]
     fn set_title(&mut self, title: Option<String>) {
-        trace!("Setting title to '{title:?}'");
+        trace!("OSC title updated");
 
         self.title.clone_from(&title);
 
@@ -1885,13 +1991,9 @@ impl<T: EventListener> Handler for Term<T> {
 
     #[inline]
     fn push_title(&mut self) {
-        trace!("Pushing '{:?}' onto title stack", self.title);
 
         if self.title_stack.len() >= TITLE_STACK_MAX_DEPTH {
-            let removed = self.title_stack.remove(0);
-            trace!(
-                "Removing '{removed:?}' from bottom of title stack that exceeds its maximum depth"
-            );
+            self.title_stack.remove(0);
         }
 
         self.title_stack.push(self.title.clone());
@@ -1902,7 +2004,6 @@ impl<T: EventListener> Handler for Term<T> {
         trace!("Attempting to pop title from stack...");
 
         if let Some(popped) = self.title_stack.pop() {
-            trace!("Title '{popped:?}' popped from stack");
             self.set_title(popped);
         }
     }
@@ -1911,6 +2012,11 @@ impl<T: EventListener> Handler for Term<T> {
     fn cell_size_pixels(&mut self) {
         let (width, height) = self.cell_pixels;
         self.send_dec_reply(format!("\x1b[6;{height};{width}t"));
+    }
+
+    fn report_iterm_cell(&mut self, terminator: &str) {
+        let (width, height) = self.cell_pixels;
+        self.send_dec_reply(format!("\x1b]1337;ReportCellSize={height};{width}{terminator}"));
     }
 
     fn text_area_size_pixels(&mut self) {

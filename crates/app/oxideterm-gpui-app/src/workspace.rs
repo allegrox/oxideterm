@@ -34,6 +34,7 @@ mod onboarding;
 mod overlay;
 mod pane_tree;
 mod plugin_connections;
+mod sqlite;
 use oxideterm_gpui_plugins::plugin_entity;
 mod plugin_discovery;
 mod plugin_lifecycle;
@@ -126,6 +127,7 @@ use oxideterm_forwarding::{
 };
 use oxideterm_gpui_platform::{
     rendering::detect_graphics,
+    screen_capture::apply_screen_capture_protection,
     vibrancy::{NativeVibrancyMode, VibrancySupport, apply_window_vibrancy},
     window_opacity::{apply_window_opacity, normalized_window_opacity},
 };
@@ -137,12 +139,12 @@ use oxideterm_gpui_terminal::{
     BackgroundImageRenderCache, PrivilegePromptMatch, SemanticShellDialect,
     SharedTerminalCommandHistory, SharedTerminalSession, TerminalBackgroundPreferences,
     TerminalBroadcastInputKind, TerminalContextAction, TerminalHighlightRule as UiHighlightRule,
-    TerminalHighlightRuleSetOverride, TerminalHistoryStore, TerminalInputBroadcaster,
-    TerminalInputInterceptor, TerminalNotice, TerminalNoticeVariant, TerminalOutputProcessor,
-    TerminalPane, TerminalPaneEvent, TerminalRecordingState, TerminalRecordingStatus,
-    TerminalSearchStatus, TerminalSessionLogContext, TerminalSessionLogState,
-    TerminalSessionLogStatus, TerminalUiPreferenceOverrides, TerminalUiPreferences,
-    TerminalUiTheme, TerminalWorkingDirectorySource, prune_terminal_session_logs,
+    TerminalHighlightRuleSetOverride, TerminalHistoryStore, TerminalInputInterceptor,
+    TerminalNotice, TerminalNoticeVariant, TerminalOutputProcessor, TerminalPane,
+    TerminalPaneEvent, TerminalRecordingState, TerminalRecordingStatus, TerminalSearchStatus,
+    TerminalSessionLogContext, TerminalSessionLogState, TerminalSessionLogStatus,
+    TerminalUiPreferenceOverrides, TerminalUiPreferences, TerminalUiTheme,
+    TerminalWorkingDirectorySource, prune_terminal_session_logs,
 };
 use oxideterm_gpui_ui::rising_notice::RisingNoticeKind;
 use oxideterm_gpui_ui::scroll::ScrollableElement;
@@ -475,12 +477,14 @@ pub(crate) struct WorkspaceApp {
     active_surface: ActiveSurface,
     active_sessions: oxideterm_gpui_connections::active_sessions::ActiveSessions,
     session_sort_menu_open: bool,
-    context_tools_menu: Option<ContextSidebarTool>,
+    context_tools_menu: Option<oxideterm_gpui_host_tools::rail::RailEntry>,
     context_tools_menu_scroll: ScrollHandle,
     session_search_open: bool,
     session_search_query: String,
     // Session-only presentation toggle; resets to false on restart.
     privacy_mode: bool,
+    // On-demand privacy blur curtain covering the active workbench; hover reveals.
+    privacy_curtain: bool,
     // Session manager sidebar search disclosure and sort menu open state.
     // These are sidebar-only flags so the tab's toolbar menus don't conflict.
     // Set only across the tabbar's "show in sidebar" handoff: it closes the
@@ -495,6 +499,7 @@ pub(crate) struct WorkspaceApp {
     open_settings_select_owner_window_id: Option<gpui::WindowId>,
     settings_select_focus_origin: Option<browser_behavior::BrowserFocusOrigin>,
     standard_confirm_focused_action: Option<ConfirmDialogAction>,
+    pending_program_resume: Option<oxideterm_terminal::resume::Candidate>,
     skip_future_ssh_close_confirmations: bool,
     select_anchors: HashMap<SelectAnchorId, OverlayAnchor>,
     settings_select_anchors: HashMap<(gpui::WindowId, SelectAnchorId), OverlayAnchor>,
@@ -568,12 +573,12 @@ pub(crate) struct WorkspaceApp {
         Arc<parking_lot::Mutex<HashMap<NodeId, sftp::DedicatedSftpRouteSlot>>>,
     ssh_consumer_prompt_handler: Arc<dyn SshPromptHandler>,
     ssh_consumer_managed_key_resolver: ManagedKeyResolver,
-    embedded_sftp_node_id: Option<NodeId>,
-    embedded_sftp_pinned: bool,
+    embedded_sftp: oxideterm_gpui_sftp::EmbeddedSftpSidebar,
     sftp_presentation_request: Option<sftp::SftpPresentationRequest>,
     ide_workspace: Entity<ide::IdeWorkspaceEntity>,
     _ide_workspace_subscription: Subscription,
     knowledge_workspace: oxideterm_gpui_ai::knowledge::workspace::KnowledgeViews,
+    sqlite: sqlite::SqliteWorkbenchHandle,
     sftp_view: Entity<sftp::SftpWorkspaceEntity>,
     sftp_pages: HashMap<TabId, sftp::views::SftpPage>,
     sftp_dispatch_surface: Rc<Cell<Option<sftp::SftpSurfaceId>>>,
@@ -726,6 +731,7 @@ impl WorkspaceApp {
         MarkdownCodeBlockActions {
             on_run: None,
             on_mermaid_zoom: Some(self.mermaid_zoom_handler(cx)),
+            ..Default::default()
         }
     }
 }

@@ -104,11 +104,12 @@ impl WorkspaceApp {
                 .focused_keyboard_interactive_prompt()
                 .map(Target::KeyboardInteractive),
             Owner::JumpServer | Owner::SshTunnel | Owner::NewConnection => {
-                if let Some(form) = self
-                    .connection_form_state(cx)
-                    .form
-                    .as_ref()
-                    .filter(|form| form.field_focused)
+                if self.plugin_entity.read(cx).connections.form.is_none()
+                    && let Some(form) = self
+                        .connection_form_state(cx)
+                        .form
+                        .as_ref()
+                        .filter(|form| form.field_focused)
                 {
                     return Some(Target::NewConnection(form.focused_field));
                 }
@@ -169,6 +170,7 @@ impl WorkspaceApp {
             Owner::HighlightRuleEditor => {
                 settings(super::super::settings::highlight::is_highlight_rule_input)
             }
+            Owner::PublicMcpClientEditor => settings(|i| i == SettingsInput::PublicMcpEditName),
             Owner::Onboarding => self
                 .settings_workspace
                 .read(cx)

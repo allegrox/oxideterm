@@ -122,6 +122,7 @@ pub fn current_connection_field_mut(form: &mut NewConnectionForm) -> &mut String
     match form.focused_field {
         NewConnectionField::Name => &mut form.name,
         NewConnectionField::LocalCwd => &mut form.local_cwd,
+        NewConnectionField::SqlitePath => &mut form.sqlite_path,
         NewConnectionField::Host => &mut form.host,
         NewConnectionField::TunnelTargetHost => &mut form.tunnel_target_host,
         NewConnectionField::TunnelTargetPort => &mut form.tunnel_target_port,
@@ -213,6 +214,12 @@ pub fn current_connection_field_mut(form: &mut NewConnectionForm) -> &mut String
         NewConnectionField::PostConnectCommand => &mut form.post_connect_command,
         #[cfg(not(target_family = "wasm"))]
         NewConnectionField::LoginExpect => &mut form.login_editor.current_mut().expect,
+        #[cfg(not(target_family = "wasm"))]
+        NewConnectionField::LoginPreviousPattern => {
+            &mut form.login_editor.current_mut().history.matcher.pattern
+        }
+        #[cfg(not(target_family = "wasm"))]
+        NewConnectionField::LoginPreviousLines => &mut form.login_editor.current_mut().lookback,
         #[cfg(not(target_family = "wasm"))]
         NewConnectionField::LoginText => &mut form.login_editor.current_mut().text,
         #[cfg(not(target_family = "wasm"))]
@@ -335,6 +342,7 @@ pub fn current_connection_field(form: &NewConnectionForm) -> &str {
     match form.focused_field {
         NewConnectionField::Name => &form.name,
         NewConnectionField::LocalCwd => &form.local_cwd,
+        NewConnectionField::SqlitePath => &form.sqlite_path,
         NewConnectionField::Host => &form.host,
         NewConnectionField::TunnelTargetHost => &form.tunnel_target_host,
         NewConnectionField::TunnelTargetPort => &form.tunnel_target_port,
@@ -424,6 +432,12 @@ pub fn current_connection_field(form: &NewConnectionForm) -> &str {
         NewConnectionField::PostConnectCommand => &form.post_connect_command,
         #[cfg(not(target_family = "wasm"))]
         NewConnectionField::LoginExpect => &form.login_editor.current().expect,
+        #[cfg(not(target_family = "wasm"))]
+        NewConnectionField::LoginPreviousPattern => {
+            &form.login_editor.current().history.matcher.pattern
+        }
+        #[cfg(not(target_family = "wasm"))]
+        NewConnectionField::LoginPreviousLines => &form.login_editor.current().lookback,
         #[cfg(not(target_family = "wasm"))]
         NewConnectionField::LoginText => &form.login_editor.current().text,
         #[cfg(not(target_family = "wasm"))]

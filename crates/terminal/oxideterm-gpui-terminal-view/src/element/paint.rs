@@ -184,36 +184,79 @@ pub(crate) fn paint_command_mark_overlay(
     origin: gpui::Point<Pixels>,
     viewport_width: Pixels,
     metrics: &TerminalMetrics,
+    theme: &TerminalUiTheme,
     decorations: bool,
     window: &mut Window,
 ) {
-    let x = 0.0;
+    if !decorations {
+        return;
+    }
+    let Some(fill_color) = command_mark_fill(overlay, theme) else {
+        return;
+    };
+    let inset_x = 2.0_f32;
+    let width_f = (f32::from(viewport_width) - inset_x * 2.0).max(0.0);
+    if width_f <= 1.0 {
+        return;
+    }
     let y = overlay.start_row as f32 * metrics.line_height_f32();
-    // Command decorations fill the viewport, including the fractional trailing cell.
-    let width = viewport_width;
     let height =
         (overlay.end_row.saturating_sub(overlay.start_row) + 1) as f32 * metrics.line_height_f32();
-    let accent = command_mark_accent(overlay);
-    let bounds = Bounds::new(origin + point(px(x), px(y)), size(width, px(height)));
+    let bounds = Bounds::new(
+        origin + point(px(inset_x), px(y)),
+        size(px(width_f), px(height)),
+    );
+    let radius = if theme.tokens.is_modern_shell() {
+        7.0
+    } else {
+        5.0
+    };
+    let top_r = if overlay.has_top { px(radius) } else { px(0.0) };
+    let bottom_r = if overlay.has_bottom {
+        px(radius)
+    } else {
+        px(0.0)
+    };
+    let corners = Corners {
+        top_left: top_r,
+        top_right: top_r,
+        bottom_right: bottom_r,
+        bottom_left: bottom_r,
+    };
 
-    if decorations && let Some(fill_color) = command_mark_fill(overlay) {
-        window.paint_quad(fill(bounds, fill_color));
-    }
-
-    if decorations && overlay.selected && overlay.has_top {
-        window.paint_quad(fill(
-            Bounds::new(origin + point(px(x), px(y)), size(width, px(1.0))),
-            accent,
+    if overlay.selected {
+        let border_widths = gpui::Edges {
+            top: if overlay.has_top { px(1.0) } else { px(0.0) },
+            right: px(1.0),
+            bottom: if overlay.has_bottom { px(1.0) } else { px(0.0) },
+            left: px(1.0),
+        };
+        window.paint_quad(gpui::quad(
+            bounds,
+            corners,
+            fill_color,
+            border_widths,
+            command_mark_border(overlay, theme),
+            gpui::BorderStyle::Solid,
         ));
-    }
-    if decorations && overlay.selected && overlay.has_bottom {
-        window.paint_quad(fill(
-            Bounds::new(
-                origin + point(px(x), px((y + height - 1.0).max(y))),
-                size(width, px(1.0)),
-            ),
-            accent,
-        ));
+        // Paint a calm rounded left accent bar anchored inside the block frame
+        // instead of harsh full-width neon horizontal lines.
+        let bar_top = y + if overlay.has_top { 3.0 } else { 0.0 };
+        let bar_bottom = y + height - if overlay.has_bottom { 3.0 } else { 0.0 };
+        let bar_height = (bar_bottom - bar_top).max(2.0);
+        let bar_w = 2.5_f32;
+        window.paint_quad(
+            fill(
+                Bounds::new(
+                    origin + point(px(inset_x + 1.0), px(bar_top)),
+                    size(px(bar_w), px(bar_height)),
+                ),
+                command_mark_accent(overlay, theme),
+            )
+            .corner_radii(Corners::all(px(bar_w / 2.0))),
+        );
+    } else {
+        window.paint_quad(fill(bounds, fill_color).corner_radii(corners));
     }
 }
 
@@ -463,46 +506,72 @@ pub(super) fn paint_command_gutter(
     }
 }
 
-fn command_mark_accent(overlay: &TerminalCommandMarkOverlay) -> Rgba {
+fn command_mark_base_color(overlay: &TerminalCommandMarkOverlay, theme: &TerminalUiTheme) -> u32 {
     if overlay.stale {
-        return rgba(0x94a3b8a8);
+        return theme.tokens.ui.text_muted;
     }
     if overlay.running {
-        return rgba(0x38bdf8d8);
+        return theme.tokens.ui.accent;
     }
     match overlay.exit_code {
-        Some(0) => rgba(0x22c55ed8),
-        Some(_) => rgba(0xef4444e0),
-        None => rgba(0xf59e0bd8),
+        Some(0) => theme.tokens.ui.success,
+        Some(_) => theme.tokens.ui.error,
+        None => theme.tokens.ui.warning,
     }
 }
 
-fn command_mark_fill(overlay: &TerminalCommandMarkOverlay) -> Option<Rgba> {
+fn command_mark_accent(overlay: &TerminalCommandMarkOverlay, theme: &TerminalUiTheme) -> Rgba {
+    let base = command_mark_base_color(overlay, theme);
+    let light = theme.tokens.ui.is_light();
+    let alpha = if overlay.stale {
+        if light { 0x70 } else { 0x80 }
+    } else if light {
+        0xcc
+    } else {
+        0xd8
+    };
+    rgba((base << 8) | alpha)
+}
+
+fn command_mark_border(overlay: &TerminalCommandMarkOverlay, theme: &TerminalUiTheme) -> Rgba {
+    let base = command_mark_base_color(overlay, theme);
+    let light = theme.tokens.ui.is_light();
+    let alpha = if overlay.stale {
+        if light { 0x30 } else { 0x38 }
+    } else if light {
+        0x44
+    } else {
+        0x52
+    };
+    rgba((base << 8) | alpha)
+}
+
+fn command_mark_fill(
+    overlay: &TerminalCommandMarkOverlay,
+    theme: &TerminalUiTheme,
+) -> Option<Rgba> {
+    let base = command_mark_base_color(overlay, theme);
+    let light = theme.tokens.ui.is_light();
     if overlay.selected {
-        return Some(if overlay.stale {
-            rgba(0x94a3b812)
-        } else if overlay.running {
-            rgba(0x38bdf814)
+        let alpha = if overlay.stale {
+            if light { 0x0d } else { 0x12 }
+        } else if light {
+            0x11
         } else {
-            match overlay.exit_code {
-                Some(0) => rgba(0x22c55e10),
-                Some(_) => rgba(0xef444414),
-                None => rgba(0xf59e0b12),
-            }
-        });
+            0x18
+        };
+        return Some(rgba((base << 8) | alpha));
     }
 
     overlay.hovered.then(|| {
-        if overlay.stale {
-            rgba(0x94a3b80a)
+        let alpha = if overlay.stale {
+            if light { 0x07 } else { 0x0a }
+        } else if light {
+            0x09
         } else {
-            match overlay.exit_code {
-                Some(0) => rgba(0x22c55e08),
-                Some(_) => rgba(0xef44440a),
-                _ if overlay.running => rgba(0x38bdf80a),
-                None => rgba(0xf59e0b08),
-            }
-        }
+            0x0f
+        };
+        rgba((base << 8) | alpha)
     })
 }
 
@@ -511,7 +580,6 @@ pub(crate) fn paint_terminal_image(
     origin: gpui::Point<Pixels>,
     metrics: &TerminalMetrics,
     window: &mut Window,
-    cx: &mut App,
 ) {
     let mut bounds = Bounds::new(
         origin
@@ -530,6 +598,16 @@ pub(crate) fn paint_terminal_image(
 
     let mut clip = bounds;
     let scale_factor = window.scale_factor();
+    if image.image.snapshot.protocol == oxideterm_terminal_emulator::TerminalImageProtocol::Iterm2 {
+        // The reserved cells are rounded up; paint only the requested pixel extent.
+        bounds.size = native_image_size(
+            size(
+                image.image.snapshot.pixel_width,
+                image.image.snapshot.pixel_height,
+            ),
+            scale_factor,
+        );
+    }
     if let Some(sixel) = &image.image.snapshot.sixel {
         bounds.origin.x += px(sixel.column_offset as f32 * metrics.cell_width_f32());
         bounds.size = native_image_size(
@@ -549,10 +627,6 @@ pub(crate) fn paint_terminal_image(
     }
     if let Some(kitty) = &image.image.snapshot.kitty {
         if let Some(region) = &kitty.unicode {
-            clip.size = size(
-                px(region.cols as f32 * metrics.cell_width_f32()),
-                px(metrics.line_height_f32()),
-            );
             bounds.origin.x -= px(region.col as f32 * metrics.cell_width_f32());
             bounds.origin.y -= px(region.row as f32 * metrics.line_height_f32());
         }
@@ -567,27 +641,30 @@ pub(crate) fn paint_terminal_image(
             kitty.scaled,
             scale_factor,
         );
-        if kitty.unicode.is_none() {
-            clip.origin.y += px(kitty.clip_top as f32 * metrics.line_height_f32());
-            clip.size.height = px((image
-                .image
-                .snapshot
-                .rows
-                .saturating_sub(kitty.clip_top + kitty.clip_bottom))
-                as f32
-                * metrics.line_height_f32());
-        }
-    }
-    let Some(render_image) = &image.image.render_image else {
-        window.paint_quad(fill(bounds, rgba(0x528bff29)));
-        return;
-    };
-    let frame_index = image.image.playback.frame;
-    let next_frame = image.image.playback.next;
-    if let Some(delay) = next_frame.filter(|_| window.is_window_active()) {
-        window.request_animation_frame_after(delay, cx);
+        let (cols, rows) = kitty.unicode.as_ref().map_or(
+            (image.image.snapshot.cols, image.image.snapshot.rows),
+            |r| (r.cols, 1),
+        );
+        clip.origin.x +=
+            px((kitty.column_offset + kitty.clip_left as i64) as f32 * metrics.cell_width_f32());
+        clip.origin.y += px(kitty.clip_top as f32 * metrics.line_height_f32());
+        clip.size.width = px(
+            cols.saturating_sub(kitty.clip_left + kitty.clip_right) as f32
+                * metrics.cell_width_f32(),
+        );
+        clip.size.height = px(
+            rows.saturating_sub(kitty.clip_top + kitty.clip_bottom) as f32
+                * metrics.line_height_f32(),
+        );
     }
     window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
+        let Some(render_image) = &image.image.render_image else {
+            if image.image.snapshot.placeholder {
+                window.paint_quad(fill(bounds, rgba(0x528bff29)));
+            }
+            return;
+        };
+        let frame_index = image.image.playback.frame;
         if let Some(sixel) = &image.image.snapshot.sixel
             && let Some([r, g, b]) = sixel.background_rgb()
         {
@@ -1356,6 +1433,7 @@ pub(super) fn paint_cached_text_runs_in_layer<'a>(
     runs: &'a [TerminalRowTextRun],
     scratch: &mut FrameRunCache<'a>,
     hover: &[std::ops::Range<usize>],
+    selection: Option<(&[TerminalRect], Hsla)>,
     origin: gpui::Point<Pixels>,
     metrics: &TerminalMetrics,
     glyph_edge_mode: gpui::GlyphEdgeEnhancement,
@@ -1382,7 +1460,8 @@ pub(super) fn paint_cached_text_runs_in_layer<'a>(
                 live_terminal_background,
             )
         });
-        let mut paint = |window: &mut Window| {
+        let mut paint_slice = |window: &mut Window, selected: Option<Hsla>| {
+            let live_color = selected.unwrap_or(live_color);
             if let Some(block) = &run.sized {
                 // Each row clips its own slice. Scrolling the anchor into history
                 // cannot orphan or double-paint the bottom of a tall glyph.
@@ -1522,7 +1601,7 @@ pub(super) fn paint_cached_text_runs_in_layer<'a>(
                 .iter()
                 .filter(|span| span.start < end && span.end > run.col)
                 .peekable();
-            if spans.peek().is_none() {
+            if selected.is_some() || spans.peek().is_none() {
                 paint_grid_run(
                     base,
                     origin,
@@ -1584,6 +1663,39 @@ pub(super) fn paint_cached_text_runs_in_layer<'a>(
             }
             piece(at, end, base);
         };
+        let mut paint = |window: &mut Window| {
+            let Some((rects, color)) = selection else {
+                return paint_slice(window, None);
+            };
+            let end = run.col + run.cells;
+            let mut at = run.col;
+            let mut slice = |left, right, selected, window: &mut Window| {
+                if left >= right {
+                    return;
+                }
+                let bounds = grid_span_bounds(origin, metrics, row, left, right - left, window);
+                window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                    paint_slice(window, selected)
+                });
+            };
+            for rect in rects {
+                if rect.col >= end {
+                    break;
+                }
+                let stop = (rect.col + rect.cells).min(end);
+                if stop <= at {
+                    continue;
+                }
+                slice(at, rect.col, None, window);
+                slice(at.max(rect.col), stop, Some(color), window);
+                at = stop;
+            }
+            if at == run.col {
+                paint_slice(window, None);
+            } else {
+                slice(at, end, None, window);
+            }
+        };
         if run.effects & 3 != 0
             && let Some(clock) = &blink[usize::from(run.effects & 2 != 0)]
         {
@@ -1605,6 +1717,7 @@ pub struct TerminalGhostTextSegment {
 /// Paints overlay text such as ghost text or an IME preedit with grapheme grid advances.
 pub(crate) fn paint_grid_text_run(
     run: &BatchedTextRun,
+    preedit: Option<&TerminalPreedit>,
     origin: gpui::Point<Pixels>,
     metrics: &TerminalMetrics,
     window: &mut Window,
@@ -1617,19 +1730,19 @@ pub(crate) fn paint_grid_text_run(
         );
     }
     prepare_terminal_cjk(&run.text, &run.style.font, cx);
-    for segment in ghost_text_grid_segments(&run.text) {
+    let mut paint = |text: SharedString, offset: usize, stride: usize| {
         let mut position = origin
             + point(
-                px((run.col + segment.col_offset) as f32 * metrics.cell_width_f32()),
+                px((run.col + offset) as f32 * metrics.cell_width_f32()),
                 px(run.row as f32 * metrics.line_height_f32()),
             );
         let mut style = run.style.clone();
-        style.len = segment.text.len();
+        style.len = text.len();
         let shaped = window.text_system().shape_line(
-            SharedString::from(segment.text),
+            text,
             metrics.font_size,
             &[style],
-            Some(px(segment.cell_stride as f32 * metrics.cell_width_f32())),
+            Some(px(stride as f32 * metrics.cell_width_f32())),
         );
         position.y = aligned_run_position_y(
             position.y,
@@ -1646,59 +1759,130 @@ pub(crate) fn paint_grid_text_run(
             window,
             cx,
         );
+    };
+    if let Some(preedit) = preedit {
+        for part in &preedit.segments {
+            let text = if part.bytes.len() == run.text.len() {
+                run.text.clone()
+            } else {
+                SharedString::from(run.text[part.bytes.clone()].to_owned())
+            };
+            paint(text, part.col_offset, part.stride.max(1));
+        }
+    } else {
+        for part in ghost_text_grid_segments(&run.text) {
+            paint(
+                SharedString::from(part.text),
+                part.col_offset,
+                part.cell_stride,
+            );
+        }
+    }
+}
+
+/// Widths are valid for one preedit value, regardless of caret-only updates.
+#[derive(Clone, Default)]
+pub struct TerminalPreedit {
+    text: zeroize::Zeroizing<String>,
+    ends: Vec<(usize, usize)>,
+    segments: Vec<GridSegment>,
+}
+
+#[derive(Clone)]
+struct GridSegment {
+    bytes: std::ops::Range<usize>,
+    col_offset: usize,
+    stride: usize,
+}
+
+impl std::ops::Deref for TerminalPreedit {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.text.as_str()
+    }
+}
+
+impl TerminalPreedit {
+    pub fn new(text: String) -> Self {
+        let mut value = Self {
+            text: zeroize::Zeroizing::new(text),
+            ..Self::default()
+        };
+        value.measure();
+        value
+    }
+
+    pub(crate) fn replace(&mut self, range: std::ops::Range<usize>, value: &str) {
+        self.text.replace_range(range, value);
+        self.measure();
+    }
+
+    fn measure(&mut self) {
+        self.ends.clear();
+        self.segments.clear();
+        let mut units = 0;
+        let mut cells = 0;
+        for (byte, grapheme) in self.text.grapheme_indices(true) {
+            let stride = grapheme.width();
+            units += grapheme.encode_utf16().count();
+            if let Some(last) = self.segments.last_mut()
+                && (stride == 0 || last.stride == 0 || last.stride == stride)
+            {
+                last.stride = last.stride.max(stride);
+                last.bytes.end = byte + grapheme.len();
+            } else {
+                self.segments.push(GridSegment {
+                    bytes: byte..byte + grapheme.len(),
+                    col_offset: cells,
+                    stride,
+                });
+            }
+            cells += stride;
+            self.ends.push((units, cells));
+        }
+    }
+
+    pub fn utf16_len(&self) -> usize {
+        self.ends.last().map_or(0, |&(units, _)| units)
+    }
+
+    pub fn cells_before(&self, offset: usize) -> usize {
+        if offset == 0 || self.ends.is_empty() {
+            return 0;
+        }
+        let last = self.ends.len() - 1;
+        if offset >= self.ends[last].0 {
+            return self.ends[last].1;
+        }
+        self.ends[self.ends.partition_point(|&(units, _)| units < offset)].1
     }
 }
 
 pub fn ghost_text_grid_segments(text: &str) -> Vec<TerminalGhostTextSegment> {
-    // GPUI can force one glyph advance for a shaped line, but terminal ghost
-    // text needs mixed advances: ASCII at one cell and CJK at two cells.
-    // Segmenting keeps every run on the terminal grid without touching normal
-    // terminal-buffer text rendering.
-    let mut segments = Vec::new();
-    let mut current_text = String::new();
-    let mut current_cells = 0;
-    let mut current_col_offset = 0;
-    let mut current_cell_stride = None;
+    let mut segments: Vec<TerminalGhostTextSegment> = Vec::new();
     let mut col_offset = 0;
-
     for grapheme in text.graphemes(true) {
-        let cell_stride = grapheme.width();
-        if cell_stride == 0 {
-            current_text.push_str(grapheme);
-            continue;
+        let stride = grapheme.width();
+        if let Some(last) = segments.last_mut()
+            && (stride == 0 || last.cell_stride == 0 || last.cell_stride == stride)
+        {
+            last.text.push_str(grapheme);
+            last.cells += stride;
+            last.cell_stride = last.cell_stride.max(stride);
+        } else {
+            segments.push(TerminalGhostTextSegment {
+                col_offset,
+                text: grapheme.to_owned(),
+                cells: stride,
+                cell_stride: stride,
+            });
         }
-
-        if current_cell_stride.is_none() {
-            current_col_offset = col_offset;
-            current_cell_stride = Some(cell_stride);
-        } else if current_cell_stride != Some(cell_stride) {
-            if !current_text.is_empty() {
-                segments.push(TerminalGhostTextSegment {
-                    col_offset: current_col_offset,
-                    text: std::mem::take(&mut current_text),
-                    cells: current_cells,
-                    cell_stride: current_cell_stride.unwrap_or(1),
-                });
-            }
-            current_col_offset = col_offset;
-            current_cell_stride = Some(cell_stride);
-            current_cells = 0;
-        }
-
-        current_text.push_str(grapheme);
-        current_cells += cell_stride;
-        col_offset += cell_stride;
+        col_offset += stride;
     }
-
-    if !current_text.is_empty() {
-        segments.push(TerminalGhostTextSegment {
-            col_offset: current_col_offset,
-            text: current_text,
-            cells: current_cells,
-            cell_stride: current_cell_stride.unwrap_or(1),
-        });
+    if let Some(last) = segments.last_mut() {
+        last.cell_stride = last.cell_stride.max(1);
     }
-
     segments
 }
 

@@ -338,7 +338,7 @@ impl<H: 'static> TerminalElement<H> {
             &self.command_marks,
             self.selected_command_mark_id.as_deref(),
             self.hovered_command_mark_id.as_deref(),
-            &self.collapsed_commands,
+            self.collapsed_commands.ids(),
             &self.fold_rotations,
         );
         let mut images = self
@@ -404,10 +404,21 @@ impl<H: 'static> TerminalElement<H> {
             .map_or(terminal_background, |transition| {
                 transition.target_background_hsla
             });
-        let timestamp_style_signature = self
-            .row_timestamps
-            .is_some()
-            .then(|| self.timestamp_style_signature());
+        let gutter_enabled = self.row_timestamps.is_some() || self.line_numbers_enabled;
+        let timestamp_style_signature = gutter_enabled.then(|| self.timestamp_style_signature());
+        let line_number_digits = self.line_numbers_enabled.then(|| {
+            terminal_line_number_digits(
+                self.snapshot
+                    .scrollback_lines
+                    .saturating_add(self.snapshot.rows),
+            )
+        });
+        let last_numbered_row = self
+            .line_numbers_enabled
+            .then(|| self.last_numbered_row())
+            .flatten();
+        let timestamp_col =
+            line_number_digits.map_or(0, |digits| digits + TERMINAL_GUTTER_INTER_GAP_CELLS);
         let cold =
             self.snapshot.lines.is_replacement() && visible_rows == (0..self.snapshot.lines.len());
         for row_index in visible_rows {
@@ -470,6 +481,9 @@ impl<H: 'static> TerminalElement<H> {
                         let highlights = cached_highlights
                             .get(line_index)
                             .map_or(&highlight_layout, |(_, cached)| cached.as_ref());
+                        let peek_col = self
+                            .privacy_peek_cell
+                            .and_then(|(peek_row, col)| (peek_row == row_index).then_some(col));
                         self.row_layout(
                             row_index - start,
                             row,
@@ -479,6 +493,7 @@ impl<H: 'static> TerminalElement<H> {
                             row_terminal_background,
                             previous,
                             cold,
+                            peek_col,
                         )
                     },
                 );
@@ -495,6 +510,9 @@ impl<H: 'static> TerminalElement<H> {
                     layout: row_layout,
                 });
             } else {
+                let peek_col = self
+                    .privacy_peek_cell
+                    .and_then(|(peek_row, col)| (peek_row == row_index).then_some(col));
                 let row_layout = self.row_layout(
                     row_index,
                     row,
@@ -504,6 +522,7 @@ impl<H: 'static> TerminalElement<H> {
                     row_terminal_background,
                     None,
                     false,
+                    peek_col,
                 );
                 append_cached_row_layout(
                     row_index,
@@ -514,15 +533,29 @@ impl<H: 'static> TerminalElement<H> {
                     &mut text_runs,
                 );
             }
-            if let Some(style_signature) = timestamp_style_signature
-                && let Some(timestamp_run) = self.timestamp_run_for_row(
+            if let Some(style_signature) = timestamp_style_signature {
+                if let (Some(digits), Some(limit)) = (line_number_digits, last_numbered_row)
+                    && row_index <= limit
+                {
+                    let line_number =
+                        (self.snapshot.scrollback_lines as i64 + row.absolute_line + 1).max(1)
+                            as usize;
+                    timestamp_runs.push(self.line_number_run_for_row(
+                        row_index,
+                        line_number,
+                        digits,
+                        style_signature,
+                        cache.as_deref_mut(),
+                    ));
+                }
+                self.push_timestamp_runs_for_row(
                     row_index,
+                    timestamp_col,
                     terminal_row_timestamp_identity(row),
                     style_signature,
                     cache.as_deref_mut(),
-                )
-            {
-                timestamp_runs.push(timestamp_run);
+                    &mut timestamp_runs,
+                );
             }
         }
         TerminalElementLayout {
@@ -575,39 +608,166 @@ impl<H: 'static> TerminalElement<H> {
             .to_bits()
             .hash(&mut hasher);
         self.metrics.font.hash(&mut hasher);
-        self.theme.header_foreground.hash(&mut hasher);
+        self.theme.foreground.hash(&mut hasher);
         hasher.finish()
     }
 
-    fn timestamp_run_for_row(
+    fn last_numbered_row(&self) -> Option<usize> {
+        let content_last = self.snapshot.lines.iter().rposition(|row| {
+            row.timestamp_signature.is_some()
+                || row
+                    .cells
+                    .iter()
+                    .any(|cell| cell.ch != ' ' && cell.ch != '\0')
+        });
+        let cursor = (self.snapshot.display_offset == 0
+            && self.snapshot.cursor_row < self.snapshot.lines.len())
+        .then_some(self.snapshot.cursor_row);
+        match (content_last, cursor) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn line_number_run_for_row(
         &self,
         row_index: usize,
-        index: u64,
+        line_number: usize,
+        digits: usize,
         style_signature: u64,
         cache: Option<&mut TerminalLayoutCache>,
-    ) -> Option<BatchedTextRun> {
-        let label = self.row_timestamps.as_ref()?.get(index)?.label();
-        let text = SharedString::from(label);
-        // Many rows from the same PTY chunk share an identical formatted timestamp; reuse the
-        // shaped `LineLayout` and glyph paint cache across both matching rows and consecutive frames.
+    ) -> BatchedTextRun {
+        let with_timestamps = self.row_timestamps.is_some();
+        let text = SharedString::from(format!("{line_number:>digits$}"));
+        let cache_sig = style_signature ^ if with_timestamps { 3 } else { 2 };
         let run_cache = cache.map(|cache| {
             cache
                 .timestamps
-                .get_or_insert_with((text.clone(), style_signature), || {
+                .get_or_insert_with((text.clone(), cache_sig), || {
                     Arc::new(TerminalTextRunCache::default())
                 })
                 .0
         });
-        Some(BatchedTextRun {
+        BatchedTextRun {
             row: row_index,
             col: 0,
-            cells: TERMINAL_TIMESTAMP_LABEL_CELLS,
-            style: canvas_timestamp_text_run(&text, &self.theme, &self.metrics),
+            cells: digits,
+            style: canvas_line_number_text_run(&text, with_timestamps, &self.theme, &self.metrics),
             custom_underline: None,
             text,
             fit: GridFit::Native,
             cache: run_cache,
-        })
+        }
+    }
+
+    fn push_timestamp_runs_for_row(
+        &self,
+        row_index: usize,
+        start_col: usize,
+        index: u64,
+        style_signature: u64,
+        cache: Option<&mut TerminalLayoutCache>,
+        out: &mut Vec<BatchedTextRun>,
+    ) {
+        let Some(stamp) = self.row_timestamps.as_ref().and_then(|s| s.get(index)) else {
+            return;
+        };
+        match self.timestamp_precision {
+            oxideterm_settings::TerminalTimestampPrecision::Minutes => {
+                let text = SharedString::from(stamp.minutes_label());
+                let run_cache = cache.map(|cache| {
+                    cache
+                        .timestamps
+                        .get_or_insert_with((text.clone(), style_signature), || {
+                            Arc::new(TerminalTextRunCache::default())
+                        })
+                        .0
+                });
+                out.push(BatchedTextRun {
+                    row: row_index,
+                    col: start_col,
+                    cells: TERMINAL_TIMESTAMP_MINUTES_CELLS,
+                    style: canvas_timestamp_text_run(&text, &self.theme, &self.metrics),
+                    custom_underline: None,
+                    text,
+                    fit: GridFit::Native,
+                    cache: run_cache,
+                });
+            }
+            oxideterm_settings::TerminalTimestampPrecision::Seconds => {
+                let text = SharedString::from(stamp.main_label());
+                let run_cache = cache.map(|cache| {
+                    cache
+                        .timestamps
+                        .get_or_insert_with((text.clone(), style_signature), || {
+                            Arc::new(TerminalTextRunCache::default())
+                        })
+                        .0
+                });
+                out.push(BatchedTextRun {
+                    row: row_index,
+                    col: start_col,
+                    cells: TERMINAL_TIMESTAMP_MAIN_CELLS,
+                    style: canvas_timestamp_text_run(&text, &self.theme, &self.metrics),
+                    custom_underline: None,
+                    text,
+                    fit: GridFit::Native,
+                    cache: run_cache,
+                });
+            }
+            oxideterm_settings::TerminalTimestampPrecision::Milliseconds => {
+                let main_text = SharedString::from(stamp.main_label());
+                let millis_text = SharedString::from(stamp.millis_label());
+                // Rows emitted in the same second share the shaped `HH:MM:SS` layout cache,
+                // while the softer `.mmm` suffix caches under a distinct style signature.
+                let (main_cache, millis_cache) = match cache {
+                    Some(cache) => (
+                        Some(
+                            cache
+                                .timestamps
+                                .get_or_insert_with((main_text.clone(), style_signature), || {
+                                    Arc::new(TerminalTextRunCache::default())
+                                })
+                                .0,
+                        ),
+                        Some(
+                            cache
+                                .timestamps
+                                .get_or_insert_with(
+                                    (millis_text.clone(), style_signature ^ 1),
+                                    || Arc::new(TerminalTextRunCache::default()),
+                                )
+                                .0,
+                        ),
+                    ),
+                    None => (None, None),
+                };
+                out.push(BatchedTextRun {
+                    row: row_index,
+                    col: start_col,
+                    cells: TERMINAL_TIMESTAMP_MAIN_CELLS,
+                    style: canvas_timestamp_text_run(&main_text, &self.theme, &self.metrics),
+                    custom_underline: None,
+                    text: main_text,
+                    fit: GridFit::Native,
+                    cache: main_cache,
+                });
+                out.push(BatchedTextRun {
+                    row: row_index,
+                    col: start_col + TERMINAL_TIMESTAMP_MAIN_CELLS,
+                    cells: TERMINAL_TIMESTAMP_MILLIS_CELLS,
+                    style: canvas_timestamp_millis_text_run(
+                        &millis_text,
+                        &self.theme,
+                        &self.metrics,
+                    ),
+                    custom_underline: None,
+                    text: millis_text,
+                    fit: GridFit::Native,
+                    cache: millis_cache,
+                });
+            }
+        }
     }
 
     fn frame_layout_dependencies(
@@ -678,14 +838,8 @@ impl<H: 'static> TerminalElement<H> {
             .hash(&mut hasher);
         self.selected_command_mark_id.hash(&mut hasher);
         self.hovered_command_mark_id.hash(&mut hasher);
-        self.collapsed_commands.len().hash(&mut hasher);
-        let mut collapsed_acc = 0u64;
-        for id in &self.collapsed_commands {
-            let mut item_hasher = new_cache_key_hasher();
-            id.hash(&mut item_hasher);
-            collapsed_acc = collapsed_acc.wrapping_add(item_hasher.finish());
-        }
-        collapsed_acc.hash(&mut hasher);
+        self.collapsed_commands.ids().len().hash(&mut hasher);
+        self.collapsed_commands.digest.hash(&mut hasher);
         self.fold_rotations.len().hash(&mut hasher);
         let mut rotation_acc = 0u64;
         for (id, rotation) in &self.fold_rotations {
@@ -733,6 +887,29 @@ impl<H: 'static> TerminalElement<H> {
                 image.snapshot.pixel_width.hash(&mut hasher);
                 image.snapshot.pixel_height.hash(&mut hasher);
                 image.snapshot.placeholder.hash(&mut hasher);
+                if let Some(s) = &image.snapshot.sixel {
+                    (
+                        s.serial,
+                        s.page,
+                        s.fixed,
+                        s.clip_top,
+                        s.clip_bottom,
+                        s.clip_left,
+                        s.clip_right,
+                        s.column_offset,
+                        s.background_rgb(),
+                    )
+                        .hash(&mut hasher);
+                }
+                if let Some(k) = &image.snapshot.kitty {
+                    (
+                        k.page,
+                        k.clip_left,
+                        k.clip_right,
+                        k.unicode.as_ref().map(|r| (r.row, r.col, r.cols)),
+                    )
+                        .hash(&mut hasher);
+                }
                 image
                     .snapshot
                     .kitty
@@ -763,8 +940,15 @@ impl<H: 'static> TerminalElement<H> {
         visible_image_count.hash(&mut hasher);
 
         self.row_timestamps.is_some().hash(&mut hasher);
-        if self.row_timestamps.is_some() {
-            self.theme.header_foreground.hash(&mut hasher);
+        self.timestamp_precision.hash(&mut hasher);
+        self.line_numbers_enabled.hash(&mut hasher);
+        if self.row_timestamps.is_some() || self.line_numbers_enabled {
+            self.theme.foreground.hash(&mut hasher);
+        }
+        if self.line_numbers_enabled {
+            self.snapshot.scrollback_lines.hash(&mut hasher);
+            self.snapshot.rows.hash(&mut hasher);
+            self.last_numbered_row().hash(&mut hasher);
         }
         hasher
     }
@@ -892,7 +1076,9 @@ impl<H: 'static> TerminalElement<H> {
                 layout.command_mark_overlays = patch.command_mark_overlays;
                 layout.timestamp_runs.extend(patch.timestamp_runs);
             }
-            layout.timestamp_runs.sort_unstable_by_key(|run| run.row);
+            layout
+                .timestamp_runs
+                .sort_unstable_by_key(|run| (run.row, run.col));
             frame
         } else {
             let mut layout = self.base_layout_for_rows(visible_rows, Some(&mut cache), style);

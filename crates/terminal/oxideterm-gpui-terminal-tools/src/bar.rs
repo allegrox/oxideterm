@@ -18,7 +18,7 @@ use oxideterm_gpui_command_sender::{
     },
 };
 use oxideterm_gpui_ui::{
-    ContextChipOptions, StatusTone,
+    ContextChipOptions,
     button::ButtonRadius,
     context_chip,
     icons::LucideIcon,
@@ -47,11 +47,11 @@ pub trait BarHost {
 pub struct BarContent {
     pub buttons: Buttons,
     pub overlays: [Option<AnyElement>; 5],
+    pub context: Option<String>,
     pub directory: Option<(Option<CurrentDirectorySnapshot>, Option<String>, bool)>,
     pub git: Option<std::sync::Arc<GitRepositorySnapshot>>,
     pub project: Option<std::sync::Arc<ProjectSnapshot>>,
-    pub target_label: String,
-    pub latency: Option<oxideterm_ssh::SshLatencySnapshot>,
+    pub quick_monitor: Option<AnyElement>,
     pub split: Option<bool>,
     pub quick: Option<bool>,
     pub search: bool,
@@ -165,11 +165,11 @@ impl BarView {
         let BarContent {
             buttons,
             overlays,
+            context,
             directory,
             git,
             project,
-            target_label,
-            latency,
+            quick_monitor,
             split,
             quick,
             search,
@@ -192,6 +192,7 @@ impl BarView {
         for overlay in overlays.into_iter().flatten() {
             bar = bar.child(overlay);
         }
+        let context = context.map(|label| self.render_terminal_context_chip(label, cx));
         let directory = directory
             .filter(|_| buttons.shows(BarButton::Directory))
             .map(|(snapshot, host, pending)| {
@@ -203,11 +204,6 @@ impl BarView {
         let project = project
             .filter(|_| buttons.shows(BarButton::Project))
             .map(|snapshot| self.render_terminal_project_chip(&snapshot, cx));
-        let latency_indicator = self.render_terminal_latency_indicator(
-            target_label,
-            latency.filter(|_| buttons.shows(BarButton::Latency)),
-            cx,
-        );
         let recording_active = recording.is_some();
         let recording_open = recording_menu.is_some();
         let broadcast = (broadcast_enabled || buttons.shows(BarButton::Broadcast)).then(|| {
@@ -309,10 +305,11 @@ impl BarView {
             tokens: &self.tokens,
             i18n: &self.i18n,
             divider: self.divider,
+            context,
             directory,
             git,
             project,
-            latency: latency_indicator,
+            quick_monitor,
             split,
             quick,
             broadcast,

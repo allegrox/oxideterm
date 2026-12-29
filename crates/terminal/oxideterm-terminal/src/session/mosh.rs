@@ -600,26 +600,27 @@ impl MoshTerminalSession {
                 let _ = self.write_protocol_bytes(text.as_bytes());
                 false
             }
-            AlacEvent::ClipboardStore(_, text) => {
+            AlacEvent::ClipboardStore(target, text) => {
                 self.pending_events
-                    .push(TerminalEvent::ClipboardStore(text));
+                    .push(TerminalEvent::ClipboardStore(target, text));
                 false
             }
-            AlacEvent::ClipboardLoad(_, formatter) => {
+            AlacEvent::ClipboardLoad(target, formatter) => {
                 self.pending_events
-                    .push(TerminalEvent::ClipboardLoad(formatter));
+                    .push(TerminalEvent::ClipboardLoad(target, formatter));
                 false
             }
             AlacEvent::ColorSchemeRequest => {
                 let _ = self.write_protocol_bytes(self.palette.color_scheme_report().as_bytes());
                 false
             }
+            AlacEvent::ColorBatch(batch) => {
+                let response = self.palette.color_batch_reply(&batch);
+                let _ = self.write_protocol_bytes(response.as_bytes());
+                false
+            }
             AlacEvent::ColorRequest(index, formatter) => {
-                let color = crate::color_for_alacritty_request(
-                    index,
-                    &self.palette,
-                    self.term.lock().colors(),
-                );
+                let color = self.palette.base_color(index);
                 let _ = self.write_protocol_bytes(formatter(color).as_bytes());
                 false
             }
@@ -1000,11 +1001,30 @@ impl TerminalSessionBackend for MoshTerminalSession {
         &self,
         request: crate::LogicalViewportRequest,
     ) -> Option<crate::LogicalViewport> {
-        Some(crate::capture_logical_viewport_from_term(
+        Some(oxideterm_terminal_emulator::logical_viewport::capture_logical_viewport_with_graphics(
             &self.term.lock(),
             &self.palette,
             request,
+            &self.graphics,
         ))
+    }
+
+    fn try_fold_access(&self, access: FoldAccess<'_>) -> Option<()> {
+        let mut term = self.term.try_lock_unfair()?;
+        let size = TerminalSize {
+            cols: self.resize.cols,
+            rows: self.resize.rows,
+            cell_width: self.resize.cell_width,
+            cell_height: self.resize.cell_height,
+        };
+        if let Some(preview) = &self.preview {
+            preview.capture(&mut term, |term| {
+                access.visit(term, size, &self.graphics, &self.palette)
+            });
+        } else {
+            access.visit(&mut term, size, &self.graphics, &self.palette);
+        }
+        Some(())
     }
 
     fn snapshot_with_display_offset(

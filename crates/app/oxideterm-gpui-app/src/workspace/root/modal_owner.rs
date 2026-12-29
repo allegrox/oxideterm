@@ -97,6 +97,7 @@ pub(in crate::workspace) enum ActiveWindowModalOwner {
     },
     RemoteShellIntegration,
     TerminalTriggerQuickCommand,
+    ProgramResume,
     CloudSync {
         phase: oxideterm_gpui_ui::motion::ExitPhase,
     },
@@ -208,6 +209,7 @@ pub(super) enum DesktopPortal {
     SettingsDataDirectory,
     RemoteShellIntegration,
     TerminalTriggerQuickCommand,
+    ProgramResume,
     CloudSync,
     NodeDisconnect,
     TabClose,
@@ -280,6 +282,7 @@ impl ActiveWindowModalOwner {
             Self::SettingsDataDirectory { .. } => DesktopPortal::SettingsDataDirectory,
             Self::RemoteShellIntegration => DesktopPortal::RemoteShellIntegration,
             Self::TerminalTriggerQuickCommand => DesktopPortal::TerminalTriggerQuickCommand,
+            Self::ProgramResume => DesktopPortal::ProgramResume,
             Self::CloudSync { .. } => DesktopPortal::CloudSync,
             Self::NodeDisconnect { .. } => DesktopPortal::NodeDisconnect,
             Self::TabClose { .. } => DesktopPortal::TabClose,
@@ -374,6 +377,7 @@ impl ActiveWindowModalOwner {
             | Self::KeyboardInteractiveChallenge
             | Self::RemoteShellIntegration
             | Self::TerminalTriggerQuickCommand
+            | Self::ProgramResume
             | Self::HostContainerText
             | Self::HostContainerInput
             | Self::HostRedisPassword
@@ -440,6 +444,7 @@ impl ActiveWindowModalOwner {
                 | Self::TerminalTriggerEditor
                 | Self::SemanticSchemeEditor
                 | Self::HighlightRuleEditor
+                | Self::PublicMcpClientEditor
                 | Self::QuickCommandsManager
                 | Self::AiTextEditor
                 | Self::ArchiveCommand
@@ -496,6 +501,7 @@ pub(in crate::workspace) struct ActiveWindowModalProjection {
         Option<oxideterm_gpui_ui::motion::ExitPhase>,
     pub(in crate::workspace) remote_shell_integration_open: bool,
     pub(in crate::workspace) terminal_trigger_quick_command_open: bool,
+    pub(in crate::workspace) program_resume_open: bool,
     pub(in crate::workspace) cloud_sync_phase: Option<oxideterm_gpui_ui::motion::ExitPhase>,
     pub(in crate::workspace) tab_close_phase: Option<oxideterm_gpui_ui::motion::ExitPhase>,
     pub(in crate::workspace) host_tools_modal:
@@ -611,6 +617,9 @@ impl ActiveWindowModalProjection {
         let terminal_trigger_owner = self
             .terminal_trigger_quick_command_open
             .then_some(ActiveWindowModalOwner::TerminalTriggerQuickCommand);
+        let program_resume_owner = self
+            .program_resume_open
+            .then_some(ActiveWindowModalOwner::ProgramResume);
         let cloud_sync_owner = self
             .cloud_sync_phase
             .map(|phase| ActiveWindowModalOwner::CloudSync { phase });
@@ -765,6 +774,7 @@ impl ActiveWindowModalProjection {
                 settings_data_owner,
                 remote_shell_owner,
                 terminal_trigger_owner,
+                program_resume_owner,
                 cloud_sync_owner,
                 tab_owner,
                 host_tools_owner,
@@ -941,6 +951,9 @@ impl WorkspaceApp {
                 .read(cx)
                 .remote_shell_integration_confirm_open(),
             terminal_trigger_quick_command_open: self.terminal_trigger_quick_command_pending(),
+            program_resume_open: self.pending_program_resume.is_some()
+                && !self.app_lock.locked
+                && !self.privacy_mode,
             cloud_sync_phase,
             tab_close_phase: self
                 .tab_host
@@ -1290,6 +1303,54 @@ impl WorkspaceApp {
             return false;
         }
         if owner == ActiveWindowModalOwner::NewConnection
+            && self
+                .plugin_entity
+                .read(cx)
+                .connections
+                .form
+                .as_ref()
+                .is_some_and(|form| form.batch.is_some())
+            && self.plugin_ui_state(cx).open_select.is_none()
+        {
+            let modifiers = &event.keystroke.modifiers;
+            let ui = self.plugin_ui_state(cx);
+            if event.keystroke.key == "tab"
+                && !modifiers.control
+                && !modifiers.alt
+                && !modifiers.platform
+                && (modifiers.shift
+                    || !ui
+                        .focused_text_area_context(window, cx)
+                        .is_some_and(|context| {
+                            matches!(context.control_kind.as_str(), "codeEditor" | "code-editor")
+                        }))
+            {
+                self.clear_ime_selection();
+                let handle = self.update_plugin_ui_state(cx, |ui| {
+                    ui.advance_batch_focus(modifiers.shift, window, &self.focus_handle)
+                });
+                window.focus(&handle, cx);
+                if self.plugin_ui_state(cx).focused_input.is_some() {
+                    self.show_active_input_caret(cx);
+                }
+                self.connections.notify_form_input(cx);
+                cx.notify();
+                return true;
+            }
+            if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                && !modifiers.modified()
+                && let Some(key) = ui.focused_batch_action(window)
+            {
+                if !event.is_held {
+                    self.update_plugin_ui_state(cx, |ui| ui.activate_batch_action(key));
+                    window.focus(&self.focus_handle, cx);
+                    self.connections.notify_form_input(cx);
+                    cx.notify();
+                }
+                return true;
+            }
+        }
+        if owner == ActiveWindowModalOwner::NewConnection
             && self.plugin_entity.read(cx).connections.form.is_some()
             && event.keystroke.key != "escape"
             && self
@@ -1310,6 +1371,13 @@ impl WorkspaceApp {
                 // The root keeps background routing blocked while the top modal
                 // receives committed text through the platform input pipeline.
                 return false;
+            }
+            // Let a live composition finish first, then dismiss the variable menu before
+            // a multiline trigger field can accept Enter as a newline.
+            if owner == ActiveWindowModalOwner::TerminalTriggerEditor
+                && self.handle_trigger_navigation(&event.keystroke, cx)
+            {
+                return true;
             }
             if self.handle_active_text_input_edit_shortcut(&event.keystroke, cx)
                 || self.handle_active_text_input_delete_selection(&event.keystroke, cx)
@@ -1353,7 +1421,7 @@ impl WorkspaceApp {
             ActiveWindowModalOwner::NewConnection | ActiveWindowModalOwner::JumpServer => {
                 if self.plugin_entity.read(cx).connections.form.is_some() {
                     if event.keystroke.key == "escape" {
-                        self.close_plugin_connection_form(cx);
+                        self.close_plugin_connection_modal(window, cx);
                     }
                 } else {
                     let _ = self.handle_new_connection_key(event, window, cx);
@@ -1411,6 +1479,9 @@ impl WorkspaceApp {
             }
             ActiveWindowModalOwner::TerminalTriggerQuickCommand => {
                 let _ = self.handle_terminal_trigger_quick_command_key(event, cx);
+            }
+            ActiveWindowModalOwner::ProgramResume => {
+                let _ = self.handle_program_resume_confirm_key(event, window, cx);
             }
             ActiveWindowModalOwner::CloudSync { .. } => {
                 let _ = self.handle_cloud_sync_confirm_key(event, cx);
@@ -1940,16 +2011,7 @@ mod tests {
         ] {
             let owner = projection.top_owner().expect("settings modal owner");
             assert_eq!(owner, expected);
-            if matches!(
-                owner,
-                ActiveWindowModalOwner::TerminalTriggerEditor
-                    | ActiveWindowModalOwner::SemanticSchemeEditor
-                    | ActiveWindowModalOwner::HighlightRuleEditor
-            ) {
-                assert!(owner.allows_modal_ime());
-            } else {
-                assert!(!owner.allows_modal_ime());
-            }
+            assert!(owner.allows_modal_ime(), "{owner:?} must allow IME");
             let escape = owner.key_route("escape");
             assert!(escape.consumes_key());
             assert_eq!(escape.dispatch_owner, Some(owner));

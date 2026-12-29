@@ -78,6 +78,45 @@ impl TerminalPane {
         cx.emit(TerminalPaneEvent::HoverTooltipChanged);
     }
 
+    pub(super) fn update_hyperlink_hover(
+        &mut self,
+        link: &super::TerminalLinkRange,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.archive_hover.as_ref().is_some_and(|hover| {
+            hover.generation == self.snapshot_generation
+                && hover.row == link.row
+                && hover.columns == (link.start_col..link.end_col)
+        }) {
+            return;
+        }
+        self.clear_terminal_hover(cx);
+        let target = format_hyperlink_hover_target(link.target.as_ref());
+        let action = if self.settings.open_links_with_modifier {
+            format!(
+                "{} + {}",
+                if cfg!(target_os = "macos") {
+                    "⌘"
+                } else {
+                    "Ctrl"
+                },
+                self.preferences.command_selection_labels.open_link
+            )
+        } else {
+            self.preferences.command_selection_labels.open_link.clone()
+        };
+        let label = format!("{target}\n{action}");
+        self.archive_hover = Some(TerminalTextHover {
+            row: link.row,
+            columns: link.start_col..link.end_col,
+            generation: self.snapshot_generation,
+            label,
+            position,
+        });
+        cx.emit(TerminalPaneEvent::HoverTooltipChanged);
+    }
+
     pub(super) fn update_timestamp_hover(
         &mut self,
         position: Point<Pixels>,
@@ -95,7 +134,7 @@ impl TerminalPane {
             return;
         }
         let Some((columns, label)) =
-            timestamp_at_cell(self.displayed_snapshot(), point.row, point.col)
+            timestamp_at_cell(self.painted_viewport().0, point.row, point.col)
         else {
             self.clear_terminal_hover(cx);
             return;
@@ -115,9 +154,7 @@ impl TerminalPane {
         let bounds = self.bounds.filter(|bounds| bounds.contains(&position))?;
         let x = f32::from(position.x - bounds.origin.x) - self.terminal_content_padding_x()
             + f32::from(self.pinned_horizontal_offset());
-        let y = f32::from(position.y - bounds.origin.y)
-            - TERMINAL_CONTENT_PADDING
-            - f32::from(self.smooth_scroll_offset_px);
+        let y = f32::from(position.y - bounds.origin.y) - TERMINAL_CONTENT_PADDING;
         // The shared hit test clamps outside positions; gutters and padding are not text.
         if x < 0.0
             || y < 0.0
@@ -194,4 +231,26 @@ fn timestamp_at_cell(
         start..end,
         timestamp.with_timezone(&Local).format(format).to_string(),
     ))
+}
+
+fn format_hyperlink_hover_target(uri: &str) -> String {
+    // Strip control and bidi override characters from untrusted OSC 8 URIs before previewing.
+    let cleaned: String = uri
+        .chars()
+        .filter(|ch| {
+            !ch.is_control()
+                && !matches!(
+                    *ch,
+                    '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                )
+        })
+        .collect();
+    let masked = oxideterm_gpui_ui::mask_if_privacy_text(&cleaned);
+    let mut chars = masked.chars();
+    let truncated: String = chars.by_ref().take(120).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
 }

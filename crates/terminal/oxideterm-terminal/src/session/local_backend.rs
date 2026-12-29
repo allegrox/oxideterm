@@ -97,7 +97,7 @@ impl TerminalSessionBackend for LocalPtySession {
         } else {
             std::borrow::Cow::Borrowed(input)
         };
-        let commands = self.tmux_display.observed_commands(&encoded, text);
+        let commands = self.tmux_display.pinned_commands(&encoded);
         let (bytes, tmux_replies) = if let Some((commands, replies)) = commands {
             if let std::borrow::Cow::Owned(encoded) = &mut encoded {
                 zeroize::Zeroize::zeroize(encoded);
@@ -138,6 +138,14 @@ impl TerminalSessionBackend for LocalPtySession {
 
     fn write_input(&mut self, bytes: &[u8]) -> Result<()> {
         LocalPtySession::write_input(self, bytes)
+    }
+
+    fn reply_to_tmux(
+        &mut self,
+        origin: crate::TmuxReplyTarget,
+        bytes: zeroize::Zeroizing<Vec<u8>>,
+    ) -> Result<()> {
+        self.reply_to_origin(origin, bytes)
     }
 
     fn write_protocol_bytes(&mut self, bytes: &[u8]) -> Result<()> {
@@ -388,6 +396,10 @@ impl TerminalSessionBackend for LocalPtySession {
         request: crate::LogicalViewportRequest,
     ) -> Option<crate::LogicalViewport> {
         LocalPtySession::capture_logical_viewport(self, request)
+    }
+
+    fn try_fold_access(&self, access: FoldAccess<'_>) -> Option<()> {
+        self.try_fold_grid(access)
     }
 
     fn snapshot_with_display_offset(

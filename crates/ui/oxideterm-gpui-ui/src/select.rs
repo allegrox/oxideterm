@@ -143,6 +143,7 @@ pub enum SelectAnchorId {
     AuditOutcome,
     AuditTime,
     AuditSearchField,
+    AuditExport,
     SettingsLanguage,
     SessionManagerBatchTemplate,
     SessionManagerBatchKeyAuth,
@@ -1163,10 +1164,13 @@ fn select_item_with_state(
         });
 
     let check_badge = if modern {
+        // Symmetric padding keeps the checkmark centered inside the 18px badge at
+        // every DPI scale, including odd device-pixel badge diameters (150%/175%).
         div()
             .absolute()
             .right(px(tokens.metrics.ui_menu_item_padding_x))
             .size(px(18.0))
+            .p(px(3.0))
             .rounded_full()
             .when(selected, |slot| {
                 slot.bg(crate::surface::color_with_alpha(
@@ -1174,14 +1178,11 @@ fn select_item_with_state(
                     if tokens.ui.is_light() { 0x1e } else { 0x30 },
                 ))
             })
-            .flex()
-            .items_center()
-            .justify_center()
             .when(selected, |slot| {
                 slot.child(
                     svg()
                         .path("lucide/check.svg")
-                        .size(px(11.0))
+                        .size_full()
                         .text_color(rgb(tokens.ui.accent)),
                 )
             })
@@ -1190,14 +1191,12 @@ fn select_item_with_state(
             .absolute()
             .right(px(tokens.metrics.ui_menu_item_padding_x))
             .size(px(tokens.metrics.ui_select_check_size))
-            .flex()
-            .items_center()
-            .justify_center()
+            .p(px(1.0))
             .when(selected, |slot| {
                 slot.child(
                     svg()
                         .path("lucide/check.svg")
-                        .size(px(tokens.metrics.ui_select_check_size - 1.0))
+                        .size_full()
                         .text_color(rgb(tokens.ui.accent)),
                 )
             })

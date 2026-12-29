@@ -353,6 +353,7 @@ impl Catalog<'_> {
                     TabKind::Plugin { .. } => self.i18n.t("sidebar.panels.plugins"),
                     TabKind::CloudSync => self.i18n.t("plugin.cloud_sync.panel_title"),
                     TabKind::Knowledge => self.i18n.t("sidebar.panels.knowledge"),
+                    TabKind::Sqlite => self.i18n.t("sqlite.tab_title"),
                     TabKind::RemoteDesktop => {
                         self.i18n.t("settings_view.terminal.bg_tab_remote_desktop")
                     }
@@ -401,6 +402,9 @@ impl Catalog<'_> {
                     SessionManagerDisplayItem::Serial(_) => ("serial-profile", LucideIcon::Radio),
                     SessionManagerDisplayItem::Container(_) => {
                         ("container-profile", LucideIcon::Docker)
+                    }
+                    SessionManagerDisplayItem::Sqlite(_) => {
+                        ("sqlite-profile", LucideIcon::Database)
                     }
                     SessionManagerDisplayItem::Ble(_) => ("ble-profile", LucideIcon::Bluetooth),
                     SessionManagerDisplayItem::Telnet(_) => {
@@ -827,6 +831,7 @@ fn tab_kind_icon(kind: &TabKind) -> LucideIcon {
         TabKind::Plugin { .. } => LucideIcon::Puzzle,
         TabKind::CloudSync => LucideIcon::Cloud,
         TabKind::Knowledge => LucideIcon::BookOpen,
+        TabKind::Sqlite => LucideIcon::Database,
         TabKind::RemoteDesktop => LucideIcon::Monitor,
         TabKind::Settings => LucideIcon::Settings,
         TabKind::Onboarding => LucideIcon::Sparkles,
@@ -897,6 +902,8 @@ fn desktop_command(command: palette_catalog::Command) -> Option<PaletteAction> {
         C::ResetPanes => PaletteAction::ResetPanes,
         C::OpenPluginManager => PaletteAction::OpenPluginManager,
         C::OpenCloudSync => PaletteAction::OpenCloudSync,
+        C::OpenSqliteWorkbench => PaletteAction::OpenSqliteWorkbench,
+        C::CreateSqliteDatabase => PaletteAction::CreateSqliteDatabase,
         C::OpenTopology => PaletteAction::OpenTopology,
         C::ResetSettings => PaletteAction::ResetSettings,
         C::ReloadWindow => PaletteAction::ReloadWindow,
@@ -904,6 +911,11 @@ fn desktop_command(command: palette_catalog::Command) -> Option<PaletteAction> {
         C::ShowWelcome => PaletteAction::ShowWelcome,
         C::ShowVersionMigration => PaletteAction::ShowVersionMigration,
         C::ShowUiStylePrompt => PaletteAction::ShowUiStylePrompt,
+        C::PrivacyCurtain => PaletteAction::TogglePrivacyCurtain,
+        C::ScreenCaptureProtection if cfg!(any(target_os = "macos", target_os = "windows")) => {
+            PaletteAction::ToggleScreenCaptureProtection
+        }
+        C::ToggleTerminalCommandBar => PaletteAction::ToggleTerminalCommandBar,
         _ => return None,
     })
 }
