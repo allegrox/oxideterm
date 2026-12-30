@@ -7,8 +7,7 @@ use oxideterm_gpui_settings_view::{SettingsSelectAnchorExt, settings_slider_anch
 use oxideterm_gpui_shell::overlays::transients::*;
 use oxideterm_gpui_ui::motion::ExitPhase;
 use oxideterm_gpui_ui::rising_notice::{
-    RisingNoticeKind, RisingNoticeView, rising_notice_close, rising_notice_foreground,
-    rising_notice_stack,
+    RisingNoticeKind, RisingNoticeView, rising_notice_close, rising_notice_stack,
 };
 use oxideterm_gpui_ui::select::{OverlayAnchor, SelectAnchorId};
 
@@ -175,7 +174,8 @@ impl WorkspaceApp {
                     flash,
                     action,
                 } = view;
-                let color = foreground.unwrap_or_else(|| rising_notice_foreground(tokens, kind));
+                let title_color = foreground.unwrap_or(tokens.ui.text_heading);
+                let description_color = foreground.unwrap_or(tokens.ui.text_secondary);
                 let notice_key = (id, generation);
                 let group_id = Self::rising_notice_group_id(id, generation);
                 let copy_flash = if copy_flash_allowed {
@@ -198,7 +198,7 @@ impl WorkspaceApp {
                     ("rising-notice", notice_key, "title"),
                     0,
                     title,
-                    color,
+                    title_color,
                     copy_flash,
                     cx,
                 );
@@ -208,7 +208,7 @@ impl WorkspaceApp {
                         ("rising-notice", notice_key, "description"),
                         1,
                         text,
-                        color,
+                        description_color,
                         copy_flash,
                         cx,
                     )

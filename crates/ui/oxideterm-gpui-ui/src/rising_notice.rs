@@ -307,10 +307,7 @@ fn notice_pill(tokens: &ThemeTokens, view: &mut RisingNoticeView) -> AnyElement 
     let corner_arc_inset = radius - radius / std::f32::consts::SQRT_2;
     let close_reach = (CLOSE_CHIP_SIZE / 2.0 - corner_arc_inset).max(0.0);
     let title = std::mem::replace(&mut view.title, div().into_any_element());
-    let description = view
-        .description
-        .take()
-        .map(|description| div().opacity(0.85).child(description).into_any_element());
+    let description = view.description.take();
     let content_width = (NOTICE_WIDTH
         - tokens.spacing.three * 2.0
         - VARIANT_ICON_CHIP
