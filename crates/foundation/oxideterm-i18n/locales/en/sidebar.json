@@ -1196,6 +1196,7 @@
         "sftp_console": "SFTP Console",
         "port_forwarding": "Port Forwarding",
         "disconnect": "Disconnect",
+        "disconnect_and_remove": "Disconnect & Remove",
         "reconnect": "Reconnect",
         "edit_and_reconnect": "Edit & Reconnect",
         "remove_session": "Remove Session",
@@ -1204,7 +1205,10 @@
         "drill_in": "Drill In (Next Hop)",
         "saved_next_hop": "Use Saved Next Hop...",
         "connect": "Connect",
-        "save_as_connection": "Save as Connection..."
+        "save_as_connection": "Save as Connection...",
+        "reconnect_all": "Reconnect All",
+        "restored_tab_hint": "Restored from your previous workspace. Click below to reconnect.",
+        "restored_tab_auth_required": "Interactive authentication is required. Click below to connect."
       }
     },
     "actions": {

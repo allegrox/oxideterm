@@ -65,11 +65,192 @@ impl WorkspaceApp {
             }) else {
                 continue;
             };
+            self.start_prepared_plugin_connection(open, cx);
+        }
+    }
+
+    fn start_prepared_plugin_connection(
+        &mut self,
+        open: oxideterm_gpui_plugins::plugin_connections::PendingOpen,
+        cx: &mut Context<Self>,
+    ) {
+        let plugins = self.plugin_entity.read(cx);
+        let Some(session) = plugins.connections.session(open.instance()) else {
+            return;
+        };
+        let Some(definition) = session
+            .definition
+            .as_ref()
+            .filter(|def| def.workbench == plugin_host::NativePluginConnectionWorkbench::Database)
+        else {
             let resolver = self.native_plugin_host_api_resolver(cx);
             self.plugin_entity.update(cx, |plugins, _| {
                 plugins.open_prepared_connection(open, resolver)
             });
+            return;
+        };
+        let Some(transport) = plugins.database_transport(&session.plugin_id) else {
+            return;
+        };
+        let plugin_id = session.plugin_id.clone();
+        let title = if session.title.is_empty() {
+            definition.title.clone()
+        } else {
+            session.title.clone()
+        };
+        let badge = definition
+            .badge
+            .clone()
+            .or_else(|| Some(definition.title.clone()));
+        let database = definition.database.as_ref();
+        let command_prefix = database.and_then(|cfg| cfg.command_prefix.clone());
+        let default_port = database.and_then(|cfg| cfg.default_port);
+        let supports_ssh_tunnel = definition.supports_ssh_tunnel;
+        let started = self.plugin_entity.update(cx, |plugins, _| {
+            plugins.connections.mark_started(open.instance())
+        });
+        if !started {
+            return;
         }
+        let instance_id = open.instance().to_owned();
+        let tunnel_request = supports_ssh_tunnel
+            .then(|| open.database_tunnel_target(default_port))
+            .flatten()
+            .and_then(|(node_id, host, port)| {
+                self.node_router
+                    .connection_id_for_node(&node_id)
+                    .map(|owner_id| (node_id, owner_id, host, port))
+            });
+        let forwarding_service = self.forwarding_service.clone();
+        let runtime = self.forwarding_runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<
+            Result<Arc<dyn oxideterm_db_core::DatabaseBackend>, String>,
+        >();
+
+        runtime.spawn(async move {
+            let mut tunnel = None;
+            let mut tunnel_lease: Option<String> = None;
+            if let Some((node_id, owner_id, target_host, target_port)) = tunnel_request {
+                let lease_id = uuid::Uuid::new_v4().to_string();
+                let (ready_tx, _ready_rx) = tokio::sync::watch::channel(true);
+                match forwarding_service
+                    .open_remote_desktop_tunnel(
+                        lease_id.clone(),
+                        &node_id,
+                        &owner_id,
+                        ready_tx,
+                        target_host,
+                        target_port,
+                    )
+                    .await
+                {
+                    Ok((local_host, local_port)) => {
+                        tunnel = Some((local_host, local_port));
+                        tunnel_lease = Some(lease_id);
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        return;
+                    }
+                }
+            }
+
+            let params = open.into_database_params(command_prefix, tunnel);
+            let result = oxideterm_gpui_plugins::database_backend::PluginDatabaseBackend::connect(
+                transport, params,
+            )
+            .await;
+            match result {
+                Ok((backend, _overview)) => {
+                    let backend: Arc<dyn oxideterm_db_core::DatabaseBackend> =
+                        if let Some(lease_id) = tunnel_lease {
+                            let cleanup_service = forwarding_service.clone();
+                            Arc::new(
+                            oxideterm_gpui_plugins::database_backend::GuardedDatabaseBackend::new(
+                                Arc::new(backend),
+                                move || cleanup_service.close_remote_desktop_tunnel(lease_id),
+                            ),
+                        )
+                        } else {
+                            Arc::new(backend)
+                        };
+                    let _ = tx.send(Ok(backend));
+                }
+                Err(error) => {
+                    if let Some(lease_id) = tunnel_lease {
+                        forwarding_service.close_remote_desktop_tunnel(lease_id);
+                    }
+                    let _ = tx.send(Err(error.message));
+                }
+            }
+        });
+
+        let window_handle = cx
+            .active_window()
+            .or_else(|| cx.windows().into_iter().next());
+        cx.spawn(async move |workspace, cx| {
+            let Ok(connect_result) = rx.await else {
+                return;
+            };
+            let _ = workspace.update(cx, |this, cx| match connect_result {
+                Ok(backend) => {
+                    let placeholder_tab = this
+                        .plugin_entity
+                        .read(cx)
+                        .connections
+                        .session(&instance_id)
+                        .and_then(|s| s.tab);
+                    let tab_id = this.alloc_tab_id(cx);
+                    this.mount_database_backend_tab(tab_id, title, badge, backend, cx);
+                    let _ = this.plugin_entity.update(cx, |plugins, _| {
+                        plugins.connections.attach_tab(&instance_id, tab_id);
+                        plugins.connections.update_state(
+                            &plugin_id,
+                            &instance_id,
+                            PluginConnectionStateUpdate {
+                                status: Some("connected"),
+                                error: Some(None),
+                                ..Default::default()
+                            },
+                        );
+                    });
+                    if let (Some(old_tab), Some(handle)) = (placeholder_tab, window_handle) {
+                        cx.spawn(async move |workspace, cx| {
+                            let _ = cx.update_window(handle, |_, window, cx| {
+                                let _ = workspace.update(cx, |this, cx| {
+                                    this.close_tab_by_id(old_tab, window, cx);
+                                });
+                            });
+                        })
+                        .detach();
+                    }
+                }
+                Err(message) => {
+                    let _ = this.plugin_entity.update(cx, |plugins, _| {
+                        plugins.connections.update_state(
+                            &plugin_id,
+                            &instance_id,
+                            PluginConnectionStateUpdate {
+                                status: Some("failed"),
+                                error: Some(Some(message.clone())),
+                                ..Default::default()
+                            },
+                        );
+                    });
+                    this.push_workspace_notice(
+                        TerminalNotice {
+                            title: message,
+                            description: None,
+                            status_text: None,
+                            progress: None,
+                            variant: TerminalNoticeVariant::Error,
+                        },
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     pub(in crate::workspace) fn apply_plugin_connection_state_update(

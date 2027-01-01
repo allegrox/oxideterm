@@ -159,7 +159,6 @@
     "cmd_broadcast_toggle": "Toplu Girişi Aç/Kapat",
     "cmd_show_shortcuts": "Klavye Kısayolları",
     "cmd_show_welcome": "Karşılamayı Göster",
-    "cmd_show_version_migration": "OxideTerm 2 Yeniliklerini Göster",
     "section_help": "Yardım",
     "placeholder_commands": "Komut ara...",
     "placeholder_sessions": "Açık sekmelerde ara...",
@@ -1768,7 +1767,11 @@
     "inherit_shell": "Ayarlar'daki varsayılan kabuğu kullan",
     "shell_unavailable": "Kayıtlı kabuk bu cihazda kullanılamıyor. Kurulu bir kabuk seçmek için oturumu düzenleyin.",
     "directory_unavailable": "Başlangıç dizini kullanılamıyor. Mevcut bir dizin seçmek için oturumu düzenleyin.",
-    "name_required": "Bu yerel oturumu kaydetmek için bir ad girin."
+    "name_required": "Bu yerel oturumu kaydetmek için bir ad girin.",
+    "executable": "Çalıştırılabilir dosya",
+    "executable_placeholder": "İsteğe bağlı dosya yolu veya komut (Kabuğu geçersiz kılar)",
+    "args": "Argümanlar",
+    "args_placeholder": "İsteğe bağlı başlangıç argümanları (örn. pwsh -NoLogo)"
   },
   "privacy": {
     "badge": {
@@ -1779,6 +1782,231 @@
     }
   },
   "sqlite": {
+    "tools": {
+      "title": "Araçlar",
+      "er_diagram": "ER diyagramı",
+      "global_search": "Genel arama",
+      "schema_diff": "Şemaları karşılaştır",
+      "data_compare": "Verileri karşılaştır",
+      "transfer": "Veri aktar",
+      "mock_data": "Test verisi oluştur",
+      "codegen": "Veri sözlüğü ve kod üretimi",
+      "create_trigger": "Tetikleyici oluştur",
+      "overview": "Genel Bakış"
+    },
+    "er": {
+      "title": "ER diyagramı",
+      "refresh": "Yenile",
+      "reset_view": "Görünümü sıfırla",
+      "export_svg": "SVG olarak dışa aktar",
+      "empty": "Gösterilecek tablo yok",
+      "tables_count": "{{count}} tablo",
+      "relations_count": "{{count}} ilişki",
+      "double_click_hint": "Tabloyu açmak için çift tıklayın",
+      "auto_layout": "Otomatik düzen"
+    },
+    "search": {
+      "title": "Genel arama",
+      "placeholder": "Ad veya değer ara",
+      "mode_objects": "Nesneler",
+      "mode_data": "Veriler",
+      "run": "Ara",
+      "empty": "Eşleşme yok",
+      "hits_count": "{{count}} eşleşme",
+      "searching": "Aranıyor…"
+    },
+    "compare": {
+      "title": "Karşılaştırma ve aktarım",
+      "pick_target": "Hedef seç…",
+      "select_target": "Hedef veritabanını seç",
+      "no_target": "Önce hedef veritabanını seçin.",
+      "same_db_error": "Kaynak ve hedef veritabanları farklı olmalıdır.",
+      "mode_schema": "Şema",
+      "mode_data": "Veriler",
+      "mode_transfer": "Aktarım",
+      "table": "Tablo",
+      "create_if_missing": "Tablo yoksa oluştur",
+      "run": "Çalıştır",
+      "copy_sql": "SQL’i kopyala",
+      "apply_sql": "SQL’i hedefe uygula",
+      "applied": "SQL hedefe uygulandı.",
+      "no_diff": "Fark bulunamadı",
+      "added": "Eklenen",
+      "removed": "Kaldırılan",
+      "modified": "Değiştirilen",
+      "identical": "Aynı",
+      "only_source": "Yalnızca kaynakta",
+      "only_target": "Yalnızca hedefte",
+      "copied_rows": "{{count}} satır kopyalandı"
+    },
+    "mock": {
+      "title": "Test verisi oluştur",
+      "table": "Tablo",
+      "rows": "Satır sayısı",
+      "seed": "Rastgele sayı tohumu",
+      "preset": "Ön ayar",
+      "preview": "SQL önizlemesi",
+      "generate": "Oluştur ve ekle",
+      "inserted": "{{count}} satır eklendi",
+      "empty": "Kullanılabilir tablo yok"
+    },
+    "codegen": {
+      "title": "Veri sözlüğü ve kod üretimi",
+      "copy": "Kopyala",
+      "export": "Dışa aktar",
+      "copied": "Çıktı panoya kopyalandı.",
+      "empty": "Dışa aktarılacak tablo yok"
+    },
+    "diagnostics": {
+      "refresh": "Yenile",
+      "checkpoint": "WAL denetim noktası oluştur",
+      "checkpoint_done": "WAL denetim noktası: {{checkpointed}} / {{log}} sayfa · Meşgul: {{busy}}",
+      "journal_mode": "Günlük modu",
+      "page_size": "Sayfa boyutu",
+      "page_count": "Sayfa sayısı",
+      "freelist": "Boş sayfalar",
+      "cache_size": "Önbellek boyutu",
+      "wal_autocheckpoint": "Otomatik WAL denetim noktası",
+      "table_storage": "Tablo istatistikleri",
+      "rows": "Satırlar",
+      "indexes": "Dizinler",
+      "columns": "Sütunlar"
+    },
+    "chart": {
+      "tab": "Grafik",
+      "type": "Tür",
+      "dimension": "Boyut",
+      "measure": "Ölçü",
+      "aggregation": "Toplama işlevi",
+      "export_svg": "SVG olarak dışa aktar",
+      "export_png": "PNG olarak dışa aktar",
+      "clear_filter": "Filtreyi temizle",
+      "filtered_by": "Filtre: {{column}} = {{value}}",
+      "empty": "Grafik için veri yok",
+      "no_numeric": "Sayısal değer yok. COUNT kullanın veya başka bir ölçü seçin."
+    },
+    "ddl": {
+      "create_trigger": "Tetikleyici oluştur",
+      "drop_trigger": "Tetikleyiciyi sil",
+      "trigger_name": "Tetikleyici adı",
+      "trigger_timing": "Zamanlama",
+      "trigger_event": "Olay",
+      "trigger_body": "Tetikleyici gövdesi",
+      "replace_trigger": "Mevcut tetikleyiciyi değiştir",
+      "create_table": "Tablo oluştur",
+      "alter_table": "Tabloyu değiştir",
+      "rename_table": "Tabloyu yeniden adlandır",
+      "add_column": "Sütun ekle",
+      "rename_column": "Sütunu yeniden adlandır",
+      "drop_column": "Sütunu sil",
+      "create_index": "Dizin oluştur",
+      "drop_index": "Dizini sil",
+      "create_view": "Görünüm oluştur",
+      "drop_view": "Görünümü sil",
+      "table_name": "Tablo adı",
+      "column_name": "Sütun adı",
+      "index_name": "Dizin adı",
+      "view_name": "Görünüm adı",
+      "type": "Veri türü",
+      "default": "Varsayılan değer",
+      "check": "Denetim ifadesi",
+      "not_null": "NULL olamaz",
+      "primary_key": "Birincil anahtar",
+      "auto_increment": "Otomatik artır",
+      "unique": "Benzersiz",
+      "without_rowid": "ROWID kullanma",
+      "add_fk": "Yabancı anahtar ekle",
+      "ref_table": "Başvurulan tablo",
+      "ref_column": "Başvurulan sütun",
+      "on_delete": "Silindiğinde",
+      "on_update": "Güncellendiğinde",
+      "add_check": "Denetim kısıtlaması ekle",
+      "unique_index": "Benzersiz dizin",
+      "replace_view": "Mevcut görünümü değiştir",
+      "select_sql": "SELECT ifadesi",
+      "execute": "Değişiklikleri uygula",
+      "unsupported": "Tasarımcı bu tablodaki tüm kısıtlamaları koruyamıyor. SQL düzenleyicisini kullanın.",
+      "drop_table": "Tabloyu sil"
+    },
+    "filter": {
+      "title": "Filtre oluşturucu",
+      "add_rule": "Koşul ekle",
+      "value": "Değer",
+      "and": "Tüm koşullar",
+      "or": "Herhangi bir koşul"
+    },
+    "columns": {
+      "title": "Görünür sütunlar",
+      "show_all": "Tümünü göster"
+    },
+    "import": {
+      "title": "Verileri içe aktar",
+      "table": "Hedef tablo",
+      "create_table": "Yeni tablo oluştur",
+      "mapping": "Sütun eşleştirme",
+      "preview": "Önizleme",
+      "run": "İçe aktar",
+      "progress": "{{done}} / {{total}} satır",
+      "done": "Eklenen satır: {{inserted}}. Atlanan satır: {{skipped}}."
+    },
+    "restore": {
+      "title": "SQL dosyasından geri yükle",
+      "progress": "{{done}} / {{total}} ifade",
+      "done": "Geri yükleme tamamlandı"
+    },
+    "export": {
+      "markdown": "Markdown",
+      "xlsx": "Excel (.xlsx)"
+    },
+    "params": {
+      "title": "Sorgu parametreleri",
+      "value": "Değer (tek tırnak içinde metin veya NULL)",
+      "ambiguous": "Numaralı ve adsız parametreleri birlikte kullanmayın."
+    },
+    "risk": {
+      "title": "Veri kaybına neden olabilecek SQL çalıştırılsın mı?",
+      "confirm": "Yine de çalıştır",
+      "drop": "DROP bir veritabanı nesnesini siler.",
+      "truncate": "TRUNCATE tüm satırları siler.",
+      "delete_no_where": "WHERE içermeyen DELETE tüm satırları siler.",
+      "update_no_where": "WHERE içermeyen UPDATE tüm satırları değiştirir.",
+      "alter_drop": "ALTER TABLE … DROP tablo yapısının bir bölümünü kaldırır."
+    },
+    "snippets": {
+      "title": "SQL parçacıkları",
+      "name": "Parçacık adı",
+      "save": "Parçacığı kaydet",
+      "load": "Parçacığı yükle",
+      "delete": "Parçacığı sil",
+      "empty": "Kayıtlı parçacık yok",
+      "required": "Kaydetmek için bir ad ve SQL kodu girin."
+    },
+    "work": {
+      "rerun_cell": "Değeri yeniden sorgula",
+      "all": "Tüm tablo",
+      "filtered": "Filtrelenen tüm satırlar",
+      "page": "Geçerli sonuçlar",
+      "rerun": "Salt okunur sorguyu tekrarla ve tümünü dışa aktar",
+      "scope": "Hangi veriler dışa aktarılsın?",
+      "blob_in": "İkili içe aktar",
+      "blob_out": "İkili dışa aktar",
+      "copy": "Kopyayı kaydet",
+      "snapshot": "Salt okunur SFTP kopyası · Kopyalamadan önce yazmayı durdurun",
+      "current": "Geçerli ifade",
+      "stop": "Durdur",
+      "stopped": "Durduruldu",
+      "busy": "Veritabanı meşgul",
+      "conflict": "Veri veya hedef çakışması. Yenileyip tekrar deneyin.",
+      "discard": "Kaydedilmemiş değişiklikler ve tamamlanmamış işlemler silinip kapatılsın mı?",
+      "empty": "Çalıştırılacak SQL yok",
+      "finish_tx": "Önce işlemi onaylayın veya geri alın.",
+      "hex": "Onaltılık rakamları çiftler halinde girin.",
+      "limit": "Satır veya boyut sınırına ulaşıldı.",
+      "pending": "Önce bekleyen değişiklikleri uygulayın veya atın.",
+      "readonly": "Yazma izni gerekli.",
+      "in_tx": "İşlem içinde",
+      "rollback": "Geri al"
+    },
     "tab_title": "SQLite",
     "open_database": "Open SQLite Database",
     "empty_session": "No SQLite database loaded in this tab.",
@@ -1814,6 +2042,8 @@
       "copy_ddl": "Copy DDL"
     },
     "edits": {
+      "undo": "Geri al",
+      "redo": "Yinele",
       "delete_row": "Toggle Delete Row",
       "pending_count": "{{count}} uncommitted change(s)",
       "preview_sql": "Preview SQL",
@@ -1822,9 +2052,12 @@
       "committed": "Committed {{count}} change(s).",
       "insert_row": "Satır Ekle",
       "stage_insert": "Eklemeyi Hazırla",
-      "insert_empty_error": "Satır eklemek için en az bir sütun değeri girin"
+      "insert_empty_error": "Satır eklemek için en az bir sütun değeri girin",
+      "mode_auto": "Otomatik (boş bırakılırsa varsayılan kullanılır)",
+      "mode_value": "Açık metin (boş dizeye izin verir)"
     },
     "query": {
+      "format": "SQL’i biçimlendir",
       "run": "Run",
       "explain": "Explain",
       "history": "History",
@@ -1832,7 +2065,11 @@
       "messages": "Messages",
       "explain_plan": "Explain Plan",
       "empty_result": "Run a SQL query to see results.",
-      "empty_plan": "Click Explain to inspect the SQLite query plan."
+      "empty_plan": "Click Explain to inspect the SQLite query plan.",
+      "save": "Kaydet",
+      "save_as": "Farklı Kaydet…",
+      "open_sql": "SQL Aç",
+      "new": "Yeni Sorgu"
     },
     "inspector": {
       "title": "Value Inspector",
@@ -1845,10 +2082,20 @@
       "copied": "Value copied to clipboard.",
       "ddl_copied": "DDL copied to clipboard.",
       "exported": "Exported SQLite data",
-      "downloading_remote": "SQLite Çalışma Alanı için {{name}} indiriliyor…"
+      "downloading_remote": "SQLite Çalışma Alanı için {{name}} indiriliyor…",
+      "query_saved": "SQL sorgusu kaydedildi"
     },
     "grid": {
       "counts": "Grid",
+      "discard_confirm": "Bekleyen değişiklikler ({{count}}) silinsin mi?",
+      "mark_delete": "Silmek için işaretle",
+      "unmark_delete": "Silme işaretini kaldır",
+      "copy_selection": "Seçimi kopyala",
+      "select_column": "Sütunu seç",
+      "reset_width": "Sütun genişliğini sıfırla",
+      "search_columns": "Sütun ara",
+      "reset_columns": "Sıfırla",
+      "filter_pending": "{{action}} (veritabanında bekleyen değerle ara)",
       "selected": "{{count}} selected"
     },
     "library": {
@@ -1865,7 +2112,59 @@
       "path_placeholder": "/yol/database.db",
       "path_required": "Lütfen bir SQLite veritabanı dosya yolu seçin veya girin",
       "read_only_label": "Salt Okunur Modda Aç",
-      "read_only_hint": "Yanlışlıkla yazmayı önler; çalışma alanı araç çubuğundan istenildiğinde okuma/yazmaya geçilebilir."
+      "read_only_hint": "Yanlışlıkla yazmayı önler; çalışma alanı araç çubuğundan istenildiğinde okuma/yazmaya geçilebilir.",
+      "path_is_directory": "Seçilen yol bir dizin, SQLite veritabanı dosyası değil.",
+      "path_not_found": "Dosya bulunamadı. Mevcut bir dosya seçin veya yeni veritabanı oluşturun.",
+      "invalid_sqlite_file": "Seçilen dosya geçerli bir SQLite 3 veritabanı değil."
+    },
+    "ctx": {
+      "open_data": "Verileri aç",
+      "open_structure": "Yapıyı görüntüle",
+      "open_ddl": "DDL'yi sorguda aç",
+      "select_rows": "Yeni SELECT sorgusu",
+      "copy_name": "Adı kopyala",
+      "copy_ddl": "DDL'yi kopyala",
+      "copy_value": "Değeri kopyala",
+      "copy_row_json": "Satırı JSON olarak kopyala",
+      "copy_row_sql": "Satırı INSERT SQL olarak kopyala",
+      "filter_equal": "Bu değere göre filtrele",
+      "filter_not_equal": "Bu değeri hariç tut",
+      "jump_fk": "{{target}} hedefine git",
+      "edit_cell": "Hücreyi düzenle",
+      "set_null": "NULL yap",
+      "delete_row": "Satırı sil",
+      "sort_asc": "Artan sırala",
+      "sort_desc": "Azalan sırala",
+      "clear_sort": "Sıralamayı temizle",
+      "hide_column": "Sütunu gizle",
+      "show_all_columns": "Tüm sütunları göster",
+      "close_tab": "Kapat",
+      "close_other_tabs": "Diğer sekmeleri kapat",
+      "close_tabs_right": "Sağdaki sekmeleri kapat"
+    },
+    "overview": {
+      "title": "Genel Bakış",
+      "db_size": "Veritabanı boyutu",
+      "total_rows": "Toplam satır",
+      "schema_objects": "Şema nesneleri",
+      "fragmentation": "Boş alan",
+      "clean": "Temiz",
+      "engine": "Motor ve PRAGMA",
+      "no_tables": "Bu veritabanında henüz tablo yok.",
+      "integrity_check": "Bütünlük Denetimi",
+      "journal_mode": "Günlük modu",
+      "foreign_keys": "Yabancı anahtarlar",
+      "page_size": "Sayfa boyutu",
+      "page_count": "Sayfa sayısı",
+      "encoding": "Kodlama",
+      "busy_timeout": "Meşgul zaman aşımı",
+      "schema_version": "Şema sürümü"
+    },
+    "pagination": {
+      "rows_per_page": "Sayfa başına satır",
+      "jump_to_page": "Sayfaya git",
+      "first_page": "İlk",
+      "last_page": "Son"
     }
   }
 }

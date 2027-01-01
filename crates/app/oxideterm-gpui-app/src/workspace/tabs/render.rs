@@ -2,7 +2,7 @@ use super::helpers::{WelcomeRecentTarget, effective_shortcut_label, welcome_rece
 use super::*;
 use oxideterm_gpui_shell::tabs::{
     geometry::{TabStripItemKind, TabStripState},
-    strip::{TabStripFrame, TabVisual},
+    strip::{TabStripFrame, TabStripPlacement, TabVisual},
 };
 use oxideterm_gpui_shell::welcome::{
     BrandIcon, RECENT_CONNECTION_LIMIT, RecentConnection, TerminalLaunch, WELCOME_BRAND_BADGE_SIZE,
@@ -233,41 +233,68 @@ impl WorkspaceApp {
             );
             let tokens = self.tokens;
             let workspace = cx.entity().downgrade();
-            oxideterm_gpui_ui::button::icon_button(
-                &tokens,
-                Self::render_lucide_icon(
-                    LucideIcon::Eye,
-                    tokens.metrics.sidebar_action_icon_size,
-                    rgb(theme.text_muted),
-                ),
-                oxideterm_gpui_ui::IconButtonOptions::compact(self.zen_exit_tabbar_width()),
-            )
-            .id("zen-exit-tabbar-button")
-            .debug_selector(|| "zen-exit-tabbar-button".into())
-            .flex_none()
-            .role(gpui::Role::Button)
-            .aria_label(label.clone())
-            .on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
-                let _ = workspace.update(cx, |this, cx| this.toggle_zen_mode(cx));
-            })
-            .tooltip(move |_, cx| {
-                oxideterm_gpui_ui::tooltip::tooltip_view(
-                    tokens,
-                    label.clone(),
-                    shortcut.clone(),
-                    cx,
+            let icon_size = if tokens.is_modern_shell() {
+                16.0
+            } else {
+                tokens.metrics.sidebar_action_icon_size
+            };
+            div()
+                .flex_none()
+                .w(px(self.zen_exit_tabbar_width()))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    oxideterm_gpui_ui::button::icon_button(
+                        &tokens,
+                        Self::render_lucide_icon(LucideIcon::Eye, icon_size, rgb(theme.text_muted)),
+                        oxideterm_gpui_ui::IconButtonOptions {
+                            radius: oxideterm_gpui_ui::button::ButtonRadius::Md,
+                            hover_background: Some(rgb(theme.bg_hover)),
+                            idle_opacity: 1.0,
+                            ..oxideterm_gpui_ui::IconButtonOptions::compact(
+                                tokens.metrics.activity_icon_size,
+                            )
+                        },
+                    )
+                    .id("zen-exit-tabbar-button")
+                    .debug_selector(|| "zen-exit-tabbar-button".into())
+                    .flex_none()
+                    .role(gpui::Role::Button)
+                    .aria_label(label.clone())
+                    .on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
+                        let _ = workspace.update(cx, |this, cx| this.toggle_zen_mode(cx));
+                    })
+                    .tooltip(move |_, cx| {
+                        oxideterm_gpui_ui::tooltip::tooltip_view(
+                            tokens,
+                            label.clone(),
+                            shortcut.clone(),
+                            cx,
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_zen_mode(cx))),
                 )
-            })
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_zen_mode(cx)))
-            .into_any_element()
+                .into_any_element()
         });
         let translucent = self.window_background_preferences().is_some()
-            || oxideterm_gpui_ui::in_app_frosted_glass_enabled();
-        let in_titlebar = !right
+            || oxideterm_gpui_ui::in_app_frosted_glass_enabled()
+            || self.native_vibrancy_active();
+        let zen_mode = self.settings_store.settings().sidebar_ui.zen_mode;
+        let titlebar_visible = self.window_titlebar_visible(window);
+        let placement = if !right
             && self.tokens.is_modern_shell()
-            && !self.settings_store.settings().sidebar_ui.zen_mode
-            && self.window_titlebar_visible(window)
-            && !self.two_groups_visible(cx);
+            && !zen_mode
+            && titlebar_visible
+            && !self.two_groups_visible(cx)
+        {
+            TabStripPlacement::Titlebar
+        } else if zen_mode || !titlebar_visible {
+            TabStripPlacement::WindowChrome
+        } else {
+            TabStripPlacement::Sheet
+        };
         TabStripFrame {
             tokens: self.tokens,
             layout,
@@ -279,7 +306,7 @@ impl WorkspaceApp {
             active_background: self.workspace_tab_background(true),
             idle_background: self.workspace_tab_background(false),
             translucent,
-            in_titlebar,
+            placement,
             leading_margin: 0.,
             filler: Some(
                 self.render_window_drag_region("workspace-tabbar-drag-region", cx)
@@ -359,24 +386,55 @@ impl WorkspaceApp {
         let Some(snapshot) = self.tab_host.read(cx).close_confirm_snapshot() else {
             return div().into_any_element();
         };
-        let (title_key, description) = match &snapshot.confirm {
-            TabCloseConfirm::ApplicationQuit => ("menu.quit", self.i18n.t("menu.confirm_quit")),
+        let exit_intent = if snapshot.confirm == TabCloseConfirm::ApplicationQuit {
+            super::history_quit::active_exit_intent(cx)
+        } else {
+            super::history_quit::ExitIntent::Quit
+        };
+        let (variant, title_key, description_text, confirm_key) = match &snapshot.confirm {
+            TabCloseConfirm::ApplicationQuit => match exit_intent {
+                super::history_quit::ExitIntent::Install => (
+                    ConfirmDialogVariant::Default,
+                    "menu.install_update_title",
+                    self.i18n.t("menu.confirm_install_update"),
+                    "menu.install_update_confirm",
+                ),
+                super::history_quit::ExitIntent::Restart => (
+                    ConfirmDialogVariant::Default,
+                    "menu.restart_title",
+                    self.i18n.t("menu.confirm_restart"),
+                    "menu.restart_confirm",
+                ),
+                super::history_quit::ExitIntent::Quit => (
+                    ConfirmDialogVariant::Danger,
+                    "menu.quit",
+                    self.i18n.t("menu.confirm_quit"),
+                    "common.actions.confirm",
+                ),
+            },
             TabCloseConfirm::Single { .. }
             | TabCloseConfirm::SshPanes { .. }
             | TabCloseConfirm::SshPane { .. } => (
+                ConfirmDialogVariant::Danger,
                 "tabbar.confirm_close_terminal_title",
                 self.i18n.t("tabbar.confirm_close_terminal_desc"),
+                "common.actions.confirm",
             ),
             TabCloseConfirm::LocalChildPane { .. }
             | TabCloseConfirm::LocalChildPanes { .. }
             | TabCloseConfirm::LocalChildProcess { .. }
-            | TabCloseConfirm::LocalChildProcessBatch { .. } => {
-                ("tabbar.child_process_warning", String::new())
-            }
+            | TabCloseConfirm::LocalChildProcessBatch { .. } => (
+                ConfirmDialogVariant::Danger,
+                "tabbar.child_process_warning",
+                String::new(),
+                "common.actions.confirm",
+            ),
             TabCloseConfirm::Other { tab_ids } => (
+                ConfirmDialogVariant::Danger,
                 "tabbar.confirm_close_other_title",
                 self.i18n
                     .t_count("tabbar.confirm_close_other_desc", tab_ids.len() as u64),
+                "common.actions.confirm",
             ),
         };
         let is_ssh_confirmation = matches!(
@@ -386,6 +444,33 @@ impl WorkspaceApp {
                 | TabCloseConfirm::SshPane { .. }
                 | TabCloseConfirm::Other { .. }
         );
+        let is_application_quit = snapshot.confirm == TabCloseConfirm::ApplicationQuit;
+        let install_version_span = (is_application_quit
+            && exit_intent == super::history_quit::ExitIntent::Install)
+            .then(|| {
+                self.settings_workspace
+                    .read(cx)
+                    .native_update_package_description()
+            })
+            .flatten();
+        let restore_note = is_application_quit
+            .then(|| {
+                match self
+                    .settings_store
+                    .settings()
+                    .general
+                    .startup_workspace_restore
+                {
+                    oxideterm_settings::StartupWorkspaceRestoreMode::Off => None,
+                    oxideterm_settings::StartupWorkspaceRestoreMode::LayoutOnly => {
+                        Some(self.i18n.t("menu.confirm_quit_restore_layout"))
+                    }
+                    oxideterm_settings::StartupWorkspaceRestoreMode::RestoreAndReconnect => {
+                        Some(self.i18n.t("menu.confirm_quit_restore_reconnect"))
+                    }
+                }
+            })
+            .flatten();
         let description = if is_ssh_confirmation {
             Some(
                 div()
@@ -394,27 +479,66 @@ impl WorkspaceApp {
                     .flex_col()
                     .items_center()
                     .gap_3()
-                    .when(!description.is_empty(), |body| body.child(description))
+                    .when(!description_text.is_empty(), |body| {
+                        body.child(description_text)
+                    })
                     .child(self.render_skip_future_ssh_close_confirmations(cx))
                     .into_any_element(),
             )
+        } else if install_version_span.is_some() || restore_note.is_some() {
+            let ui = self.tokens.ui;
+            Some(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .when_some(install_version_span, |body, version_span| {
+                        body.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(oxideterm_gpui_ui::surface::color_with_alpha(
+                                    ui.accent,
+                                    if ui.is_light() { 0x18 } else { 0x24 },
+                                ))
+                                .text_size(px(self.tokens.metrics.ui_text_xs))
+                                .font_family(self.tokens.metrics.markdown_code_font_family)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(ui.accent))
+                                .child(version_span),
+                        )
+                    })
+                    .when(!description_text.is_empty(), |body| {
+                        body.child(description_text)
+                    })
+                    .when_some(restore_note, |body, note| {
+                        body.child(
+                            div()
+                                .text_size(px(self.tokens.metrics.ui_text_xs))
+                                .text_color(rgb(ui.text_muted))
+                                .child(note),
+                        )
+                    })
+                    .into_any_element(),
+            )
         } else {
-            (!description.is_empty()).then(|| div().child(description).into_any_element())
+            (!description_text.is_empty()).then(|| div().child(description_text).into_any_element())
         };
         oxideterm_gpui_ui::confirm::confirm_dialog_with_focus_motion(
             &self.tokens,
             "tab-close-confirm-motion",
             snapshot.phase,
             ConfirmDialogView {
-                variant: ConfirmDialogVariant::Danger,
+                variant,
                 title: div().child(self.i18n.t(title_key)).into_any_element(),
                 description,
                 cancel_label: div()
                     .child(self.i18n.t("common.actions.cancel"))
                     .into_any_element(),
-                confirm_label: div()
-                    .child(self.i18n.t("common.actions.confirm"))
-                    .into_any_element(),
+                confirm_label: div().child(self.i18n.t(confirm_key)).into_any_element(),
             },
             snapshot.focused_action,
             cx.listener(|this, _event, _window, cx| {
@@ -590,6 +714,8 @@ impl WorkspaceApp {
         has_background: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let has_background = has_background
+            || (cfg!(target_os = "macos") && oxideterm_gpui_ui::in_app_frosted_glass_enabled());
         let settings = self.settings_store.settings();
         let recent = welcome_recent_connections(&self.connection_store, RECENT_CONNECTION_LIMIT);
         let saved_count = self.connection_store.connections().len()

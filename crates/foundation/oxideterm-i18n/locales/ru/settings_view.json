@@ -194,7 +194,8 @@
       "help": "Справка и о программе",
       "keybindings": "Горячие клавиши",
       "graphics": "Графика",
-      "network": "Сеть и доступ"
+      "network": "Сеть и доступ",
+      "themes": "Темы"
     },
     "vault": {
       "title": "Хранилище учётных данных",
@@ -367,7 +368,12 @@
       "privacy_redact_terminal_endpoints": "Скрывать IP и email в выводе терминала",
       "privacy_mask_dashboard_names": "Скрывать имена хостов на панели обзора",
       "privacy_mask_sftp_files": "Скрывать имена файлов и пути в SFTP",
-      "privacy_mask_local_files": "Скрывать имена файлов и пути в локальном файловом менеджере"
+      "privacy_mask_local_files": "Скрывать имена файлов и пути в локальном файловом менеджере",
+      "startup_workspace_restore": "Восстанавливать предыдущее рабочее пространство",
+      "startup_workspace_restore_hint": "Выберите, нужно ли восстанавливать предыдущие вкладки и разбиение панелей при запуске OxideTerm.",
+      "startup_workspace_restore_off": "Отключено",
+      "startup_workspace_restore_layout_only": "Восстановить вкладки (подключать по клику)",
+      "startup_workspace_restore_and_reconnect": "Восстановить и переподключить"
     },
     "terminal": {
       "timestamp_hover": "Показывать локальное время при наведении",
@@ -983,10 +989,13 @@
       "command_bar_focus_handoff_advanced": "Свои команды",
       "command_bar_focus_handoff_advanced_hint": "Добавьте имена исполняемых файлов через пробел или запятую.",
       "command_marks": "Маркеры команд",
+      "command_marks_highlight": "Подсвечивать блоки команд",
+      "command_marks_detect": "Определять границы команд",
+      "command_marks_detect_hint": "Без интеграции с оболочкой команды определяются по вводу и его эху в терминале. Возможны ошибки.",
       "command_marks_hint": "Подсвечивать диапазоны команд при наведении или выделении.",
-      "command_folding": "Сворачивание команд",
-      "command_folding_hint": "Показывать слева кнопки для сворачивания вывода завершённых команд. Занимает один столбец.",
-      "command_marks_hover_actions": "Действия при наведении",
+      "command_folding": "Показывать линии блоков команд",
+      "command_folding_hint": "Показывать границы слева. Нажмите, чтобы свернуть или развернуть вывод.",
+      "command_marks_hover_actions": "Показывать панель действий команды",
       "command_marks_hover_actions_hint": "Показывать кнопки копирования и сворачивания вывода рядом с выбранной командой.",
       "gpu_canvas_experiments": "Эксперименты WebGPU canvas",
       "gpu_canvas_experiments_hint": "Экспериментальные визуализации на GPU. Не заменяют рендерер терминала.",
@@ -1048,7 +1057,13 @@
       "session_log_size_limit_policy": "При достижении макс. размера файла",
       "session_log_size_limit_policy_hint": "Остановить запись или автоматически разбить на новый пронумерованный файл .log.",
       "session_log_size_limit_policy_stop": "Остановить запись",
-      "session_log_size_limit_policy_rotate": "Разбить на новый файл"
+      "session_log_size_limit_policy_rotate": "Разбить на новый файл",
+      "font_custom": "Пользовательский стек шрифтов...",
+      "font_group_builtin": "Встроенные",
+      "font_group_system": "Системные шрифты",
+      "font_search_placeholder": "Поиск шрифтов...",
+      "font_no_matches": "Шрифты не найдены",
+      "command_marks_outline": "Показывать структуру команд"
     },
     "appearance": {
       "mode": "Режим оформления",
@@ -1147,6 +1162,7 @@
       "frosted_glass_native_hint": "Использовать родной эффект стекла ОС, если он поддерживается",
       "frosted_glass_effective_mode": "Активно:",
       "frosted_glass_status_active": "Системное стекло активно.",
+      "frosted_glass_status_transparent": "Фон прозрачный. Размытие зависит от возможностей системы и ваших настроек.",
       "frosted_glass_status_fallback": "Системное стекло недоступно; используется встроенный запасной эффект.",
       "frosted_glass_status_unsupported": "Системное стекло недоступно; используется сплошной фон.",
       "frosted_glass_status_profile_disabled": "Матовое стекло отключено активным профилем рендеринга.",
@@ -1325,6 +1341,16 @@
         "mobaxterm_passwords_decrypt_failed": "Не удалось расшифровать пароли MobaXterm из этого файла.",
         "mobaxterm_passwords_unmatched": "Пароли MobaXterm расшифрованы, но ни один не совпал с импортируемыми SSH-сессиями.",
         "mobaxterm_passwords_partial_failed": "Некоторые пароли MobaXterm не удалось расшифровать, они пропущены.",
+        "windterm_hint": "Выберите файл user.sessions или папку профиля WindTerm (с user.config). Введите мастер-пароль, если сохранённые учётные данные защищены.",
+        "windterm_master_password": "Мастер-пароль (необязательно, для зашифрованных профилей WindTerm)",
+        "windterm_passwords_matched_one": "Сопоставлены сохранённые учётные данные ({{count}} подключение).",
+        "windterm_passwords_matched_few": "Сопоставлены сохранённые учётные данные ({{count}} подключения).",
+        "windterm_passwords_matched_many": "Сопоставлены сохранённые учётные данные ({{count}} подключений).",
+        "windterm_master_password_required": "Этот профиль WindTerm защищает учётные данные мастер-паролем. Введите его и обновите предпросмотр, или оставьте поле пустым, чтобы импортировать только хосты.",
+        "windterm_master_password_invalid": "Не удалось расшифровать учётные данные WindTerm. Проверьте мастер-пароль и повторите попытку.",
+        "windterm_profile_config_missing": "Файл user.config не найден рядом с user.sessions. Выберите папку профиля WindTerm или добавьте user.config для расшифровки учётных данных.",
+        "windterm_passwords_decrypt_failed": "Не удалось расшифровать учётные данные WindTerm из этого профиля.",
+        "windterm_passwords_partial_failed": "Часть учётных данных WindTerm не удалось расшифровать; они пропущены.",
         "xterminal_hint": "Сохраните экспорт списка SSH из XTerminal в текстовый файл. Чтобы скопировать Private Key в OxideTerm, выберите файл экспорта вместе с файлом ключа.",
         "xterminal_key_path": "Будет сохранён только путь к ключу. Выберите также файл ключа, чтобы скопировать его в OxideTerm.",
         "xterminal_key_missing": "Отсутствует Private Key. Экспортируйте это подключение отдельно и выберите текстовый файл вместе с ключом.",
@@ -1545,7 +1571,18 @@
         "filesystems_interval": "Файловые системы",
         "filesystems_interval_hint": "Автообновление панели файловых систем, пока она открыта.",
         "manual": "Вручную",
-        "seconds": "Каждые {{seconds}} с"
+        "seconds": "Каждые {{seconds}} с",
+        "layout_title": "Видимость и группировка",
+        "group_n": "Группа {{index}}",
+        "add_group": "Новая группа",
+        "reset_layout": "Сбросить по умолчанию",
+        "empty_group": "Пустая группа — переместите инструменты сюда",
+        "hidden_tools": "Скрытые инструменты (нажмите, чтобы вернуть)",
+        "hide_tool": "Скрыть инструмент",
+        "move_up": "Вверх",
+        "move_down": "Вниз",
+        "move_prev_group": "В предыдущую группу",
+        "move_next_group": "В следующую группу"
       },
       "idle_timeout": {
         "title": "Фоновые SSH-подключения",
@@ -1967,7 +2004,8 @@
       "tool_policy_read_conversation_transcript": "Чтение сжатой истории текущего чата",
       "tool_policy_read_other_conversation": "Просмотр списка и содержимого других чатов",
       "tool_policy_send_conversation_message": "Отправка сообщений в другие чаты",
-      "page_mcp": "MCP"
+      "page_mcp": "MCP",
+      "conversation_outline": "Показывать структуру диалога"
     },
     "sftp": {
       "auto_open_on_connect": "Автоматически открывать SFTP при подключении SSH",
@@ -1994,6 +2032,8 @@
       "concurrent": "Макс. параллельных передач",
       "concurrent_hint": "Максимум одновременных передач файлов (1–10)",
       "directory_parallelism": "Параллелизм передачи папок",
+      "preview_max_size": "Лимит размера предпросмотра SFTP",
+      "local_preview_max_size": "Лимит размера локального предпросмотра",
       "directory_parallelism_hint": "Число файлов, передаваемых одновременно при рекурсивной загрузке или скачивании папки. Работает и при ограничении скорости.",
       "bandwidth": "Ограничение скорости",
       "bandwidth_hint": "Лимит скорости загрузки/скачивания на передачу. Параллельные потоки одной папки делят заданный лимит.",
@@ -2848,6 +2888,16 @@
       "testing": "Проверка...",
       "test_success": "Подключено за {{elapsed}} мс",
       "test_error": "Ошибка проверки: {{error}}"
+    },
+    "themes": {
+      "title": "Темы",
+      "description": "Просмотр, предпросмотр и настройка цветовых тем приложения и терминала.",
+      "filter_all": "Все",
+      "match_app": "Как в приложении",
+      "empty_custom": "Пользовательских тем пока нет.",
+      "filter_classic": "Классика",
+      "filter_mineral": "Минералы",
+      "filter_poetic": "Атмосфера"
     }
   },
   "terminal": {

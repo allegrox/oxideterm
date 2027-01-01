@@ -42,6 +42,7 @@ pub(crate) struct WorkspaceStartup {
     cloud_sync_store: oxideterm_cloud_sync::state::CloudSyncStateStore,
     standalone_connections: standalone_connections::StandaloneConnectionRegistry,
     session_tree: Option<oxideterm_ssh::NodeTreeSnapshot>,
+    layout: Option<oxideterm_workspace::layout_persistence::WorkspaceLayoutSnapshot>,
     forwards: Option<SavedForwardStore>,
     trigger_snapshot: Option<oxideterm_terminal_triggers::TerminalTriggersSnapshot>,
 }
@@ -84,6 +85,7 @@ impl WorkspaceApp {
             };
             let session_tree =
                 Self::load_session_tree_snapshot(&connection_store, settings_store.settings());
+            let layout = workspace_layout::load(&settings_store);
             let standalone_connections =
                 standalone_connections::StandaloneConnectionRegistry::restore(
                     default_session_tree_path().with_file_name("standalone_sessions.json"),
@@ -102,6 +104,7 @@ impl WorkspaceApp {
                 cloud_sync_store,
                 standalone_connections,
                 session_tree,
+                layout,
                 forwards,
                 trigger_snapshot,
             })
@@ -177,6 +180,7 @@ impl WorkspaceApp {
             cloud_sync_store,
             mut standalone_connections,
             session_tree,
+            layout,
             forwards,
             trigger_snapshot,
         } = startup;
@@ -194,10 +198,6 @@ impl WorkspaceApp {
         );
         let window_button_layout_subscription =
             cx.observe_button_layout_changed(window, |_workspace, _window, cx| cx.notify());
-        let version_migration = VersionMigrationState::from_settings_path(
-            settings_store.path(),
-            settings_store.settings().onboarding_completed,
-        )?;
         let audit_state =
             oxideterm_gpui_audit::AuditState::new(oxideterm_audit::AuditService::start(
                 settings_store.path().with_file_name("audit.sqlite3"),
@@ -277,6 +277,7 @@ impl WorkspaceApp {
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
         );
         let tokens = tokens_from_settings(settings, system_dark);
+        oxideterm_gpui_ui::app_prompt::install_app_prompt_builder(tokens, cx);
         let audit = Self::mount_audit(audit_state, tokens, &i18n, cx);
         let mut rails =
             WorkspaceRails::from_settings(&settings.sidebar_ui, settings.ai.enabled, true, &tokens);
@@ -1136,13 +1137,11 @@ impl WorkspaceApp {
             view: knowledge_view,
         };
         let sqlite = sqlite::SqliteWorkbenchHandle::new(
-            settings_store.path().with_file_name("sqlite-library.json"),
             tokens,
             i18n.clone(),
             oxideterm_gpui_settings_view::components::settings_mono_font_family(
                 settings_store.settings(),
-            )
-            .into(),
+            ),
             window.window_handle(),
             cx,
         );
@@ -1205,6 +1204,7 @@ impl WorkspaceApp {
             pending_auto_close_terminal_sessions: HashSet::new(),
             auto_close_terminal_sessions_scheduled: false,
             tab_host,
+            workspace_layout: Default::default(),
             _tab_host_subscription: tab_host_subscription,
             search: actions::TerminalSearchState::default(),
             terminal_recording_menu_open: false,
@@ -1232,12 +1232,8 @@ impl WorkspaceApp {
             command_palette,
             palette_surface,
             _command_palette_observation: command_palette_observation,
-            modern_ui_prompt_open: Self::should_open_modern_ui_prompt(
-                settings,
-                version_migration.open,
-            ),
+            modern_ui_prompt_open: Self::should_open_modern_ui_prompt(settings),
             modern_ui_prompt_initial_style: settings.appearance.ui_style,
-            version_migration,
             onboarding: OnboardingState::from_settings(settings),
             onboarding_view,
             shortcuts_modal: ShortcutsModalState {
@@ -1477,6 +1473,7 @@ impl WorkspaceApp {
         })
         .detach();
         cx.observe(&workspace.tab_host, |this, _, cx| {
+            this.schedule_workspace_layout_save(cx);
             this.plugin_entity.read(cx).request_subscription_samples(&[
                 Sample::Layout,
                 Sample::Sessions,
@@ -1535,9 +1532,6 @@ impl WorkspaceApp {
             workspace.ensure_ai_chat_initialized(cx);
             workspace.bootstrap_ai_mcp_registry(cx);
         }
-        if workspace.version_migration.open {
-            workspace.refresh_cli_companion_status(cx);
-        }
         workspace.bootstrap_cloud_sync_controller(cx);
         workspace.sync_et_plugin_availability(cx);
         workspace.start_public_mcp_delivery(cx);
@@ -1553,6 +1547,7 @@ impl WorkspaceApp {
         if let Some(tree) = session_tree {
             workspace.restore_session_tree_snapshot(tree);
         }
+        workspace.initialize_workspace_layout(layout, window, cx);
         workspace.start_startup_ssh_tunnels(window, cx);
         if workspace.onboarding.open {
             workspace.ensure_onboarding_tab(Some(window), cx);
@@ -1593,6 +1588,7 @@ impl WorkspaceApp {
                 workspace.et_plugin_sessions.set_available(false);
                 workspace.flush_ssh_open_writes(cx);
                 workspace.flush_main_window_state(cx);
+                workspace.flush_workspace_layout(cx);
                 workspace.flush_palette_mru(cx);
                 workspace.shutdown_terminal_trigger_runtime();
                 // Shutdown ordering is security-sensitive: late broker callbacks
@@ -1845,13 +1841,15 @@ impl WorkspaceApp {
             self.settings_store.path(),
             session_log_settings.directory.as_deref(),
         );
+        let (transparent_background, workbench_canvas_tint) = self.terminal_canvas_flags();
         TerminalUiPreferences::from_settings(
             settings,
             &self.i18n,
             oxideterm_gpui_terminal::terminal_ui::TerminalWindowPreferences {
                 render_policy: self.render_policy,
                 background: self.pane_background(background_key, cx),
-                transparent_background: self.window_background_preferences().is_some(),
+                transparent_background,
+                workbench_canvas_tint,
                 theme: TerminalUiTheme::from_tokens(self.tokens),
                 terminal_encoding: session_terminal_encoding(terminal.terminal_encoding),
                 session_log_directory,
@@ -1908,20 +1906,38 @@ impl WorkspaceApp {
         self.background_image_preferences()
     }
 
+    pub(in crate::workspace) fn terminal_canvas_flags(&self) -> (bool, bool) {
+        // A transparent pane exposes the window wallpaper. Glass without a
+        // wallpaper uses a single tinted terminal base instead.
+        let wallpaper = self.window_background_active();
+        let tint = !wallpaper && self.workbench_glass_enabled();
+        (wallpaper, tint)
+    }
+
+    // Check the source without cloning its path or building playback preferences.
+    pub(in crate::workspace) fn window_background_active(&self) -> bool {
+        let style = &self.active_background;
+        self.render_policy.allow_background_images
+            && background_scope_includes_window(style.scope)
+            && style.enabled
+            && (style.image.is_some() || style.effect.is_some())
+    }
+
     pub(in crate::workspace) fn window_background_preferences(
         &self,
     ) -> Option<TerminalBackgroundPreferences> {
-        if !background_scope_includes_window(self.active_background.scope) {
+        if !self.window_background_active() {
             return None;
         }
         self.background_image_preferences()
     }
 
     pub(in crate::workspace) fn background_surface_active(&self, background_key: &str) -> bool {
-        self.window_background_preferences().is_some()
+        self.window_background_active()
             || self
                 .terminal_background_preferences(background_key)
                 .is_some()
+            || self.workbench_glass_enabled()
     }
 
     pub(in crate::workspace) fn workspace_chrome_divider(&self) -> Rgba {
@@ -1952,18 +1968,46 @@ impl WorkspaceApp {
         self.workspace_sidebar_background(color)
     }
 
-    pub(in crate::workspace) fn workspace_sidebar_background(&self, color: u32) -> Rgba {
-        let glass = oxideterm_gpui_ui::in_app_frosted_glass_enabled();
-        let alpha = if glass {
-            oxideterm_gpui_ui::in_app_frosted_glass_opacity()
+    pub(in crate::workspace) fn effective_vibrancy_mode(&self) -> NativeVibrancyMode {
+        if !self.render_policy.allow_vibrancy || self.window_background_active() {
+            NativeVibrancyMode::Off
         } else {
-            self.tokens.metrics.sidebar_vibrancy_alpha
-        };
-        sidebar_surface_background(
-            color,
-            self.window_background_preferences().is_some() || glass,
-            alpha,
-        )
+            super::helpers::native_vibrancy_mode(
+                self.settings_store.settings().appearance.frosted_glass,
+            )
+        }
+    }
+
+    pub(in crate::workspace) fn native_vibrancy_active(&self) -> bool {
+        !matches!(self.vibrancy_support, VibrancySupport::Unsupported { .. })
+            && self.effective_vibrancy_mode() != NativeVibrancyMode::Off
+    }
+
+    pub(in crate::workspace) fn workbench_glass_enabled(&self) -> bool {
+        if cfg!(target_os = "macos") {
+            !self.window_background_active() && oxideterm_gpui_ui::in_app_frosted_glass_enabled()
+        } else {
+            cfg!(any(target_os = "windows", target_os = "linux")) && self.native_vibrancy_active()
+        }
+    }
+
+    pub(in crate::workspace) fn workspace_sidebar_background(&self, color: u32) -> Rgba {
+        if self.window_background_active() {
+            return sidebar_surface_background(
+                color,
+                true,
+                self.tokens.metrics.sidebar_vibrancy_alpha,
+            );
+        }
+        let glass = oxideterm_gpui_ui::in_app_frosted_glass_enabled();
+        let native = self.native_vibrancy_active();
+        if cfg!(target_os = "macos") && !glass && native {
+            // Root already paints the window vibrancy tint; stacking another fill
+            // on top would compound alpha and hide the native material.
+            return rgba(0x00000000);
+        }
+        let alpha = oxideterm_gpui_ui::surface::glass_panel_opacity(&self.tokens);
+        sidebar_surface_background(color, glass || native, alpha)
     }
 
     pub(in crate::workspace) fn rail_surface_background(&self, side: RailSide, color: u32) -> Rgba {
@@ -1980,8 +2024,9 @@ impl WorkspaceApp {
         context_sidebar_inner_surface_background(
             color,
             self.rails.right.floating()
-                || self.window_background_preferences().is_some()
-                || oxideterm_gpui_ui::in_app_frosted_glass_enabled(),
+                || self.window_background_active()
+                || oxideterm_gpui_ui::in_app_frosted_glass_enabled()
+                || self.native_vibrancy_active(),
         )
     }
 

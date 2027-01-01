@@ -233,6 +233,9 @@
       "actions": "Дії з виділеною командою",
       "copy": "Копіювати",
       "copy_title": "Копіювати вивід",
+      "copied": "Скопійовано",
+      "no_output": "Немає виводу",
+      "copy_failed": "Помилка копіювання",
       "copy_command": "Копіювати команду",
       "copy_command_and_output": "Копіювати команду та вивід",
       "copy_options": "Параметри копіювання",
@@ -244,6 +247,8 @@
       "find": "Знайти...",
       "manage_triggers": "Керувати тригерами цього сеансу...",
       "select_command": "Виділити команду",
+      "collapse": "Згорнути",
+      "expand": "Розгорнути",
       "collapse_output": "Згорнути вивід",
       "expand_output": "Розгорнути вивід",
       "folded_output_one": "Згорнуто {{count}} рядок виводу",
@@ -810,10 +815,18 @@
       "emulation_submenu": "Режим термінала",
       "emulation_live_section": "Локальна емуляція (одразу)",
       "term_reconnect_section": "TERM (після перепідключення)",
-      "term_reconnect_apply": "Перепідключитися для застосування TERM"
+      "term_reconnect_apply": "Перепідключитися для застосування TERM",
+      "command_outline": "Структура команд"
     },
     "encoding_hint": {
       "detected": "Виявлено вивід не в UTF-8"
+    },
+    "outline": {
+      "title": "Структура команд",
+      "filter_all": "Усі",
+      "filter_failed": "Помилки",
+      "filter_running": "Виконується",
+      "empty_command": "(Команда)"
     }
   },
   "search": {

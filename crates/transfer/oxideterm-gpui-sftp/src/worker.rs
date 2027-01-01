@@ -911,6 +911,7 @@ impl SftpWorkspaceEntity {
                 transfer_id,
                 result,
             } => {
+                self.incomplete_revision = self.incomplete_revision.wrapping_add(1);
                 match result {
                     Ok(()) => {
                         self.incomplete_transfers
@@ -1214,8 +1215,16 @@ impl SftpWorkspaceEntity {
         total: u64,
         speed: u64,
     ) -> bool {
-        self.transfer_mut(id)
-            .is_some_and(|item| apply_tauri_transfer_progress(item, transferred, total, speed))
+        let Some(index) = self.transfer_index(id) else {
+            return false;
+        };
+        let item = &mut self.transfers[index];
+        let previous = item.state;
+        let changed = apply_tauri_transfer_progress(item, transferred, total, speed);
+        if previous != item.state {
+            self.queue_revision = self.queue_revision.wrapping_add(1);
+        }
+        changed
     }
 
     pub(crate) fn apply_transfer_protocol(
@@ -1223,9 +1232,10 @@ impl SftpWorkspaceEntity {
         id: u64,
         protocol: RemoteTransferProtocol,
     ) -> bool {
-        let Some(item) = self.transfer_mut(id) else {
+        let Some(index) = self.transfer_index(id) else {
             return false;
         };
+        let item = &mut self.transfers[index];
         let changed = item.protocol != protocol;
         item.protocol = protocol;
         changed
@@ -1293,6 +1303,7 @@ impl SftpWorkspaceEntity {
         if self.current_remote_id.as_ref() == Some(remote_id) {
             match result {
                 Ok(transfers) => {
+                    self.incomplete_revision = self.incomplete_revision.wrapping_add(1);
                     self.incomplete_transfers = transfers
                         .into_iter()
                         .filter(StoredTransferProgress::is_incomplete)
@@ -1346,6 +1357,37 @@ impl SftpWorkspaceEntity {
                 }
                 if let Some(owner) = asset_owner.as_ref() {
                     match owner.kind() {
+                        AssetFileKind::Document
+                            if matches!(
+                                owner.mime_type(),
+                                "application/vnd.sqlite3" | "application/x-sqlite3"
+                            ) =>
+                        {
+                            let pane = self.preview_pane.unwrap_or(SftpPane::Remote);
+                            let remote_path = self.preview_path.clone().unwrap_or_default();
+                            let name = Path::new(&remote_path)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| remote_path.clone());
+                            self.begin_dialog_exit(std::time::Duration::ZERO, cx);
+                            cx.emit(SftpWorkspaceEvent::OpenSqlitePreviewRequested {
+                                pane,
+                                file: SftpFileEntry {
+                                    name,
+                                    path: remote_path,
+                                    file_type: SftpFileType::File,
+                                    size: 0,
+                                    size_known: false,
+                                    modified: None,
+                                    permissions: None,
+                                    owner: None,
+                                    group: None,
+                                    is_symlink: false,
+                                    symlink_target: None,
+                                },
+                            });
+                            return true;
+                        }
                         AssetFileKind::Document => {
                             if let Some(view) = &self.preview_plugin {
                                 view.set_source(owner.clone(), cx);

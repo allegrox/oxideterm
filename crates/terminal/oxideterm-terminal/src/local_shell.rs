@@ -109,6 +109,7 @@ pub struct LocalPtyConfig {
     pub remove_env: Vec<String>,
     pub load_profile: bool,
     pub current_directory_shell_integration: bool,
+    pub command_integration_enabled: bool,
     pub oh_my_posh_enabled: bool,
     pub oh_my_posh_theme: Option<String>,
     pub unicode_width_policy: crate::UnicodeWidthPolicy,
@@ -125,6 +126,7 @@ impl Default for LocalPtyConfig {
             remove_env: Vec::new(),
             load_profile: true,
             current_directory_shell_integration: false,
+            command_integration_enabled: false,
             oh_my_posh_enabled: false,
             oh_my_posh_theme: None,
             unicode_width_policy: crate::UnicodeWidthPolicy::default(),
@@ -197,17 +199,14 @@ pub fn is_shell_executable(path: &Path) -> bool {
     let Ok(metadata) = path.metadata() else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        metadata.is_file()
     }
 }
 

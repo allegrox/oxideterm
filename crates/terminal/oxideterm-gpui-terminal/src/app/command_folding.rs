@@ -21,6 +21,7 @@ struct FoldScroll {
     anchor: usize,
     row: usize,
     clear_selection: bool,
+    search: bool,
 }
 
 struct ExpandFoldHighlight {
@@ -72,6 +73,9 @@ pub(super) struct CommandFolding {
     pub(super) select_all: bool,
     valid_line_counts: Range<usize>,
     snapshot: Option<TerminalSnapshot>,
+    // A deferred frame can outlive its source grid during resize or reflow.
+    source_history: usize,
+    pub(super) deferred: bool,
     fold_epochs: HashMap<String, u64>,
     next_epoch: u64,
     expand_highlight: Option<ExpandFoldHighlight>,
@@ -81,6 +85,7 @@ pub(super) struct CommandFolding {
 impl CommandFolding {
     pub(super) fn release_snapshot(&mut self) {
         self.snapshot = None;
+        self.deferred = false;
         self.search = None;
     }
 
@@ -88,10 +93,23 @@ impl CommandFolding {
         self.snapshot.as_ref()
     }
 
+    pub(super) fn line_number_origin(&self) -> Option<usize> {
+        self.snapshot.as_ref().map(|_| self.source_history)
+    }
+
     pub(super) fn invalidate_labels(&mut self) {
         for fold in &mut self.ranges {
             fold.label.take();
         }
+    }
+
+    pub(super) fn hides_line(&self, physical: usize) -> bool {
+        let i = self
+            .ranges
+            .partition_point(|fold| fold.lines.end <= physical);
+        self.ranges
+            .get(i)
+            .is_some_and(|fold| fold.lines.contains(&physical))
     }
 
     pub(super) fn visible_line(&self, physical: usize) -> usize {
@@ -254,10 +272,10 @@ impl TerminalPane {
         let line_height = self.metrics.line_height_f32();
         let gutter_width = self.command_mark_gutter_width();
         self.marks_overlapping(self.physical_mark_window(snapshot))
+            .filter(|mark| self.command_header_visible(mark))
             .filter_map(|mark| {
                 let (start_row, end_row) = self.command_gutter_visible_rows(mark, top)?;
                 let row_count = end_row - start_row + 1;
-                let id = mark.command_id.clone();
                 Some(
                     div()
                         .absolute()
@@ -269,11 +287,15 @@ impl TerminalPane {
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
+                            cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                                 window.prevent_default();
                                 cx.stop_propagation();
                                 window.focus(&this.focus_handle, cx);
-                                this.toggle_command_fold(&id, cx);
+                                // A nested command without output has no rail of its own.
+                                let line = this.absolute_line_for_position(event.position);
+                                if let Some(id) = this.fold_target_at_line(line) {
+                                    this.toggle_command_fold(&id, cx);
+                                }
                             }),
                         )
                         .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -283,19 +305,35 @@ impl TerminalPane {
             .collect()
     }
 
-    pub(super) fn command_actions_available(&self, mode: TermMode) -> bool {
-        !self.command_reflow_pending
-            && self.render_transport.tmux.is_none()
-            && self.last_pty_resize.is_none_or(|(cols, rows, _, _)| {
-                (self.snapshot.cols, self.snapshot.rows) == (cols, rows)
+    fn fold_target_at_line(&self, line: usize) -> Option<String> {
+        self.marks_overlapping(line..line.saturating_add(1))
+            .rev()
+            .find(|mark| {
+                self.command_header_visible(mark)
+                    && line <= self.selectable_command_mark_end_line(mark)
+                    && self.foldable_output(mark).is_some()
             })
+            .map(|mark| mark.command_id.clone())
+    }
+
+    pub(super) fn command_grid_pending(&self) -> bool {
+        self.command_reflow_pending
+            || self.mark_window.inference.reflow
+            || self.last_pty_resize.is_some_and(|(cols, rows, _, _)| {
+                (self.snapshot.cols, self.snapshot.rows) != (cols, rows)
+            })
+    }
+
+    pub(super) fn command_actions_available(&self, mode: TermMode) -> bool {
+        !self.command_grid_pending()
+            && !self.command_folding.deferred
+            && self.render_transport.tmux.is_none()
             && command_mark_ui_available(true, mode)
     }
 
     fn foldable_output(&self, mark: &TerminalCommandMark) -> Option<Range<usize>> {
         if self.long_line_view_enabled()
             || self.render_transport.tmux.is_some()
-            || !self.preferences.command_folding_enabled
             || !self.command_actions_available(self.render_mode)
         {
             return None;
@@ -311,21 +349,21 @@ impl TerminalPane {
         .map(|lines| lines.start - origin..lines.end - origin)
     }
 
-    pub(super) fn command_fold_action(&self, id: &str) -> Option<String> {
+    pub(super) fn command_fold_state(&self, id: &str) -> Option<bool> {
         let mark = self
             .command_marks
             .iter()
             .find(|mark| mark.command_id == id)?;
         self.foldable_output(mark)?;
-        let labels = &self.preferences.command_selection_labels;
-        Some(if self.command_folding.collapsed.contains(id) {
-            labels.expand_output.clone()
-        } else {
-            labels.collapse_output.clone()
-        })
+        Some(self.command_folding.collapsed.contains(id))
     }
 
     pub(super) fn trim_fold_origin(&mut self, lines: usize) {
+        // A trim delivered with a resize belongs to the next grid.
+        if self.command_grid_pending() && self.command_folding.snapshot.is_some() {
+            self.command_folding.valid_line_counts = 0..0;
+            return;
+        }
         let folding = &mut self.command_folding;
         if let Some(pending) = &mut folding.pending {
             pending.anchor = pending.anchor.saturating_sub(lines);
@@ -352,12 +390,23 @@ impl TerminalPane {
     }
 
     pub(super) fn command_marks_changed(&mut self) {
+        if let Some((id, _)) = &self.mark_window.provisional_prompt {
+            let latest = self.command_marks.iter().rfind(|mark| !mark.is_bookmark());
+            if latest.is_none_or(|mark| {
+                mark.command_id != *id
+                    || mark.is_closed
+                    || mark.stale
+                    || mark.output_start.is_some()
+            }) {
+                self.mark_window.provisional_prompt = None;
+            }
+        }
         self.mark_window.index.take();
         self.command_marks_render_cache_dirty = true;
         self.command_folding.valid_line_counts = 0..0;
     }
 
-    fn rebuild_fold_ranges(&mut self, total: usize) -> bool {
+    fn rebuild_fold_ranges(&mut self, total: usize) -> Option<Vec<FoldedOutput>> {
         let folding = &mut self.command_folding;
         let mut retained = HashSet::with_capacity(folding.collapsed.len());
         let mut ranges = Vec::with_capacity(folding.collapsed.len());
@@ -372,11 +421,11 @@ impl TerminalPane {
             {
                 continue;
             }
-            retained.insert(mark.command_id.as_str());
             let Some(lines) = crate::terminal_view::command_mark_foldable_range(mark, usize::MAX)
             else {
                 continue;
             };
+            retained.insert(mark.command_id.as_str());
             let lines = lines.start - self.mark_window.origin..lines.end - self.mark_window.origin;
             if lines.end > total {
                 valid.end = valid.end.min(lines.end);
@@ -419,10 +468,10 @@ impl TerminalPane {
                         && old.header == *header
                 })
         {
-            return false;
+            return None;
         }
         let mut removed = 0;
-        folding.ranges.clear();
+        let previous = std::mem::take(&mut folding.ranges);
         folding
             .ranges
             .extend(ranges.into_iter().map(|(id, lines, exit_code, header)| {
@@ -437,7 +486,7 @@ impl TerminalPane {
                     label: Default::default(),
                 }
             }));
-        true
+        Some(previous)
     }
 
     fn mapping_changed(&mut self) {
@@ -447,10 +496,8 @@ impl TerminalPane {
         self.command_marks_render_cache_dirty = true;
     }
 
-    fn refresh_fold_index(&mut self) {
-        if !self.preferences.command_folding_enabled
-            || self.command_reflow_pending
-            || self.render_transport.tmux.is_some()
+    fn refresh_fold_index(&mut self) -> Option<Vec<FoldedOutput>> {
+        if !self.command_actions_available(self.render_mode)
             || self.long_line_view_enabled()
             || self.command_folding.collapsed.is_empty()
         {
@@ -459,18 +506,18 @@ impl TerminalPane {
                 self.mapping_changed();
             }
             self.command_folding.valid_line_counts = 0..0;
-            return;
+            return None;
         }
-        let total = if self.command_actions_available(self.render_mode) {
-            self.snapshot.scrollback_lines + self.snapshot.rows
-        } else {
-            0
-        };
-        if !self.command_folding.valid_line_counts.contains(&total)
-            && self.rebuild_fold_ranges(total)
-        {
+        let total = self.snapshot.scrollback_lines + self.snapshot.rows;
+        if self.command_folding.valid_line_counts.contains(&total) {
+            return None;
+        }
+        let previous = self.rebuild_fold_ranges(total)?;
+        if !self.folding_active() {
             self.mapping_changed();
+            return None;
         }
+        Some(previous)
     }
 
     pub(super) fn pending_fold_offset(&self) -> Option<usize> {
@@ -488,6 +535,16 @@ impl TerminalPane {
     }
 
     pub(super) fn request_fold_scroll(&mut self, anchor: usize, row: usize, clear_selection: bool) {
+        self.queue_fold_scroll(anchor, row, clear_selection, false);
+    }
+
+    fn queue_fold_scroll(
+        &mut self,
+        anchor: usize,
+        row: usize,
+        clear_selection: bool,
+        search: bool,
+    ) {
         let clear_selection = clear_selection
             || self
                 .command_folding
@@ -498,12 +555,51 @@ impl TerminalPane {
             anchor,
             row,
             clear_selection,
+            search,
         });
         self.refresh_command_folding();
     }
 
+    pub(super) fn request_fold_search(&mut self, found: &TerminalSearchMatch) {
+        let line = (self.snapshot.scrollback_lines as i64 + i64::from(found.line)).max(0) as usize;
+        self.expand_folds_for_search(found);
+        self.queue_fold_scroll(line, (self.snapshot.rows / 3).max(1), false, true);
+    }
+
+    pub(super) fn cancel_search_reveal(&mut self) {
+        self.pending_search_reveal = None;
+        if self
+            .command_folding
+            .pending
+            .as_ref()
+            .is_some_and(|request| request.search)
+        {
+            self.command_folding.pending = None;
+        }
+    }
+
     pub(super) fn refresh_command_folding(&mut self) {
-        self.refresh_fold_index();
+        // The PTY grid and its command boundaries arrive independently. Keep
+        // the last complete view until both describe the same geometry.
+        self.command_folding.deferred = self.command_folding.snapshot.is_some()
+            && self.command_grid_pending()
+            && self.render_transport.tmux.is_none()
+            && !self.long_line_view_enabled()
+            && command_mark_ui_available(true, self.render_mode);
+        if self.command_folding.deferred {
+            if self
+                .command_folding
+                .pending
+                .take()
+                .is_some_and(|request| request.search)
+                && self.pending_search_reveal.is_none()
+            {
+                self.pending_search_reveal = Some(SearchReveal::Selected);
+            }
+            self.cancel_deferred_selection();
+            return;
+        }
+        let mut previous = self.refresh_fold_index();
         if let Some(request) = &self.command_folding.pending {
             if self.long_line_view_enabled()
                 || self.render_transport.tmux.is_some()
@@ -522,32 +618,39 @@ impl TerminalPane {
                 self.render_mode = mode;
                 self.snapshot_dirty = false;
                 self.snapshot = self.stamp_snapshot_with_selection(snapshot, selection);
-                self.refresh_fold_index();
+                previous = previous.or(self.refresh_fold_index());
             } else {
                 self.snapshot_dirty = true;
             }
         }
         if !self.folding_active()
-            || self
-                .command_folding
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.generation == self.snapshot.generation)
+            || (previous.is_none()
+                && self
+                    .command_folding
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.generation == self.snapshot.generation))
         {
             return;
         }
         if let Some(frame) = self.folded_snapshot(self.visible_scroll_offset(), self.snapshot.rows)
         {
+            if previous.is_some() {
+                self.mapping_changed();
+            }
+            self.command_folding.source_history = self.snapshot.scrollback_lines;
             self.command_folding.snapshot = Some(frame);
         } else {
-            // Never combine a new grid with an old mapping. A busy parser can
-            // leave the previous complete frame on screen until the retry.
-            if !self.command_folding.snapshot.as_ref().is_some_and(|old| {
-                old.cols == self.snapshot.cols
-                    && old.rows == self.snapshot.rows
-                    && old.scrollback_lines == self.visible_scroll_history()
-                    && old.display_offset == self.visible_scroll_offset()
-            }) {
+            // History reads can miss the parser lock even after reflow.
+            // Restore the summary positions belonging to the retained frame.
+            if self.command_folding.snapshot.is_some() {
+                if let Some(previous) = previous {
+                    self.command_folding.ranges = previous;
+                    self.command_folding.valid_line_counts = 0..0;
+                }
+                self.command_folding.deferred = true;
+                self.cancel_deferred_selection();
+            } else {
                 self.command_folding.ranges.clear();
                 self.command_folding.valid_line_counts = 0..0;
                 self.mapping_changed();
@@ -556,9 +659,23 @@ impl TerminalPane {
         }
     }
 
+    pub(super) fn cancel_deferred_selection(&mut self) {
+        if matches!(
+            self.left_mouse_gesture,
+            Some(LeftMouseGesture::LocalSelection)
+        ) {
+            self.left_mouse_gesture = None;
+            self.selecting = false;
+            self.selection_autoscroll_position = None;
+        }
+    }
+
     pub(super) fn painted_viewport(&self) -> (&TerminalSnapshot, f32) {
         let snapshot = self.displayed_snapshot();
-        if self.settings.smooth_scroll && !self.long_line_view_active() {
+        if self.settings.smooth_scroll
+            && !self.long_line_view_active()
+            && !self.command_folding.deferred
+        {
             let offset = self.smooth_scroll_display_offset();
             let base = offset.ceil() as usize;
             let y = (offset - base as f32) * self.metrics.line_height_f32();
@@ -685,7 +802,9 @@ impl TerminalPane {
                     source_id: 0,
                     wrapped: false,
                     active_input: false,
-                    absolute_line: (top + result.lines.len()) as i64 - history as i64,
+                    // Like the surviving rows, use the original grid coordinate.
+                    // The summary occupies the first hidden output line.
+                    absolute_line: physical as i64 - self.snapshot.scrollback_lines as i64,
                     hints: Default::default(),
                     signature: 0,
                     timestamp_signature: None,
@@ -812,7 +931,6 @@ impl TerminalPane {
     }
 
     pub(super) fn physical_selection(&self, mut selection: TerminalSelection) -> TerminalSelection {
-        let history = self.visible_scroll_history() as i64;
         if let Some(view) = self.logical_viewport() {
             let offset = self.displayed_snapshot().display_offset as i32;
             let lines = selection.mode == TerminalSelectionMode::Lines;
@@ -832,6 +950,8 @@ impl TerminalPane {
             }
             return selection;
         }
+        // Selection points refer to the painted frame, which can be retained during reflow.
+        let history = self.painted_viewport().0.scrollback_lines as i64;
         for point in [&mut selection.anchor, &mut selection.head] {
             let visible = (history + i64::from(point.line)).max(0) as usize;
             point.line = self.command_folding.physical_line(visible) as i32
@@ -850,7 +970,8 @@ impl TerminalPane {
 
     fn displayed_grid_line(&self, line: i32) -> i32 {
         let physical = (self.snapshot.scrollback_lines as i64 + i64::from(line)).max(0) as usize;
-        self.command_folding.visible_line(physical) as i32 - self.visible_scroll_history() as i32
+        self.command_folding.visible_line(physical) as i32
+            - self.displayed_snapshot().scrollback_lines as i32
     }
 
     pub(super) fn folded_search_hits(
@@ -957,13 +1078,12 @@ impl TerminalPane {
     }
 
     pub(super) fn toggle_command_fold(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.command_fold_action(id).is_none() {
+        let Some(was_collapsed) = self.command_fold_state(id) else {
             return;
-        }
+        };
         self.memory_stats_dirty = true;
         let mut anchor = self.displayed_absolute_line(0);
         let now = Instant::now();
-        let was_collapsed = self.command_folding.collapsed.contains(id);
         self.command_folding.valid_line_counts = 0..0;
         let current_rotation = self
             .command_folding
@@ -1060,13 +1180,34 @@ impl TerminalPane {
             .last()
             .map_or(line, |r| (history + i64::from(r.line)).max(0) as usize);
         let first = folding.ranges.partition_point(|f| f.lines.end <= line);
-        for fold in folding.ranges[first..]
-            .iter()
-            .take_while(|f| f.lines.start <= last)
+        if folding
+            .ranges
+            .get(first)
+            .is_none_or(|f| f.lines.start > last)
         {
-            folding.collapsed.remove(fold.command_id.as_str());
-            folding.fold_epochs.remove(fold.command_id.as_str());
-            folding.valid_line_counts = 0..0;
+            return;
+        }
+        folding.valid_line_counts = 0..0;
+        if folding.ranges.len() == folding.collapsed.len() {
+            for fold in folding.ranges[first..]
+                .iter()
+                .take_while(|f| f.lines.start <= last)
+            {
+                folding.collapsed.remove(fold.command_id.as_str());
+                folding.fold_epochs.remove(fold.command_id.as_str());
+            }
+            return;
+        }
+        // The visible index omits inner folds covered by a collapsed parent.
+        let origin = self.mark_window.origin;
+        for mark in &self.command_marks {
+            if folding.collapsed.contains(&mark.command_id)
+                && crate::terminal_view::command_mark_foldable_range(mark, usize::MAX)
+                    .is_some_and(|r| r.start <= last + origin && r.end > line + origin)
+            {
+                folding.collapsed.remove(&mark.command_id);
+                folding.fold_epochs.remove(&mark.command_id);
+            }
         }
     }
 
@@ -1373,7 +1514,19 @@ pub(super) mod tests {
             running_mark.end_line = None;
 
             pane.command_marks.push(long_mark.clone());
+            let mut nested = foldable_mark("no-output");
+            nested.start_line = 40;
+            nested.command_line = 40;
+            nested.end_line = Some(40);
+            nested.output_start = Some(TerminalCommandPosition {
+                line: 41,
+                column: 0,
+            });
+            nested.output_end = nested.output_start;
+            pane.command_marks.push(nested);
             pane.command_marks.push(running_mark.clone());
+            assert_eq!(pane.command_at_line(40), Some("no-output"));
+            assert_eq!(pane.fold_target_at_line(40).as_deref(), Some("cmd-long"));
 
             // Mid-output viewport (header off-screen above): full visible rail is clickable.
             assert_eq!(
@@ -1443,6 +1596,13 @@ pub(super) mod tests {
             pane.toggle_command_fold("cmd-long", cx);
             assert!(pane.command_folding.collapsed.contains("cmd-long"));
             assert_eq!(pane.displayed_absolute_line(0), 5);
+            // The header, first hidden row and next visible row keep their physical positions.
+            let origin = pane.command_folding.line_number_origin().unwrap() as i64;
+            let rows = &pane.displayed_snapshot().lines;
+            assert_eq!(
+                [0_usize, 1, 2].map(|i| origin + rows[i].absolute_line),
+                [5, 6, 40]
+            );
         });
     }
 }

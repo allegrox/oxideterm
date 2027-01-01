@@ -40,6 +40,37 @@ pub enum FileIo<T> {
     Pending(Pin<Box<dyn Future<Output = T>>>),
 }
 
+impl<T: Send + 'static> FileIo<T> {
+    /// Keep CPU work off the delivery callback. Browser hosts share the UI thread.
+    pub fn prepare<U: Send + 'static>(
+        self,
+        cx: &App,
+        prepare: impl FnOnce(T) -> U + Send + 'static,
+    ) -> FileIo<U> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let executor = cx.background_executor().clone();
+            FileIo::Pending(Box::pin(async move {
+                let input = match self {
+                    Self::Ready(value) => value,
+                    Self::Pending(work) => work.await,
+                };
+                executor.spawn(async move { prepare(input) }).await
+            }))
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = cx;
+            match self {
+                Self::Ready(value) => FileIo::Ready(prepare(value)),
+                Self::Pending(work) => {
+                    FileIo::Pending(Box::pin(async move { prepare(work.await) }))
+                }
+            }
+        }
+    }
+}
+
 impl<T: 'static> FileIo<T> {
     pub fn deliver<V: 'static>(
         self,
@@ -121,7 +152,7 @@ pub trait FileSystemBridge {
         &self,
         path: &str,
         cx: &App,
-    ) -> FileIo<Result<Vec<oxideterm_local_files::PathCompletionCandidate>, String>>;
+    ) -> FileIo<Result<oxideterm_local_files::PathCompletionIndex, String>>;
     fn mutate(&self, dir: &str, action: FileMutation, cx: &App) -> FileIo<Result<(), String>>;
     #[cfg(not(target_family = "wasm"))]
     fn resolve_drop(&self, paths: &[PathBuf]) -> Vec<String>;
@@ -137,6 +168,13 @@ pub trait FileSystemBridge {
     }
     fn extract(&self, archive: &str, destination: &str, cx: &App) -> FileIo<Result<(), String>>;
     fn properties(&self, entry: &LocalFileEntry) -> LocalFileProperties;
+    fn property_details(
+        &self,
+        _entry: &LocalFileEntry,
+        _cx: &App,
+    ) -> Option<FileIo<LocalFileProperties>> {
+        None
+    }
     fn checksum(&self, path: String, cx: &App) -> Task<Result<LocalChecksumResult, String>>;
     fn metadata(&self, path: &str) -> Option<LocalPreviewMetadata>;
     fn font_bytes(&self, path: &str) -> Result<Vec<u8>, String>;
@@ -151,7 +189,7 @@ pub trait FileSystemBridge {
         Box::new(oxideterm_preview::UnsupportedAudioPreviewBackend)
     }
     fn release_preview(&self) {}
-    fn preview(&self, path: &str, cx: &App) -> FileIo<LocalPreview>;
+    fn preview(&self, path: &str, max_preview_size: u64, cx: &App) -> FileIo<LocalPreview>;
     fn preview_range(
         &self,
         path: &str,

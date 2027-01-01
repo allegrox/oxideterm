@@ -359,8 +359,17 @@ pub enum DataDirectoryOperationResult {
     Failed(String),
 }
 
+pub struct BackgroundImportSelection {
+    image: Option<String>,
+    enabled: bool,
+}
+
 pub enum BackgroundGalleryOperationResult {
-    Updated(Option<bool>, Option<String>),
+    Updated {
+        scheme: Option<bool>,
+        active_path: Option<String>,
+        import_selection: Option<BackgroundImportSelection>,
+    },
     Failed,
     MediaFailed(oxideterm_gpui_background::BackgroundFailure),
 }
@@ -460,6 +469,8 @@ pub struct SettingsWorkspaceEntity {
     pub theme_preview_page: crate::ThemePreviewPage,
     pub(crate) command_specs: Option<crate::command_specs::CommandSpecsDraft>,
     pub appearance_edit_dark: Option<bool>,
+    pub theme_gallery_target: ThemeTarget,
+    pub theme_gallery_filter: crate::appearance_page::ThemeGalleryFilter,
     pub(crate) slider_drag: Option<SettingsSlider>,
     pub pending_slider_position: Option<f32>,
     /// The first pointer change owns a rollback snapshot until the drag ends.
@@ -496,6 +507,7 @@ pub struct SettingsWorkspaceEntity {
     trigger_input_draft: Zeroizing<String>,
     pub terminal_cjk_font_custom: bool,
     pub ide_cjk_font_custom: bool,
+    pub(crate) font_search: crate::select_menu::FontSearchState,
     pub portable_dialog_presence: oxideterm_gpui_ui::motion::ExitPresence,
     pub portable_dialog_exit_task: Option<Task<()>>,
     pub portable_action_task: Option<Task<()>>,
@@ -715,6 +727,8 @@ impl SettingsWorkspaceEntity {
             theme_preview_page: Default::default(),
             command_specs: None,
             appearance_edit_dark: None,
+            theme_gallery_target: ThemeTarget::Application,
+            theme_gallery_filter: crate::appearance_page::ThemeGalleryFilter::All,
             slider_drag: None,
             pending_slider_position: None,
             slider_baseline: None,
@@ -750,6 +764,11 @@ impl SettingsWorkspaceEntity {
             provider_header_value_drafts: HashMap::new(),
             terminal_cjk_font_custom: false,
             ide_cjk_font_custom: false,
+            font_search: crate::select_menu::FontSearchState::new(
+                oxideterm_theme::default_tokens(),
+                String::new(),
+                cx,
+            ),
             portable_dialog_presence: oxideterm_gpui_ui::motion::ExitPresence::visible(),
             portable_dialog_exit_task: None,
             portable_action_task: None,
@@ -906,7 +925,7 @@ impl SettingsWorkspaceEntity {
         if !self.route.set_active_tab(tab) {
             return false;
         }
-        if previous_tab == SettingsTab::Appearance {
+        if matches!(previous_tab, SettingsTab::Appearance | SettingsTab::Themes) {
             for preview in [
                 &self.theme_background_preview,
                 &self.background_preview,
@@ -1609,7 +1628,7 @@ impl SettingsWorkspaceEntity {
         &mut self,
         selection: impl std::future::Future<Output = Option<Vec<PathBuf>>> + 'static,
         settings_path: PathBuf,
-        current_path: Option<PathBuf>,
+        current: BackgroundImportSelection,
         system_dark: Option<bool>,
         runtime: tokio::runtime::Handle,
         cx: &mut Context<Self>,
@@ -1683,6 +1702,8 @@ impl SettingsWorkspaceEntity {
                 }
             };
 
+            let current_path = current.image.as_deref().map(PathBuf::from);
+            let enabled = current.enabled;
             let result = runtime
                 .spawn_blocking(move || -> anyhow::Result<(Vec<String>, Option<String>)> {
                     let mut active_path = current_path.filter(|path| {
@@ -1706,7 +1727,9 @@ impl SettingsWorkspaceEntity {
                         &settings_path,
                         &source_paths,
                     )?;
-                    if active_path.is_none() {
+                    // Adding to an active gallery preserves its current image. When
+                    // disabled, activate the first new image, not the hidden one.
+                    if !enabled || active_path.is_none() {
                         active_path = imported.first().cloned();
                     }
                     let mut gallery = background_gallery_strings(&settings_path)?;
@@ -1724,7 +1747,7 @@ impl SettingsWorkspaceEntity {
 
             let _ = settings.update(cx, |settings, cx| {
                 settings.background_gallery_task = None;
-                settings.finish_background_gallery_operation(result, cx);
+                settings.finish_background_gallery_operation(result, Some(current), cx);
             });
         }));
         cx.notify();
@@ -1755,7 +1778,7 @@ impl SettingsWorkspaceEntity {
             let mut gallery = self.background_images.to_vec();
             gallery.retain(|candidate| candidate != &image_path);
             let active_path = current_path.filter(|active| active != &image_path);
-            self.finish_background_gallery_operation(Ok((gallery, active_path)), cx);
+            self.finish_background_gallery_operation(Ok((gallery, active_path)), None, cx);
             return true;
         }
 
@@ -1781,7 +1804,7 @@ impl SettingsWorkspaceEntity {
 
             let _ = settings.update(cx, |settings, cx| {
                 settings.background_gallery_task = None;
-                settings.finish_background_gallery_operation(result, cx);
+                settings.finish_background_gallery_operation(result, None, cx);
             });
         }));
         cx.notify();
@@ -1823,7 +1846,7 @@ impl SettingsWorkspaceEntity {
 
             let _ = settings.update(cx, |settings, cx| {
                 settings.background_gallery_task = None;
-                settings.finish_background_gallery_operation(result, cx);
+                settings.finish_background_gallery_operation(result, None, cx);
             });
         }));
         cx.notify();
@@ -1833,6 +1856,7 @@ impl SettingsWorkspaceEntity {
     fn finish_background_gallery_operation(
         &mut self,
         result: Result<(Vec<String>, Option<String>), ()>,
+        import_selection: Option<BackgroundImportSelection>,
         cx: &mut Context<Self>,
     ) {
         match result {
@@ -1848,10 +1872,11 @@ impl SettingsWorkspaceEntity {
                 }
                 self.background_images = Arc::from(gallery);
                 self.background_gallery_results.push_back(
-                    BackgroundGalleryOperationResult::Updated(
-                        self.background_gallery_system_dark,
+                    BackgroundGalleryOperationResult::Updated {
+                        scheme: self.background_gallery_system_dark,
                         active_path,
-                    ),
+                        import_selection,
+                    },
                 );
             }
             Err(()) => {
@@ -2038,6 +2063,32 @@ impl SettingsWorkspaceEntity {
         editor.active_section = section;
         cx.notify();
         true
+    }
+
+    pub fn set_theme_editor_color(
+        &mut self,
+        input: SettingsInput,
+        hex: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.theme_editor.as_mut() else {
+            return;
+        };
+        let editor = Arc::make_mut(editor);
+        match input {
+            SettingsInput::CustomThemeTerminalColor(index) => {
+                if let Some(slot) = editor.terminal_colors.get_mut(index) {
+                    *slot = hex;
+                }
+            }
+            SettingsInput::CustomThemeUiColor(index) => {
+                if let Some(slot) = editor.ui_colors.get_mut(index) {
+                    *slot = hex;
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
     }
 
     pub fn duplicate_theme_editor_from(&mut self, theme_id: &str, cx: &mut Context<Self>) -> bool {

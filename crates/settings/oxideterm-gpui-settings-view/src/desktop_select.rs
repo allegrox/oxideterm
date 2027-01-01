@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::{
-    SettingsInput, SettingsSelect, SettingsTab,
+    SettingsInput, SettingsSelect,
     select_menu::{
         ExternalSelect, KnowledgeSelectInputs, SelectMenuRequest, SettingsSelectMenu,
         settings_select_popover,
@@ -112,12 +112,26 @@ pub fn overlay<H: SelectHost>(
     let popup = if open_select.theme_target().is_some() {
         host.picker().clone().into_any_element()
     } else {
+        if matches!(
+            open_select,
+            SettingsSelect::TerminalFontFamily
+                | SettingsSelect::TerminalCjkFontFamily
+                | SettingsSelect::IdeFontFamily
+                | SettingsSelect::IdeCjkFontFamily
+        ) {
+            let placeholder = host
+                .components()
+                .i18n
+                .t("settings_view.terminal.font_search_placeholder");
+            let tokens_val = *tokens;
+            host.settings_state().update(cx, |state, cx| {
+                state
+                    .font_search
+                    .sync_environment(tokens_val, placeholder, cx);
+            });
+        }
         let inputs = host.inputs(window_id, cx);
-        let active_tab = if inputs.knowledge_dialog {
-            SettingsTab::Knowledge
-        } else {
-            host.settings_state().read(cx).route_snapshot().active_tab
-        };
+        let active_tab = host.settings_state().read(cx).route_snapshot().active_tab;
         let owner = cx.weak_entity();
         let dispatch = Rc::new(move |request, window: &mut Window, cx: &mut App| {
             let _ = owner.update(cx, |app, cx| handle(app, request, window, cx));

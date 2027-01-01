@@ -1,6 +1,6 @@
 use gpui::{
     AnyElement, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, Rgba, Styled,
-    div, prelude::FluentBuilder, px, rgb, rgba,
+    div, prelude::FluentBuilder, px, relative, rgb, rgba,
 };
 use oxideterm_theme::ThemeTokens;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -11,6 +11,7 @@ const COMMAND_PALETTE_BACKDROP_ALPHA: u32 = 0x66; // Tauri CommandPalette overla
 const QUICKLOOK_BACKDROP_ALPHA: u32 = 0xcc; // Tauri QuickLook bg-black/80.
 const TRANSPARENT_BACKDROP_ALPHA: u32 = 0x00; // Radix popover outside-hit-test layer.
 const TAILWIND_BACKDROP_BLUR_SM_PX: f32 = 4.0; // Tailwind backdrop-blur-sm.
+const IN_APP_SCRIM_BLUR_BASE_PX: f32 = 16.0;
 const GPUI_BORDER_1_WIDTH: f32 = 1.0; // GPUI border_1() occupies one logical pixel inside rounded shells.
 const GPUI_EDGE_CHILD_OVERDRAW_PX: f32 = 1.0; // Covers GPUI's rectangular overflow mask edge.
 static TAURI_BACKDROP_BLUR_ALLOWED: AtomicBool = AtomicBool::new(true);
@@ -146,13 +147,22 @@ pub fn backdrop_effect_with_blur_allowed(
     if !blur_allowed {
         effect.blur_px = None;
     } else if in_app_frosted_glass_enabled() {
-        // A translucent dialog owns the blur pass. Never restore a fixed scrim blur at 0%.
-        effect.blur_px =
-            if role == TauriBackdropRole::Dialog && in_app_frosted_glass_opacity() < 0.999 {
-                None
+        if cfg!(target_os = "macos") {
+            // The modal scrim owns backdrop blur so blur strength controls the dialog
+            // backdrop instead of hiding a second blur pass under the card's tint.
+            effect.blur_px = if role != TauriBackdropRole::Popover {
+                scaled_glass_blur(IN_APP_SCRIM_BLUR_BASE_PX)
             } else {
-                effect.blur_px.and_then(scaled_glass_blur)
+                None
             };
+        } else {
+            effect.blur_px =
+                if role == TauriBackdropRole::Dialog && in_app_frosted_glass_opacity() < 0.999 {
+                    None
+                } else {
+                    effect.blur_px.and_then(scaled_glass_blur)
+                };
+        }
     }
     effect
 }
@@ -353,7 +363,7 @@ pub fn staged_dialog_overlay(
         (id, "card"),
         card,
         offset_y,
-        0.95,
+        0.965,
         gpui::point(0.5, 0.5),
         tier,
         visible,
@@ -369,9 +379,17 @@ pub fn dialog_enter(
     crate::motion::zoom_fade_y(
         tokens,
         id,
-        div().child(card),
+        // Constrain the animated wrapper to the backdrop viewport so tall modals
+        // with internal scroll regions shrink and scroll instead of overflowing.
+        div()
+            .max_w(relative(0.94))
+            .max_h(relative(0.90))
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .child(card),
         8.0,
-        0.95,
+        0.965,
         gpui::point(0.5, 0.5),
         crate::motion::MotionDuration::Control,
         true,
@@ -444,11 +462,6 @@ pub fn modal_header(tokens: &ThemeTokens, title: String, subtitle: String) -> An
 pub fn dialog_header(tokens: &ThemeTokens) -> Div {
     let theme = tokens.ui;
     let modern = tokens.is_modern_shell();
-    let radius = if modern {
-        tokens.radii.modern_modal()
-    } else {
-        tokens.radii.lg
-    };
     div()
         .flex()
         .flex_col()
@@ -456,12 +469,13 @@ pub fn dialog_header(tokens: &ThemeTokens) -> Div {
         .justify_center()
         .px(px(tokens.metrics.modal_header_padding_x))
         .py(px(tokens.metrics.modal_header_padding_y))
-        // Tauri DialogContent uses rounded + overflow-hidden; GPUI edge
-        // children need matching corners so painted header backgrounds cannot
-        // show rectangular pixels outside the shell radius.
-        .rounded_t(px(rounded_shell_child_radius(radius)))
+        // In modern mode `dialog_content` clips children via `.clip_rounded()`;
+        // rounding a thin header strip separately degrades its continuous-corner
+        // exponent and exposes corner crescents of the parent surface.
         .when(!modern, |header| {
-            header.bg(rgba((theme.bg_panel << 8) | 0x26))
+            header
+                .rounded_t(px(rounded_shell_child_radius(tokens.radii.lg)))
+                .bg(rgba((theme.bg_panel << 8) | 0x26))
         })
         .border_b_1()
         .border_color(if modern {
@@ -503,11 +517,6 @@ pub fn modal_footer(tokens: &ThemeTokens) -> Div {
 pub fn dialog_footer(tokens: &ThemeTokens) -> Div {
     let theme = tokens.ui;
     let modern = tokens.is_modern_shell();
-    let radius = if modern {
-        tokens.radii.modern_modal()
-    } else {
-        tokens.radii.lg
-    };
     div()
         .h(px(tokens.metrics.modal_footer_height))
         .px(px(tokens.metrics.modal_footer_padding_x))
@@ -522,10 +531,247 @@ pub fn dialog_footer(tokens: &ThemeTokens) -> Div {
         } else {
             rgba((theme.border << 8) | 0x80)
         })
-        // Mirrors browser clipping for the footer background at the bottom
-        // edge of shared DialogContent surfaces.
-        .rounded_b(px(rounded_shell_child_radius(radius)))
+        // In modern mode `dialog_content` clips children via `.clip_rounded()`;
+        // keep manual bottom rounding only for classic mode where overflow is rectangular.
         .when(!modern, |footer| {
-            footer.bg(rgba((theme.bg_panel << 8) | 0x26))
+            footer
+                .rounded_b(px(rounded_shell_child_radius(tokens.radii.lg)))
+                .bg(rgba((theme.bg_panel << 8) | 0x26))
         })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use gpui::{Render, TestAppContext};
+
+    struct GlassDialogProbe {
+        tokens: oxideterm_theme::ThemeTokens,
+        has_wallpaper: bool,
+    }
+
+    impl Render for GlassDialogProbe {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let card = dialog_content(&self.tokens).h(px(180.));
+            let root = div().relative().size_full();
+            let root = if self.has_wallpaper {
+                root.child(div().absolute().inset_0().bg(rgb(0x405060)))
+            } else {
+                root
+            };
+            root.child(dialog_overlay(&self.tokens, card))
+        }
+    }
+
+    #[gpui::test]
+    fn glass_dialog_backdrop_blur_tracks_strength_and_render_policy(cx: &mut TestAppContext) {
+        let _globals_guard = SavedGlassGlobals::lock();
+
+        set_in_app_frosted_glass_state(false, 0.78, 0.5);
+        assert_eq!(
+            backdrop_effect_with_blur_allowed(TauriBackdropRole::Dialog, true).blur_px,
+            Some(TAILWIND_BACKDROP_BLUR_SM_PX)
+        );
+        assert_eq!(
+            backdrop_effect_with_blur_allowed(TauriBackdropRole::Dialog, false).blur_px,
+            None
+        );
+
+        set_in_app_frosted_glass_state(true, 0.78, 0.0);
+        for role in [
+            TauriBackdropRole::Dialog,
+            TauriBackdropRole::CommandPalette,
+            TauriBackdropRole::QuickLook,
+        ] {
+            assert_eq!(
+                backdrop_effect_with_blur_allowed(role, true).blur_px,
+                None,
+                "0% strength must skip scrim blur: {role:?}"
+            );
+        }
+
+        for (strength, expected_px) in [(0.25, 8.0), (0.5, 16.0), (1.0, 32.0)] {
+            set_in_app_frosted_glass_state(true, 0.78, strength);
+            assert_eq!(
+                backdrop_effect_with_blur_allowed(TauriBackdropRole::Dialog, true).blur_px,
+                Some(expected_px)
+            );
+        }
+
+        // Card opacity 100% hides the card backdrop, but the scrim around it still blurs.
+        set_in_app_frosted_glass_state(true, 1.0, 0.5);
+        assert_eq!(
+            backdrop_effect_with_blur_allowed(TauriBackdropRole::Dialog, true).blur_px,
+            Some(16.0)
+        );
+        assert_eq!(
+            backdrop_effect_with_blur_allowed(TauriBackdropRole::Popover, true).blur_px,
+            None
+        );
+        assert_eq!(
+            backdrop_effect_with_blur_allowed(TauriBackdropRole::Dialog, false).blur_px,
+            None
+        );
+
+        // Scene-level check on the real dialog overlay: blur lives on the full-window scrim
+        // exactly once (not duplicated behind the card tint), with or without a background layer.
+        for has_wallpaper in [false, true] {
+            for (strength, allowed, expected_filters) in [
+                (0.0_f32, true, 0_usize),
+                (0.5_f32, true, 1_usize),
+                (1.0_f32, true, 1_usize),
+                (0.5_f32, false, 0_usize),
+            ] {
+                set_tauri_backdrop_blur_allowed(allowed);
+                set_in_app_frosted_glass_state(true, 0.78, strength);
+                let mut tokens = oxideterm_theme::default_tokens();
+                tokens.apply_shell_style(oxideterm_theme::UiShellStyle::Modern);
+                tokens.apply_motion(oxideterm_theme::UiMotionProfile::Off);
+                let (_, window) = cx.add_window_view(move |_, _| GlassDialogProbe {
+                    tokens,
+                    has_wallpaper,
+                });
+                window.simulate_resize(gpui::size(px(600.0), px(400.0)));
+                window.update(|w, app| {
+                    w.draw(app).clear(app);
+                    let scene = w.rendered_scene();
+                    assert_eq!(scene.backdrop_filters.len(), expected_filters);
+                    for filter in &scene.backdrop_filters {
+                        let expected_w = f32::from(w.bounds().size.width) * w.scale_factor();
+                        assert!(
+                            filter.bounds.origin.x.0.abs() < 1.0
+                                && filter.bounds.origin.y.0.abs() < 1.0
+                        );
+                        assert!((filter.bounds.size.width.0 - expected_w).abs() < 1.0);
+                    }
+                });
+            }
+        }
+    }
+
+    static TEST_GLOBALS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct SavedGlassGlobals {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        backdrop_allowed: bool,
+        glass_enabled: bool,
+        opacity_bits: u32,
+        blur_scale_bits: u32,
+    }
+
+    impl SavedGlassGlobals {
+        fn lock() -> Self {
+            let lock = TEST_GLOBALS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            Self {
+                _lock: lock,
+                backdrop_allowed: TAURI_BACKDROP_BLUR_ALLOWED.load(Ordering::Relaxed),
+                glass_enabled: IN_APP_FROSTED_GLASS_ENABLED.load(Ordering::Relaxed),
+                opacity_bits: IN_APP_FROSTED_GLASS_OPACITY_BITS.load(Ordering::Relaxed),
+                blur_scale_bits: IN_APP_BLUR_SCALE_BITS.load(Ordering::Relaxed),
+            }
+        }
+    }
+
+    impl Drop for SavedGlassGlobals {
+        fn drop(&mut self) {
+            // Restore exact prior atomic values before releasing the test lock.
+            TAURI_BACKDROP_BLUR_ALLOWED.store(self.backdrop_allowed, Ordering::Relaxed);
+            IN_APP_FROSTED_GLASS_ENABLED.store(self.glass_enabled, Ordering::Relaxed);
+            IN_APP_FROSTED_GLASS_OPACITY_BITS.store(self.opacity_bits, Ordering::Relaxed);
+            IN_APP_BLUR_SCALE_BITS.store(self.blur_scale_bits, Ordering::Relaxed);
+        }
+    }
+
+    struct BudgetPageView {
+        build: Box<dyn Fn() -> AnyElement>,
+    }
+
+    impl Render for BudgetPageView {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            (self.build)()
+        }
+    }
+
+    #[gpui::test]
+    fn glass_page_budget_caps_opaque_card_without_blur_pass(cx: &mut TestAppContext) {
+        let _guard = SavedGlassGlobals::lock();
+        set_tauri_backdrop_blur_allowed(true);
+        let tokens = oxideterm_theme::default_tokens();
+        let card_color = tokens.ui.bg_card;
+        for (glass_opacity, expected) in [(0.7_f32, Some(0.80_f32)), (0.95_f32, None)] {
+            set_in_app_frosted_glass_state(true, glass_opacity, 0.5);
+            let (_, window) = cx.add_window_view(move |_, _| BudgetPageView {
+                build: Box::new(move || {
+                    let card = div()
+                        .w(px(200.))
+                        .h(px(100.))
+                        .bg(rgb(card_color))
+                        .into_any_element();
+                    let budgeted = crate::surface::frosted_glass_page_surface(&tokens, card);
+                    div()
+                        .size_full()
+                        .bg(crate::surface::in_app_frosted_glass_canvas_background(
+                            &tokens,
+                        ))
+                        .child(budgeted)
+                        .into_any_element()
+                }),
+            });
+            window.simulate_resize(gpui::size(px(600.0), px(400.0)));
+            window.update(|w, app| {
+                w.draw(app).clear(app);
+                let scene = w.rendered_scene();
+                assert!(
+                    scene.backdrop_filters.is_empty(),
+                    "glass budget must not add a blur pass"
+                );
+                let scale = w.scale_factor();
+                let mut quads: Vec<_> = scene
+                    .quads
+                    .iter()
+                    .filter(|q| {
+                        q.bounds.size.width.0 > 10.0
+                            && q.background.as_solid().is_some_and(|c| c.a > 0.0)
+                    })
+                    .collect();
+                quads.sort_by(|a, b| {
+                    a.bounds
+                        .size
+                        .width
+                        .partial_cmp(&b.bounds.size.width)
+                        .unwrap()
+                });
+                assert_eq!(quads.len(), 2, "expected base tint and card quads only");
+                let card_alpha = quads[0].background.as_solid().unwrap().a;
+                let base_alpha = quads[1].background.as_solid().unwrap().a;
+                let card_w_logical = quads[0].bounds.size.width.0 / scale;
+                assert!(
+                    (card_w_logical - 200.0).abs() < 1.0,
+                    "card width={card_w_logical}"
+                );
+                assert!(
+                    card_alpha > 0.05,
+                    "card fill must survive, card alpha={card_alpha}"
+                );
+                if let Some(expected_effective) = expected {
+                    assert!((base_alpha - 0.75).abs() < 0.01, "base alpha={base_alpha}");
+                    let effective = base_alpha + (1.0 - base_alpha) * card_alpha;
+                    assert!(
+                        (effective - expected_effective).abs() < 0.01,
+                        "effective={effective}"
+                    );
+                } else {
+                    assert!((base_alpha - 1.0).abs() < 0.01, "base alpha={base_alpha}");
+                }
+            });
+        }
+    }
 }

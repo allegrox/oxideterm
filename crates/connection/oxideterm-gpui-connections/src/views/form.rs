@@ -1,10 +1,11 @@
 #[cfg(not(target_family = "wasm"))]
 use super::ConnectionsViewBindings;
 use super::algorithms::{FormAlgorithmCapabilities, SshAlgorithmEditor};
+use super::dialog;
 use crate::form_state::restore_saved_password_placeholder_if_empty;
 use crate::icons::{
-    DISTRO_ICONS, SESSION_ICON_CHOICES, SessionIcon, is_dark_surface, readable_unlit_icon_color,
-    session_icon_from_id,
+    DISTRO_ICONS, SERVICE_ICONS, SESSION_ICON_CHOICES, SessionIcon, is_dark_surface,
+    readable_unlit_icon_color, session_icon_from_id,
 };
 use gpui::{
     AnchoredPositionMode, AnyElement, App, ClipboardItem, Context, Corner, Div, Entity,
@@ -177,6 +178,15 @@ pub struct FormPluginType {
     pub id: String,
     pub title: String,
     pub icon: String,
+    pub category: Option<String>,
+}
+
+impl FormPluginType {
+    pub fn is_database(&self) -> bool {
+        self.category
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("database"))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -720,9 +730,8 @@ impl ConnectionFormView {
                 inset: false,
             },
         ];
-        // An opaque surface keeps workspace text from bleeding through long forms.
         modal_container(&self.tokens)
-            .bg(rgb(theme.bg_elevated))
+            .map(dialog::solid_fallback(theme.bg_elevated))
             .shadow(modal_shadows)
             .overflow_hidden()
             .w(px(width))

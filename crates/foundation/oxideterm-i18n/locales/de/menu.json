@@ -8,6 +8,8 @@
     "hide_main_window": "Hauptfenster ausblenden",
     "quit": "OxideTerm beenden",
     "confirm_quit": "OxideTerm beenden? Alle aktiven Terminalsitzungen und Verbindungen werden geschlossen.",
+    "confirm_quit_restore_layout": "Das Tab-Layout wird beim nächsten Start wiederhergestellt.",
+    "confirm_quit_restore_reconnect": "Tabs werden beim nächsten Start wiederhergestellt und verbunden.",
     "unlock_to_finish_quit": "Entsperren Sie die App, um Ihre Änderungen vor dem Beenden zu speichern oder zu verwerfen.",
     "edit": "Bearbeiten",
     "cut": "Ausschneiden",
@@ -25,6 +27,12 @@
     "previous_tab": "Vorheriger Tab",
     "language": "Sprache",
     "settings": "Einstellungen",
-    "view": "Ansicht"
+    "view": "Ansicht",
+    "install_update_title": "OxideTerm zum Installieren des Updates beenden",
+    "confirm_install_update": "OxideTerm muss beendet werden, bevor das Update installiert wird. Aktive Terminals und Remote-Sitzungen werden geschlossen, und der Installer startet nach dem Beenden automatisch.",
+    "install_update_confirm": "Beenden & installieren",
+    "restart_title": "OxideTerm neu starten",
+    "confirm_restart": "OxideTerm neu starten, um Änderungen anzuwenden? Aktive Terminals und Remote-Sitzungen werden geschlossen.",
+    "restart_confirm": "Jetzt neu starten"
   }
 }

@@ -543,6 +543,7 @@ pub struct Monitor {
     pub i18n: I18n,
     pub group_host_tools: bool,
     pub pinned_host_tools: Vec<String>,
+    pub host_tools_layout: oxideterm_settings::HostToolsLayoutState,
     // The browser exposes only the temporary demo target. Its switches must
     // never update the user's saved connections or global defaults.
     demo_preferences: HostToolsSettings,
@@ -553,12 +554,8 @@ impl Monitor {
         self.entity.read(cx).active_tool()
     }
 
-    pub fn last_tool_in_group(
-        &self,
-        group: oxideterm_gpui_host_tools::rail::HostToolGroup,
-        cx: &App,
-    ) -> ContextSidebarTool {
-        self.entity.read(cx).last_tool_in_group(group)
+    pub fn last_tool_in_tools(&self, tools: &[ContextSidebarTool], cx: &App) -> ContextSidebarTool {
+        self.entity.read(cx).last_tool_in_tools(tools)
     }
 
     pub(crate) fn graph_controls(&self) -> Entity<HostToolsEntity> {
@@ -692,6 +689,7 @@ impl Monitor {
             i18n,
             group_host_tools: true,
             pinned_host_tools: Vec::new(),
+            host_tools_layout: Default::default(),
             demo_preferences: HostToolsSettings::default(),
         }
     }
@@ -790,6 +788,7 @@ impl HostToolsPanelWindow for Monitor {
             background: rgba(0),
             group_host_tools: self.group_host_tools,
             pinned_host_tools: self.pinned_host_tools.clone(),
+            host_tools_layout: self.host_tools_layout.clone(),
         })
     }
     fn plain_text_ime(&self, input: HostToolsTextInput, cx: &App) -> HostToolsPlainTextImeFrame {

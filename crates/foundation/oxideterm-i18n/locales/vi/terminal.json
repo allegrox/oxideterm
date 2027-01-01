@@ -140,6 +140,9 @@
       "actions": "Thao tác chọn lệnh",
       "copy": "Sao chép",
       "copy_title": "Sao chép đầu ra",
+      "copied": "Đã sao chép",
+      "no_output": "Không có đầu ra",
+      "copy_failed": "Sao chép thất bại",
       "copy_command": "Sao chép lệnh",
       "copy_command_and_output": "Sao chép lệnh và đầu ra",
       "copy_options": "Tùy chọn sao chép",
@@ -151,6 +154,8 @@
       "find": "Tìm...",
       "manage_triggers": "Quản lý trình kích hoạt cho phiên này...",
       "select_command": "Chọn lệnh",
+      "collapse": "Thu gọn",
+      "expand": "Mở rộng",
       "collapse_output": "Thu gọn đầu ra",
       "expand_output": "Mở rộng đầu ra",
       "folded_output": "Đã thu gọn {{count}} dòng đầu ra",
@@ -802,10 +807,18 @@
       "emulation_submenu": "Chế độ thiết bị đầu cuối",
       "emulation_live_section": "Giả lập cục bộ (tức thì)",
       "term_reconnect_section": "TERM (khi kết nối lại)",
-      "term_reconnect_apply": "Kết nối lại để áp dụng TERM"
+      "term_reconnect_apply": "Kết nối lại để áp dụng TERM",
+      "command_outline": "Dàn ý lệnh"
     },
     "encoding_hint": {
       "detected": "Phát hiện đầu ra không phải UTF-8"
+    },
+    "outline": {
+      "title": "Dàn ý lệnh",
+      "filter_all": "Tất cả",
+      "filter_failed": "Lỗi",
+      "filter_running": "Đang chạy",
+      "empty_command": "(Lệnh)"
     }
   },
   "search": {

@@ -11,7 +11,9 @@ use oxideterm_terminal_engine::{
 };
 use zeroize::Zeroizing;
 
-mod reflow;
+mod inference;
+pub(crate) mod reflow;
+pub use inference::CommandSubmission;
 
 const MAX_COMMAND_TEXT_LENGTH: usize = 4096;
 const MAX_MARKS: usize = 2000;
@@ -89,9 +91,25 @@ pub struct CommandGrid {
     resize: u64,
     cleared: u64,
     evicted: usize,
+    // Visual-only evidence never enters the protocol parser or the execution ledger.
+    inferred: Option<std::sync::Arc<inference::InferredRange>>,
     // Only the parser owns a running ID. Once it closes, a queued UI
     // "running" copy must not read through to the next prompt.
     running: Option<std::sync::Weak<str>>,
+    prefix_since: u64,
+    // Only the Created event carries this evidence, never the history ring.
+    echo: Option<std::sync::Arc<CommandEcho>>,
+}
+
+struct CommandEcho {
+    text: Zeroizing<String>,
+    at_right_edge: bool,
+}
+
+impl std::fmt::Debug for CommandEcho {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CommandEcho(<redacted>)")
+    }
 }
 
 impl PartialEq for CommandGrid {
@@ -106,18 +124,87 @@ impl PartialEq for CommandGrid {
 impl Eq for CommandGrid {}
 
 impl CommandGrid {
+    /// Check at the OSC C boundary, not against a later (possibly busy) grid.
+    pub fn covers_submission(&self, submitted: &Self) -> bool {
+        self.identity == submitted.identity
+            && self.resize == submitted.resize
+            && self.evicted == submitted.evicted
+            && (self.prefix_since..=self.cleared).contains(&submitted.cleared)
+    }
+
+    pub fn echo_prompt(
+        &self,
+        command: &str,
+        is_right_prompt: impl Fn(&str) -> bool,
+    ) -> Option<&str> {
+        let echo = self.echo.as_ref()?;
+        let text = echo.text.trim_end();
+        if let Some(prefix) = text.strip_suffix(command) {
+            return Some(prefix.trim_end());
+        }
+        if !echo.at_right_edge {
+            return None;
+        }
+        // A bracketed clock can itself contain two spaces between date and time.
+        // Check each padding run once and require the complete clock and echo.
+        text.rmatch_indices("  ").find_map(|(at, gap)| {
+            let right = &text[at + gap.len()..];
+            if right.starts_with(' ') || !is_right_prompt(right) {
+                return None;
+            }
+            text[..at]
+                .trim_end()
+                .strip_suffix(command)
+                .map(str::trim_end)
+        })
+    }
+
+    pub fn discard_echo(&mut self) {
+        self.echo = None;
+    }
+
+    pub(crate) fn echo_bytes(&self) -> usize {
+        self.echo.as_ref().map_or(0, |echo| echo.text.capacity())
+    }
+
     pub(crate) fn expired(&self) -> bool {
         self.running
             .as_ref()
             .is_some_and(|id| id.strong_count() == 0)
     }
+
+    pub(crate) fn covers<T: EventListener>(
+        &self,
+        term: &Term<T>,
+        end: TerminalCommandPosition,
+    ) -> bool {
+        self.covers_after_trim(term, end, 0)
+    }
+
+    fn covers_after_trim<T: EventListener>(
+        &self,
+        term: &Term<T>,
+        end: TerminalCommandPosition,
+        origin: usize,
+    ) -> bool {
+        self.identity == term.history_identity()
+            && self.resize == term.resize_generation()
+            && self.evicted.wrapping_add(origin) == term.primary_scrolled_out_lines()
+            && term
+                .primary_grid()
+                .history_prefix_preserved(self.cleared, end.line, end.column)
+    }
+
     pub(crate) fn capture<T: EventListener>(term: &Term<T>) -> Self {
         Self {
             identity: term.history_identity(),
             resize: term.resize_generation(),
             cleared: term.primary_grid().history_cleared(),
             evicted: term.primary_scrolled_out_lines(),
+            inferred: None,
             running: None,
+            prefix_since: term.primary_grid().history_cleared(),
+            echo: None,
         }
     }
 }
@@ -163,9 +250,19 @@ pub enum TerminalCommandMarkEvent {
     HistoryTrimmed {
         lines: usize,
     },
+    /// Ordered after all events from the discarded grid, before any new output.
+    HostCleared {
+        count: u64,
+        cols: usize,
+        rows: usize,
+        prompt_start: Option<TerminalCommandPosition>,
+        input_start: Option<TerminalCommandPosition>,
+    },
     Reflowed {
         cols: usize,
         rows: usize,
+        prompt_start: Option<TerminalCommandPosition>,
+        input_start: Option<TerminalCommandPosition>,
         marks: Vec<TerminalCommandMark>,
     },
     /// The terminal cleared saved history, so existing visual line coordinates are invalid.
@@ -173,8 +270,32 @@ pub enum TerminalCommandMarkEvent {
 }
 
 impl TerminalCommandMark {
+    /// A host clear can retire the grid while a shell execution is still running.
+    pub fn detached_from_grid(&self) -> bool {
+        self.stale
+            && self.grid.is_none()
+            && self.detection_source == TerminalCommandMarkDetectionSource::ShellIntegration
+    }
+
     pub fn is_bookmark(&self) -> bool {
         self.closed_by == Some(TerminalCommandMarkClosedBy::Manual) && self.command.is_none()
+    }
+
+    pub fn inferred(&self) -> bool {
+        self.grid
+            .as_ref()
+            .is_some_and(|grid| grid.inferred.is_some())
+    }
+
+    pub fn can_copy_output(&self) -> bool {
+        if self.inferred()
+            || (self.is_closed
+                && self.detection_source == TerminalCommandMarkDetectionSource::ShellIntegration)
+        {
+            return self.output_confidence == TerminalCommandMarkConfidence::High
+                && self.output_end.is_some();
+        }
+        true
     }
 
     pub fn copyable_command(&self) -> Option<&str> {
@@ -183,6 +304,15 @@ impl TerminalCommandMark {
         }
         self.command
             .as_deref()
+            .or_else(|| {
+                self.grid
+                    .as_ref()?
+                    .inferred
+                    .as_ref()?
+                    .command
+                    .as_deref()
+                    .map(String::as_str)
+            })
             .filter(|text| !text.trim().is_empty())
     }
 
@@ -209,7 +339,9 @@ impl TerminalCommandMark {
 
     /// Rebase retained visual ranges without discarding the running command's identity.
     pub fn trim_history(&mut self, lines: usize) -> bool {
-        if self.end_line.is_some_and(|end| end < lines) {
+        if self.end_line.is_some_and(|end| end < lines)
+            || (self.command_line < lines && self.inferred())
+        {
             return false;
         }
         if let Some(grid) = &mut self.grid {
@@ -560,6 +692,7 @@ impl TerminalShellIntegration {
     pub(crate) fn command_marks(&self) -> Vec<TerminalCommandMark> {
         self.marks
             .iter()
+            .filter(|mark| !mark.detached_from_grid())
             .filter_map(|stored| {
                 let mut mark = stored.clone();
                 mark.trim_history(self.mark_origin).then_some(mark)
@@ -1021,6 +1154,23 @@ impl TerminalShellIntegration {
                     grid.running = Some(std::sync::Arc::downgrade(&active));
                 }
                 self.store_mark(&mark);
+                // The parser owns both the echo and erase history at this instant.
+                // A delayed UI read must not mistake lock contention for a mismatch.
+                if let (Some(grid), Some(end)) = (&mut mark.grid, mark.output_start) {
+                    grid.prefix_since = term
+                        .primary_grid()
+                        .history_prefix_since(end.line, end.column);
+                    if event.command.is_none()
+                        && !self.state.pending_command_text_from_protocol
+                        && mark
+                            .command
+                            .as_deref()
+                            .is_none_or(|text| text.contains("  "))
+                    {
+                        grid.echo = capture_command_echo(term, mark.command_line, end)
+                            .map(std::sync::Arc::new);
+                    }
+                }
                 self.state.active_command_id = Some(active);
                 self.state.active_start_line = Some(start_line);
                 self.state.prompt_start = None;
@@ -1461,6 +1611,128 @@ pub(crate) fn cursor_position<T: EventListener>(term: &Term<T>) -> TerminalComma
     }
 }
 
+/// Resolve against the live grid even when the cursor is outside the viewport.
+pub(crate) fn provisional_output_end<T: EventListener>(
+    term: &Term<T>,
+    mark: &TerminalCommandMark,
+) -> usize {
+    let history = term.grid().history_size() as i32;
+    mark.provisional_end(
+        cursor_position(term).line,
+        None,
+        |line| {
+            term.grid()[Line(line as i32 - history)]
+                .cell(oxideterm_terminal_engine::index::Column(term.columns() - 1))
+                .flags
+                .contains(Flags::WRAPLINE)
+        },
+        |line| Some(line_text(term, line)),
+    )
+}
+
+impl TerminalCommandMark {
+    /// Exclusive end for highlighting a provisional mark. Use the same evidence
+    /// as copy, without locking the live terminal on the render path.
+    pub fn provisional_snapshot_end(
+        &self,
+        snapshot: &crate::TerminalSnapshot,
+        origin: usize,
+        submitted_prompt: Option<&str>,
+    ) -> usize {
+        let top = snapshot
+            .scrollback_lines
+            .saturating_sub(snapshot.display_offset)
+            + origin;
+        let row = |line: usize| snapshot.lines.get(line.checked_sub(top)?);
+        self.provisional_end(
+            top + snapshot.cursor_row,
+            submitted_prompt,
+            |line| row(line).is_some_and(|row| row.wrapped),
+            |line| {
+                let mut text = String::new();
+                for (_, cell) in row(line)?.text_cells() {
+                    text.push(if cell.ch == '\0' { ' ' } else { cell.ch });
+                    text.push_str(cell.zerowidth());
+                }
+                text.truncate(text.trim_end().len());
+                Some(text)
+            },
+        )
+        .saturating_sub(origin)
+    }
+
+    fn provisional_end(
+        &self,
+        cursor: usize,
+        submitted_prompt: Option<&str>,
+        wrapped: impl Fn(usize) -> bool,
+        text_at: impl Fn(usize) -> Option<String>,
+    ) -> usize {
+        let start = self.output_start_line();
+        if cursor < start {
+            return start;
+        }
+        let mut first = cursor;
+        while first > start && wrapped(first - 1) {
+            first -= 1;
+        }
+        // A logical line can begin with entire rows of spaces. Keep its original
+        // boundary, but check the first visible text before classifying it.
+        let Some(text) = (first..=cursor)
+            .filter_map(&text_at)
+            .find(|line| !line.is_empty())
+            .map(Zeroizing::new)
+        else {
+            return first;
+        };
+        if self.command_line_clipped {
+            return cursor + 1;
+        }
+        let echo = text_at(self.command_line).map(Zeroizing::new);
+        let prefix = match echo.as_deref() {
+            Some(echo) => self.echo_prompt_prefix(echo),
+            // The grid can still retain the input row after it leaves the viewport.
+            None => submitted_prompt,
+        };
+        if !prefix.is_some_and(|prefix| {
+            !prefix.trim().is_empty()
+                && (text.starts_with(prefix) || text.as_str() == prefix.trim_end())
+        }) {
+            return cursor + 1;
+        }
+
+        // Never infer a preamble from command output. Only remove an intact
+        // repeat of the header captured above this command's input row.
+        let height = self.command_line.saturating_sub(self.start_line);
+        if height == 0 || height > first - start {
+            return first;
+        }
+        let header = first - height;
+        for offset in 0..height {
+            let Some(saved) = text_at(self.start_line + offset) else {
+                return first;
+            };
+            if saved.is_empty() || text_at(header + offset).as_ref() != Some(&saved) {
+                return first;
+            }
+        }
+        header
+    }
+
+    // Without a reliable command suffix, require a prompt token with its
+    // original separator so "$42" is not mistaken for "$ " plus input.
+    pub fn echo_prompt_prefix<'a>(&self, echo: &'a str) -> Option<&'a str> {
+        self.command
+            .as_deref()
+            .and_then(|command| echo.trim_end().strip_suffix(command))
+            .or_else(|| {
+                echo.split_inclusive(' ')
+                    .next()
+                    .filter(|token| token.ends_with(' ') && is_likely_prompt_input_line(token))
+            })
+    }
+}
+
 pub(crate) fn prompt_block_start_line<T: EventListener>(
     term: &Term<T>,
     command_line: usize,
@@ -1478,6 +1750,55 @@ pub(crate) fn prompt_block_start_line<T: EventListener>(
         start_line = line;
     }
     start_line
+}
+
+fn capture_command_echo<T: EventListener>(
+    term: &Term<T>,
+    line: usize,
+    end: TerminalCommandPosition,
+) -> Option<CommandEcho> {
+    use oxideterm_terminal_engine::index::Column;
+    if term
+        .mode()
+        .intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE)
+        || line >= term.total_lines()
+        || end.line >= term.total_lines()
+        || end.column > term.columns()
+        || end.line.checked_sub(line)? > MAX_COMMAND_TEXT_LENGTH
+    {
+        return None;
+    }
+    // Leave room for the prompt plus one complete UTF-8 scalar so a
+    // truncated echo can never match a shorter submitted command.
+    const LIMIT: usize = MAX_COMMAND_TEXT_LENGTH + 512;
+    let text = Zeroizing::new(text_between_excluding(
+        term,
+        TerminalCommandPosition { line, column: 0 },
+        end,
+        MAX_COMMAND_TEXT_LENGTH + 1,
+        LIMIT + 4,
+        &[],
+        None,
+    ));
+    if text.is_empty() || text.len() > LIMIT {
+        return None;
+    }
+    let last = end.line.checked_sub(usize::from(end.column == 0))?;
+    let row = &term.grid()[Line(last as i32 - term.grid().history_size() as i32)];
+    let visible_end = if end.column == 0 {
+        term.columns()
+    } else {
+        end.column
+    };
+    let at_right_edge = term.columns() >= 4
+        && (term.columns() - 2..visible_end).any(|col| {
+            let ch = row.cell(Column(col)).c;
+            ch != '\0' && !ch.is_whitespace()
+        });
+    Some(CommandEcho {
+        text,
+        at_right_edge,
+    })
 }
 
 fn extract_command_from_visible_buffer<T: EventListener>(

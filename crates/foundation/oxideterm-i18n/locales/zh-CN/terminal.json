@@ -231,6 +231,9 @@
       "actions": "命令选区操作",
       "copy": "复制",
       "copy_title": "复制输出",
+      "copied": "已复制",
+      "no_output": "无输出",
+      "copy_failed": "复制失败",
       "copy_command": "复制命令",
       "copy_command_and_output": "复制命令及输出",
       "copy_options": "复制选项",
@@ -242,6 +245,8 @@
       "find": "查找...",
       "manage_triggers": "管理此会话的触发器...",
       "select_command": "选择命令",
+      "collapse": "收起",
+      "expand": "展开",
       "collapse_output": "收起输出",
       "expand_output": "展开输出",
       "folded_output": "已收起 {{count}} 行输出",
@@ -802,10 +807,18 @@
       "emulation_submenu": "终端模式",
       "emulation_live_section": "本地仿真模式（立即生效）",
       "term_reconnect_section": "TERM（重连后生效）",
-      "term_reconnect_apply": "重连以应用 TERM"
+      "term_reconnect_apply": "重连以应用 TERM",
+      "command_outline": "命令大纲"
     },
     "encoding_hint": {
       "detected": "检测到非 UTF-8 输出"
+    },
+    "outline": {
+      "title": "命令大纲",
+      "filter_all": "全部",
+      "filter_failed": "失败",
+      "filter_running": "运行中",
+      "empty_command": "（命令）"
     }
   },
   "search": {

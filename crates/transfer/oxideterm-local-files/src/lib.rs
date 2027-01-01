@@ -33,7 +33,7 @@ pub use preview_format::{
     MAX_PREVIEW_SIZE, STREAM_PREVIEW_THRESHOLD, local_file_extension, mime_type_for_extension,
 };
 pub use preview_stream::{
-    PreviewPages, VisualRows, append_local_preview_chunk, append_local_preview_text,
+    PreparedPage, PreviewPages, VisualRows, append_local_preview_chunk, append_local_preview_text,
 };
 
 #[cfg(not(target_family = "wasm"))]
@@ -84,7 +84,7 @@ pub use paths::{
 #[cfg(not(target_family = "wasm"))]
 pub use preview::{
     LocalPreviewReader, local_inspection_preview, local_preview_metadata, open_local_preview,
-    read_local_preview, read_local_preview_range,
+    open_local_preview_with_max_size, read_local_preview, read_local_preview_range,
 };
 #[cfg(not(target_family = "wasm"))]
-pub use properties::local_file_properties;
+pub use properties::{local_file_properties, local_file_properties_until};

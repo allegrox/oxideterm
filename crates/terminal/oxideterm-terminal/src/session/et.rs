@@ -421,7 +421,11 @@ macro_rules! stream_grid_methods {
         }
 
         fn clear_buffer(&mut self) {
-            self.parser_state.clear_buffer();
+            let _ = self.clear_buffer_for_shell();
+        }
+
+        fn clear_buffer_for_shell(&mut self) -> Option<u64> {
+            self.parser_state.clear_buffer()
         }
 
         fn command_output_text(&self, mark: &TerminalCommandMark) -> String {
@@ -925,7 +929,7 @@ async fn run_et_terminal_worker(
                         activity.notify();
                         let result = match command {
                             Some(SshTransportCommand::Data(bytes)) => client.send_input(bytes).await,
-                            Some(SshTransportCommand::TrackedData { mut bytes, guard, completed }) => {
+                            Some(SshTransportCommand::TrackedData { mut bytes, guard, completed, .. }) => {
                                 if let Some((cancel, mut check)) = guard
                                     && (cancel.is_cancelled() || !check(&mut || true)) {
                                     completed(oxideterm_ssh::SshTrackedWriteOutcome::Rejected);

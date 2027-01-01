@@ -192,7 +192,8 @@
       "help": "說明與關於",
       "keybindings": "快捷鍵",
       "graphics": "圖形",
-      "network": "網路與外部存取"
+      "network": "網路與外部存取",
+      "themes": "主題"
     },
     "vault": {
       "title": "憑證保險庫",
@@ -365,7 +366,12 @@
       "privacy_redact_terminal_endpoints": "終端機輸出即時遮罩 IP 與電子郵件",
       "privacy_mask_dashboard_names": "隱私模式下遮罩 Dashboard 中的名稱",
       "privacy_mask_sftp_files": "隱私模式下遮罩 SFTP 的檔案名稱與路徑",
-      "privacy_mask_local_files": "隱私模式下遮罩本機檔案管理員的檔案名稱與路徑"
+      "privacy_mask_local_files": "隱私模式下遮罩本機檔案管理員的檔案名稱與路徑",
+      "startup_workspace_restore": "啟動時還原工作區",
+      "startup_workspace_restore_hint": "選擇啟動 OxideTerm 時是否還原上次開啟的分頁與分割版面。",
+      "startup_workspace_restore_off": "不還原",
+      "startup_workspace_restore_layout_only": "還原分頁版面（按需連線）",
+      "startup_workspace_restore_and_reconnect": "還原並自動重新連線"
     },
     "terminal": {
       "timestamp_hover": "懸停顯示本地時間",
@@ -979,10 +985,13 @@
       "command_bar_focus_handoff_advanced": "自訂指令",
       "command_bar_focus_handoff_advanced_hint": "加入上方未列出的執行檔名稱，並以空格或逗號分隔。",
       "command_marks": "命令標記",
+      "command_marks_highlight": "醒目顯示命令範圍",
+      "command_marks_detect": "自動推斷命令邊界",
+      "command_marks_detect_hint": "缺少 Shell 整合時，會根據終端機輸入和回顯辨識命令，結果可能不準確。",
       "command_marks_hint": "在游標停留或選取時醒目提示命令範圍。",
-      "command_folding": "命令摺疊",
-      "command_folding_hint": "在左側顯示摺疊按鈕，可收起已結束命令的輸出。占用一欄字元寬度。",
-      "command_marks_hover_actions": "懸停操作",
+      "command_folding": "顯示命令指示線",
+      "command_folding_hint": "在左側顯示命令範圍，按一下可摺疊或展開輸出。",
+      "command_marks_hover_actions": "顯示命令操作列",
       "command_marks_hover_actions_hint": "在選取的命令旁顯示複製和收合輸出操作。",
       "gpu_canvas_experiments": "WebGPU Canvas 實驗",
       "gpu_canvas_experiments_hint": "啟用實驗性 GPU 視覺化。不取代主終端機渲染器。",
@@ -1044,7 +1053,13 @@
       "session_log_size_limit_policy": "達到最大檔案大小時",
       "session_log_size_limit_policy_hint": "目前日誌檔案達到單檔上限時，停止記錄或自動切分為帶序號的新 .log 檔案繼續記錄。",
       "session_log_size_limit_policy_stop": "停止記錄",
-      "session_log_size_limit_policy_rotate": "自動切分新檔案"
+      "session_log_size_limit_policy_rotate": "自動切分新檔案",
+      "font_custom": "自訂字體堆疊...",
+      "font_group_builtin": "內建字體",
+      "font_group_system": "系統字體",
+      "font_search_placeholder": "搜尋字體...",
+      "font_no_matches": "找不到符合的字體",
+      "command_marks_outline": "顯示命令大綱"
     },
     "appearance": {
       "mode": "外觀模式",
@@ -1128,8 +1143,8 @@
       "use_system_titlebar_hint": "僅限 Linux。由桌面環境繪製原生標題列與視窗按鈕；若合成器不支援伺服器端裝飾，則自動退回為內建標題列。",
       "show_window_titlebar": "顯示視窗標題列",
       "show_window_titlebar_hint": "僅限 Linux。平鋪式合成器可關閉此項；移動、縮放或關閉視窗時請使用合成器快捷鍵。",
-      "window_opacity": "視窗透明度",
-      "window_opacity_hint": "調整整個應用程式視窗的透明度。降低後文字也會變淡；部分 Linux 桌面環境可能不支援。",
+      "window_opacity": "視窗不透明度",
+      "window_opacity_hint": "調整整個應用程式視窗的不透明度。降低後文字也會變淡（包含毛玻璃模糊背景）；部分 Linux 桌面環境可能不支援。",
       "animation": "動畫速度",
       "animation_hint": "控制過渡與動畫速度",
       "animation_off": "關閉",
@@ -1143,6 +1158,7 @@
       "frosted_glass_native_hint": "可用時使用系統原生毛玻璃",
       "frosted_glass_effective_mode": "實際生效：",
       "frosted_glass_status_active": "原生毛玻璃已啟用。",
+      "frosted_glass_status_transparent": "背景已設為透明，模糊效果取決於系統支援和目前設定。",
       "frosted_glass_status_fallback": "原生毛玻璃不可用，正在使用應用程式內降級效果。",
       "frosted_glass_status_unsupported": "原生毛玻璃不可用，正在使用純色降級。",
       "frosted_glass_status_profile_disabled": "目前渲染配置已停用毛玻璃效果。",
@@ -1307,6 +1323,14 @@
         "mobaxterm_passwords_decrypt_failed": "無法從此檔案解密 MobaXterm 密碼。",
         "mobaxterm_passwords_unmatched": "已解密 MobaXterm 密碼，但未配對到任何已匯入的 SSH 工作階段。",
         "mobaxterm_passwords_partial_failed": "部分 MobaXterm 密碼無法解密，已略過。",
+        "windterm_hint": "選擇 WindTerm 的 user.sessions 檔案或包含 user.config 的設定資料夾。若已設定主密碼，請輸入主密碼以匯入帳號與密碼。",
+        "windterm_master_password": "主密碼（選填，用於解密受保護的 WindTerm 設定）",
+        "windterm_passwords_matched": "已為 {{count}} 個連線配對到已儲存憑證。",
+        "windterm_master_password_required": "此 WindTerm 設定以主密碼保護已儲存憑證。輸入主密碼並重新預覽即可匯入密碼，留空則僅匯入主機資訊。",
+        "windterm_master_password_invalid": "無法解密 WindTerm 已儲存憑證，請確認主密碼後重試。",
+        "windterm_profile_config_missing": "在 user.sessions 旁找不到 user.config。請選擇 WindTerm 設定資料夾或一併加入 user.config 以解密已儲存憑證。",
+        "windterm_passwords_decrypt_failed": "無法從此 WindTerm 設定解密已儲存憑證。",
+        "windterm_passwords_partial_failed": "部分 WindTerm 已儲存憑證解密失敗，已略過。",
         "xterminal_hint": "將 XTerminal 的 SSH 連線匯出為文字檔。若要將私密金鑰存入 OxideTerm，請同時選取匯出檔與原始金鑰檔。",
         "xterminal_key_path": "只會儲存私密金鑰路徑。同時選取原始金鑰檔即可將金鑰存入 OxideTerm。",
         "xterminal_key_missing": "缺少私密金鑰。請單獨匯出此連線，再同時選取匯出檔與對應的金鑰檔。",
@@ -1515,7 +1539,18 @@
         "filesystems_interval": "檔案系統",
         "filesystems_interval_hint": "檔案系統面板可見時的可選自動輪詢間隔。",
         "manual": "手動",
-        "seconds": "每 {{seconds}} 秒"
+        "seconds": "每 {{seconds}} 秒",
+        "layout_title": "顯示與分組",
+        "group_n": "第 {{index}} 組",
+        "add_group": "新增分組",
+        "reset_layout": "恢復預設",
+        "empty_group": "空分組，可將工具移至此處",
+        "hidden_tools": "已隱藏工具（點擊恢復顯示）",
+        "hide_tool": "隱藏工具",
+        "move_up": "上移",
+        "move_down": "下移",
+        "move_prev_group": "移至上一組",
+        "move_next_group": "移至下一組"
       },
       "idle_timeout": {
         "title": "背景 SSH 連線",
@@ -1923,7 +1958,8 @@
       "tool_policy_read_conversation_transcript": "讀取目前對話壓縮前的歷史原文",
       "tool_policy_read_other_conversation": "檢索並讀取其他歷史對話",
       "tool_policy_send_conversation_message": "向其他對話傳送訊息",
-      "page_mcp": "MCP"
+      "page_mcp": "MCP",
+      "conversation_outline": "顯示對話大綱"
     },
     "sftp": {
       "auto_open_on_connect": "SSH 連線時自動開啟 SFTP",
@@ -1950,6 +1986,8 @@
       "concurrent": "最大同時傳輸數",
       "concurrent_hint": "同時進行的最大檔案傳輸數（1-10）",
       "directory_parallelism": "目錄傳輸平行度",
+      "preview_max_size": "SFTP 預覽大小上限",
+      "local_preview_max_size": "本機預覽大小上限",
       "directory_parallelism_hint": "遞迴上傳或下載目錄時，同時傳輸的檔案數。啟用限速後仍會維持此平行度。",
       "bandwidth": "頻寬限制",
       "bandwidth_hint": "限制每項上傳/下載工作的速度。同一目錄工作中的平行工作執行緒會共用此限速。",
@@ -2781,6 +2819,16 @@
       "testing": "測試中...",
       "test_success": "已連線，用時 {{elapsed}} ms",
       "test_error": "測試失敗：{{error}}"
+    },
+    "themes": {
+      "title": "主題",
+      "description": "瀏覽、即時預覽並自訂應用程式與終端機配色主題。",
+      "filter_all": "全部",
+      "match_app": "與應用主題一致",
+      "empty_custom": "尚無自訂主題。",
+      "filter_classic": "經典",
+      "filter_mineral": "礦物",
+      "filter_poetic": "意境"
     }
   },
   "terminal": {

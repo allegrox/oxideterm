@@ -233,6 +233,9 @@
       "actions": "Действия с выделенной командой",
       "copy": "Копировать",
       "copy_title": "Копировать вывод",
+      "copied": "Скопировано",
+      "no_output": "Нет вывода",
+      "copy_failed": "Ошибка копирования",
       "copy_command": "Копировать команду",
       "copy_command_and_output": "Копировать команду и вывод",
       "copy_options": "Параметры копирования",
@@ -244,6 +247,8 @@
       "find": "Найти...",
       "manage_triggers": "Настроить триггеры для этой сессии...",
       "select_command": "Выделить команду",
+      "collapse": "Свернуть",
+      "expand": "Развернуть",
       "collapse_output": "Свернуть вывод",
       "expand_output": "Развернуть вывод",
       "folded_output_one": "Свёрнута {{count}} строка вывода",
@@ -810,10 +815,18 @@
       "emulation_submenu": "Режим терминала",
       "emulation_live_section": "Локальная эмуляция (сразу)",
       "term_reconnect_section": "TERM (при переподключении)",
-      "term_reconnect_apply": "Переподключиться для применения TERM"
+      "term_reconnect_apply": "Переподключиться для применения TERM",
+      "command_outline": "Структура команд"
     },
     "encoding_hint": {
       "detected": "Обнаружен вывод не в UTF-8"
+    },
+    "outline": {
+      "title": "Структура команд",
+      "filter_all": "Все",
+      "filter_failed": "Ошибки",
+      "filter_running": "Выполняется",
+      "empty_command": "(Команда)"
     }
   },
   "search": {

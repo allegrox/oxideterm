@@ -4576,6 +4576,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e712f64ec3850b98572bffac52e2c6f282b29fe6c5fa6d42334b30be438d95c1"
 
 [[package]]
+name = "hex-simd"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f7685beb53fc20efc2605f32f5d51e9ba18b8ef237961d1760169d2290d3bee"
+dependencies = [
+ "outref",
+ "vsimd",
+]
+
+[[package]]
 name = "hexane"
 version = "1.0.0-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7141,6 +7151,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "outref"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
+
+[[package]]
 name = "owned_ttf_parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7348,7 +7364,7 @@ dependencies = [
 
 [[package]]
 name = "oxideterm-cli"
-version = "2.7.0-beta.3"
+version = "2.7.0-beta.5"
 dependencies = [
  "chrono",
  "clap",
@@ -7473,6 +7489,7 @@ dependencies = [
  "serde_yaml",
  "sha1 0.10.7",
  "sha2 0.10.9",
+ "sha3 0.11.0",
  "tar",
  "tempfile",
  "thiserror 2.0.20",
@@ -7483,6 +7500,18 @@ dependencies = [
  "windows-sys 0.61.2",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "oxideterm-db-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "hex-simd",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -7712,12 +7741,13 @@ dependencies = [
  "tracing",
  "uuid",
  "web-time",
+ "which",
  "zeroize",
 ]
 
 [[package]]
 name = "oxideterm-gpui-app"
-version = "2.7.0-beta.3"
+version = "2.7.0-beta.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7742,6 +7772,7 @@ dependencies = [
  "oxideterm-cloud-sync",
  "oxideterm-connection-monitor",
  "oxideterm-connections",
+ "oxideterm-db-core",
  "oxideterm-desktop-presence",
  "oxideterm-discovery",
  "oxideterm-docker",
@@ -7757,6 +7788,7 @@ dependencies = [
  "oxideterm-gpui-cloud-sync",
  "oxideterm-gpui-command-sender",
  "oxideterm-gpui-connections",
+ "oxideterm-gpui-database",
  "oxideterm-gpui-editor",
  "oxideterm-gpui-file-manager",
  "oxideterm-gpui-forwards",
@@ -7773,7 +7805,6 @@ dependencies = [
  "oxideterm-gpui-settings-view",
  "oxideterm-gpui-sftp",
  "oxideterm-gpui-shell",
- "oxideterm-gpui-sqlite",
  "oxideterm-gpui-ssh-runtime",
  "oxideterm-gpui-terminal",
  "oxideterm-gpui-terminal-tools",
@@ -7950,6 +7981,7 @@ dependencies = [
  "oxideterm-session-adapter",
  "oxideterm-settings",
  "oxideterm-settings-model",
+ "oxideterm-sqlite",
  "oxideterm-ssh",
  "oxideterm-terminal",
  "oxideterm-terminal-triggers",
@@ -7966,10 +7998,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideterm-gpui-database"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gpui",
+ "hex-simd",
+ "memchr",
+ "oxideterm-db-core",
+ "oxideterm-editor-syntax",
+ "oxideterm-gpui-datagrid",
+ "oxideterm-gpui-editor",
+ "oxideterm-gpui-ui",
+ "oxideterm-i18n",
+ "oxideterm-sqlite",
+ "oxideterm-theme",
+ "oxideterm-workspace",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "oxideterm-gpui-datagrid"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "oxideterm-gpui-editor",
  "oxideterm-gpui-ui",
  "oxideterm-theme",
  "serde",
@@ -7986,6 +8040,7 @@ dependencies = [
  "oxideterm-gpui-ui",
  "oxideterm-plugin-manifest",
  "oxideterm-theme",
+ "oxideterm-user-regex",
  "regex",
  "serde",
  "serde_json",
@@ -8070,6 +8125,7 @@ dependencies = [
 name = "oxideterm-gpui-ide"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "gpui",
  "oxideterm-audit",
  "oxideterm-editor-syntax",
@@ -8172,6 +8228,7 @@ dependencies = [
  "tokio-util",
  "windows 0.62.2",
  "x11-dl",
+ "x11rb",
  "zeroize",
 ]
 
@@ -8188,6 +8245,7 @@ dependencies = [
  "oxideterm-ai",
  "oxideterm-audit",
  "oxideterm-connections",
+ "oxideterm-db-core",
  "oxideterm-discovery",
  "oxideterm-editor-syntax",
  "oxideterm-environment",
@@ -8210,6 +8268,7 @@ dependencies = [
  "oxideterm-ssh",
  "oxideterm-theme",
  "oxideterm-workspace",
+ "self_cell",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -8407,23 +8466,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "oxideterm-gpui-sqlite"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "gpui",
- "oxideterm-editor-syntax",
- "oxideterm-gpui-datagrid",
- "oxideterm-gpui-editor",
- "oxideterm-gpui-ui",
- "oxideterm-i18n",
- "oxideterm-sqlite",
- "oxideterm-theme",
- "oxideterm-workspace",
- "serde_json",
-]
-
-[[package]]
 name = "oxideterm-gpui-ssh-runtime"
 version = "0.1.0"
 dependencies = [
@@ -8487,6 +8529,7 @@ dependencies = [
  "oxideterm-terminal-engine",
  "oxideterm-terminal-recording",
  "oxideterm-terminal-semantic",
+ "oxideterm-terminal-tools",
  "oxideterm-terminal-triggers",
  "oxideterm-terminal-unicode",
  "oxideterm-theme",
@@ -8570,7 +8613,7 @@ dependencies = [
 
 [[package]]
 name = "oxideterm-gpui-web"
-version = "2.7.0-beta.3"
+version = "2.7.0-beta.5"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -8669,6 +8712,7 @@ dependencies = [
  "rand 0.10.2",
  "regex",
  "russh",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -9250,9 +9294,19 @@ name = "oxideterm-sqlite"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "futures",
+ "hex-simd",
+ "image",
+ "memchr",
+ "oxideterm-atomic-file",
+ "oxideterm-db-core",
+ "quick-xml 0.39.4",
  "rusqlite",
  "serde",
  "serde_json",
+ "simdutf8",
+ "zip",
 ]
 
 [[package]]
@@ -9395,6 +9449,7 @@ dependencies = [
  "oxideterm-terminal-engine",
  "oxideterm-terminal-graphics",
  "oxideterm-terminal-model",
+ "oxideterm-user-regex",
  "regex",
  "smallvec",
  "web-time",
@@ -9464,6 +9519,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideterm-terminal-lens"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "oxideterm-terminal-model"
 version = "0.1.0"
 dependencies = [
@@ -9505,6 +9568,7 @@ dependencies = [
  "oxideterm-sftp",
  "oxideterm-ssh",
  "oxideterm-terminal",
+ "oxideterm-terminal-lens",
  "oxideterm-terminal-triggers",
  "serde_json",
  "tempfile",
@@ -9518,6 +9582,7 @@ dependencies = [
  "criterion",
  "oxideterm-atomic-file",
  "oxideterm-terminal-engine-core",
+ "oxideterm-user-regex",
  "regex",
  "regex-syntax",
  "serde",
@@ -9547,6 +9612,7 @@ name = "oxideterm-tmux"
 version = "0.1.0"
 dependencies = [
  "memchr",
+ "oxideterm-terminal-attributes",
  "smallvec",
  "zeroize",
 ]
@@ -9610,9 +9676,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideterm-user-regex"
+version = "0.1.0"
+dependencies = [
+ "fancy-regex 0.16.2",
+ "regex",
+ "web-time",
+]
+
+[[package]]
 name = "oxideterm-workspace"
 version = "0.1.0"
 dependencies = [
+ "oxideterm-atomic-file",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
  "web-time",
 ]
@@ -14238,6 +14317,12 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vsimd"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "vswhom"

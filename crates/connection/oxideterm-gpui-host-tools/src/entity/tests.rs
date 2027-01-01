@@ -778,12 +778,12 @@ fn quick_monitor_isolates_pooled_nodes_and_rejects_stale_schedule_actions(cx: &m
 
         // The action must remain tied to the transport that supplied its service unit.
         host.host_schedules.snapshot_connection_id = Some(id.into());
-        host.host_schedules.snapshot = Some(parse_scheduled_task_snapshot(concat!(
+        host.host_schedules.snapshot = Some(Arc::new(parse_scheduled_task_snapshot(concat!(
             "===SCHEDULED_TASKS===\n__OXIDE_SCHEDULE_CAPABILITY__\tfull\tlinux_systemd\n",
             "ROW\tbackup.timer\tBackup\tsystemd\tdaily\t-\troot\t",
             "yes\tyes\t-\t-\t-\t-\tbackup.service\n",
             "===SCHEDULED_TASKS_END==="
-        )));
+        ))));
         let run = |host: &mut HostToolsEntity, node: &NodeId, cx: &mut Context<HostToolsEntity>| {
             host.execute_ai_action(node, id.into(), "schedule", "run", "backup.timer", None, cx)
         };
@@ -3118,6 +3118,7 @@ fn connection_selector_stays_in_the_title_bar_and_overlays_the_page(cx: &mut Tes
                 background: rgba(0),
                 group_host_tools: true,
                 pinned_host_tools: Vec::new(),
+                host_tools_layout: Default::default(),
             })
         }
         fn plain_text_ime(&self, _: HostToolsTextInput, _: &App) -> HostToolsPlainTextImeFrame {

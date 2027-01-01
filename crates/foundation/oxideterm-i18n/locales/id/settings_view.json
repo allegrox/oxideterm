@@ -192,7 +192,8 @@
       "help": "Bantuan & Tentang",
       "keybindings": "Pintasan Keyboard",
       "graphics": "Grafis",
-      "network": "Jaringan & Akses"
+      "network": "Jaringan & Akses",
+      "themes": "Tema"
     },
     "vault": {
       "title": "Brankas Kredensial",
@@ -365,7 +366,12 @@
       "privacy_redact_terminal_endpoints": "Samarkan IP dan email pada output terminal",
       "privacy_mask_dashboard_names": "Samarkan nama host di Dasbor",
       "privacy_mask_sftp_files": "Samarkan nama file dan jalur di SFTP",
-      "privacy_mask_local_files": "Samarkan nama file dan jalur di Pengelola File Lokal"
+      "privacy_mask_local_files": "Samarkan nama file dan jalur di Pengelola File Lokal",
+      "startup_workspace_restore": "Pulihkan ruang kerja sebelumnya",
+      "startup_workspace_restore_hint": "Pilih apakah OxideTerm memulihkan tab dan tata letak split sebelumnya saat dimulai.",
+      "startup_workspace_restore_off": "Mati",
+      "startup_workspace_restore_layout_only": "Pulihkan tab (sambungkan saat diperlukan)",
+      "startup_workspace_restore_and_reconnect": "Pulihkan dan sambungkan ulang otomatis"
     },
     "terminal": {
       "timestamp_hover": "Tampilkan Waktu Lokal saat Hover",
@@ -979,10 +985,13 @@
       "command_bar_focus_handoff_advanced": "Perintah kustom",
       "command_bar_focus_handoff_advanced_hint": "Tambahkan nama file eksekusi yang belum tercantum di atas, dipisahkan spasi atau koma.",
       "command_marks": "Penanda Perintah",
+      "command_marks_highlight": "Sorot rentang perintah",
+      "command_marks_detect": "Deteksi batas perintah secara otomatis",
+      "command_marks_detect_hint": "Tanpa integrasi shell, perintah disimpulkan dari input dan gema terminal. Hasilnya mungkin tidak akurat.",
       "command_marks_hint": "Sorot rentang perintah saat kursor diarahkan atau dipilih.",
-      "command_folding": "Pelipatan perintah",
-      "command_folding_hint": "Tampilkan tombol di sebelah kiri untuk menciutkan output perintah yang sudah selesai. Menggunakan satu kolom karakter.",
-      "command_marks_hover_actions": "Tindakan saat Hover",
+      "command_folding": "Tampilkan garis panduan perintah",
+      "command_folding_hint": "Tampilkan rentang di sebelah kiri. Klik untuk menciutkan atau meluaskan output.",
+      "command_marks_hover_actions": "Tampilkan bilah tindakan perintah",
       "command_marks_hover_actions_hint": "Tampilkan tindakan salin dan ciutkan output di samping perintah yang dipilih.",
       "gpu_canvas_experiments": "Eksperimen kanvas WebGPU",
       "gpu_canvas_experiments_hint": "Visualisasi eksperimental berbasis GPU. Tidak menggantikan perender terminal.",
@@ -1044,7 +1053,13 @@
       "session_log_size_limit_policy": "Saat Ukuran File Maksimum Tercapai",
       "session_log_size_limit_policy_hint": "Hentikan pencatatan atau pisahkan otomatis ke file .log bernomor baru saat file aktif mencapai batas ukuran.",
       "session_log_size_limit_policy_stop": "Hentikan Pencatatan",
-      "session_log_size_limit_policy_rotate": "Pisahkan ke File Baru"
+      "session_log_size_limit_policy_rotate": "Pisahkan ke File Baru",
+      "font_custom": "Tumpukan font kustom...",
+      "font_group_builtin": "Bawaan",
+      "font_group_system": "Font sistem",
+      "font_search_placeholder": "Cari font...",
+      "font_no_matches": "Tidak ada font yang cocok",
+      "command_marks_outline": "Tampilkan kerangka perintah"
     },
     "appearance": {
       "mode": "Mode tampilan",
@@ -1143,6 +1158,7 @@
       "frosted_glass_native_hint": "Gunakan efek kaca asli sistem jika tersedia",
       "frosted_glass_effective_mode": "Aktif:",
       "frosted_glass_status_active": "Kaca asli aktif.",
+      "frosted_glass_status_transparent": "Latar belakang transparan. Efek buram bergantung pada dukungan sistem dan pengaturan Anda.",
       "frosted_glass_status_fallback": "Kaca asli tidak tersedia; menggunakan efek cadangan dalam aplikasi.",
       "frosted_glass_status_unsupported": "Kaca asli tidak tersedia; menggunakan latar solid cadangan.",
       "frosted_glass_status_profile_disabled": "Kaca buram dinonaktifkan oleh profil render yang aktif.",
@@ -1307,6 +1323,14 @@
         "mobaxterm_passwords_decrypt_failed": "Tidak dapat mendekripsi kata sandi MobaXterm dari file ini.",
         "mobaxterm_passwords_unmatched": "Kata sandi MobaXterm berhasil didekripsi, tetapi tidak ada yang cocok dengan sesi SSH yang diimpor.",
         "mobaxterm_passwords_partial_failed": "Sebagian kata sandi MobaXterm tidak dapat didekripsi dan dilewati.",
+        "windterm_hint": "Pilih file user.sessions WindTerm atau folder profil WindTerm (yang berisi user.config). Masukkan kata sandi utama jika kredensial tersimpan dilindungi.",
+        "windterm_master_password": "Kata sandi utama (opsional, untuk profil WindTerm terenkripsi)",
+        "windterm_passwords_matched": "Cocok dengan kredensial tersimpan untuk {{count}} koneksi.",
+        "windterm_master_password_required": "Profil WindTerm ini melindungi kredensial dengan kata sandi utama. Masukkan dan pratinjau lagi untuk mengimpor kata sandi, atau biarkan kosong untuk mengimpor host saja.",
+        "windterm_master_password_invalid": "Gagal mendekripsi kredensial WindTerm. Periksa kata sandi utama lalu coba lagi.",
+        "windterm_profile_config_missing": "user.config tidak ditemukan di samping user.sessions. Pilih folder profil WindTerm atau tambahkan user.config untuk mendekripsi kredensial tersimpan.",
+        "windterm_passwords_decrypt_failed": "Gagal mendekripsi kredensial WindTerm dari profil ini.",
+        "windterm_passwords_partial_failed": "Sebagian kredensial WindTerm tidak dapat didekripsi dan dilewati.",
         "xterminal_hint": "Simpan ekspor dari daftar SSH XTerminal sebagai file teks. Untuk menyalin kunci privat ke OxideTerm, pilih file ekspor dan file kunci secara bersamaan.",
         "xterminal_key_path": "Hanya jalur kunci yang akan disimpan. Pilih juga file kuncinya untuk menyalinnya ke OxideTerm.",
         "xterminal_key_missing": "Kunci privat tidak ditemukan. Ekspor koneksi ini secara terpisah lalu pilih file teks beserta kuncinya secara bersamaan.",
@@ -1515,7 +1539,18 @@
         "filesystems_interval": "Sistem Berkas",
         "filesystems_interval_hint": "Interval penyegaran otomatis opsional saat panel Sistem Berkas terlihat.",
         "manual": "Manual",
-        "seconds": "Setiap {{seconds}} dtk"
+        "seconds": "Setiap {{seconds}} dtk",
+        "layout_title": "Visibilitas & Pengelompokan",
+        "group_n": "Grup {{index}}",
+        "add_group": "Grup Baru",
+        "reset_layout": "Reset Default",
+        "empty_group": "Grup kosong — pindahkan alat ke sini",
+        "hidden_tools": "Alat tersembunyi (klik untuk tampilkan lagi)",
+        "hide_tool": "Sembunyikan alat",
+        "move_up": "Pindah ke atas",
+        "move_down": "Pindah ke bawah",
+        "move_prev_group": "Pindah ke grup sebelumnya",
+        "move_next_group": "Pindah ke grup berikutnya"
       },
       "idle_timeout": {
         "title": "Koneksi SSH Latar Belakang",
@@ -1923,7 +1958,8 @@
       "tool_policy_read_conversation_transcript": "Baca riwayat terkompaksi percakapan saat ini",
       "tool_policy_read_other_conversation": "Daftar dan baca percakapan lain",
       "tool_policy_send_conversation_message": "Kirim pesan ke percakapan lain",
-      "page_mcp": "MCP"
+      "page_mcp": "MCP",
+      "conversation_outline": "Tampilkan kerangka percakapan"
     },
     "sftp": {
       "auto_open_on_connect": "Buka SFTP otomatis saat SSH terhubung",
@@ -1950,6 +1986,8 @@
       "concurrent": "Transfer Serentak Maksimum",
       "concurrent_hint": "Jumlah maksimum transfer file secara bersamaan (1-10)",
       "directory_parallelism": "Paralelisme Transfer Direktori",
+      "preview_max_size": "Batas ukuran pratinjau SFTP",
+      "local_preview_max_size": "Batas ukuran pratinjau lokal",
       "directory_parallelism_hint": "Jumlah file yang ditransfer secara bersamaan saat unggah atau unduh folder rekursif. Paralelisme tetap aktif saat pembatasan kecepatan diaktifkan.",
       "bandwidth": "Pembatasan Bandwidth",
       "bandwidth_hint": "Batasi kecepatan unggah/unduh per transfer. Worker paralel dalam satu transfer direktori berbagi batas yang dikonfigurasi.",
@@ -2781,6 +2819,16 @@
       "testing": "Menguji...",
       "test_success": "Terhubung dalam {{elapsed}} ms",
       "test_error": "Pengujian gagal: {{error}}"
+    },
+    "themes": {
+      "title": "Tema",
+      "description": "Jelajahi, pratinjau, dan sesuaikan tema warna aplikasi dan terminal.",
+      "filter_all": "Semua",
+      "match_app": "Samakan dengan Aplikasi",
+      "empty_custom": "Belum ada tema kustom.",
+      "filter_classic": "Klasik",
+      "filter_mineral": "Mineral",
+      "filter_poetic": "Puitis"
     }
   },
   "terminal": {

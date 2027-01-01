@@ -38,7 +38,8 @@ impl DetachedTabWindow {
         let session_on_close = session.clone();
         window.on_window_should_close(cx, move |window, cx| {
             session_on_close.update(cx, |session, cx| {
-                !session.guard_detached_knowledge_window_close(tab_id, window, cx)
+                !session.guard_sqlite_close(tab_id, true, window, cx)
+                    && !session.guard_detached_knowledge_window_close(tab_id, window, cx)
             })
         });
         let session_on_close = session.clone();
@@ -142,7 +143,7 @@ impl Render for DetachedTabWindow {
         let content = if self.ready {
             // Native style reads and updates the shared session, so it must
             // remain behind the same next-frame gate as detached content.
-            self.native_style.apply(&self.session, window, cx);
+            self.native_style.apply(&self.session, false, window, cx);
             let content = self.session.update(cx, |session, cx| {
                 session.render_detached_tab_window(
                     tab_id,

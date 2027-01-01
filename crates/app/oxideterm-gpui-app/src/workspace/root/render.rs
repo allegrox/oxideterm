@@ -78,7 +78,7 @@ impl WorkspaceApp {
             180.,
             380.,
             true,
-            [label.as_str()].into_iter(),
+            [label.as_str()],
         );
         let item = context_menu_action(
             context_menu_item_with_icon(&self.tokens, icon, label, false, false),
@@ -383,12 +383,14 @@ impl WorkspaceApp {
             .map(|tab| self.tab_display_title(tab))
             .unwrap_or_else(|| "OxideTerm".to_string());
         // Keep Entity borrows out of window rendering callbacks.
-        let active_tab_projection = self
-            .active_tab(cx)
-            .map(|tab| (tab.id, tab.kind.clone(), tab.root_pane.clone()));
+        let active_tab_projection = self.active_tab(cx).map(|tab| {
+            (
+                tab.id,
+                tab.kind.clone(),
+                tab.root_pane.as_ref().map(|root| host.render_tree(root)),
+            )
+        });
         window.set_window_title(&SharedString::from(title));
-        let vibrancy_mode =
-            effective_vibrancy_mode(self.settings_store.settings(), &self.render_policy);
         // Modal/command-palette backdrop blur follows the active render profile
         // just like Tauri's linuxBackdropBlurClass compatibility gate.
         set_tauri_backdrop_blur_allowed(self.render_policy.allow_background_blur);
@@ -398,6 +400,7 @@ impl WorkspaceApp {
             appearance.in_app_frosted_glass_opacity as f32,
             appearance.in_app_frosted_glass_blur_strength as f32,
         );
+        let glass = self.workbench_glass_enabled();
         oxideterm_gpui_ui::set_privacy_mode(self.privacy_mode);
         let privacy = &self.settings_store.settings().privacy;
         oxideterm_gpui_ui::set_privacy_terminal_redaction(
@@ -455,6 +458,9 @@ impl WorkspaceApp {
         self.split_drop_regions.borrow_mut().clear();
         let content = if let Some((tab_id, tab_kind, root_pane)) = &active_tab_projection {
             match (tab_kind, root_pane) {
+                _ if self.is_restored_placeholder(*tab_id) => {
+                    self.render_restored_tab(*tab_id, tab_kind, cx)
+                }
                 (TabKind::Settings, _) => self.render_settings_surface(),
                 (TabKind::Onboarding, _) => self.render_onboarding_tab(),
                 (TabKind::FileManager, _) => self.render_file_manager_surface(window, cx),
@@ -482,7 +488,7 @@ impl WorkspaceApp {
                 (_, Some(root_pane)) => self.render_terminal_surface(root_pane, window, cx),
                 _ => {
                     let available_width = self.welcome_main_content_width(window, cx);
-                    let has_background = self.window_background_preferences().is_some();
+                    let has_background = glass || self.window_background_active();
                     self.render_empty_workspace(available_width, has_background, cx)
                 }
             }
@@ -490,7 +496,7 @@ impl WorkspaceApp {
             self.render_empty_tab_scope(cx)
         } else {
             let available_width = self.welcome_main_content_width(window, cx);
-            let has_background = self.window_background_preferences().is_some();
+            let has_background = glass || self.window_background_active();
             self.render_empty_workspace(available_width, has_background, cx)
         };
         let content = if let Some((tab, _, _)) = &active_tab_projection {
@@ -624,7 +630,8 @@ impl WorkspaceApp {
                 .id("workspace-root")
                 .bg(workspace_background(
                     &self.tokens,
-                    vibrancy_mode,
+                    self.native_vibrancy_active(),
+                    glass,
                     has_window_background,
                 ))
                 .text_color(rgb(self.tokens.ui.text)),
@@ -972,6 +979,14 @@ impl WorkspaceApp {
                     &this.settings_store.settings().keybindings.overrides,
                 )
                 && this.handle_file_manager_key_with_action(event, Some(action), cx)
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+            } else if active_ime_target.is_none()
+                && this.active_window_modal_owner(cx).is_none()
+                && !(this.ai_sidebar_visible()
+                    && this.ai.state.read(cx).sidebar_keyboard_target_focused())
+                && this.handle_sqlite_key(event, window, cx)
             {
                 window.prevent_default();
                 cx.stop_propagation();
@@ -1479,8 +1494,14 @@ impl WorkspaceApp {
                 this.go_to_tab(8, window, cx);
             }))
         });
-        let (mut tab_bar, content) =
-            self.render_tab_groups(content, tabbar_visible, &environment, window, cx);
+        let (mut tab_bar, content) = self.render_tab_groups(
+            content,
+            tabbar_visible,
+            &environment,
+            window_background,
+            window,
+            cx,
+        );
         let merged_tabs =
             (self.tokens.is_modern_shell() && !zen_mode && environment.titlebar_visible)
                 .then(|| tab_bar.take())
@@ -1580,6 +1601,9 @@ impl WorkspaceApp {
             root,
             environment,
             background: window_background_layer,
+            workbench_tint: glass.then(|| {
+                oxideterm_gpui_ui::surface::in_app_frosted_glass_canvas_background(&self.tokens)
+            }),
             title_row,
             left_rail,
             left_panel,
@@ -1864,10 +1888,6 @@ impl WorkspaceApp {
             .at(DesktopPortal::CommandPalette as u16)
             .when(self.command_palette.read(cx).is_open(), |root| {
                 root.child(self.palette_surface.clone())
-            })
-            .at(DesktopPortal::VersionMigration as u16)
-            .when(self.version_migration.open, |root| {
-                root.child(self.render_version_migration_modal(window, cx))
             })
             .at(DesktopPortal::ModernUiPrompt as u16)
             .when(self.modern_ui_prompt_visible(), |root| {

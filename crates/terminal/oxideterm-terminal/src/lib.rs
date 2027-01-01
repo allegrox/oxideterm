@@ -148,14 +148,15 @@ pub use session::{
 };
 pub use shell_completion::{
     LocalShellHistoryFile, TerminalShellParseResult, TerminalShellToken,
-    escape_terminal_path_for_shell, normalize_terminal_autosuggest_command,
-    terminal_autosuggest_fuzzy_score, tokenize_terminal_command_line,
+    escape_terminal_path_for_shell, folded_score as folded_autosuggest_score,
+    normalize_terminal_autosuggest_command, terminal_autosuggest_fuzzy_score,
+    tokenize_terminal_command_line,
 };
 pub use shell_integration::{
-    CommandGrid, ShellIntegrationEvent, ShellIntegrationEventKind, ShellIntegrationLifecycleState,
-    ShellIntegrationSource, ShellIntegrationStatus, TerminalCommandMark,
-    TerminalCommandMarkClosedBy, TerminalCommandMarkConfidence, TerminalCommandMarkDetectionSource,
-    TerminalCommandMarkEvent, TerminalCommandPosition,
+    CommandGrid, CommandSubmission, ShellIntegrationEvent, ShellIntegrationEventKind,
+    ShellIntegrationLifecycleState, ShellIntegrationSource, ShellIntegrationStatus,
+    TerminalCommandMark, TerminalCommandMarkClosedBy, TerminalCommandMarkConfidence,
+    TerminalCommandMarkDetectionSource, TerminalCommandMarkEvent, TerminalCommandPosition,
 };
 
 pub use oxideterm_terminal_emulator::TerminalPalette;

@@ -2,13 +2,17 @@ use super::*;
 use futures_util::FutureExt;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum ExitIntent {
+pub(in crate::workspace) enum ExitIntent {
     #[default]
     Quit,
     Restart,
     Install,
 }
 impl gpui::Global for ExitIntent {}
+
+pub(in crate::workspace) fn active_exit_intent(cx: &App) -> ExitIntent {
+    cx.try_global::<ExitIntent>().copied().unwrap_or_default()
+}
 
 #[derive(Default)]
 struct HistoryQuit {
@@ -101,9 +105,10 @@ fn start_app_quit(cx: &mut App) {
                     .or_else(|| cx.windows().first().copied())?;
                 window
                     .update(cx, |_, window, cx| {
-                        let cancel = i18n.t("ai.history.cancel_quit");
-                        let discard = i18n.t("ai.history.discard_quit");
-                        let buttons = [cancel.as_str(), discard.as_str()];
+                        let buttons = [
+                            gpui::PromptButton::cancel(i18n.t("ai.history.cancel_quit")),
+                            gpui::PromptButton::new(i18n.t("ai.history.discard_quit")),
+                        ];
                         window.prompt(
                             gpui::PromptLevel::Warning,
                             &if locked {
@@ -145,6 +150,7 @@ fn start_app_quit(cx: &mut App) {
                     session.update(cx, |workspace, cx| {
                         saved &= workspace.flush_ssh_open_writes(cx);
                         saved &= workspace.flush_main_window_state(cx);
+                        saved &= workspace.flush_workspace_layout(cx);
                         saved &= workspace.flush_palette_mru(cx);
                     });
                 }
@@ -194,9 +200,9 @@ fn start_app_quit(cx: &mut App) {
                             },
                             Some(&i18n.t("ai.history.quit_detail")),
                             &[
-                                i18n.t("common.actions.retry").as_str(),
-                                i18n.t("ai.history.cancel_quit").as_str(),
-                                i18n.t("ai.history.discard_quit").as_str(),
+                                gpui::PromptButton::new(i18n.t("common.actions.retry")),
+                                gpui::PromptButton::cancel(i18n.t("ai.history.cancel_quit")),
+                                gpui::PromptButton::new(i18n.t("ai.history.discard_quit")),
                             ],
                             cx,
                         )

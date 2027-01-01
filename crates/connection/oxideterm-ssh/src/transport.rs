@@ -370,6 +370,9 @@ pub enum SshTransportCommand {
     Data(Vec<u8>),
     TrackedData {
         bytes: Zeroizing<Vec<u8>>,
+        /// Screen-dependent automation cannot wait behind unread output.
+        /// A route-only guard instead revalidates when credit becomes available.
+        require_idle_output: bool,
         guard: Option<(tokio_util::sync::CancellationToken, SshWriteGuard)>,
         completed: Box<dyn FnOnce(SshTrackedWriteOutcome) + Send>,
     },
@@ -535,6 +538,9 @@ pub trait SshPromptHandler: Send + Sync {
     }
     /// A successful login may bypass or replace configured credentials; persistence needs this distinction.
     fn authentication_completed(&self, _configured_credentials_confirmed: bool) {}
+
+    /// The login succeeded via other answers after the user asked to remember a prompted password.
+    fn prompted_password_unconfirmed(&self) {}
 
     fn password(
         &self,

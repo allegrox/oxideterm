@@ -52,6 +52,32 @@ impl TerminalSession {
         usize,
         Option<zeroize::Zeroizing<String>>,
     )> {
+        self.command_boundary(capture_prompt, |grid, start, line, prompt, _| {
+            Some((grid, start, line, prompt))
+        })
+    }
+
+    pub fn try_command_submission(
+        &self,
+        is_prompt: fn(&str) -> bool,
+    ) -> Option<crate::CommandSubmission> {
+        self.command_boundary(true, |grid, start, line, prompt, term| {
+            let prompt = prompt.filter(|text| is_prompt(text))?;
+            crate::CommandSubmission::new(grid, start, line, prompt).with_editor(term)
+        })
+    }
+
+    fn command_boundary<R>(
+        &self,
+        capture_prompt: bool,
+        read: impl Fn(
+            crate::CommandGrid,
+            usize,
+            usize,
+            Option<zeroize::Zeroizing<String>>,
+            &Term<LocalEventListener>,
+        ) -> Option<R>,
+    ) -> Option<R> {
         let mut result = None;
         self.backend
             .try_fold_access(FoldAccess(&mut |term, _, _, _| {
@@ -64,29 +90,38 @@ impl TerminalSession {
                 let cursor = crate::shell_integration::cursor_position(term);
                 let start = crate::shell_integration::prompt_block_start_line(term, cursor.line);
                 let prompt = capture_prompt.then(|| {
+                    use oxideterm_terminal_engine::screen::cell::Flags;
                     let grid = term.grid();
                     let row = &grid[grid.cursor.point.line];
                     let mut text = zeroize::Zeroizing::new(String::new());
                     for cell in row.iter().take(cursor.column) {
-                        text.push(cell.c);
+                        if cell.flags.intersects(
+                            Flags::WIDE_CHAR_SPACER
+                                | Flags::LEADING_WIDE_CHAR_SPACER
+                                | Flags::MULTI_SPACER,
+                        ) {
+                            continue;
+                        }
+                        text.push(if cell.c == '\0' { ' ' } else { cell.c });
                         text.extend(cell.zerowidth().into_iter().flatten().copied());
                     }
                     if row
                         .iter()
                         .skip(cursor.column)
                         .take(2)
-                        .any(|cell| !cell.c.is_whitespace())
+                        .any(|cell| !cell.c.is_whitespace() && cell.c != '\0')
                     {
                         text.clear();
                     }
                     text
                 });
-                result = Some((
+                result = read(
                     crate::CommandGrid::capture(term),
                     start,
                     cursor.line,
                     prompt,
-                ));
+                    term,
+                );
             }))?;
         result
     }
@@ -106,9 +141,9 @@ impl TerminalSession {
                 if term
                     .mode()
                     .intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE)
-                    || *grid != crate::CommandGrid::capture(term)
                     || end.line > term.total_lines()
                     || end.column > term.columns()
+                    || !grid.covers(term, end)
                     || end.line.saturating_sub(mark.command_line) > command.len() + 1
                 {
                     return;
@@ -127,6 +162,65 @@ impl TerminalSession {
                 }
             }))?;
         result
+    }
+
+    /// Read a submission and its following prompt under the same grid lock.
+    /// Only user-originated input supplies a candidate.
+    pub fn try_observe_command(
+        &self,
+        pending: &mut Option<crate::CommandSubmission>,
+        open: Option<&mut TerminalCommandMark>,
+        origin: usize,
+        id: fn() -> String,
+        matches: fn(&str, &str, Option<&str>) -> bool,
+    ) -> Option<(bool, Option<TerminalCommandMark>)> {
+        let mut update = (false, None);
+        let mut open = open;
+        self.backend
+            .try_fold_access(FoldAccess(&mut |term, _, _, _| {
+                if term.mode().intersects(
+                    TermMode::ALT_SCREEN | TermMode::MOUSE_MODE | TermMode::FOCUS_IN_OUT,
+                ) {
+                    *pending = None;
+                    return;
+                }
+                // Empty submissions close the preceding range but have no mark.
+                // Drain them here: there may be no further PTY event to wake us.
+                while pending.is_some() {
+                    let Some((boundary, created)) =
+                        crate::CommandSubmission::resolve(pending, term, id)
+                    else {
+                        if pending.is_none()
+                            && let Some(mark) = open.take()
+                        {
+                            mark.retire_inferred();
+                            update.0 = true;
+                        }
+                        return;
+                    };
+                    if let Some(mark) = open.take() {
+                        update.0 = mark.finish_inferred(term, origin, Some(boundary), matches);
+                    }
+                    if let Some(mut mark) = created {
+                        if pending.is_none() {
+                            mark.finish_inferred(term, 0, None, matches);
+                        }
+                        update.1 = Some(mark);
+                        return;
+                    }
+                }
+                if let Some(mark) = open.take() {
+                    update.0 = mark.finish_inferred(term, origin, None, matches);
+                }
+            }))?;
+        Some(update)
+    }
+
+    pub fn try_reflow_inferred_commands(&self, marks: &mut Vec<TerminalCommandMark>) -> Option<()> {
+        self.backend
+            .try_fold_access(FoldAccess(&mut |term, _, _, _| {
+                crate::shell_integration::reflow::reflow_inferred(term, marks);
+            }))
     }
 
     pub fn try_command_output(

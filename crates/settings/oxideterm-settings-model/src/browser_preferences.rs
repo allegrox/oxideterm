@@ -98,6 +98,8 @@ pub struct BrowserPreferences {
     disclaimer_accepted: bool,
     ai_enabled: bool,
     ai_confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ai_show_conversation_outline: Option<bool>,
     appearance: Appearance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wallpaper: Option<WallpaperSettings>,
@@ -217,6 +219,8 @@ struct Rails {
     #[serde(default)]
     pinned_host_tools: Vec<String>,
     #[serde(default)]
+    host_tools_layout: oxideterm_settings::HostToolsLayoutState,
+    #[serde(default)]
     navigation_hidden: bool,
     #[serde(default)]
     tools_hidden: bool,
@@ -254,6 +258,14 @@ struct FileBrowser {
     #[serde(default)]
     sort_case_sensitive: bool,
     session_fraction: f32,
+    #[serde(default = "default_preview_max_size_mb")]
+    preview_max_size_mb: i64,
+    #[serde(default = "default_preview_max_size_mb")]
+    local_preview_max_size_mb: i64,
+}
+
+fn default_preview_max_size_mb() -> i64 {
+    DEFAULT_SFTP_PREVIEW_MAX_SIZE_MB
 }
 
 impl Default for FileBrowser {
@@ -271,6 +283,8 @@ impl From<&SftpSettings> for FileBrowser {
             sort_direction: s.sort_direction,
             sort_case_sensitive: s.sort_case_sensitive,
             session_fraction: s.sidebar_session_fraction,
+            preview_max_size_mb: s.preview_max_size_mb,
+            local_preview_max_size_mb: s.local_preview_max_size_mb,
         }
     }
 }
@@ -283,6 +297,7 @@ impl BrowserPreferences {
             disclaimer_accepted: settings.onboarding_disclaimer_accepted,
             ai_enabled: settings.ai.enabled,
             ai_confirmed: settings.ai.enabled_confirmed,
+            ai_show_conversation_outline: Some(settings.ai.show_conversation_outline),
             appearance: Appearance {
                 theme: settings.appearance.theme.clone(),
                 manual_scheme: settings.appearance.manual_scheme,
@@ -336,6 +351,7 @@ impl BrowserPreferences {
                 hidden_toolbar_items: settings.sidebar_ui.hidden_toolbar_items.clone(),
                 group_host_tools: Some(settings.sidebar_ui.group_host_tools),
                 pinned_host_tools: settings.sidebar_ui.pinned_host_tools.clone(),
+                host_tools_layout: settings.sidebar_ui.host_tools_layout.clone(),
                 navigation_hidden: settings.sidebar_ui.navigation_hidden,
                 tools_hidden: settings.sidebar_ui.tools_hidden,
                 navigation_floating: settings.sidebar_ui.navigation_floating,
@@ -365,6 +381,9 @@ impl BrowserPreferences {
         settings.onboarding_disclaimer_accepted = self.disclaimer_accepted;
         settings.ai.enabled = self.ai_enabled;
         settings.ai.enabled_confirmed = self.ai_confirmed;
+        if let Some(show_outline) = self.ai_show_conversation_outline {
+            settings.ai.show_conversation_outline = show_outline;
+        }
         settings.appearance.theme = self.appearance.theme;
         settings.appearance.manual_scheme = self.appearance.manual_scheme;
         settings.appearance.follow_system_appearance = self.appearance.follow_system_appearance;
@@ -445,6 +464,7 @@ impl BrowserPreferences {
             settings.sidebar_ui.group_host_tools = grouped;
         }
         settings.sidebar_ui.pinned_host_tools = self.sidebar_ui.pinned_host_tools;
+        settings.sidebar_ui.host_tools_layout = self.sidebar_ui.host_tools_layout;
         settings.sidebar_ui.navigation_hidden = self.sidebar_ui.navigation_hidden;
         settings.sidebar_ui.tools_hidden = self.sidebar_ui.tools_hidden;
         settings.sidebar_ui.navigation_floating = self.sidebar_ui.navigation_floating;
@@ -472,6 +492,14 @@ impl BrowserPreferences {
         settings.sftp.sort_direction = self.sftp.sort_direction;
         settings.sftp.sort_case_sensitive = self.sftp.sort_case_sensitive;
         settings.sftp.sidebar_session_fraction = self.sftp.session_fraction.clamp(0.2, 0.75);
+        settings.sftp.preview_max_size_mb = self
+            .sftp
+            .preview_max_size_mb
+            .clamp(MIN_PREVIEW_MAX_SIZE_MB, MAX_PREVIEW_MAX_SIZE_MB);
+        settings.sftp.local_preview_max_size_mb = self
+            .sftp
+            .local_preview_max_size_mb
+            .clamp(MIN_PREVIEW_MAX_SIZE_MB, MAX_PREVIEW_MAX_SIZE_MB);
     }
 
     pub fn complete_onboarding(&mut self, enable_ai: bool) {

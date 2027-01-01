@@ -193,7 +193,8 @@
       "help": "Hilfe & Info",
       "keybindings": "Tastenkürzel",
       "graphics": "Grafik",
-      "network": "Netzwerk & Zugriff"
+      "network": "Netzwerk & Zugriff",
+      "themes": "Themes"
     },
     "vault": {
       "title": "Tresor für Zugangsdaten",
@@ -366,7 +367,12 @@
       "privacy_redact_terminal_endpoints": "IPs und E-Mails in der Terminalausgabe schwärzen",
       "privacy_mask_dashboard_names": "Hostnamen im Dashboard schwärzen",
       "privacy_mask_sftp_files": "Dateinamen und Pfade in SFTP schwärzen",
-      "privacy_mask_local_files": "Dateinamen und Pfade im lokalen Dateimanager schwärzen"
+      "privacy_mask_local_files": "Dateinamen und Pfade im lokalen Dateimanager schwärzen",
+      "startup_workspace_restore": "Vorherigen Arbeitsbereich wiederherstellen",
+      "startup_workspace_restore_hint": "Legt fest, ob OxideTerm beim Start die vorherigen Tabs und Split-Layouts wiederherstellt.",
+      "startup_workspace_restore_off": "Aus",
+      "startup_workspace_restore_layout_only": "Tab-Layout wiederherstellen (bei Bedarf verbinden)",
+      "startup_workspace_restore_and_reconnect": "Wiederherstellen und automatisch verbinden"
     },
     "terminal": {
       "timestamp_hover": "Ortszeit beim Darüberfahren anzeigen",
@@ -981,10 +987,13 @@
       "command_bar_focus_handoff_advanced": "Benutzerdefinierte Befehle",
       "command_bar_focus_handoff_advanced_hint": "Oben nicht aufgeführte ausführbare Namen durch Leerzeichen oder Kommas getrennt eintragen.",
       "command_marks": "Befehlsmarken",
+      "command_marks_highlight": "Befehlsbereiche hervorheben",
+      "command_marks_detect": "Befehlsgrenzen automatisch erkennen",
+      "command_marks_detect_hint": "Ohne Shell-Integration werden Befehle aus Eingabe und Echo abgeleitet. Die Erkennung kann ungenau sein.",
       "command_marks_hint": "Befehlsbereiche beim Darüberfahren oder Auswählen hervorheben.",
-      "command_folding": "Befehlsausgaben einklappen",
-      "command_folding_hint": "Links Schaltflächen zum Einklappen abgeschlossener Befehlsausgaben anzeigen. Benötigt eine Zeichenspalte.",
-      "command_marks_hover_actions": "Hover-Aktionen",
+      "command_folding": "Befehlsmarkierungen am Rand anzeigen",
+      "command_folding_hint": "Bereiche links anzeigen. Klicken, um die Ausgabe ein- oder auszuklappen.",
+      "command_marks_hover_actions": "Befehlsleiste bei Auswahl anzeigen",
       "command_marks_hover_actions_hint": "Aktionen zum Kopieren und Einklappen der Ausgabe neben dem ausgewählten Befehl anzeigen.",
       "gpu_canvas_experiments": "WebGPU-Canvas-Experimente",
       "gpu_canvas_experiments_hint": "Experimentelle GPU-gestützte Visualisierungen. Ersetzt nicht den Terminal-Renderer.",
@@ -1046,7 +1055,13 @@
       "session_log_size_limit_policy": "Bei Erreichen der maximalen Dateigröße",
       "session_log_size_limit_policy_hint": "Aufzeichnung anhalten oder automatisch in eine neue nummerierte .log-Datei aufteilen, wenn das Größenlimit erreicht wird.",
       "session_log_size_limit_policy_stop": "Aufzeichnung anhalten",
-      "session_log_size_limit_policy_rotate": "In neue Datei aufteilen"
+      "session_log_size_limit_policy_rotate": "In neue Datei aufteilen",
+      "font_custom": "Benutzerdefinierter Schriftstapel...",
+      "font_group_builtin": "Integriert",
+      "font_group_system": "Systemschriften",
+      "font_search_placeholder": "Schriften suchen...",
+      "font_no_matches": "Keine passenden Schriften",
+      "command_marks_outline": "Befehlsübersicht anzeigen"
     },
     "appearance": {
       "mode": "Darstellungsmodus",
@@ -1145,6 +1160,7 @@
       "frosted_glass_native_hint": "Verwendet nach Möglichkeit den nativen Glaseffekt des Systems",
       "frosted_glass_effective_mode": "Aktiv:",
       "frosted_glass_status_active": "Nativer Glaseffekt ist aktiv.",
+      "frosted_glass_status_transparent": "Der Hintergrund ist transparent. Die Unschärfe hängt von der Systemunterstützung und Ihren Einstellungen ab.",
       "frosted_glass_status_fallback": "Nativer Glaseffekt ist nicht verfügbar; der App-Fallback wird verwendet.",
       "frosted_glass_status_unsupported": "Nativer Glaseffekt ist nicht verfügbar; ein Vollfarben-Fallback wird verwendet.",
       "frosted_glass_status_profile_disabled": "Der Milchglas-Effekt ist durch das aktive Renderprofil deaktiviert.",
@@ -1316,6 +1332,15 @@
         "mobaxterm_passwords_decrypt_failed": "MobaXterm-Passwörter konnten aus dieser Datei nicht entschlüsselt werden.",
         "mobaxterm_passwords_unmatched": "MobaXterm-Passwörter wurden entschlüsselt, keines passte jedoch zu den importierten SSH-Sitzungen.",
         "mobaxterm_passwords_partial_failed": "Einige MobaXterm-Passwörter konnten nicht entschlüsselt werden und wurden übersprungen.",
+        "windterm_hint": "Wählen Sie WindTerm user.sessions oder einen WindTerm-Profilordner (mit user.config). Geben Sie das Masterpasswort ein, falls gespeicherte Zugangsdaten geschützt sind.",
+        "windterm_master_password": "Masterpasswort (optional, für verschlüsselte WindTerm-Profile)",
+        "windterm_passwords_matched_one": "Gespeicherte Zugangsdaten für {{count}} Verbindung zugeordnet.",
+        "windterm_passwords_matched": "Gespeicherte Zugangsdaten für {{count}} Verbindungen zugeordnet.",
+        "windterm_master_password_required": "Dieses WindTerm-Profil schützt gespeicherte Zugangsdaten mit einem Masterpasswort. Geben Sie es ein und aktualisieren Sie die Vorschau, oder lassen Sie das Feld leer, um nur Hosts zu importieren.",
+        "windterm_master_password_invalid": "WindTerm-Zugangsdaten konnten nicht entschlüsselt werden. Prüfen Sie das Masterpasswort und versuchen Sie es erneut.",
+        "windterm_profile_config_missing": "user.config wurde neben user.sessions nicht gefunden. Wählen Sie den WindTerm-Profilordner oder fügen Sie user.config hinzu, um Zugangsdaten zu entschlüsseln.",
+        "windterm_passwords_decrypt_failed": "WindTerm-Zugangsdaten konnten aus diesem Profil nicht entschlüsselt werden.",
+        "windterm_passwords_partial_failed": "Einige WindTerm-Zugangsdaten konnten nicht entschlüsselt werden und wurden übersprungen.",
         "xterminal_hint": "Den Export aus der SSH-Liste von XTerminal als Textdatei speichern. Zum Kopieren eines privaten Schlüssels die Exportdatei und die Schlüsseldatei gemeinsam auswählen.",
         "xterminal_key_path": "Nur der Schlüsselpfad wird gespeichert. Zum Kopieren des Schlüssels auch die Schlüsseldatei auswählen.",
         "xterminal_key_missing": "Privater Schlüssel fehlt. Diese Verbindung einzeln exportieren und die Textdatei zusammen mit der zugehörigen Schlüsseldatei auswählen.",
@@ -1530,7 +1555,18 @@
         "filesystems_interval": "Dateisysteme",
         "filesystems_interval_hint": "Optionales Auto-Aktualisierungsintervall, solange der Bereich Dateisysteme sichtbar ist.",
         "manual": "Manuell",
-        "seconds": "Alle {{seconds}} s"
+        "seconds": "Alle {{seconds}} s",
+        "layout_title": "Sichtbarkeit & Gruppierung",
+        "group_n": "Gruppe {{index}}",
+        "add_group": "Neue Gruppe",
+        "reset_layout": "Standard wiederherstellen",
+        "empty_group": "Leere Gruppe — Werkzeuge hierher verschieben",
+        "hidden_tools": "Ausgeblendete Werkzeuge (zum Einblenden klicken)",
+        "hide_tool": "Werkzeug ausblenden",
+        "move_up": "Nach oben",
+        "move_down": "Nach unten",
+        "move_prev_group": "In vorherige Gruppe verschieben",
+        "move_next_group": "In nächste Gruppe verschieben"
       },
       "idle_timeout": {
         "title": "SSH-Hintergrundverbindungen",
@@ -1945,7 +1981,8 @@
       "tool_policy_read_conversation_transcript": "Komprimierten Verlauf des aktuellen Gesprächs lesen",
       "tool_policy_read_other_conversation": "Andere Gespräche auflisten und lesen",
       "tool_policy_send_conversation_message": "Nachrichten an andere Gespräche senden",
-      "page_mcp": "MCP"
+      "page_mcp": "MCP",
+      "conversation_outline": "Gesprächsübersicht anzeigen"
     },
     "sftp": {
       "auto_open_on_connect": "SFTP bei SSH-Verbindung automatisch öffnen",
@@ -1972,6 +2009,8 @@
       "concurrent": "Maximale gleichzeitige Übertragungen",
       "concurrent_hint": "Maximale gleichzeitige Dateiübertragungen (1-10)",
       "directory_parallelism": "Parallelität für Ordnerübertragungen",
+      "preview_max_size": "SFTP-Vorschaugrößenlimit",
+      "local_preview_max_size": "Lokales Vorschaugrößenlimit",
       "directory_parallelism_hint": "Anzahl der Dateien, die beim rekursiven Hoch- oder Herunterladen von Ordnern gleichzeitig übertragen werden. Diese Parallelität bleibt auch bei aktivierter Geschwindigkeitsbegrenzung erhalten.",
       "bandwidth": "Bandbreitenlimitierung",
       "bandwidth_hint": "Begrenzt die Upload-/Download-Geschwindigkeit pro Übertragung. Parallele Aufgaben einer Ordnerübertragung teilen sich dieses Limit.",
@@ -2805,6 +2844,16 @@
       "testing": "Test läuft...",
       "test_success": "Verbunden in {{elapsed}} ms",
       "test_error": "Test fehlgeschlagen: {{error}}"
+    },
+    "themes": {
+      "title": "Themes",
+      "description": "App- und Terminal-Farbthemes durchsuchen, ansehen und anpassen.",
+      "filter_all": "Alle",
+      "match_app": "An App anpassen",
+      "empty_custom": "Noch keine eigenen Themes.",
+      "filter_classic": "Klassisch",
+      "filter_mineral": "Mineral",
+      "filter_poetic": "Poetisch"
     }
   },
   "terminal": {

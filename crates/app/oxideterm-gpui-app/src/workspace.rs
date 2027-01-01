@@ -83,11 +83,11 @@ mod terminal_entity;
 mod terminal_git;
 mod terminal_project;
 mod terminal_triggers_runtime;
-mod version_migration;
 mod virtual_list;
 mod window_intent;
 mod window_registry;
 mod window_shell;
+mod workspace_layout;
 mod zen_exit;
 
 use std::{
@@ -102,10 +102,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use self::{
-    sidebar::{ContextSidebarPanel, ContextSidebarTool},
-    version_migration::VersionMigrationState,
-};
+use self::sidebar::{ContextSidebarPanel, ContextSidebarTool};
 use anyhow::Result;
 use gpui::{
     Animation, AnimationExt, AnyElement, AnyWindowHandle, App, Bounds, ClipboardItem, Context,
@@ -412,6 +409,7 @@ pub(crate) struct WorkspaceApp {
     pending_auto_close_terminal_sessions: HashSet<TerminalSessionId>,
     auto_close_terminal_sessions_scheduled: bool,
     tab_host: Entity<tabs::WorkspaceTabHostEntity>,
+    workspace_layout: workspace_layout::WorkspaceLayoutState,
     _tab_host_subscription: Subscription,
     search: actions::TerminalSearchState,
     terminal_recording_menu_open: bool,
@@ -445,7 +443,6 @@ pub(crate) struct WorkspaceApp {
     palette_surface:
         Entity<oxideterm_gpui_shell::palette::ShellPalette<command_palette::PaletteAction>>,
     _command_palette_observation: Subscription,
-    version_migration: VersionMigrationState,
     modern_ui_prompt_open: bool,
     modern_ui_prompt_initial_style: oxideterm_settings::UiStyle,
     onboarding: OnboardingState,
@@ -659,6 +656,9 @@ struct MermaidZoomState {
 impl WorkspaceApp {
     fn localized_markdown_options(&self) -> MarkdownOptions {
         let mut options = MarkdownOptions::from_theme(&self.tokens);
+        options.body_font_family =
+            settings_ui_font_family(&self.settings_store.settings().appearance.ui_font_family)
+                .to_string();
         options.mermaid_error_prefix = self.i18n.t("markdown.mermaid_unsupported");
         options.mermaid_expand_label = self.i18n.t("markdown.mermaid_expand");
         options.mermaid_loading_label = self.i18n.t("markdown.mermaid_loading");

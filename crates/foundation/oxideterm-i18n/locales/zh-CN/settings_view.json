@@ -192,7 +192,8 @@
       "help": "帮助与关于",
       "keybindings": "快捷键",
       "graphics": "图形",
-      "network": "网络与外部访问"
+      "network": "网络与外部访问",
+      "themes": "主题"
     },
     "vault": {
       "title": "凭据保险库",
@@ -365,7 +366,12 @@
       "privacy_redact_terminal_endpoints": "终端输出实时遮罩 IP 与邮箱",
       "privacy_mask_dashboard_names": "隐私模式下遮罩 Dashboard 中的名称",
       "privacy_mask_sftp_files": "隐私模式下遮罩 SFTP 的文件名与路径",
-      "privacy_mask_local_files": "隐私模式下遮罩本地文件管理器的文件名与路径"
+      "privacy_mask_local_files": "隐私模式下遮罩本地文件管理器的文件名与路径",
+      "startup_workspace_restore": "启动时恢复工作区",
+      "startup_workspace_restore_hint": "选择启动 OxideTerm 时是否恢复上次打开的标签页与分屏布局。",
+      "startup_workspace_restore_off": "不恢复",
+      "startup_workspace_restore_layout_only": "恢复标签布局（按需连接）",
+      "startup_workspace_restore_and_reconnect": "恢复并自动重连"
     },
     "terminal": {
       "timestamp_hover": "悬停显示本地时间",
@@ -979,10 +985,13 @@
       "command_bar_focus_handoff_advanced": "自定义命令",
       "command_bar_focus_handoff_advanced_hint": "添加上方未列出的可执行文件名，并用空格或逗号分隔。",
       "command_marks": "命令标记",
+      "command_marks_highlight": "高亮命令范围",
+      "command_marks_detect": "自动推断命令边界",
+      "command_marks_detect_hint": "缺少 Shell 集成时，根据终端输入和回显识别命令，结果可能不准确。",
       "command_marks_hint": "在悬停或选中时高亮命令范围。",
-      "command_folding": "命令折叠",
-      "command_folding_hint": "在左侧显示折叠按钮，可收起已结束命令的输出。占用一列字符宽度。",
-      "command_marks_hover_actions": "悬停操作",
+      "command_folding": "显示命令指示线",
+      "command_folding_hint": "在左侧显示命令范围，点击可折叠或展开输出。",
+      "command_marks_hover_actions": "显示命令操作栏",
       "command_marks_hover_actions_hint": "在选中命令旁显示复制和折叠输出操作。",
       "gpu_canvas_experiments": "WebGPU Canvas 实验",
       "gpu_canvas_experiments_hint": "启用实验性 GPU 可视化。不替换主终端渲染器。",
@@ -1044,7 +1053,13 @@
       "session_log_size_limit_policy": "达到最大文件大小时",
       "session_log_size_limit_policy_hint": "当前日志文件达到单文件上限时，停止记录或自动切分为带序号的新 .log 文件继续记录。",
       "session_log_size_limit_policy_stop": "停止记录",
-      "session_log_size_limit_policy_rotate": "自动切分新文件"
+      "session_log_size_limit_policy_rotate": "自动切分新文件",
+      "font_custom": "自定义字体栈...",
+      "font_group_builtin": "内置字体",
+      "font_group_system": "系统字体",
+      "font_search_placeholder": "搜索字体...",
+      "font_no_matches": "未找到匹配字体",
+      "command_marks_outline": "显示命令大纲"
     },
     "appearance": {
       "mode": "外观模式",
@@ -1128,8 +1143,8 @@
       "use_system_titlebar_hint": "仅限 Linux。由桌面环境绘制原生标题栏与窗口按钮；若合成器不支持服务端装饰，则自动回退为内置标题栏。",
       "show_window_titlebar": "显示窗口标题栏",
       "show_window_titlebar_hint": "仅限 Linux。平铺式合成器可关闭此项；移动、缩放或关闭窗口时请使用合成器快捷键。",
-      "window_opacity": "窗口透明度",
-      "window_opacity_hint": "调节整个应用窗口的透明度。降低后文字也会变淡；部分 Linux 桌面环境可能不支持。",
+      "window_opacity": "窗口不透明度",
+      "window_opacity_hint": "调节整个应用窗口的不透明度。降低后文字也会变淡（包括毛玻璃模糊背景）；部分 Linux 桌面环境可能不支持。",
       "animation": "动画速度",
       "animation_hint": "控制过渡和动画速度",
       "animation_off": "关闭",
@@ -1143,6 +1158,7 @@
       "frosted_glass_native_hint": "可用时使用系统原生毛玻璃",
       "frosted_glass_effective_mode": "实际生效：",
       "frosted_glass_status_active": "原生毛玻璃已启用。",
+      "frosted_glass_status_transparent": "背景已设为透明，模糊效果取决于系统支持和当前设置。",
       "frosted_glass_status_fallback": "原生毛玻璃不可用，正在使用应用内降级效果。",
       "frosted_glass_status_unsupported": "原生毛玻璃不可用，正在使用纯色降级。",
       "frosted_glass_status_profile_disabled": "当前渲染配置已禁用毛玻璃效果。",
@@ -1307,6 +1323,14 @@
         "mobaxterm_passwords_decrypt_failed": "无法从此文件中解密 MobaXterm 密码。",
         "mobaxterm_passwords_unmatched": "已解密 MobaXterm 密码，但未匹配到任何已导入的 SSH 会话。",
         "mobaxterm_passwords_partial_failed": "部分 MobaXterm 密码未能解密，已跳过。",
+        "windterm_hint": "选择 WindTerm 的 user.sessions 文件或包含 user.config 的配置目录。如已设置主密码，请填写主密码以导入账号与密码。",
+        "windterm_master_password": "主密码（可选，用于解密受保护的 WindTerm 配置）",
+        "windterm_passwords_matched": "已为 {{count}} 个连接匹配到已保存凭据。",
+        "windterm_master_password_required": "此 WindTerm 配置使用主密码保护已保存凭据。输入主密码并重新预览即可导入密码，留空则仅导入主机信息。",
+        "windterm_master_password_invalid": "无法解密 WindTerm 已保存凭据，请核对主密码后重试。",
+        "windterm_profile_config_missing": "未在 user.sessions 旁找到 user.config。请选择 WindTerm 配置目录或同时添加 user.config 以解密已保存凭据。",
+        "windterm_passwords_decrypt_failed": "无法从此 WindTerm 配置解密已保存凭据。",
+        "windterm_passwords_partial_failed": "部分 WindTerm 已保存凭据解密失败，已跳过。",
         "xterminal_hint": "将 XTerminal 的 SSH 连接导出为文本文件。要将私钥存入 OxideTerm，请同时选择导出文件和原私钥文件。",
         "xterminal_key_path": "只会保存私钥路径。同时选择原私钥文件即可将私钥存入 OxideTerm。",
         "xterminal_key_missing": "缺少私钥。请单独导出此连接，再同时选择导出文件和对应的私钥。",
@@ -1515,7 +1539,18 @@
         "filesystems_interval": "文件系统",
         "filesystems_interval_hint": "文件系统面板可见时的可选自动轮询间隔。",
         "manual": "手动",
-        "seconds": "每 {{seconds}} 秒"
+        "seconds": "每 {{seconds}} 秒",
+        "layout_title": "显示与分组",
+        "group_n": "第 {{index}} 组",
+        "add_group": "新建分组",
+        "reset_layout": "恢复默认",
+        "empty_group": "空分组，可将工具移入此处",
+        "hidden_tools": "已隐藏工具（点击恢复显示）",
+        "hide_tool": "隐藏工具",
+        "move_up": "上移",
+        "move_down": "下移",
+        "move_prev_group": "移至上一组",
+        "move_next_group": "移至下一组"
       },
       "idle_timeout": {
         "title": "后台 SSH 连接",
@@ -1923,7 +1958,8 @@
       "tool_policy_read_conversation_transcript": "读取当前对话被压缩前的历史原文",
       "tool_policy_read_other_conversation": "检索并读取其他历史对话",
       "tool_policy_send_conversation_message": "向其他对话发送消息",
-      "page_mcp": "MCP"
+      "page_mcp": "MCP",
+      "conversation_outline": "显示对话大纲"
     },
     "sftp": {
       "auto_open_on_connect": "SSH 连接时自动打开 SFTP",
@@ -1950,6 +1986,8 @@
       "concurrent": "最大并发传输数",
       "concurrent_hint": "同时传输的最大文件数 (1-10)",
       "directory_parallelism": "目录传输并行度",
+      "preview_max_size": "SFTP 预览大小上限",
+      "local_preview_max_size": "本地预览大小上限",
       "directory_parallelism_hint": "递归上传或下载目录时，同时传输的文件数。开启限速后仍会保持该并行度。",
       "bandwidth": "带宽限制",
       "bandwidth_hint": "限制每项上传/下载任务的速度。同一目录任务中的并行工作线程共享该限速。",
@@ -2781,6 +2819,16 @@
       "testing": "测试中...",
       "test_success": "已连接，用时 {{elapsed}} ms",
       "test_error": "测试失败：{{error}}"
+    },
+    "themes": {
+      "title": "主题",
+      "description": "浏览、实时预览并自定义应用与终端配色主题。",
+      "filter_all": "全部",
+      "match_app": "跟随应用主题",
+      "empty_custom": "暂无自定义主题。",
+      "filter_classic": "经典",
+      "filter_mineral": "矿物",
+      "filter_poetic": "意境"
     }
   },
   "terminal": {

@@ -233,6 +233,9 @@
       "actions": "Akcje zaznaczenia polecenia",
       "copy": "Kopiuj",
       "copy_title": "Kopiuj wyjście",
+      "copied": "Skopiowano",
+      "no_output": "Brak danych",
+      "copy_failed": "Błąd kopiowania",
       "copy_command": "Kopiuj polecenie",
       "copy_command_and_output": "Kopiuj polecenie i wyjście",
       "copy_options": "Opcje kopiowania",
@@ -244,6 +247,8 @@
       "find": "Znajdź...",
       "manage_triggers": "Zarządzaj wyzwalaczami tej sesji...",
       "select_command": "Zaznacz polecenie",
+      "collapse": "Zwiń",
+      "expand": "Rozwiń",
       "collapse_output": "Zwiń wyjście",
       "expand_output": "Rozwiń wyjście",
       "folded_output_one": "Zwinięto {{count}} wiersz wyjścia",
@@ -810,10 +815,18 @@
       "emulation_submenu": "Tryb terminala",
       "emulation_live_section": "Lokalna emulacja (na żywo)",
       "term_reconnect_section": "TERM (po ponownym połączeniu)",
-      "term_reconnect_apply": "Połącz ponownie, aby zastosować TERM"
+      "term_reconnect_apply": "Połącz ponownie, aby zastosować TERM",
+      "command_outline": "Konspekt poleceń"
     },
     "encoding_hint": {
       "detected": "Wykryto wyjście inne niż UTF-8"
+    },
+    "outline": {
+      "title": "Konspekt poleceń",
+      "filter_all": "Wszystkie",
+      "filter_failed": "Błędy",
+      "filter_running": "W toku",
+      "empty_command": "(Polecenie)"
     }
   },
   "search": {

@@ -21,6 +21,7 @@ image.workspace = true
 oxideterm-ai.workspace = true
 oxideterm-audit.workspace = true
 oxideterm-connections.workspace = true
+oxideterm-db-core.workspace = true
 oxideterm-discovery.workspace = true
 oxideterm-editor-syntax.workspace = true
 oxideterm-environment.workspace = true
@@ -42,6 +43,7 @@ oxideterm-settings.workspace = true
 oxideterm-ssh.workspace = true
 oxideterm-theme.workspace = true
 oxideterm-workspace = { workspace = true, default-features = true }
+self_cell = "1.2.2"
 serde.workspace = true
 serde_json.workspace = true
 tokio-util.workspace = true

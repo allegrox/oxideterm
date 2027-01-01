@@ -157,6 +157,7 @@ pub struct PaneTree<'a> {
     pub i18n: &'a I18n,
     pub header_background: Rgba,
     pub divider: Rgba,
+    pub canvas_tint: Option<Rgba>,
 }
 
 pub fn split_ratio_badge(tokens: &ThemeTokens, first_pct: f32, second_pct: f32) -> gpui::Div {
@@ -189,14 +190,29 @@ pub fn split_ratio_badge(tokens: &ThemeTokens, first_pct: f32, second_pct: f32) 
         .child(format!("{first}% · {second}%"))
 }
 
+fn inactive_pane_dim_veil_rgba(tokens: &ThemeTokens) -> u32 {
+    if tokens.ui.is_light() {
+        // Subtle neutral recess on light panes so inactive backgrounds separate
+        // clearly even when mostly empty, without washing out dark text.
+        return 0x0000_0016;
+    }
+    let bg = tokens.terminal.background;
+    let max_channel = ((bg >> 16) & 0xff).max((bg >> 8) & 0xff).max(bg & 0xff);
+    if max_channel <= 0x10 {
+        // Pitch-black / OLED themes have no headroom to darken further; lift
+        // slightly toward the elevated surface so inactive panes stay distinct.
+        return (tokens.ui.bg_elevated << 8) | 0x38;
+    }
+    // Darken unfocused dark panes evenly (~22%) so both empty backgrounds and
+    // foreground text recede together instead of only fading foreground text.
+    0x0000_0038
+}
+
 pub fn inactive_pane_dim_scrim(tokens: &ThemeTokens) -> gpui::Div {
-    // Paint a non-occluding scrim over unfocused split panes so clicking
-    // anywhere inside immediately transfers focus without blocking input.
-    div().absolute().inset_0().bg(rgba(if tokens.ui.is_light() {
-        0x0000000d
-    } else {
-        0x00000022
-    }))
+    div()
+        .absolute()
+        .inset_0()
+        .bg(rgba(inactive_pane_dim_veil_rgba(tokens)))
 }
 
 /// Privacy blur curtain rendered over inactive panes or the active viewport
@@ -632,11 +648,22 @@ impl PaneTree<'_> {
                                 && drag.handle_index == index
                                 && drag.direction == direction
                         });
+                        // Glass canvases tint only the handle strip; pane bodies keep their
+                        // own base tint so overlapping fills never compound alpha.
                         let handle_bg = if active_drag {
                             rgba((self.tokens.ui.accent << 8) | SPLIT_HANDLE_ACTIVE_BG_ALPHA)
                         } else {
-                            rgba(0x00000000)
+                            self.canvas_tint.unwrap_or(rgba(0x00000000))
                         };
+                        let handle_hover_bg =
+                            (active_drag || self.canvas_tint.is_none()).then(|| {
+                                let alpha = if active_drag {
+                                    SPLIT_HANDLE_ACTIVE_BG_ALPHA
+                                } else {
+                                    SPLIT_HANDLE_HOVER_BG_ALPHA
+                                };
+                                rgba((self.tokens.ui.accent << 8) | alpha)
+                            });
                         let line_color = if active_drag {
                             rgba((self.tokens.ui.accent << 8) | SPLIT_HANDLE_ACTIVE_LINE_ALPHA)
                         } else {
@@ -708,14 +735,8 @@ impl PaneTree<'_> {
                             .justify_center()
                             .group(handle_group)
                             .bg(handle_bg)
-                            .hover({
-                                let accent = self.tokens.ui.accent;
-                                let hover_bg_alpha = if active_drag {
-                                    SPLIT_HANDLE_ACTIVE_BG_ALPHA
-                                } else {
-                                    SPLIT_HANDLE_HOVER_BG_ALPHA
-                                };
-                                move |style| style.bg(rgba((accent << 8) | hover_bg_alpha))
+                            .when_some(handle_hover_bg, |handle, bg| {
+                                handle.hover(move |style| style.bg(bg))
                             })
                             .on_mouse_down(
                                 MouseButton::Left,

@@ -60,6 +60,7 @@ pub(crate) const TERMINAL_DELETE_SEQUENCE: TerminalDeleteSequence =
 pub(crate) const TERMINAL_BIDI_ENABLED: bool = true;
 pub(crate) const TERMINAL_COMMAND_MARKS_ENABLED: bool = true;
 pub(crate) const TERMINAL_COMMAND_MARKS_SHOW_HOVER_ACTIONS: bool = true;
+pub(crate) const TERMINAL_COMMAND_MARKS_SHOW_OUTLINE: bool = true;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TerminalBellStyle {
@@ -208,8 +209,9 @@ pub struct TerminalUiPreferences {
     pub command_marks_enabled: bool,
     pub command_folding_enabled: bool,
     pub command_marks_user_input_observed: bool,
-    pub command_marks_heuristic_detection: bool,
+    pub auto_detect_command_boundaries: bool,
     pub command_marks_show_hover_actions: bool,
+    pub command_marks_show_outline: bool,
     pub command_history: SharedTerminalCommandHistory,
     pub terminal_encoding: TerminalEncoding,
     pub emulation_mode: oxideterm_terminal::TerminalEmulationMode,
@@ -220,6 +222,7 @@ pub struct TerminalUiPreferences {
     pub render_policy: EffectiveRenderPolicy,
     pub background: Option<TerminalBackgroundPreferences>,
     pub transparent_background: bool,
+    pub workbench_canvas_tint: bool,
     pub processing_failed_message: String,
     pub function_key_prompt: [String; 3],
     pub reconnect_label: String,
@@ -378,8 +381,9 @@ impl Default for TerminalUiPreferences {
             command_marks_enabled: TERMINAL_COMMAND_MARKS_ENABLED,
             command_folding_enabled: false,
             command_marks_user_input_observed: false,
-            command_marks_heuristic_detection: false,
+            auto_detect_command_boundaries: false,
             command_marks_show_hover_actions: TERMINAL_COMMAND_MARKS_SHOW_HOVER_ACTIONS,
+            command_marks_show_outline: TERMINAL_COMMAND_MARKS_SHOW_OUTLINE,
             command_history: SharedTerminalCommandHistory::default(),
             terminal_encoding: TerminalEncoding::Utf8,
             emulation_mode: oxideterm_terminal::TerminalEmulationMode::Auto,
@@ -390,6 +394,7 @@ impl Default for TerminalUiPreferences {
             render_policy: EffectiveRenderPolicy::quality(),
             background: None,
             transparent_background: false,
+            workbench_canvas_tint: false,
             function_key_prompt: Default::default(),
             processing_failed_message:
                 "Terminal processing stopped. Reconnect this session to continue.".into(),
@@ -421,10 +426,7 @@ pub(crate) enum TerminalRenderTier {
 }
 
 impl TerminalRenderTier {
-    pub(crate) fn localized_label<'a>(
-        self,
-        labels: &'a TerminalPerformanceOverlayLabels,
-    ) -> &'a str {
+    pub(crate) fn localized_label(self, labels: &TerminalPerformanceOverlayLabels) -> &str {
         match self {
             Self::Boost => &labels.tier_boost,
             Self::Normal => &labels.tier_normal,
@@ -605,6 +607,7 @@ pub struct TerminalNotice {
 pub struct TerminalAutosuggestLabels {
     pub selection_shortcut: Option<String>,
     pub history_source: String,
+    pub quick_command_source: String,
     pub navigation_hint: String,
     pub dismiss_hint: String,
 }
@@ -614,6 +617,7 @@ impl Default for TerminalAutosuggestLabels {
         Self {
             selection_shortcut: None,
             history_source: "history".to_string(),
+            quick_command_source: "quick".to_string(),
             navigation_hint: "{{select}} select · {{run}} run · Click fill".into(),
             dismiss_hint: "{{dismiss}} close · {{remove}} remove".into(),
         }
@@ -631,6 +635,9 @@ pub struct TerminalCommandSelectionLabels {
     pub copy_all: String,
     pub copy_all_shortcut: Option<String>,
     pub copy_title: String,
+    pub copied: String,
+    pub no_output: String,
+    pub copy_failed: String,
     pub copy_command: String,
     pub copy_command_and_output: String,
     pub copy_options: String,
@@ -673,6 +680,9 @@ impl Default for TerminalCommandSelectionLabels {
             copy_all: "Copy All".to_string(),
             copy_all_shortcut: None,
             copy_title: i18n.t("terminal.command_selection.copy_title"),
+            copied: i18n.t("terminal.command_selection.copied"),
+            no_output: i18n.t("terminal.command_selection.no_output"),
+            copy_failed: i18n.t("terminal.command_selection.copy_failed"),
             copy_command: i18n.t("terminal.command_selection.copy_command"),
             copy_command_and_output: i18n.t("terminal.command_selection.copy_command_and_output"),
             copy_options: i18n.t("terminal.command_selection.copy_options"),
@@ -1103,6 +1113,7 @@ pub(crate) struct TerminalUiSettings {
     pub(crate) command_marks_enabled: bool,
     pub(crate) command_marks_user_input_observed: bool,
     pub(crate) command_marks_show_hover_actions: bool,
+    pub(crate) command_marks_show_outline: bool,
 }
 
 impl TerminalUiSettings {
@@ -1134,11 +1145,11 @@ impl TerminalUiSettings {
             bidi_enabled: preferences.bidi_enabled,
             current_directory_awareness_enabled: preferences.current_directory_awareness_enabled,
             command_marks_enabled: preferences.command_marks_enabled,
-            // Tauri wires manual input through an autosuggest recorder fallback;
-            // GPUI enables the same user-visible fallback whenever marks are on.
+            // Only transports outside local/SSH PTYs still use the legacy manual fallback.
             command_marks_user_input_observed: preferences.command_marks_user_input_observed
                 || preferences.command_marks_enabled,
             command_marks_show_hover_actions: preferences.command_marks_show_hover_actions,
+            command_marks_show_outline: preferences.command_marks_show_outline,
         }
     }
 }

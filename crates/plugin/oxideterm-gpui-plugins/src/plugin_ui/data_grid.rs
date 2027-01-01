@@ -13,7 +13,7 @@ use crate::plugin_host::{
 use gpui::{App, AppContext, Entity, SharedString, Subscription};
 use oxideterm_gpui_datagrid::{
     DataGridAlign, DataGridCell, DataGridColumn, DataGridEvent, DataGridLabels, DataGridSnapshot,
-    DataGridSort, DataGridSortDirection, DataGridView,
+    DataGridSort, DataGridSortDirection, DataGridSource, DataGridView,
 };
 use serde_json::{Value, json};
 use std::{
@@ -58,6 +58,65 @@ fn grid_column(
             _ => DataGridAlign::Left,
         },
         sortable: enabled && definition.and_then(|d| d.sortable).unwrap_or(true),
+        is_primary_key: false,
+        is_foreign_key: false,
+        is_unique: false,
+        not_null: false,
+        fk_display: None,
+        fk_target: None,
+        editable: false,
+    }
+}
+
+// Resolve a nested control once. The owner keeps the borrowed row slice valid
+// through background copy/measurement without changing the manifest API.
+struct GridRows<'a> {
+    rows: &'a [Value],
+    field: Option<&'a str>,
+    key_index: Option<usize>,
+}
+
+self_cell::self_cell!(
+    struct PluginCells {
+        owner: Arc<NativePluginDeclarativeUiSchema>,
+        #[covariant]
+        dependent: GridRows,
+    }
+);
+
+fn find_control<'a>(
+    controls: &'a [NativePluginDeclarativeUiControl],
+    target: &NativePluginDeclarativeUiControl,
+) -> Option<&'a NativePluginDeclarativeUiControl> {
+    for control in controls {
+        if std::ptr::eq(control, target) {
+            return Some(control);
+        }
+        if let Some(found) = find_control(&control.children, target) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+impl DataGridSource for PluginCells {
+    fn row_count(&self) -> usize {
+        self.borrow_dependent().rows.len()
+    }
+    fn row_key(&self, row: usize) -> Option<&Value> {
+        let source = self.borrow_dependent();
+        let data = source.rows.get(row)?;
+        data.get(source.field?)
+            .or_else(|| source.key_index.and_then(|i| data.get(i)))
+    }
+    fn cell(&self, row: usize, col: usize, column: &DataGridColumn) -> Option<DataGridCell> {
+        let data = self.borrow_dependent().rows.get(row)?;
+        let value = if data.is_array() {
+            data.get(col)
+        } else {
+            data.get(column.key.as_ref())
+        };
+        Some(DataGridCell::from_json(value.unwrap_or(&Value::Null)))
     }
 }
 
@@ -100,32 +159,22 @@ impl GridSource {
                 .map(|key| grid_column(key, None, enabled))
                 .collect()
         };
-        let source = control.rows.as_deref().unwrap_or_default();
-        let key_index = control.grid_row_key_index();
-        let mut rows = Vec::with_capacity(source.len());
-        let mut row_keys = Vec::with_capacity(source.len());
-        for row in source {
-            let key = control
-                .row_key
-                .as_ref()
-                .and_then(|field| row.get(field))
-                .or_else(|| key_index.and_then(|i| row.get(i)));
-            row_keys.push(key.cloned());
-            rows.push(
-                columns
-                    .iter()
-                    .enumerate()
-                    .map(|(index, column)| {
-                        let value = if row.is_array() {
-                            row.get(index)
-                        } else {
-                            row.get(column.key.as_ref())
-                        };
-                        DataGridCell::from_json(value.unwrap_or(&Value::Null))
-                    })
-                    .collect(),
-            );
-        }
+        let cells = PluginCells::new(schema.clone(), |owner| {
+            let grid = find_control(&owner.controls, control)
+                .or_else(|| {
+                    owner
+                        .sections
+                        .iter()
+                        .find_map(|section| find_control(&section.controls, control))
+                })
+                .expect("the rendered control belongs to this schema");
+            GridRows {
+                rows: grid.rows.as_deref().unwrap_or_default(),
+                field: grid.row_key.as_deref(),
+                key_index: grid.grid_row_key_index(),
+            }
+        });
+        let count = cells.row_count();
         let sort = control.sort_by.as_ref().map(|key| DataGridSort {
             column: key.clone().into(),
             direction: match control.sort_dir.as_deref() {
@@ -136,11 +185,12 @@ impl GridSource {
         Self {
             schema: Arc::downgrade(schema),
             rows_slice: Self::rows_slice(control),
-            counts: format!("{} × {}", rows.len(), columns.len()).into(),
+            counts: format!("{} × {}", count, columns.len()).into(),
             snapshot: Arc::new(DataGridSnapshot {
                 columns,
-                rows,
-                row_keys,
+                rows: Vec::new(),
+                source: Some(Arc::new(cells)),
+                row_keys: Vec::new(),
                 sort,
                 empty_label: control
                     .placeholder
@@ -188,7 +238,16 @@ impl GridSource {
             DataGridEvent::RowSelected { row, key } => self
                 .selectable
                 .then(|| ("select", key.clone().unwrap_or_else(|| json!(row)))),
-            DataGridEvent::CellSelected { .. } => None,
+            DataGridEvent::CopyRequested { .. }
+            | DataGridEvent::EditValidityChanged
+            | DataGridEvent::SelectionCleared
+            | DataGridEvent::CellSelected { .. }
+            | DataGridEvent::CellEdited { .. }
+            | DataGridEvent::ForeignKeyJump { .. }
+            | DataGridEvent::CellContextMenu { .. }
+            | DataGridEvent::HeaderContextMenu { .. }
+            | DataGridEvent::UndoRequested
+            | DataGridEvent::RedoRequested => None,
         }
     }
 }
@@ -235,7 +294,13 @@ impl ControlSurface {
             section_id,
             control.id.as_deref().unwrap_or(&control.kind),
         );
-        let height = control.height.map(|height| height as f32);
+        // Workbench grids with size="fill" and no explicit height fill their
+        // flex parent edge-to-edge; embedded form grids keep a bounded default.
+        let height = if control.size.as_deref() == Some("fill") && control.height.is_none() {
+            None
+        } else {
+            Some(control.height.map_or(340.0, |height| height as f32))
+        };
         self.plugin_entity.update(cx, |plugins, cx| {
             let ui = plugins.ui_state_mut();
             // A frame of an unchanged schema needs neither new context strings nor a draft hash.
@@ -314,14 +379,17 @@ fn grid_events_keep_literal_row_values_and_keys_after_localization() {
     let data = &grid.snapshot;
     assert_eq!(data.columns[0].label.as_ref(), "Email");
     assert_eq!(data.empty_label.as_ref(), "No results");
-    assert_eq!(data.rows[0][0].raw.as_deref(), Some("@email"));
-    assert_eq!(data.row_keys, [Some(json!(42)), Some(json!(73))]);
+    assert_eq!(data.cell(0, 0).unwrap().raw.as_deref(), Some("@email"));
+    assert_eq!(
+        [data.row_key(0).cloned(), data.row_key(1).cloned()],
+        [Some(json!(42)), Some(json!(73))]
+    );
     assert_eq!(
         grid.event(&DataGridEvent::CellActivated {
             row: 1,
             col: 0,
             column_key: data.columns[0].key.clone(),
-            cell: data.rows[1][0].clone(),
+            cell: data.cell(1, 0).unwrap(),
         }),
         Some((
             "activate",
@@ -346,7 +414,7 @@ fn grid_events_keep_literal_row_values_and_keys_after_localization() {
     assert_eq!(
         grid.event(&DataGridEvent::RowSelected {
             row: 0,
-            key: grid.snapshot.row_keys[0].clone()
+            key: grid.snapshot.row_key(0).cloned()
         }),
         Some(("select", json!(0)))
     );

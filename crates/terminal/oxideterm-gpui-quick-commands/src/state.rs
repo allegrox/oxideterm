@@ -71,7 +71,7 @@ impl QuickCommandInput {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct QuickCommandParameterEditorDraft {
     pub name: String,
     pub label: String,
@@ -81,7 +81,7 @@ pub(crate) struct QuickCommandParameterEditorDraft {
     pub required: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct QuickCommandEditorDraft {
     pub id: Option<String>,
     pub name: String,
@@ -339,17 +339,6 @@ pub fn quick_command_input_uses_monospace(input: QuickCommandInput) -> bool {
 pub enum QuickCommandKeyDirection {
     Next,
     Previous,
-}
-
-fn quick_command_highlighted_index(
-    visible_commands: &[CommandRow],
-    highlighted_command: Option<&str>,
-) -> Option<usize> {
-    highlighted_command.and_then(|id| {
-        visible_commands
-            .iter()
-            .position(|command| command.id.as_str() == id)
-    })
 }
 
 pub(crate) fn quick_command_row_signature(command: &QuickCommand) -> u64 {
@@ -788,8 +777,7 @@ impl TerminalQuickCommandsState {
         direction: QuickCommandKeyDirection,
     ) {
         let rows = self.visible_rows(target);
-        let current =
-            quick_command_highlighted_index(&rows, self.store.highlighted_command.as_deref());
+        let current = self.highlight_index(&rows);
         let last = rows.len().saturating_sub(1);
         let index = match direction {
             QuickCommandKeyDirection::Next => current.map_or(0, |i| (i + 1).min(last)),
@@ -798,8 +786,23 @@ impl TerminalQuickCommandsState {
         self.highlight_at(&rows, index);
     }
 
+    fn highlight_index(&self, rows: &[CommandRow]) -> Option<usize> {
+        let id = self.store.highlighted_command.as_deref()?;
+        let mut lists = self.store.lists.borrow_mut();
+        // A pointer hover can change the ID independently of keyboard navigation.
+        if let Some(i) = lists.highlight_hint
+            && rows.get(i).is_some_and(|row| row.id == id)
+        {
+            return Some(i);
+        }
+        lists.highlight_hint = rows.iter().position(|row| row.id == id);
+        lists.highlight_hint
+    }
+
     fn highlight_at(&mut self, rows: &[CommandRow], index: usize) {
         self.store.highlighted_command = rows.get(index).map(|row| row.id.clone());
+        self.store.lists.borrow_mut().highlight_hint =
+            self.store.highlighted_command.as_ref().map(|_| index);
         if self.store.highlighted_command.is_some() {
             self.list_state.scroll_to_reveal_item(index);
         }
@@ -813,7 +816,7 @@ impl TerminalQuickCommandsState {
     fn highlighted_row(&self, target: Option<&QuickCommandTargetContext>) -> Option<CommandRow> {
         let rows = self.visible_rows(target);
         let index = match self.store.highlighted_command.as_deref() {
-            Some(id) => quick_command_highlighted_index(&rows, Some(id))?,
+            Some(_) => self.highlight_index(&rows)?,
             None => 0,
         };
         rows.get(index).cloned()
@@ -888,7 +891,8 @@ impl TerminalQuickCommandsState {
         self.store.category_editor = None;
         self.manager_open = true;
         self.store.command_editor = Some(QuickCommandEditorDraft {
-            id: None,
+            // A second save while the first is in flight must target the same command.
+            id: Some(oxideterm_quick_commands::new_quick_command_id()),
             name: String::new(),
             command: String::new(),
             category: self.store.active_category.clone(),
@@ -951,7 +955,7 @@ impl TerminalQuickCommandsState {
         self.command_input = None;
         self.command_input_subscription = None;
         self.store.category_editor = Some(QuickCommandCategoryDraft {
-            id: None,
+            id: Some(oxideterm_quick_commands::new_quick_category_id()),
             name: String::new(),
             icon: QuickCommandIcon::Zap,
             icon_color: String::new(),
@@ -1092,27 +1096,6 @@ impl TerminalQuickCommandsState {
         self.store.highlighted_command = None;
     }
 
-    pub(crate) fn save_command_editor(&mut self) -> bool {
-        let Some(draft) = self.store.command_editor.as_ref() else {
-            return false;
-        };
-        if !quick_command_editor_can_save(draft) {
-            return false;
-        }
-        let Some(draft) = self.store.command_editor.take() else {
-            return false;
-        };
-        if !self.store.upsert_editor_command(draft.clone()) {
-            self.store.command_editor = Some(draft);
-            return false;
-        }
-        self.command_input = None;
-        self.command_input_subscription = None;
-        self.store.focused_input = None;
-        self.store.highlighted_command = None;
-        true
-    }
-
     pub fn save_category_editor(&mut self) -> bool {
         let Some(draft) = self.store.category_editor.as_ref() else {
             return false;
@@ -1177,7 +1160,7 @@ impl TerminalQuickCommandsState {
         let category_counts = if executing {
             Arc::default()
         } else {
-            self.store.lists.borrow_mut().counts(&self.store.data)
+            self.store.category_counts()
         };
         QuickCommandsRenderSnapshot {
             data: self.store.data.clone(),

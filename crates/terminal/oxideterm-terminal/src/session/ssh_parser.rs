@@ -196,9 +196,10 @@ impl SshParser {
             triggers.reset_stream();
         }
         self.privilege_prompt = TerminalPrivilegePromptStream::default();
-        self.shell_integration = TerminalShellIntegration::default();
+        let mut term = self.term.lock();
+        term.reset_session_preserving_history();
+        self.shell_integration = TerminalShellIntegration::after_transport_restart(&term);
         self.transport_running = true;
-        self.term.lock().reset_session_preserving_history();
     }
 
     pub(super) fn set_recording_context(
@@ -259,16 +260,17 @@ impl SshParser {
         let epoch = display.epoch();
         let destination = display.clone();
         let command = if let Some(reply) = reply {
-            let nested = reply.destination();
+            let nested = reply.destinations();
             SshTransportCommand::TrackedData {
                 bytes: zeroize::Zeroizing::new(command),
+                require_idle_output: false,
                 guard: Some((
                     self.tmux_cancel.clone(),
                     Box::new(move |send| {
                         if destination.epoch() != epoch
-                            || nested.as_ref().is_some_and(|(child, id)| {
-                                child.upgrade().is_none_or(|d| d.epoch() != *id)
-                            })
+                            || nested
+                                .iter()
+                                .any(|(child, id)| child.upgrade().is_none_or(|d| d.epoch() != *id))
                         {
                             return false;
                         }
@@ -536,7 +538,7 @@ impl SshParser {
         }
         if self.engine.sync_due(eof) {
             changed = true;
-            self.advance_display(Input::Flush, None);
+            self.advance_display(Input::flush(eof), None);
         }
         if let Some(controller) = &mut self.tmux_controller
             && controller
@@ -954,6 +956,7 @@ impl SshParser {
         // Reuse the ordered transport backlog. Only one MIME packet is outstanding.
         let _ = self.send_command(SshTransportCommand::TrackedData {
             bytes,
+            require_idle_output: true,
             // The guard reports permission, not write progress. A pending
             // first poll must remain cancellable and retry when writable.
             guard: Some((
@@ -1019,6 +1022,7 @@ impl SshParser {
         let (reply, receipt) = tokio::sync::oneshot::channel();
         permit.send(SshTransportCommand::TrackedData {
             bytes: zeroize::Zeroizing::new(bytes),
+            require_idle_output: true,
             guard: Some((
                 cancelled,
                 Box::new(move |send| destination.epoch() == epoch && guard(send)),
@@ -1215,7 +1219,6 @@ impl SshParser {
         self.flush_text_tail();
         self.encoding = encoding;
         self.output_decoder.set_encoding(encoding);
-        self.output_decoder.reset();
         self.privilege_prompt = TerminalPrivilegePromptStream::default();
         self.input_encoder.set_encoding(encoding);
         self.encoding_detector.set_encoding(encoding);
@@ -1395,10 +1398,16 @@ impl SshParser {
         Ok(())
     }
 
-    pub(super) fn clear_buffer(&mut self) {
-        if self.tmux_display.clear_active_buffer() {
-            return;
+    pub(super) fn clear_buffer(&mut self) -> Option<u64> {
+        if let Some(target) = self.tmux_display.clear_target() {
+            target.clear_buffer();
+            return target.shell_id;
         }
+        self.clear_primary_buffer();
+        Some(0)
+    }
+
+    pub(super) fn clear_primary_buffer(&mut self) {
         let term = self.term.clone();
         let mut term = term.lock();
         clear_terminal_buffer(&mut term);

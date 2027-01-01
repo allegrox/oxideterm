@@ -191,7 +191,22 @@ impl Render for WorkspaceShell {
         let nav_on_right = env.swap_sidebars && (right_rail.is_some() || right.drawer.is_some());
         let round_left = nav_on_left && !slots.flush_active_leading_tab;
         let sheet_bg = gpui::rgb(env.tokens.ui.bg);
-        let (sheet_border, internal_seam) = modern_sheet_border_and_seam(&env.tokens, solid_chrome);
+        let glass_tint = slots.workbench_tint;
+        // Pages and terminal panes own their own base colors, even in mixed splits.
+        let tab_bar = match (
+            slots.tab_bar,
+            glass_tint.filter(|_| slots.background.is_none()),
+        ) {
+            (Some(bar), Some(tint)) => Some(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .bg(tint)
+                    .child(bar)
+                    .into_any_element(),
+            ),
+            (bar, _) => bar,
+        };
         let main_content = div()
             .flex_1()
             .debug_selector(|| "workspace-main-content".into())
@@ -202,6 +217,24 @@ impl Render for WorkspaceShell {
             // sidebar and its popovers. Ordinary controls still get the press.
             .children(left.content_press.or(right.content_press));
         let center = if use_sheet {
+            let (sheet_border, internal_seam) =
+                modern_sheet_border_and_seam(&env.tokens, solid_chrome);
+            // Composite only the exposed hairlines over glass, not the entire sheet.
+            let tint_line = |line: gpui::Rgba| {
+                let Some(tint) = glass_tint else {
+                    return line;
+                };
+                let base = tint.a * (1.0 - line.a);
+                let alpha = line.a + base;
+                gpui::Rgba {
+                    r: (line.r * line.a + tint.r * base) / alpha,
+                    g: (line.g * line.a + tint.g * base) / alpha,
+                    b: (line.b * line.a + tint.b * base) / alpha,
+                    a: alpha,
+                }
+            };
+            let sheet_border = tint_line(sheet_border);
+            let internal_seam = tint_line(internal_seam);
             // Frame the active canvas and docked context panel (AI / Host Tools)
             // inside one cohesive GPU-clipped rounded workbench sheet over the
             // matte outer navigation chrome.
@@ -212,7 +245,7 @@ impl Render for WorkspaceShell {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .children(slots.tab_bar)
+                .children(tab_bar)
                 .child(main_content);
             let sheet = div()
                 .flex_1()
@@ -324,7 +357,7 @@ impl Render for WorkspaceShell {
                 .flex_col()
                 .min_w(px(env.tokens.metrics.min_main_width))
                 .overflow_hidden()
-                .children(slots.tab_bar)
+                .children(tab_bar)
                 .child(main_content)
         };
         slots

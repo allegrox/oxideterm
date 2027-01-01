@@ -406,13 +406,12 @@ impl<H: 'static> TerminalElement<H> {
             });
         let gutter_enabled = self.row_timestamps.is_some() || self.line_numbers_enabled;
         let timestamp_style_signature = gutter_enabled.then(|| self.timestamp_style_signature());
-        let line_number_digits = self.line_numbers_enabled.then(|| {
-            terminal_line_number_digits(
-                self.snapshot
-                    .scrollback_lines
-                    .saturating_add(self.snapshot.rows),
-            )
-        });
+        let line_number_digits = self
+            .line_numbers_enabled
+            .then(|| terminal_line_number_digits(self.gutter_buffer_lines));
+        let line_number_origin = self
+            .line_number_origin
+            .unwrap_or(self.snapshot.scrollback_lines);
         let last_numbered_row = self
             .line_numbers_enabled
             .then(|| self.last_numbered_row())
@@ -538,8 +537,7 @@ impl<H: 'static> TerminalElement<H> {
                     && row_index <= limit
                 {
                     let line_number =
-                        (self.snapshot.scrollback_lines as i64 + row.absolute_line + 1).max(1)
-                            as usize;
+                        (line_number_origin as i64 + row.absolute_line + 1).max(1) as usize;
                     timestamp_runs.push(self.line_number_run_for_row(
                         row_index,
                         line_number,
@@ -613,16 +611,17 @@ impl<H: 'static> TerminalElement<H> {
     }
 
     fn last_numbered_row(&self) -> Option<usize> {
+        let folded = !self.collapsed_commands.ids().is_empty();
         let content_last = self.snapshot.lines.iter().rposition(|row| {
-            row.timestamp_signature.is_some()
+            // Summary text is an overlay, not part of the row's cells.
+            (folded && row.source_id == 0 && row.cells.is_empty())
+                || row.timestamp_signature.is_some()
                 || row
                     .cells
                     .iter()
                     .any(|cell| cell.ch != ' ' && cell.ch != '\0')
         });
-        let cursor = (self.snapshot.display_offset == 0
-            && self.snapshot.cursor_row < self.snapshot.lines.len())
-        .then_some(self.snapshot.cursor_row);
+        let cursor = self.numbered_cursor_row();
         match (content_last, cursor) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
@@ -946,8 +945,8 @@ impl<H: 'static> TerminalElement<H> {
             self.theme.foreground.hash(&mut hasher);
         }
         if self.line_numbers_enabled {
-            self.snapshot.scrollback_lines.hash(&mut hasher);
-            self.snapshot.rows.hash(&mut hasher);
+            terminal_line_number_digits(self.gutter_buffer_lines).hash(&mut hasher);
+            self.line_number_origin.hash(&mut hasher);
             self.last_numbered_row().hash(&mut hasher);
         }
         hasher

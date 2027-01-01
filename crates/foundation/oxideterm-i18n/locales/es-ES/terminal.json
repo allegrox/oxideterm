@@ -141,6 +141,9 @@
       "actions": "Acciones de selección de comando",
       "copy": "Copiar",
       "copy_title": "Copiar salida",
+      "copied": "Copiado",
+      "no_output": "Sin salida",
+      "copy_failed": "Error al copiar",
       "copy_command": "Copiar comando",
       "copy_command_and_output": "Copiar comando y salida",
       "copy_options": "Opciones de copia",
@@ -152,6 +155,8 @@
       "find": "Buscar...",
       "manage_triggers": "Administrar activadores de esta sesión...",
       "select_command": "Seleccionar comando",
+      "collapse": "Contraer",
+      "expand": "Expandir",
       "collapse_output": "Contraer salida",
       "expand_output": "Expandir salida",
       "folded_output_one": "{{count}} línea de salida contraída",
@@ -806,10 +811,18 @@
       "emulation_submenu": "Modo de terminal",
       "emulation_live_section": "Emulación local (en vivo)",
       "term_reconnect_section": "TERM (al reconectar)",
-      "term_reconnect_apply": "Reconectar para aplicar TERM"
+      "term_reconnect_apply": "Reconectar para aplicar TERM",
+      "command_outline": "Esquema de comandos"
     },
     "encoding_hint": {
       "detected": "Salida no UTF-8 detectada"
+    },
+    "outline": {
+      "title": "Esquema de comandos",
+      "filter_all": "Todos",
+      "filter_failed": "Fallidos",
+      "filter_running": "En curso",
+      "empty_command": "(Comando)"
     }
   },
   "search": {

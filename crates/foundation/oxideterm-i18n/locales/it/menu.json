@@ -8,6 +8,8 @@
     "hide_main_window": "Nascondi finestra principale",
     "quit": "Esci da OxideTerm",
     "confirm_quit": "Uscire da OxideTerm? Tutte le sessioni del terminale e le connessioni attive verranno chiuse.",
+    "confirm_quit_restore_layout": "Le schede verranno ripristinate al prossimo avvio.",
+    "confirm_quit_restore_reconnect": "Le schede verranno ripristinate e riconnesse al prossimo avvio.",
     "unlock_to_finish_quit": "Sblocca l’app per salvare o scartare le modifiche prima di uscire.",
     "edit": "Modifica",
     "cut": "Taglia",
@@ -25,6 +27,12 @@
     "previous_tab": "Scheda precedente",
     "language": "Lingua",
     "settings": "Impostazioni",
-    "view": "Vista"
+    "view": "Vista",
+    "install_update_title": "Chiudi OxideTerm per installare l'aggiornamento",
+    "confirm_install_update": "OxideTerm deve essere chiuso prima di installare l'aggiornamento. I terminali e le sessioni remote attivi verranno chiusi e il programma di installazione proseguirà automaticamente.",
+    "install_update_confirm": "Chiudi e installa",
+    "restart_title": "Riavvia OxideTerm",
+    "confirm_restart": "Riavviare OxideTerm per applicare le modifiche? I terminali e le sessioni remote attivi verranno chiusi.",
+    "restart_confirm": "Riavvia ora"
   }
 }

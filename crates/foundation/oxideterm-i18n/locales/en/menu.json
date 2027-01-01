@@ -8,6 +8,8 @@
     "hide_main_window": "Hide Main Window",
     "quit": "Quit OxideTerm",
     "confirm_quit": "Quit OxideTerm? All active terminal sessions and connections will be closed.",
+    "confirm_quit_restore_layout": "Tab layout will be restored on next launch.",
+    "confirm_quit_restore_reconnect": "Tab layout will restore and auto-reconnect on next launch.",
     "unlock_to_finish_quit": "Unlock to save or discard your changes before quitting.",
     "edit": "Edit",
     "cut": "Cut",
@@ -25,6 +27,12 @@
     "previous_tab": "Previous Tab",
     "language": "Language",
     "settings": "Settings",
-    "view": "View"
+    "view": "View",
+    "install_update_title": "Quit OxideTerm to Install Update",
+    "confirm_install_update": "OxideTerm needs to quit before installing the update. Active terminals and remote sessions will be closed, and the installer will continue automatically once the app exits.",
+    "install_update_confirm": "Quit and Install",
+    "restart_title": "Restart OxideTerm",
+    "confirm_restart": "Restart OxideTerm to apply changes? Active terminals and remote sessions will be closed.",
+    "restart_confirm": "Restart Now"
   }
 }

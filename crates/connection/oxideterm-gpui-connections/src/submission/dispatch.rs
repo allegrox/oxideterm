@@ -125,6 +125,14 @@ impl LocalFormSubmission {
         self.request.shell_id.as_deref()
     }
 
+    pub fn executable(&self) -> Option<&str> {
+        self.request.executable.as_deref()
+    }
+
+    pub fn args(&self) -> &[String] {
+        &self.request.args
+    }
+
     pub fn cwd(&self) -> Option<&str> {
         self.request.cwd.as_deref()
     }
@@ -164,6 +172,28 @@ impl ConnectionFlowEntity {
             self.set_local_form_error(i18n.t("sqlite.form.path_required"), cx);
             return None;
         }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            // Both modes open existing files. Only the create picker creates a database.
+            let mode = oxideterm_sqlite::SqliteOpenMode::ReadOnly;
+            if let Err(err) =
+                oxideterm_sqlite::validate_sqlite_file_path(std::path::Path::new(path), mode)
+            {
+                let key = match err {
+                    oxideterm_sqlite::SqlitePathValidationError::IsDirectory => {
+                        "sqlite.form.path_is_directory"
+                    }
+                    oxideterm_sqlite::SqlitePathValidationError::NotFound => {
+                        "sqlite.form.path_not_found"
+                    }
+                    oxideterm_sqlite::SqlitePathValidationError::NotSqliteFile => {
+                        "sqlite.form.invalid_sqlite_file"
+                    }
+                };
+                self.set_local_form_error(i18n.t(key), cx);
+                return None;
+            }
+        }
         let fallback_name = std::path::Path::new(path)
             .file_name()
             .and_then(|n| n.to_str())
@@ -187,7 +217,7 @@ impl ConnectionFlowEntity {
                 icon_background_color: (!form.icon_background_color.is_empty())
                     .then(|| form.icon_background_color.clone()),
                 notes: (!form.notes.trim().is_empty()).then(|| form.notes.trim().to_owned()),
-                tags: Vec::new(),
+                tags: form.tags.clone(),
             },
             save,
             launch: action != NewConnectionSubmitAction::Save,
@@ -233,6 +263,9 @@ impl ConnectionFlowEntity {
                 icon_background_color: (!form.icon_background_color.is_empty())
                     .then(|| form.icon_background_color.clone()),
                 shell_id: form.local_shell_id.clone(),
+                executable: (!form.local_executable.trim().is_empty())
+                    .then(|| form.local_executable.trim().to_owned()),
+                args: oxideterm_connections::parse_local_terminal_args(&form.local_args),
                 cwd: (!form.local_cwd.trim().is_empty()).then(|| form.local_cwd.trim().to_owned()),
                 pre_connect_command: (!form.pre_connect_command.trim().is_empty())
                     .then(|| form.pre_connect_command.trim().to_string()),

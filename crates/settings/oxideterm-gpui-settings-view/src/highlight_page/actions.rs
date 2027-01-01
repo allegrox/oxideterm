@@ -36,6 +36,7 @@ pub enum HighlightEdit {
     AddSemanticRule,
     DeleteSemanticRule(usize),
     ToggleSemanticRule(usize),
+    SemanticColor(usize, String),
     Priority(usize, i16),
 }
 
@@ -85,6 +86,13 @@ impl HighlightEdit {
                 let _ = edit_custom_semantic_scheme(settings, |scheme| {
                     if let Some(rule) = scheme.rules.get_mut(index) {
                         rule.enabled = !rule.enabled;
+                    }
+                });
+            }
+            Self::SemanticColor(index, hex) => {
+                let _ = edit_custom_semantic_scheme(settings, |scheme| {
+                    if let Some(&class) = oxideterm_settings_model::SEMANTIC_CLASSES.get(index) {
+                        scheme.colors.insert(class, hex);
                     }
                 });
             }
@@ -224,9 +232,37 @@ impl SettingsWorkspaceEntity {
                     HighlightEdit::DeleteSet(id.clone())
                 }
             }
-            AddSemanticRule => HighlightEdit::AddSemanticRule,
+            AddSemanticRule => {
+                if let Some(scheme) = terminal.active_custom_semantic_scheme() {
+                    self.highlight.expanded_semantic_rule = Some(scheme.rules.len());
+                    cx.notify();
+                }
+                HighlightEdit::AddSemanticRule
+            }
+            ToggleExpandSemanticRule(index) => {
+                self.highlight.expanded_semantic_rule =
+                    if self.highlight.expanded_semantic_rule == Some(index) {
+                        None
+                    } else {
+                        Some(index)
+                    };
+                cx.notify();
+                return HighlightOutcome::None;
+            }
             ToggleSemanticRule(index) => HighlightEdit::ToggleSemanticRule(index),
-            DeleteSemanticRule(index) => HighlightEdit::DeleteSemanticRule(index),
+            DeleteSemanticRule(index) => {
+                if let Some(expanded) = self.highlight.expanded_semantic_rule {
+                    self.highlight.expanded_semantic_rule = if expanded == index {
+                        None
+                    } else if expanded > index {
+                        Some(expanded - 1)
+                    } else {
+                        Some(expanded)
+                    };
+                    cx.notify();
+                }
+                HighlightEdit::DeleteSemanticRule(index)
+            }
             Priority(index, delta) => HighlightEdit::Priority(index, delta),
             Move(index, direction) => {
                 let to = if direction < 0 {
@@ -257,6 +293,18 @@ impl SettingsWorkspaceEntity {
                 }
                 HighlightEdit::Remove(index)
             }
+            SetColor(input, hex) => match input {
+                crate::SettingsInput::HighlightForeground(index) => {
+                    HighlightEdit::Rule(index, Box::new(move |rule| rule.foreground = Some(hex)))
+                }
+                crate::SettingsInput::HighlightBackground(index) => {
+                    HighlightEdit::Rule(index, Box::new(move |rule| rule.background = Some(hex)))
+                }
+                crate::SettingsInput::SemanticSchemeColor(index) => {
+                    HighlightEdit::SemanticColor(index, hex)
+                }
+                _ => return HighlightOutcome::None,
+            },
         };
         HighlightOutcome::Edit(edit)
     }

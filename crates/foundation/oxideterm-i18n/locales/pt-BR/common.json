@@ -161,7 +161,6 @@
     "cmd_broadcast_toggle": "Alternar entrada de difusão",
     "cmd_show_shortcuts": "Atalhos de teclado",
     "cmd_show_welcome": "Mostrar boas-vindas",
-    "cmd_show_version_migration": "Ver novidades do OxideTerm 2",
     "section_help": "Ajuda",
     "placeholder_commands": "Pesquisar comandos...",
     "placeholder_sessions": "Pesquisar abas abertas...",
@@ -1787,7 +1786,11 @@
     "inherit_shell": "Usar o shell padrão das configurações",
     "shell_unavailable": "O shell salvo não está disponível neste dispositivo. Edite a sessão para escolher um shell instalado.",
     "directory_unavailable": "O diretório inicial não está disponível. Edite a sessão para escolher um diretório existente.",
-    "name_required": "Digite um nome para salvar esta sessão local."
+    "name_required": "Digite um nome para salvar esta sessão local.",
+    "executable": "Executável",
+    "executable_placeholder": "Caminho do executável ou comando opcional (substitui o shell)",
+    "args": "Argumentos",
+    "args_placeholder": "Argumentos de inicialização opcionais (ex.: pwsh -NoLogo)"
   },
   "privacy": {
     "badge": {
@@ -1798,6 +1801,231 @@
     }
   },
   "sqlite": {
+    "tools": {
+      "title": "Ferramentas",
+      "er_diagram": "Diagrama ER",
+      "global_search": "Pesquisa global",
+      "schema_diff": "Comparar esquemas",
+      "data_compare": "Comparar dados",
+      "transfer": "Transferir dados",
+      "mock_data": "Gerar dados de teste",
+      "codegen": "Dicionário de dados e geração de código",
+      "create_trigger": "Criar gatilho",
+      "overview": "Visão geral"
+    },
+    "er": {
+      "title": "Diagrama ER",
+      "refresh": "Atualizar",
+      "reset_view": "Redefinir visualização",
+      "export_svg": "Exportar SVG",
+      "empty": "Nenhuma tabela para exibir",
+      "tables_count": "Tabelas: {{count}}",
+      "relations_count": "Relacionamentos: {{count}}",
+      "double_click_hint": "Clique duas vezes em uma tabela para abri-la",
+      "auto_layout": "Organizar"
+    },
+    "search": {
+      "title": "Pesquisa global",
+      "placeholder": "Pesquisar nomes ou valores",
+      "mode_objects": "Objetos",
+      "mode_data": "Dados",
+      "run": "Pesquisar",
+      "empty": "Nenhum resultado",
+      "hits_count": "Resultados: {{count}}",
+      "searching": "Pesquisando…"
+    },
+    "compare": {
+      "title": "Comparação e transferência",
+      "pick_target": "Escolher destino…",
+      "select_target": "Selecionar banco de dados de destino",
+      "no_target": "Selecione primeiro um banco de dados de destino.",
+      "same_db_error": "Os bancos de dados de origem e destino devem ser diferentes.",
+      "mode_schema": "Esquema",
+      "mode_data": "Dados",
+      "mode_transfer": "Transferência",
+      "table": "Tabela",
+      "create_if_missing": "Criar tabela se não existir",
+      "run": "Executar",
+      "copy_sql": "Copiar SQL",
+      "apply_sql": "Aplicar SQL ao destino",
+      "applied": "SQL aplicado ao destino.",
+      "no_diff": "Nenhuma diferença encontrada",
+      "added": "Adicionados",
+      "removed": "Removidos",
+      "modified": "Modificados",
+      "identical": "Idênticos",
+      "only_source": "Apenas na origem",
+      "only_target": "Apenas no destino",
+      "copied_rows": "Linhas copiadas: {{count}}"
+    },
+    "mock": {
+      "title": "Gerar dados de teste",
+      "table": "Tabela",
+      "rows": "Linhas",
+      "seed": "Semente aleatória",
+      "preset": "Predefinição",
+      "preview": "Prévia do SQL",
+      "generate": "Gerar e inserir",
+      "inserted": "Linhas inseridas: {{count}}",
+      "empty": "Nenhuma tabela disponível"
+    },
+    "codegen": {
+      "title": "Dicionário de dados e geração de código",
+      "copy": "Copiar",
+      "export": "Exportar",
+      "copied": "Resultado copiado para a área de transferência.",
+      "empty": "Nenhuma tabela para exportar"
+    },
+    "diagnostics": {
+      "refresh": "Atualizar",
+      "checkpoint": "Executar checkpoint do WAL",
+      "checkpoint_done": "Checkpoint do WAL: {{checkpointed}} de {{log}} páginas · Ocupado: {{busy}}",
+      "journal_mode": "Modo de registro",
+      "page_size": "Tamanho da página",
+      "page_count": "Páginas",
+      "freelist": "Páginas livres",
+      "cache_size": "Tamanho do cache",
+      "wal_autocheckpoint": "Checkpoint automático do WAL",
+      "table_storage": "Estatísticas das tabelas",
+      "rows": "Linhas",
+      "indexes": "Índices",
+      "columns": "Colunas"
+    },
+    "chart": {
+      "tab": "Gráfico",
+      "type": "Tipo",
+      "dimension": "Dimensão",
+      "measure": "Medida",
+      "aggregation": "Agregação",
+      "export_svg": "Exportar SVG",
+      "export_png": "Exportar PNG",
+      "clear_filter": "Limpar filtro",
+      "filtered_by": "Filtro: {{column}} = {{value}}",
+      "empty": "Não há dados para o gráfico",
+      "no_numeric": "Nenhum valor numérico. Use COUNT ou escolha outra medida."
+    },
+    "ddl": {
+      "create_trigger": "Criar gatilho",
+      "drop_trigger": "Excluir gatilho",
+      "trigger_name": "Nome do gatilho",
+      "trigger_timing": "Momento de execução",
+      "trigger_event": "Evento",
+      "trigger_body": "Corpo do gatilho",
+      "replace_trigger": "Substituir gatilho existente",
+      "create_table": "Criar tabela",
+      "alter_table": "Alterar tabela",
+      "rename_table": "Renomear tabela",
+      "add_column": "Adicionar coluna",
+      "rename_column": "Renomear coluna",
+      "drop_column": "Excluir coluna",
+      "create_index": "Criar índice",
+      "drop_index": "Excluir índice",
+      "create_view": "Criar visualização",
+      "drop_view": "Excluir visualização",
+      "table_name": "Nome da tabela",
+      "column_name": "Nome da coluna",
+      "index_name": "Nome do índice",
+      "view_name": "Nome da visualização",
+      "type": "Tipo de dados",
+      "default": "Valor padrão",
+      "check": "Expressão de verificação",
+      "not_null": "Não nulo",
+      "primary_key": "Chave primária",
+      "auto_increment": "Incremento automático",
+      "unique": "Único",
+      "without_rowid": "Sem ROWID",
+      "add_fk": "Adicionar chave estrangeira",
+      "ref_table": "Tabela referenciada",
+      "ref_column": "Coluna referenciada",
+      "on_delete": "Ao excluir",
+      "on_update": "Ao atualizar",
+      "add_check": "Adicionar restrição de verificação",
+      "unique_index": "Índice único",
+      "replace_view": "Substituir visualização existente",
+      "select_sql": "Instrução SELECT",
+      "execute": "Aplicar alterações",
+      "unsupported": "O designer não consegue manter todas as restrições desta tabela. Use o editor SQL.",
+      "drop_table": "Excluir tabela"
+    },
+    "filter": {
+      "title": "Criar filtro",
+      "add_rule": "Adicionar condição",
+      "value": "Valor",
+      "and": "Todas as condições",
+      "or": "Qualquer condição"
+    },
+    "columns": {
+      "title": "Colunas visíveis",
+      "show_all": "Mostrar todas"
+    },
+    "import": {
+      "title": "Importar dados",
+      "table": "Tabela de destino",
+      "create_table": "Criar nova tabela",
+      "mapping": "Mapeamento de colunas",
+      "preview": "Prévia",
+      "run": "Importar",
+      "progress": "{{done}} de {{total}} linhas",
+      "done": "Linhas inseridas: {{inserted}}. Linhas ignoradas: {{skipped}}."
+    },
+    "restore": {
+      "title": "Restaurar de um arquivo SQL",
+      "progress": "{{done}} de {{total}} instruções",
+      "done": "Restauração concluída"
+    },
+    "export": {
+      "markdown": "Markdown",
+      "xlsx": "Excel (.xlsx)"
+    },
+    "params": {
+      "title": "Parâmetros da consulta",
+      "value": "Valor (texto entre aspas simples ou NULL)",
+      "ambiguous": "Não misture parâmetros numerados e anônimos."
+    },
+    "risk": {
+      "title": "Executar SQL que pode causar perda de dados?",
+      "confirm": "Executar mesmo assim",
+      "drop": "DROP exclui um objeto do banco de dados.",
+      "truncate": "TRUNCATE remove todas as linhas.",
+      "delete_no_where": "DELETE sem WHERE exclui todas as linhas.",
+      "update_no_where": "UPDATE sem WHERE altera todas as linhas.",
+      "alter_drop": "ALTER TABLE … DROP remove parte da estrutura da tabela."
+    },
+    "snippets": {
+      "title": "Trechos de SQL",
+      "name": "Nome do trecho",
+      "save": "Salvar trecho",
+      "load": "Carregar trecho",
+      "delete": "Excluir trecho",
+      "empty": "Nenhum trecho salvo",
+      "required": "Informe um nome e o código SQL para salvar o trecho."
+    },
+    "work": {
+      "rerun_cell": "Consultar valor novamente",
+      "all": "Tabela inteira",
+      "filtered": "Todas as linhas filtradas",
+      "page": "Resultados atuais",
+      "rerun": "Repetir consulta de leitura e exportar tudo",
+      "scope": "Quais dados exportar?",
+      "blob_in": "Importar binário",
+      "blob_out": "Exportar binário",
+      "copy": "Salvar cópia",
+      "snapshot": "Cópia SFTP somente leitura · Pare as gravações antes de copiar",
+      "current": "Instrução atual",
+      "stop": "Parar",
+      "stopped": "Interrompido",
+      "busy": "Banco de dados ocupado",
+      "conflict": "Conflito de dados ou destino. Atualize e tente de novo.",
+      "discard": "Fechar e descartar alterações não salvas e transações não confirmadas?",
+      "empty": "Nenhum SQL para executar",
+      "finish_tx": "Confirme ou reverta a transação primeiro.",
+      "hex": "Digite pares de dígitos hexadecimais.",
+      "limit": "Limite de linhas ou tamanho atingido.",
+      "pending": "Confirme ou descarte as edições pendentes primeiro.",
+      "readonly": "É preciso acesso de gravação.",
+      "in_tx": "Em transação",
+      "rollback": "Reverter"
+    },
     "tab_title": "SQLite",
     "open_database": "Open SQLite Database",
     "empty_session": "No SQLite database loaded in this tab.",
@@ -1833,6 +2061,8 @@
       "copy_ddl": "Copy DDL"
     },
     "edits": {
+      "undo": "Desfazer",
+      "redo": "Refazer",
       "delete_row": "Toggle Delete Row",
       "pending_count": "{{count}} uncommitted change(s)",
       "preview_sql": "Preview SQL",
@@ -1841,9 +2071,12 @@
       "committed": "Committed {{count}} change(s).",
       "insert_row": "Inserir linha",
       "stage_insert": "Preparar inserção",
-      "insert_empty_error": "Informe ao menos um valor de coluna para inserir uma linha"
+      "insert_empty_error": "Informe ao menos um valor de coluna para inserir uma linha",
+      "mode_auto": "Automático (em branco usa padrão)",
+      "mode_value": "Texto explícito (permite string vazia)"
     },
     "query": {
+      "format": "Formatar SQL",
       "run": "Run",
       "explain": "Explain",
       "history": "History",
@@ -1851,7 +2084,11 @@
       "messages": "Messages",
       "explain_plan": "Explain Plan",
       "empty_result": "Run a SQL query to see results.",
-      "empty_plan": "Click Explain to inspect the SQLite query plan."
+      "empty_plan": "Click Explain to inspect the SQLite query plan.",
+      "save": "Salvar",
+      "save_as": "Salvar como…",
+      "open_sql": "Abrir SQL",
+      "new": "Nova consulta"
     },
     "inspector": {
       "title": "Value Inspector",
@@ -1864,10 +2101,20 @@
       "copied": "Value copied to clipboard.",
       "ddl_copied": "DDL copied to clipboard.",
       "exported": "Exported SQLite data",
-      "downloading_remote": "Baixando {{name}} para o SQLite Workbench…"
+      "downloading_remote": "Baixando {{name}} para o SQLite Workbench…",
+      "query_saved": "Consulta SQL salva"
     },
     "grid": {
       "counts": "Grid",
+      "discard_confirm": "Descartar alterações pendentes ({{count}})?",
+      "mark_delete": "Marcar para excluir",
+      "unmark_delete": "Desmarcar exclusão",
+      "copy_selection": "Copiar seleção",
+      "select_column": "Selecionar coluna",
+      "reset_width": "Redefinir largura",
+      "search_columns": "Pesquisar colunas",
+      "reset_columns": "Redefinir",
+      "filter_pending": "{{action}} (consultar o banco com o valor pendente)",
       "selected": "{{count}} selected"
     },
     "library": {
@@ -1884,7 +2131,59 @@
       "path_placeholder": "/caminho/para/database.db",
       "path_required": "Selecione ou informe o caminho do arquivo SQLite",
       "read_only_label": "Abrir em modo somente leitura",
-      "read_only_hint": "Evita gravações acidentais por padrão; pode ser alterado para leitura/gravação na barra do workbench."
+      "read_only_hint": "Evita gravações acidentais por padrão; pode ser alterado para leitura/gravação na barra do workbench.",
+      "path_is_directory": "O caminho selecionado é um diretório, não um arquivo de banco de dados SQLite.",
+      "path_not_found": "Arquivo não encontrado. Selecione um existente ou use Novo banco de dados.",
+      "invalid_sqlite_file": "O arquivo selecionado não é um banco de dados SQLite 3 válido."
+    },
+    "ctx": {
+      "open_data": "Abrir dados",
+      "open_structure": "Ver estrutura",
+      "open_ddl": "Abrir DDL na consulta",
+      "select_rows": "Nova consulta SELECT",
+      "copy_name": "Copiar nome",
+      "copy_ddl": "Copiar DDL",
+      "copy_value": "Copiar valor",
+      "copy_row_json": "Copiar linha como JSON",
+      "copy_row_sql": "Copiar linha como INSERT SQL",
+      "filter_equal": "Filtrar por este valor",
+      "filter_not_equal": "Excluir este valor",
+      "jump_fk": "Ir para {{target}}",
+      "edit_cell": "Editar célula",
+      "set_null": "Definir como NULL",
+      "delete_row": "Excluir linha",
+      "sort_asc": "Ordenar crescente",
+      "sort_desc": "Ordenar decrescente",
+      "clear_sort": "Limpar ordenação",
+      "hide_column": "Ocultar coluna",
+      "show_all_columns": "Mostrar todas as colunas",
+      "close_tab": "Fechar",
+      "close_other_tabs": "Fechar outras abas",
+      "close_tabs_right": "Fechar abas à direita"
+    },
+    "overview": {
+      "title": "Visão geral",
+      "db_size": "Tamanho do banco",
+      "total_rows": "Total de linhas",
+      "schema_objects": "Objetos do esquema",
+      "fragmentation": "Espaço livre",
+      "clean": "Compacto",
+      "engine": "Motor e PRAGMA",
+      "no_tables": "Este banco de dados ainda não possui tabelas.",
+      "integrity_check": "Verificar integridade",
+      "journal_mode": "Modo de registro",
+      "foreign_keys": "Chaves estrangeiras",
+      "page_size": "Tamanho da página",
+      "page_count": "Páginas",
+      "encoding": "Codificação",
+      "busy_timeout": "Tempo de espera",
+      "schema_version": "Versão do esquema"
+    },
+    "pagination": {
+      "rows_per_page": "Linhas por página",
+      "jump_to_page": "Ir para a página",
+      "first_page": "Primeira",
+      "last_page": "Última"
     }
   }
 }

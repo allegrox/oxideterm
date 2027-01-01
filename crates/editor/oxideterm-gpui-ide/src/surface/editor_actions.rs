@@ -381,6 +381,7 @@ impl IdeSurface {
         if !self.ensure_remote_actions_ready(cx) {
             return;
         }
+        self.invalidate_quick_index();
         let key = directory.stable_key();
         if expand {
             self.expand_after_load.insert(key.clone());
@@ -417,6 +418,7 @@ impl IdeSurface {
                 let retry = this.watch_reload.remove(&key).then(|| directory.clone());
                 match result {
                     Ok(children) => {
+                        this.invalidate_quick_index();
                         if expand {
                             let _ = this.workspace.set_tree_expanded(&directory, true);
                         }
@@ -468,6 +470,8 @@ impl IdeSurface {
 
     fn close_project_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.open = false;
+        self.search_task = None;
+        self.search.searching = false;
         self.search.generation = self.search.generation.wrapping_add(1);
         self.search.marked_text = None;
         if let Some(editor) = self.active_editor() {
@@ -485,7 +489,7 @@ impl IdeSurface {
         let query = self.search.query.clone();
         self.search.generation = self.search.generation.wrapping_add(1);
         let generation = self.search.generation;
-        cx.spawn(async move |weak, cx| {
+        self.search_task = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(IDE_SEARCH_DEBOUNCE_MS))
                 .await;
@@ -494,11 +498,11 @@ impl IdeSurface {
                     this.run_project_search(cx);
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     fn run_project_search(&mut self, cx: &mut Context<Self>) {
+        self.search_task = None;
         if !self.ensure_remote_actions_ready(cx) {
             self.search.searching = false;
             cx.notify();
@@ -553,9 +557,9 @@ impl IdeSurface {
         let audit_request = FileRequest::capture(Some(FileOrigin::User));
         cx.notify();
 
-        cx.spawn(async move |weak, cx| {
+        self.search_task = Some(cx.spawn(async move |weak, cx| {
             let result = jobs
-                .run({
+                .search({
                     let search_query = search_query.clone();
                     async move {
                         let task = fs.search_project(node_id, search_query);
@@ -589,8 +593,7 @@ impl IdeSurface {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn put_search_cache(&mut self, key: String, results: Vec<SearchResultGroup>, truncated: bool) {

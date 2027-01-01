@@ -193,7 +193,8 @@
       "help": "Aiuto e Info",
       "keybindings": "Scorciatoie",
       "graphics": "Grafica",
-      "network": "Rete e accesso"
+      "network": "Rete e accesso",
+      "themes": "Temi"
     },
     "vault": {
       "title": "Cassaforte delle credenziali",
@@ -366,7 +367,12 @@
       "privacy_redact_terminal_endpoints": "Oscura IP ed email nell'output del terminale",
       "privacy_mask_dashboard_names": "Oscura i nomi degli host nella dashboard",
       "privacy_mask_sftp_files": "Oscura nomi di file e percorsi in SFTP",
-      "privacy_mask_local_files": "Oscura nomi di file e percorsi nel gestore file locale"
+      "privacy_mask_local_files": "Oscura nomi di file e percorsi nel gestore file locale",
+      "startup_workspace_restore": "Ripristina area di lavoro precedente",
+      "startup_workspace_restore_hint": "Scegli se OxideTerm ripristina schede e layout divisi all’avvio.",
+      "startup_workspace_restore_off": "Disattivato",
+      "startup_workspace_restore_layout_only": "Ripristina schede (connetti su richiesta)",
+      "startup_workspace_restore_and_reconnect": "Ripristina e riconnetti automaticamente"
     },
     "terminal": {
       "timestamp_hover": "Mostra l’ora locale al passaggio del puntatore",
@@ -981,10 +987,13 @@
       "command_bar_focus_handoff_advanced": "Comandi personalizzati",
       "command_bar_focus_handoff_advanced_hint": "Aggiungi gli eseguibili non elencati sopra, separati da spazi o virgole.",
       "command_marks": "Marcatori comandi",
+      "command_marks_highlight": "Evidenzia blocchi di comandi",
+      "command_marks_detect": "Rileva i limiti dei comandi",
+      "command_marks_detect_hint": "Senza integrazione della shell, i comandi vengono dedotti dall’input e dal suo eco. Il risultato può essere impreciso.",
       "command_marks_hint": "Evidenzia i blocchi di comando al passaggio del mouse o alla selezione.",
-      "command_folding": "Comprimi output dei comandi",
-      "command_folding_hint": "Mostra a sinistra i pulsanti per comprimere l'output dei comandi terminati. Occupa una colonna di caratteri.",
-      "command_marks_hover_actions": "Azioni al passaggio",
+      "command_folding": "Mostra guide dei comandi",
+      "command_folding_hint": "Mostra i blocchi a sinistra. Fai clic per comprimere o espandere l’output.",
+      "command_marks_hover_actions": "Mostra barra delle azioni del comando",
       "command_marks_hover_actions_hint": "Mostra le azioni per copiare e comprimere l'output accanto al comando selezionato.",
       "gpu_canvas_experiments": "Esperimenti WebGPU Canvas",
       "gpu_canvas_experiments_hint": "Visualizzazioni sperimentali accelerate su GPU. Non sostituisce il renderer del terminale.",
@@ -1046,7 +1055,13 @@
       "session_log_size_limit_policy": "Al raggiungimento della dimensione massima",
       "session_log_size_limit_policy_hint": "Interrompi la registrazione o dividi automaticamente in un nuovo file .log numerato quando viene raggiunto il limite.",
       "session_log_size_limit_policy_stop": "Interrompi registrazione",
-      "session_log_size_limit_policy_rotate": "Dividi in nuovo file"
+      "session_log_size_limit_policy_rotate": "Dividi in nuovo file",
+      "font_custom": "Stack di font personalizzato...",
+      "font_group_builtin": "Integrati",
+      "font_group_system": "Font di sistema",
+      "font_search_placeholder": "Cerca font...",
+      "font_no_matches": "Nessun font corrispondente",
+      "command_marks_outline": "Mostra struttura comandi"
     },
     "appearance": {
       "mode": "Modalità aspetto",
@@ -1145,6 +1160,7 @@
       "frosted_glass_native_hint": "Usa l’effetto vetro nativo del sistema quando disponibile",
       "frosted_glass_effective_mode": "Effettivo:",
       "frosted_glass_status_active": "Il vetro nativo è attivo.",
+      "frosted_glass_status_transparent": "Lo sfondo è trasparente. La sfocatura dipende dal supporto del sistema e dalle impostazioni.",
       "frosted_glass_status_fallback": "Il vetro nativo non è disponibile; viene usato l’effetto di fallback interno.",
       "frosted_glass_status_unsupported": "Il vetro nativo non è disponibile; viene usato un fallback a colore pieno.",
       "frosted_glass_status_profile_disabled": "L’effetto vetro smerigliato è disattivato dal profilo di rendering attivo.",
@@ -1316,6 +1332,15 @@
         "mobaxterm_passwords_decrypt_failed": "Impossibile decrittare le password di MobaXterm da questo file.",
         "mobaxterm_passwords_unmatched": "Password di MobaXterm decrittate, ma nessuna corrisponde alle sessioni SSH importate.",
         "mobaxterm_passwords_partial_failed": "Alcune password di MobaXterm non sono state decrittate e sono state ignorate.",
+        "windterm_hint": "Seleziona user.sessions di WindTerm o una cartella profilo WindTerm (con user.config). Inserisci la password principale se le credenziali sono protette.",
+        "windterm_master_password": "Password principale (facoltativa, per profili WindTerm cifrati)",
+        "windterm_passwords_matched_one": "Credenziale salvata associata a {{count}} connessione.",
+        "windterm_passwords_matched": "Credenziali salvate associate a {{count}} connessioni.",
+        "windterm_master_password_required": "Questo profilo WindTerm protegge le credenziali con una password principale. Inseriscila e aggiorna l’anteprima, oppure lascia vuoto per importare solo gli host.",
+        "windterm_master_password_invalid": "Impossibile decifrare le credenziali WindTerm. Verifica la password principale e riprova.",
+        "windterm_profile_config_missing": "user.config non trovato accanto a user.sessions. Seleziona la cartella profilo WindTerm o aggiungi user.config per decifrare le credenziali.",
+        "windterm_passwords_decrypt_failed": "Impossibile decifrare le credenziali WindTerm da questo profilo.",
+        "windterm_passwords_partial_failed": "Alcune credenziali WindTerm non sono state decifrate e sono state saltate.",
         "xterminal_hint": "Salva l’esportazione dell’elenco SSH di XTerminal come file di testo. Per copiare una chiave privata in OxideTerm, seleziona insieme il file di testo e quello della chiave.",
         "xterminal_key_path": "Verrà salvato solo il percorso. Seleziona anche il file della chiave per copiarlo in OxideTerm.",
         "xterminal_key_missing": "Manca la chiave privata. Esporta questa connessione singolarmente e seleziona il file di testo insieme alla chiave.",
@@ -1530,7 +1555,18 @@
         "filesystems_interval": "Filesystem",
         "filesystems_interval_hint": "Intervallo opzionale di aggiornamento automatico mentre il pannello Filesystem è visibile.",
         "manual": "Manuale",
-        "seconds": "Ogni {{seconds}} s"
+        "seconds": "Ogni {{seconds}} s",
+        "layout_title": "Visibilità e raggruppamento",
+        "group_n": "Gruppo {{index}}",
+        "add_group": "Nuovo gruppo",
+        "reset_layout": "Ripristina predefiniti",
+        "empty_group": "Gruppo vuoto — sposta qui gli strumenti",
+        "hidden_tools": "Strumenti nascosti (clicca per ripristinare)",
+        "hide_tool": "Nascondi strumento",
+        "move_up": "Sposta su",
+        "move_down": "Sposta giù",
+        "move_prev_group": "Sposta nel gruppo precedente",
+        "move_next_group": "Sposta nel gruppo successivo"
       },
       "idle_timeout": {
         "title": "Connessioni SSH in background",
@@ -1945,7 +1981,8 @@
       "tool_policy_read_conversation_transcript": "Leggi cronologia compattata della conversazione corrente",
       "tool_policy_read_other_conversation": "Elenca e leggi altre conversazioni",
       "tool_policy_send_conversation_message": "Invia messaggi ad altre conversazioni",
-      "page_mcp": "MCP"
+      "page_mcp": "MCP",
+      "conversation_outline": "Mostra struttura conversazione"
     },
     "sftp": {
       "auto_open_on_connect": "Apri SFTP automaticamente alla connessione SSH",
@@ -1972,6 +2009,8 @@
       "concurrent": "Trasferimenti Simultanei Massimi",
       "concurrent_hint": "Trasferimenti file simultanei massimi (1-10)",
       "directory_parallelism": "Parallelismo Trasferimento Cartelle",
+      "preview_max_size": "Limite dimensione anteprima SFTP",
+      "local_preview_max_size": "Limite dimensione anteprima locale",
       "directory_parallelism_hint": "Numero di file trasferiti contemporaneamente durante upload o download ricorsivi di cartelle. Il parallelismo resta attivo quando è abilitato il limite di velocità.",
       "bandwidth": "Limite Banda",
       "bandwidth_hint": "Limita la velocità di upload/download per trasferimento. Le attività parallele di un trasferimento di cartella condividono il limite configurato.",
@@ -2805,6 +2844,16 @@
       "testing": "Test in corso...",
       "test_success": "Connesso in {{elapsed}} ms",
       "test_error": "Test non riuscito: {{error}}"
+    },
+    "themes": {
+      "title": "Temi",
+      "description": "Esplora, visualizza in anteprima e personalizza i temi di app e terminale.",
+      "filter_all": "Tutti",
+      "match_app": "Uguale all’app",
+      "empty_custom": "Nessun tema personalizzato ancora.",
+      "filter_classic": "Classico",
+      "filter_mineral": "Minerale",
+      "filter_poetic": "Poetico"
     }
   },
   "terminal": {

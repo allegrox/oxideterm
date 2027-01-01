@@ -2,19 +2,6 @@ mod code;
 mod media;
 use super::*;
 use gpui::StyledText;
-
-fn file_manager_archive_entry_signature(entry: &LocalArchiveEntry) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    // Archive rows expose every field below either as text or as row structure.
-    entry.path.hash(&mut hasher);
-    entry.name.hash(&mut hasher);
-    entry.is_dir.hash(&mut hasher);
-    entry.size.hash(&mut hasher);
-    entry.compressed_size.hash(&mut hasher);
-    entry.modified.hash(&mut hasher);
-    hasher.finish()
-}
-
 fn render_file_manager_archive_row(
     entry: &LocalArchiveEntry,
     index: usize,
@@ -30,7 +17,8 @@ fn render_file_manager_archive_row(
         .count()
         .saturating_sub(usize::from(entry.is_dir));
     div()
-        .min_h(px(28.0))
+        .w_full()
+        .h(px(FILE_MANAGER_ARCHIVE_ROW_HEIGHT))
         .px(px(12.0))
         .flex()
         .gap(px(8.0))
@@ -70,8 +58,9 @@ fn render_file_manager_archive_row(
         )
         .child(
             div()
-                .w(px(104.0))
+                .w(px(88.0))
                 .flex_none()
+                .whitespace_nowrap()
                 .text_align(gpui::TextAlign::Right)
                 .font_features(oxideterm_gpui_ui::tabular_nums_features())
                 .text_color(rgb(muted_text_color))
@@ -83,8 +72,9 @@ fn render_file_manager_archive_row(
         )
         .child(
             div()
-                .w(px(104.0))
+                .w(px(88.0))
                 .flex_none()
+                .whitespace_nowrap()
                 .text_align(gpui::TextAlign::Right)
                 .font_features(oxideterm_gpui_ui::tabular_nums_features())
                 .text_color(rgb(muted_text_color))
@@ -96,8 +86,9 @@ fn render_file_manager_archive_row(
         )
         .child(
             div()
-                .w(px(120.0))
+                .w(px(148.0))
                 .flex_none()
+                .whitespace_nowrap()
                 .text_align(gpui::TextAlign::Right)
                 .font_features(oxideterm_gpui_ui::tabular_nums_features())
                 .text_color(rgb(muted_text_color))
@@ -152,15 +143,14 @@ impl FileManagerView {
             )
         });
         let theme = self.tokens.ui;
+        let modern = self.tokens.is_modern_shell();
         div()
             .flex()
             .flex_col()
             .size_full()
-            // Tauri QuickLook is one rounded panel whose direct children are
-            // visually clipped together. Keep this root paint-free: it only
-            // owns the native clip so header/body/footer backgrounds cannot
-            // leave square pixels at any corner.
-            .rounded(px(shell_radius))
+            // Modern QuickLook clips via `.clip_rounded()` on the outer dialog;
+            // keep manual inner corner radii only for classic mode.
+            .when(!modern, |root| root.rounded(px(shell_radius)))
             .overflow_hidden()
             .child(
                 div()
@@ -169,10 +159,7 @@ impl FileManagerView {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    // Tauri QuickLook clips this header through the panel's
-                    // border-box. The caller passes the inset shell radius so
-                    // the painted child does not fight the outer border curve.
-                    .rounded_t(px(shell_radius))
+                    .when(!modern, |header| header.rounded_t(px(shell_radius)))
                     .border_b_1()
                     .border_color(file_manager_border(theme.border, has_background))
                     .bg(file_manager_panel_bg(
@@ -365,7 +352,7 @@ impl FileManagerView {
                     // the rounded QuickLook shell; it is not an independent
                     // card and must not paint a rectangular shadow at the edge.
                     .bg(file_manager_panel_bg(theme.bg_card, has_background, 0xff))
-                    .rounded_b(px(shell_radius))
+                    .when(!modern, |footer| footer.rounded_b(px(shell_radius)))
                     .text_size(px(FILE_MANAGER_TEXT_XS))
                     .text_color(rgb(theme.text_muted))
                     .child(if can_navigate {
@@ -639,12 +626,14 @@ impl FileManagerView {
             0
         };
         let mut body = div()
+            .w_full()
             .p(px(16.0))
             .flex()
             .flex_col()
             .gap(px(8.0))
             .child(
                 div()
+                    .w_full()
                     .p(px(12.0))
                     .rounded(px(self.tokens.radii.md))
                     .bg(file_manager_panel_bg(
@@ -653,6 +642,7 @@ impl FileManagerView {
                         FILE_MANAGER_PANEL_80_ALPHA,
                     ))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(16.0))
                     .text_size(px(FILE_MANAGER_TEXT_XS))
@@ -704,55 +694,61 @@ impl FileManagerView {
                     )),
             )
             .child(self.render_file_manager_archive_header(has_background, cx));
-        let state = self
-            .file_manager
-            .read(cx)
-            .preview_archive_list_state
-            .clone();
-        let spec = self.file_manager_archive_entry_list_spec();
+        // Use the enclosing document's clip, not a second list as tall as the archive.
         let tokens = self.tokens;
-        let has_background_for_rows = has_background;
-        let list_height = info.entries.len() as f32 * FILE_MANAGER_ARCHIVE_ROW_HEIGHT;
-        body = body.child(div().h(px(list_height)).child(tauri_virtual_list(
-            state,
-            spec,
-            move |index, _window, _cx| {
-                let LocalPreview::Archive { info } = owner.as_ref() else {
-                    unreachable!()
-                };
-                let Some(entry) = info.entries.get(index) else {
-                    return div().into_any_element();
-                };
-                render_file_manager_archive_row(entry, index, has_background_for_rows, &tokens)
-            },
-        )));
-        body.into_any_element()
-    }
-
-    pub(in crate::view) fn sync_file_manager_archive_entry_list_state(
-        &self,
-        entries: &[LocalArchiveEntry],
-        cx: &App,
-    ) {
-        let signatures = entries
-            .iter()
-            .map(file_manager_archive_entry_signature)
-            .collect::<Vec<_>>();
-        let file_manager = self.file_manager.read(cx);
-        sync_tauri_variable_list_state_by_signatures(
-            &file_manager.preview_archive_list_state,
-            &mut file_manager.preview_archive_list_cache.borrow_mut(),
-            "file-manager-archive-preview",
-            &signatures,
-            self.file_manager_archive_entry_list_spec(),
+        let row_height = FILE_MANAGER_ARCHIVE_ROW_HEIGHT;
+        let height = px(info.entries.len() as f32 * row_height);
+        body = body.child(
+            gpui::canvas(
+                move |bounds, window, cx| {
+                    let LocalPreview::Archive { info } = owner.as_ref() else {
+                        unreachable!()
+                    };
+                    let clip = window.content_mask().bounds;
+                    let first =
+                        (f32::from(clip.origin.y - bounds.origin.y) / row_height).floor() as usize;
+                    let end =
+                        (f32::from(clip.bottom() - bounds.origin.y) / row_height).ceil() as usize;
+                    let range = first.saturating_sub(FILE_MANAGER_ARCHIVE_LIST_OVERSCAN)
+                        ..end
+                            .saturating_add(FILE_MANAGER_ARCHIVE_LIST_OVERSCAN)
+                            .min(info.entries.len());
+                    range
+                        .map(|index| {
+                            let mut row = render_file_manager_archive_row(
+                                &info.entries[index],
+                                index,
+                                has_background,
+                                &tokens,
+                            );
+                            row.layout_as_root(
+                                gpui::size(
+                                    gpui::AvailableSpace::Definite(bounds.size.width),
+                                    gpui::AvailableSpace::Definite(px(row_height)),
+                                ),
+                                window,
+                                cx,
+                            );
+                            row.prepaint_at(
+                                bounds.origin + gpui::point(px(0.), px(index as f32 * row_height)),
+                                window,
+                                cx,
+                            );
+                            row
+                        })
+                        .collect::<Vec<_>>()
+                },
+                |_, rows, window, cx| {
+                    for mut row in rows {
+                        row.paint(window, cx);
+                    }
+                },
+            )
+            .w_full()
+            .h(height)
+            .flex_none(),
         );
-    }
-
-    fn file_manager_archive_entry_list_spec(&self) -> TauriVirtualListSpec {
-        TauriVirtualListSpec::new(
-            px(FILE_MANAGER_ARCHIVE_ROW_HEIGHT),
-            FILE_MANAGER_ARCHIVE_LIST_OVERSCAN,
-        )
+        body.into_any_element()
     }
 
     fn render_file_manager_archive_header(
@@ -761,6 +757,7 @@ impl FileManagerView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
+            .w_full()
             .h(px(32.0))
             .px(px(12.0))
             .flex()
@@ -788,33 +785,54 @@ impl FileManagerView {
                         cx,
                     )),
             )
-            .child(div().w(px(104.0)).text_align(gpui::TextAlign::Right).child(
-                self.render_selectable_display_text(
-                    "file-manager-archive-header",
-                    "size",
-                    self.i18n.t("fileManager.size"),
-                    self.tokens.ui.text_muted,
-                    cx,
-                ),
-            ))
-            .child(div().w(px(104.0)).text_align(gpui::TextAlign::Right).child(
-                self.render_selectable_display_text(
-                    "file-manager-archive-header",
-                    "compressed",
-                    self.i18n.t("fileManager.compressed"),
-                    self.tokens.ui.text_muted,
-                    cx,
-                ),
-            ))
-            .child(div().w(px(120.0)).text_align(gpui::TextAlign::Right).child(
-                self.render_selectable_display_text(
-                    "file-manager-archive-header",
-                    "modified",
-                    self.i18n.t("fileManager.modified"),
-                    self.tokens.ui.text_muted,
-                    cx,
-                ),
-            ))
+            .child(
+                div()
+                    .w(px(88.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .whitespace_nowrap()
+                    .child(self.render_selectable_display_text(
+                        "file-manager-archive-header",
+                        "size",
+                        self.i18n.t("fileManager.size"),
+                        self.tokens.ui.text_muted,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .w(px(88.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .whitespace_nowrap()
+                    .child(self.render_selectable_display_text(
+                        "file-manager-archive-header",
+                        "compressed",
+                        self.i18n.t("fileManager.compressed"),
+                        self.tokens.ui.text_muted,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .w(px(148.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .whitespace_nowrap()
+                    .child(self.render_selectable_display_text(
+                        "file-manager-archive-header",
+                        "modified",
+                        self.i18n.t("fileManager.modified"),
+                        self.tokens.ui.text_muted,
+                        cx,
+                    )),
+            )
             .into_any_element()
     }
 

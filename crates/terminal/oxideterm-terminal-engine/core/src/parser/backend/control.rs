@@ -92,6 +92,7 @@ impl ByteParser {
     pub(super) fn start_escape(&mut self) {
         self.intermediates.clear();
         self.ignored = false;
+        self.del_padding = false;
         self.state = State::Escape;
     }
 
@@ -145,8 +146,13 @@ impl ByteParser {
             self.start_escape();
         } else {
             debug_assert!(matches!(byte, 0x18 | 0x1a));
+            let string = matches!(self.state, State::Dcs(_) | State::DcsData | State::IgnoreDcs | State::Apc);
             self.state = State::Ground;
-            sink.execute(byte);
+            if string {
+                sink.cancel_string(byte);
+            } else {
+                sink.execute(byte);
+            }
         }
     }
 
@@ -194,6 +200,8 @@ impl ByteParser {
         match byte {
             0x18 | 0x1a | 0x1b => self.cancel_or_escape(sink, byte),
             0..=0x1f => sink.execute(byte),
+            0x7f if S::DISPLAY_STRINGS => self.del_padding = true,
+            0x7f..=0xff if S::DISPLAY_STRINGS => self.ignored = true,
             // A soft set has a two-byte intermediate name in addition to
             // its G-set selector. Do not expand CSI/DCS header grammar.
             0x20..=0x2f if self.intermediates.len() == 2
@@ -201,6 +209,7 @@ impl ByteParser {
                 && sink.c1_controls() => self.intermediates.push(byte),
             0x20..=0x2f => self.collect(byte),
             b'[' | b'P' if self.intermediates.is_empty() => {
+                self.ignored |= byte == b'P' && self.del_padding;
                 self.params.clear();
                 self.value = 0;
                 self.state = if byte == b'[' { State::Csi(Phase::Entry) } else { State::Dcs(Phase::Entry) };
@@ -214,7 +223,13 @@ impl ByteParser {
             },
             b'X' | b'^' if self.intermediates.is_empty() => self.state = State::IgnoreString,
             0x30..=0x7e => {
-                sink.esc_dispatch(&self.intermediates, self.ignored, byte);
+                // Only display charset designation and invocation tolerate padding.
+                // In particular, a damaged ESC Z must never generate a device reply.
+                let rejected = self.del_padding && !matches!((self.intermediates.as_slice(), byte),
+                    ([b'('..=b'+' | b'-'..=b'/', ..], _)
+                        | ([b'%'], b'@' | b'G' | b'8')
+                        | ([], b'N' | b'O' | b'n' | b'o' | b'~' | b'}' | b'|'));
+                sink.esc_dispatch(&self.intermediates, self.ignored || rejected, byte);
                 self.state = State::Ground;
             },
             _ => (),
@@ -224,8 +239,8 @@ impl ByteParser {
 
     /// CSI and DCS share a header grammar. CSI executes embedded controls;
     /// DCS ignores them and waits for a string boundary after invalid headers.
-    pub(super) fn header<const DCS: bool>(
-        &mut self, sink: &mut impl EventSink, mut phase: Phase, bytes: &[u8],
+    pub(super) fn header<const DCS: bool, S: EventSink>(
+        &mut self, sink: &mut S, mut phase: Phase, bytes: &[u8],
     ) -> usize {
         let mut value = self.value;
         for (i, &byte) in bytes.iter().enumerate() {
@@ -238,7 +253,7 @@ impl ByteParser {
                     // A non-ASCII header cannot introduce a device query. Keep
                     // a split UTF-8 continuation out of the ST recovery path.
                     self.string_pending = crate::stream::utf8_tail_pending(&bytes[..=i], 0);
-                    self.state = State::IgnoreString;
+                    self.state = State::IgnoreDcs;
                     return i + 1;
                 },
                 0x18 | 0x1a | 0x1b => {
@@ -246,10 +261,16 @@ impl ByteParser {
                     return i + 1;
                 },
                 0..=0x1f => {
-                    if !DCS {
+                    if DCS {
+                        self.ignored |= S::DISPLAY_STRINGS;
+                    } else {
                         sink.execute(byte);
                     }
                 },
+                // Keep consuming the header through its final byte, but do not
+                // dispatch a query assembled by skipping corrupt wire bytes.
+                0x7f if !DCS && S::DISPLAY_STRINGS => self.del_padding = true,
+                0x7f..=0xff if S::DISPLAY_STRINGS => self.ignored = true,
                 0x40..=0x7e => {
                     if phase == Phase::Ignore {
                         self.state = State::Ground;
@@ -264,7 +285,18 @@ impl ByteParser {
                             sink.hook(&params, &self.intermediates, self.ignored, byte as char);
                             self.state = State::DcsData;
                         } else {
-                            sink.csi_dispatch(&params, &self.intermediates, self.ignored, byte as char);
+                            // DEL padding is harmless in display edits, never in
+                            // requests that could send a response back to the peer.
+                            let rejected = self.del_padding && !match (byte, self.intermediates.as_slice()) {
+                                (b'@'..=b'M' | b'P' | b'S' | b'T' | b'X' | b'Z'
+                                    | b'\x60'..=b'b' | b'd'..=b'h' | b'l' | b'm' | b'r', [])
+                                | (b'J' | b'K', [b'?']) | (b'q', [b' ']) => true,
+                                (b'h' | b'l', [b'?']) => params.plain().is_some_and(|modes| {
+                                    modes.iter().all(|&mode| matches!(mode, 6 | 7 | 12 | 25 | 47 | 1047 | 1049))
+                                }),
+                                _ => false,
+                            };
+                            sink.csi_dispatch(&params, &self.intermediates, self.ignored || rejected, byte as char);
                             self.state = State::Ground;
                         }
                     }
@@ -276,7 +308,7 @@ impl ByteParser {
                 },
                 0x30..=0x3f if matches!(phase, Phase::Intermediate | Phase::Ignore) => {
                     if DCS {
-                        self.state = State::IgnoreString;
+                        self.state = State::IgnoreDcs;
                         return i + 1;
                     }
                     phase = Phase::Ignore;
@@ -287,7 +319,7 @@ impl ByteParser {
                 },
                 0x3c..=0x3f => {
                     if DCS {
-                        self.state = State::IgnoreString;
+                        self.state = State::IgnoreDcs;
                         return i + 1;
                     }
                     phase = Phase::Ignore;

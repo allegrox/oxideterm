@@ -106,7 +106,11 @@ impl SettingsControls<'_> {
                         "settings_view.terminal.font_family",
                         "",
                         SettingsSelect::TerminalFontFamily,
-                        font_family_label(settings.terminal.font_family),
+                        font_family_display_label(
+                            settings.terminal.font_family,
+                            &settings.terminal.custom_font_family,
+                            &self.i18n,
+                        ),
                         self.tokens.metrics.settings_select_width,
                         cx,
                     ));
@@ -387,7 +391,7 @@ impl SettingsControls<'_> {
                 "",
                 self.separated_settings_rows(vec![
                     self.bool_row(
-                        "settings_view.terminal.command_marks",
+                        "settings_view.terminal.command_marks_highlight",
                         "",
                         settings.terminal.command_marks.enabled,
                         set_command_marks_enabled,
@@ -405,6 +409,23 @@ impl SettingsControls<'_> {
                         "",
                         settings.terminal.command_marks.show_hover_actions,
                         set_command_marks_hover_actions,
+                        cx,
+                    ),
+                    self.bool_row(
+                        "settings_view.terminal.command_marks_outline",
+                        "",
+                        settings.terminal.command_marks.show_command_outline,
+                        set_command_marks_outline,
+                        cx,
+                    ),
+                    self.bool_row(
+                        "settings_view.terminal.command_marks_detect",
+                        "settings_view.terminal.command_marks_detect_hint",
+                        settings
+                            .terminal
+                            .command_marks
+                            .auto_detect_command_boundaries,
+                        set_auto_detect_command_boundaries,
                         cx,
                     ),
                 ]),

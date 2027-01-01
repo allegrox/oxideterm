@@ -8,10 +8,10 @@ use crate::{
 use gpui::prelude::*;
 use gpui::{
     self, AnchoredPositionMode, AnyElement, AnyView, App, ClipboardItem, Context, Corner,
-    ElementId, Entity, EventEmitter, IntoElement, KeyDownEvent, ListAlignment, ListState,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Pixels, Point, Render,
-    Rgba, ScrollEvent, ScrollHandle, SharedString, Styled, StyledImage, Subscription, Task,
-    UniformListScrollHandle, Window, anchored, deferred, div, px, relative, rgb, rgba, svg,
+    ElementId, Entity, EventEmitter, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ObjectFit, ParentElement, Pixels, Point, Render, Rgba, ScrollEvent,
+    ScrollHandle, SharedString, Styled, StyledImage, Subscription, Task, UniformListScrollHandle,
+    Window, anchored, deferred, div, px, relative, rgb, rgba, svg,
 };
 use oxideterm_editor_core::utf16::replace_utf16;
 use oxideterm_gpui_editor::{EditorContextMenuLabels, TextEditorView};
@@ -80,7 +80,6 @@ const FILE_MANAGER_BREADCRUMB_SEGMENT_PADDING: f32 = 3.0;
 const FILE_MANAGER_BREADCRUMB_CONTENT_GAP: f32 = 2.0;
 const FILE_MANAGER_ROW_HEIGHT: f32 = 28.0; // Tauri FileList FILE_ROW_HEIGHT.
 const FILE_MANAGER_VIRTUAL_OVERSCAN: usize = 15; // Tauri useVirtualizer overscan.
-const FILE_MANAGER_ARCHIVE_LIST_INITIAL_ITEM_COUNT: usize = 0;
 const FILE_MANAGER_ARCHIVE_ROW_HEIGHT: f32 = 28.0; // Tauri archive preview row min-h-7.
 const FILE_MANAGER_ARCHIVE_LIST_OVERSCAN: usize = 12;
 const FILE_MANAGER_PREVIEW_CODE_OVERSCAN: usize = 20; // Tauri VirtualTextPreview OVERSCAN_LINES.
@@ -116,6 +115,10 @@ const FILE_MANAGER_BREADCRUMB_ACTIVE_ALPHA: u32 = 0x4d; // Tauri bg-theme-bg-hov
 const FILE_MANAGER_BREADCRUMB_HOVER_ALPHA: u32 = 0x80; // Tauri hover:bg-theme-bg-hover/50.
 const FILE_MANAGER_DIALOG_BORDER_ALPHA: u32 = 0x99;
 
+const FILE_MANAGER_SIDEBAR_DRIVE_ROW_HEIGHT: f32 = 50.0;
+const FILE_MANAGER_MAX_RECENT_PATHS: usize = 8;
+const FILE_MANAGER_VISIBLE_RECENT_PATHS: usize = 5;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FileManagerSidebarItemGeometry {
     transition_index: usize,
@@ -129,11 +132,15 @@ impl FileManagerSidebarItemGeometry {
     };
 
     fn next(self) -> Self {
-        // Sidebar rows have a fixed height, so their relative motion remains
-        // stable even when the scroll viewport itself moves.
+        self.next_with_height(FILE_MANAGER_SIDEBAR_ROW_HEIGHT)
+    }
+
+    fn next_with_height(self, height: f32) -> Self {
+        // Sidebar rows track their exact height so relative motion stays
+        // stable even when drives render an extra capacity bar.
         Self {
             transition_index: self.transition_index + 1,
-            top: self.top + FILE_MANAGER_SIDEBAR_ROW_HEIGHT,
+            top: self.top + height,
         }
     }
 
@@ -322,8 +329,8 @@ impl std::ops::Index<usize> for OrderedFiles {
 }
 
 struct FileRows {
-    files: Arc<OrderedFiles>,
-    prepared: Arc<Vec<std::cell::OnceCell<FileManagerListRow>>>,
+    files: Rc<OrderedFiles>,
+    prepared: Rc<Vec<std::cell::OnceCell<FileManagerListRow>>>,
 }
 
 impl std::ops::Index<usize> for FileRows {
@@ -340,8 +347,8 @@ struct FileManagerSortedFilesCache {
     filter: String,
     sort_field: LocalSortField,
     sort_direction: LocalSortDirection,
-    files: Arc<OrderedFiles>,
-    rows: Arc<FileRows>,
+    files: Rc<OrderedFiles>,
+    rows: Rc<FileRows>,
 }
 
 #[derive(Clone)]
@@ -387,6 +394,8 @@ pub struct FileManagerState {
     pub(super) filter: String,
     directory: Arc<oxideterm_local_files::LocalDirectory>,
     sorted_files_cache: RefCell<Option<FileManagerSortedFilesCache>>,
+    sort_task: Option<Task<()>>,
+    prepared_order: Option<oxideterm_local_files::LocalFileOrder>,
     pub(super) loading: bool,
     pub(super) error: Option<String>,
     pub(super) selected: crate::FileSelection,
@@ -417,6 +426,7 @@ pub struct FileManagerState {
     bookmark_edits: actions::bookmarks::BookmarkEdits,
     pub(super) sidebar_locations: Vec<LocalSidebarLocation>,
     pub(super) drives: Vec<LocalDrive>,
+    pub(super) recent_paths: Vec<String>,
     pub(super) bookmarks_path: PathBuf,
     pub(super) bookmarks_visible: bool,
     bookmarks_surface_size: Option<(gpui::WindowId, gpui::Size<Pixels>)>,
@@ -440,8 +450,7 @@ pub struct FileManagerState {
     pub(super) preview_markdown_cache: MarkdownPreviewCache<LocalPreview>,
     pub preview_document_scroll: ScrollHandle,
     pub preview_metadata_scroll: ScrollHandle,
-    pub(super) preview_archive_list_state: ListState,
-    pub(super) preview_archive_list_cache: RefCell<VirtualListSignatureCache>,
+    properties_task: Option<Task<()>>,
     pub(super) preview_stream: FileManagerPreviewStreamState,
     pub(super) audio_tick: Option<Task<()>>,
     pub(super) preview_audio: Box<dyn AudioPreviewBackend>,
@@ -481,6 +490,8 @@ impl FileManagerState {
             filter: String::new(),
             directory: Arc::default(),
             sorted_files_cache: RefCell::new(None),
+            sort_task: None,
+            prepared_order: None,
             loading: false,
             error: None,
             selected: Default::default(),
@@ -511,6 +522,7 @@ impl FileManagerState {
             bookmark_edits: Default::default(),
             sidebar_locations: Vec::new(),
             drives: Vec::new(),
+            recent_paths: Vec::new(),
             bookmarks_path,
             bookmarks_visible: true,
             bookmarks_surface_size: None,
@@ -534,19 +546,7 @@ impl FileManagerState {
             preview_markdown_cache: MarkdownPreviewCache::default(),
             preview_document_scroll: ScrollHandle::new(),
             preview_metadata_scroll: ScrollHandle::new(),
-            // Archive previews can contain thousands of entries. Keep the file
-            // rows on ListState instead of rebuilding the entire archive tree.
-            preview_archive_list_state: ListState::new(
-                FILE_MANAGER_ARCHIVE_LIST_INITIAL_ITEM_COUNT,
-                ListAlignment::Top,
-                TauriVirtualListSpec::new(
-                    px(FILE_MANAGER_ARCHIVE_ROW_HEIGHT),
-                    FILE_MANAGER_ARCHIVE_LIST_OVERSCAN,
-                )
-                .overdraw(),
-            )
-            .measure_all(),
-            preview_archive_list_cache: RefCell::new(VirtualListSignatureCache::default()),
+            properties_task: None,
             preview_stream: FileManagerPreviewStreamState::default(),
             audio_tick: None,
             preview_audio: fs.audio(),
@@ -624,6 +624,7 @@ impl FileManagerState {
         self.preview_document_scroll = ScrollHandle::new();
         self.preview_metadata_scroll = ScrollHandle::new();
         self.preview_stream = FileManagerPreviewStreamState::default();
+        self.properties_task = None;
         self.properties_checksum = None;
         self.properties_checksum_loading = false;
         self.properties_checksum_task = None;
@@ -871,6 +872,7 @@ impl FileManagerState {
                     match result {
                         Ok(files) => {
                             state.replace_files(files);
+                            state.schedule_sort(cx);
                             if let Some(name) = selection {
                                 state.selected.insert(name.clone());
                                 state.last_selected = Some(name);
@@ -915,6 +917,12 @@ impl FileManagerState {
     ) {
         let normalized = normalize_local_path(&path);
         if self.path != normalized {
+            if !self.path.is_empty() {
+                let previous = self.path.clone();
+                self.recent_paths.retain(|p| p != &previous);
+                self.recent_paths.insert(0, previous);
+                self.recent_paths.truncate(FILE_MANAGER_MAX_RECENT_PATHS);
+            }
             self.clear_files();
             self.filter.clear();
         }
@@ -1147,26 +1155,27 @@ impl FileManagerState {
         }));
     }
 
-    fn sorted_files(&self) -> Arc<OrderedFiles> {
+    fn sorted_files(&self) -> Rc<OrderedFiles> {
         let icon_revision = oxideterm_gpui_ui::file_icons::plugin_icon_revision();
         let mut slot = self.sorted_files_cache.borrow_mut();
         let prepare = || {
-            Arc::new(
+            Rc::new(
                 (0..self.directory.files.len())
                     .map(|_| std::cell::OnceCell::new())
                     .collect::<Vec<_>>(),
             )
         };
         let visible = |indices| {
-            Arc::new(OrderedFiles {
+            Rc::new(OrderedFiles {
                 source: self.directory.files.clone(),
                 indices,
                 positions: Default::default(),
             })
         };
         if let Some(cache) = slot.as_mut() {
-            let order_changed =
-                cache.sort_field != self.sort_field || cache.sort_direction != self.sort_direction;
+            let order_changed = self.sort_task.is_none()
+                && (cache.sort_field != self.sort_field
+                    || cache.sort_direction != self.sort_direction);
             if order_changed {
                 cache.order = self.current_order();
                 cache.sort_field = self.sort_field;
@@ -1186,7 +1195,7 @@ impl FileManagerState {
                     prepare()
                 };
                 cache.icon_revision = icon_revision;
-                cache.rows = Arc::new(FileRows {
+                cache.rows = Rc::new(FileRows {
                     files: cache.files.clone(),
                     prepared,
                 });
@@ -1195,14 +1204,21 @@ impl FileManagerState {
         }
         let order = self.current_order();
         let files = visible(order.filtered(&self.filter));
+        // While the first sort of a new directory is pending, the visible
+        // indices still belong to the prebuilt name order.
+        let (sort_field, sort_direction) = if self.sort_task.is_some() {
+            (LocalSortField::Name, LocalSortDirection::Asc)
+        } else {
+            (self.sort_field, self.sort_direction)
+        };
         *slot = Some(FileManagerSortedFilesCache {
             icon_revision,
             filter: self.filter.clone(),
-            sort_field: self.sort_field,
-            sort_direction: self.sort_direction,
+            sort_field,
+            sort_direction,
             order,
             files: files.clone(),
-            rows: Arc::new(FileRows {
+            rows: Rc::new(FileRows {
                 files: files.clone(),
                 prepared: prepare(),
             }),
@@ -1210,7 +1226,7 @@ impl FileManagerState {
         files
     }
 
-    fn sorted_file_rows(&self) -> Arc<FileRows> {
+    fn sorted_file_rows(&self) -> Rc<FileRows> {
         // Populate both aligned caches through the same validation path.
         let _ = self.sorted_files();
         self.sorted_files_cache
@@ -1221,8 +1237,40 @@ impl FileManagerState {
             .clone()
     }
 
+    fn schedule_sort(&mut self, cx: &mut Context<Self>) {
+        self.sort_task = None;
+        self.prepared_order = None;
+        let field = self.sort_field;
+        let direction = self.sort_direction;
+        if (field == LocalSortField::Name && direction == LocalSortDirection::Asc)
+            || self.directory.files.len() < 2048
+        {
+            return;
+        }
+        let directory = self.directory.clone();
+        let mut order = directory.name_order.clone();
+        let sort = cx.background_executor().spawn(async move {
+            order.resort(&directory.files, field, direction);
+            order
+        });
+        self.sort_task = Some(cx.spawn(async move |owner, cx| {
+            let order = sort.await;
+            let _ = owner.update(cx, |state, cx| {
+                state.sort_task = None;
+                state.prepared_order = Some(order);
+                cx.notify();
+            });
+        }));
+    }
+
     fn current_order(&self) -> oxideterm_local_files::LocalFileOrder {
+        if let Some(order) = &self.prepared_order {
+            return order.clone();
+        }
         let mut order = self.directory.name_order.clone();
+        if self.sort_task.is_some() {
+            return order;
+        }
         if self.sort_field != LocalSortField::Name || self.sort_direction != LocalSortDirection::Asc
         {
             order.resort(&self.directory.files, self.sort_field, self.sort_direction);
@@ -1231,6 +1279,8 @@ impl FileManagerState {
     }
 
     fn replace_files(&mut self, files: impl Into<oxideterm_local_files::LocalDirectory>) {
+        self.sort_task = None;
+        self.prepared_order = None;
         self.directory = Arc::new(files.into());
         self.selected.invalidate_size();
         self.sorted_files_cache.get_mut().take();
@@ -1375,8 +1425,8 @@ mod tests {
         let reused = state.sorted_files();
         let initial_rows = state.sorted_file_rows();
         let reused_rows = state.sorted_file_rows();
-        assert!(Arc::ptr_eq(&initial, &reused));
-        assert!(Arc::ptr_eq(&initial_rows, &reused_rows));
+        assert!(Rc::ptr_eq(&initial, &reused));
+        assert!(Rc::ptr_eq(&initial_rows, &reused_rows));
         assert_eq!(initial_rows[0].display_name.as_ref(), "alpha");
         assert_eq!(initial_rows[0].size_text.as_ref(), "0 B");
         assert_eq!(initial_rows[0].modified_text.as_ref(), "-");
@@ -1385,8 +1435,8 @@ mod tests {
         state.filter = "beta".to_string();
         let filtered = state.sorted_files();
         let filtered_rows = state.sorted_file_rows();
-        assert!(!Arc::ptr_eq(&initial, &filtered));
-        assert!(!Arc::ptr_eq(&initial_rows, &filtered_rows));
+        assert!(!Rc::ptr_eq(&initial, &filtered));
+        assert!(!Rc::ptr_eq(&initial_rows, &filtered_rows));
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].name, "beta");
         assert!(Arc::ptr_eq(&initial.source, &filtered.source));
@@ -1400,8 +1450,8 @@ mod tests {
         state.replace_files(vec![cache_entry("beta"), cache_entry("beta-2")]);
         let refreshed = state.sorted_files();
         let refreshed_rows = state.sorted_file_rows();
-        assert!(!Arc::ptr_eq(&filtered, &refreshed));
-        assert!(!Arc::ptr_eq(&filtered_rows, &refreshed_rows));
+        assert!(!Rc::ptr_eq(&filtered, &refreshed));
+        assert!(!Rc::ptr_eq(&filtered_rows, &refreshed_rows));
         assert_eq!(
             refreshed
                 .iter()
@@ -1862,6 +1912,7 @@ fn test_views(
         caret_visible: false,
         ime: Default::default(),
         bookmarks_width: FILE_MANAGER_SIDEBAR_DEFAULT_WIDTH,
+        preview_max_size_bytes: oxideterm_local_files::MAX_PREVIEW_SIZE,
     };
     let bindings = FileManagerBindings {
         frame: Rc::new(|_| None),

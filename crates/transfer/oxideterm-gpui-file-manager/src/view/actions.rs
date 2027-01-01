@@ -593,7 +593,7 @@ impl FileManagerView {
                 let entries = entries.unwrap_or_default();
                 state
                     .path_completion
-                    .apply_entries(generation, &parent_path, entries);
+                    .apply_index(generation, &parent_path, || entries);
                 cx.notify();
             });
         });
@@ -789,6 +789,7 @@ impl FileManagerView {
                 file_manager.sort_field = field;
                 file_manager.sort_direction = LocalSortDirection::Asc;
             }
+            file_manager.schedule_sort(cx);
             cx.notify();
         });
     }
@@ -865,7 +866,16 @@ impl FileManagerView {
             file_manager.properties_checksum = None;
             file_manager.properties_checksum_loading = false;
             file_manager.properties_checksum_task = None;
+            let work = file_manager.fs.property_details(&entry, cx);
             file_manager.dialog = Some(FileManagerDialog::Properties { entry, details });
+            file_manager.properties_task = work.and_then(|work| {
+                work.deliver(file_manager, cx, |state, result, cx| {
+                    if let Some(FileManagerDialog::Properties { details, .. }) = &mut state.dialog {
+                        *details = result;
+                        cx.notify();
+                    }
+                })
+            });
             file_manager.dialog_presence.reopen();
             file_manager.focused_dialog_footer_action = None;
             file_manager.clear_context_menu_immediately();
@@ -923,7 +933,11 @@ impl FileManagerView {
                 cx,
             );
         }
-        let work = self.file_manager.read(cx).fs.preview(&entry.path, cx);
+        let work =
+            self.file_manager
+                .read(cx)
+                .fs
+                .preview(&entry.path, self.preview_max_size_bytes, cx);
         let task = work.deliver(self, cx, move |this, preview, cx| {
             this.show_file_preview(entry, preview, cx)
         });
@@ -938,6 +952,18 @@ impl FileManagerView {
         cx: &mut Context<Self>,
     ) {
         match &preview {
+            LocalPreview::Document { path, mime_type }
+                if matches!(
+                    mime_type.as_str(),
+                    "application/vnd.sqlite3" | "application/x-sqlite3"
+                ) =>
+            {
+                let path = path.clone();
+                let name = entry.name;
+                self.close_file_manager_dialog(cx);
+                self.request(FileManagerRequest::OpenSqlitePreview { path, name }, cx);
+                return;
+            }
             LocalPreview::Document { path, mime_type } => {
                 let view =
                     (self.bindings.document)(path, mime_type, self.tokens, self.i18n.clone(), cx);
@@ -995,9 +1021,6 @@ impl FileManagerView {
             }
             _ => {}
         }
-        if let LocalPreview::Archive { info } = &preview {
-            self.sync_file_manager_archive_entry_list_state(&info.entries, cx);
-        }
         let preview_metadata = self.file_manager.read(cx).fs.metadata(&entry.path);
         self.file_manager.update(cx, |file_manager, cx| {
             file_manager.preview = Some(Arc::new(preview));
@@ -1028,13 +1051,19 @@ impl FileManagerView {
                 FILE_MANAGER_PREVIEW_STREAM_CHUNK_SIZE.min(stream.size.saturating_sub(offset)),
                 cx,
             );
+            let size = stream.size;
+            let result = result.prepare(cx, move |result| {
+                result.and_then(|chunk| {
+                    let eof = chunk.eof || offset + chunk.data.len() as u64 >= size;
+                    PreviewPages::prepare(chunk.data, eof)
+                })
+            });
             state.stream_task = result.deliver(state, cx, move |state, result, cx| {
                 let stream = &mut state.preview_stream;
                 stream.loading = false;
-                if let Err(error) = result.and_then(|chunk| {
-                    let eof = chunk.eof || offset + chunk.data.len() as u64 >= stream.size;
-                    stream.pages.borrow_mut().insert(offset, chunk.data, eof)
-                }) {
+                if let Err(error) =
+                    result.and_then(|page| stream.pages.borrow_mut().insert_prepared(offset, page))
+                {
                     stream.error = Some(error);
                 }
                 cx.notify();

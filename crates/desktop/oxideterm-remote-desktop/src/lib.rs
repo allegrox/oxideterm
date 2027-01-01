@@ -55,7 +55,7 @@ pub use keyboard::{
     resolve_modifier_preset, should_clear_key_text,
 };
 pub use model::{
-    NegotiatedCapabilities, NegotiatedCapabilityStatus,
+    NegotiatedCapabilities, NegotiatedCapabilityStatus, REMOTE_DESKTOP_COMMON_RESOLUTIONS,
     REMOTE_DESKTOP_MAX_FRAME_UPDATE_BATCH_REGIONS, RemoteDesktopAudioOptions,
     RemoteDesktopClipboardOptions, RemoteDesktopConnectionProfile, RemoteDesktopCursorShape,
     RemoteDesktopDisplayOptions, RemoteDesktopEndpoint, RemoteDesktopFileConflictPolicy,
@@ -81,5 +81,5 @@ pub use secret::RemoteDesktopSecret;
 pub use worker::{
     RemoteDesktopWorkerConfig, RemoteDesktopWorkerDelivery, RemoteDesktopWorkerId, connect_request,
     effective_session_options, initial_connect_request, remote_desktop_provider_uses_fake_backend,
-    run_remote_desktop_worker,
+    run_remote_desktop_worker, run_remote_desktop_worker_with_wake,
 };

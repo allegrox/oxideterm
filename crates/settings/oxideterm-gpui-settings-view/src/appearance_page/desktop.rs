@@ -11,6 +11,8 @@ pub use preview::{AppearancePreview, background_preferences_for_style};
 pub struct AppearancePageData {
     pub system_dark: bool,
     pub edit_scheme: Option<bool>,
+    pub theme_gallery_target: ThemeTarget,
+    pub theme_gallery_filter: ThemeGalleryFilter,
     pub onboarding: bool,
     pub render_policy: EffectiveRenderPolicy,
     pub vibrancy_mode: NativeVibrancyMode,
@@ -29,6 +31,8 @@ impl AppearancePageData {
         let Self {
             system_dark,
             edit_scheme,
+            theme_gallery_target,
+            theme_gallery_filter,
             onboarding,
             render_policy,
             vibrancy_mode,
@@ -41,6 +45,8 @@ impl AppearancePageData {
             controls,
             system_dark,
             edit_scheme,
+            theme_gallery_target,
+            theme_gallery_filter,
             onboarding,
             render_policy,
             vibrancy_mode,
@@ -57,6 +63,8 @@ pub struct AppearancePage<'a> {
     pub controls: SettingsControls<'a>,
     pub system_dark: bool,
     pub edit_scheme: Option<bool>,
+    pub theme_gallery_target: ThemeTarget,
+    pub theme_gallery_filter: ThemeGalleryFilter,
     pub onboarding: bool,
     pub render_policy: EffectiveRenderPolicy,
     pub vibrancy_mode: NativeVibrancyMode,
@@ -224,6 +232,10 @@ impl AppearancePage<'_> {
                     "settings_view.appearance.frosted_glass_status_active",
                     self.tokens.ui.success,
                 ),
+                VibrancySupport::Transparent => (
+                    "settings_view.appearance.frosted_glass_status_transparent",
+                    self.tokens.ui.text_muted,
+                ),
                 VibrancySupport::Fallback { .. } => (
                     "settings_view.appearance.frosted_glass_status_fallback",
                     self.tokens.ui.warning,
@@ -238,6 +250,11 @@ impl AppearancePage<'_> {
             "settings_view.appearance.frosted_glass_dialog_blur_enabled"
         } else {
             "settings_view.appearance.frosted_glass_dialog_blur_disabled"
+        };
+        let blur_color = if cfg!(target_os = "macos") && self.render_policy.allow_background_blur {
+            self.tokens.ui.success
+        } else {
+            self.tokens.ui.text_muted
         };
         let status_row = |color: u32, label: String| {
             div()
@@ -284,7 +301,7 @@ impl AppearancePage<'_> {
             .gap(px(6.0))
             .child(status_row(self.tokens.ui.accent, effective_text))
             .child(status_row(status_color, self.i18n.t(status_key)))
-            .child(status_row(self.tokens.ui.text_muted, self.i18n.t(blur_key)))
+            .child(status_row(blur_color, self.i18n.t(blur_key)))
             .into_any_element()
     }
 
@@ -398,6 +415,8 @@ impl AppearancePage<'_> {
             controls: self.controls.clone(),
             system_dark: self.system_dark,
             edit_scheme: self.edit_scheme,
+            theme_gallery_target: self.theme_gallery_target,
+            theme_gallery_filter: self.theme_gallery_filter,
             onboarding: self.onboarding,
             desktop: true,
             dispatch: self.dispatch.clone(),

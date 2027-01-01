@@ -22,6 +22,7 @@ enum State {
     Csi(Phase),
     Dcs(Phase),
     DcsData,
+    IgnoreDcs,
     DcsEscape,
     Osc,
     OscEscape,
@@ -47,8 +48,10 @@ pub struct ByteParser {
     value: u16,
     intermediates: ArrayVec<u8, 3>,
     ignored: bool,
+    del_padding: bool,
     partial: ArrayVec<u8, 4>,
     string_pending: u8,
+    st_tail: crate::stream::StTail,
     osc: strings::Osc,
 }
 
@@ -82,8 +85,18 @@ impl ByteParser {
         &mut self, sink: &mut impl EventSink, bytes: &[u8], valid: Option<&str>,
     ) -> usize {
         let mut pos = 0;
+        if self.st_tail.pending() {
+            let mut rest = bytes;
+            let Some((prefix, len)) = self.st_tail.resume(&mut rest) else {
+                return bytes.len();
+            };
+            // A resolved suffix contains at most one non-continuation and
+            // cannot itself start a synchronized frame.
+            self.consume::<false>(sink, &prefix[..len], None);
+            pos = bytes.len() - rest.len();
+        }
         if !self.partial.is_empty() && !(STOP && sink.terminated()) {
-            pos = self.resume_utf8(sink, bytes);
+            pos += self.resume_utf8(sink, &bytes[pos..]);
         }
         while pos < bytes.len() && !(STOP && sink.terminated()) {
             let rest = &bytes[pos..];
@@ -96,14 +109,14 @@ impl ByteParser {
                 },
                 State::Escape | State::ApcEscape | State::DcsEscape => self.escape(sink, rest),
                 State::Vt52Row | State::Vt52Column(_) => self.vt52_coordinate(sink, rest[0]),
-                State::Csi(phase) => self.header::<false>(sink, phase, rest),
-                State::Dcs(phase) => self.header::<true>(sink, phase, rest),
+                State::Csi(phase) => self.header::<false, _>(sink, phase, rest),
+                State::Dcs(phase) => self.header::<true, _>(sink, phase, rest),
                 State::Osc => self.osc_bytes(sink, rest),
                 State::OscEscape => self.finish_osc_escape(sink, rest),
                 State::DiscardOsc => self.discard_osc(sink, rest),
                 State::DcsData => self.dcs_bytes(sink, rest),
                 State::Apc => self.string_bytes::<true>(sink, rest),
-                State::IgnoreString => self.string_bytes::<false>(sink, rest),
+                State::IgnoreDcs | State::IgnoreString => self.string_bytes::<false>(sink, rest),
             };
         }
         pos

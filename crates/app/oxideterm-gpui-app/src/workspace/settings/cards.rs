@@ -28,7 +28,7 @@ impl WorkspaceApp {
     }
 
     pub(in crate::workspace) fn settings_background_active(&self) -> bool {
-        self.background_surface_active("settings")
+        self.background_surface_active("settings") || self.native_vibrancy_active()
     }
 
     pub(in crate::workspace) fn settings_panel_background(&self, color: u32) -> Rgba {

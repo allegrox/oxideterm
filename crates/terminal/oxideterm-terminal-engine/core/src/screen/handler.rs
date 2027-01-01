@@ -411,7 +411,8 @@ impl<T: EventListener> Handler for Term<T> {
         if let Some(max) = ascii_max {
             let columns = self.columns();
             if max > columns {
-                for i in start..ends.len() {
+                let remaining = start..ends.len();
+                for i in remaining {
                     let line = lines.get(i);
                     if line.len() > columns {
                         self.scroll_ascii(lines, start, i - start);
@@ -579,7 +580,7 @@ impl<T: EventListener> Handler for Term<T> {
     }
 
     fn set_modify_other_keys(&mut self, mode: ansi::ModifyOtherKeys) {
-        use ansi::ModifyOtherKeys::*;
+        use ansi::ModifyOtherKeys::{EnableExceptWellDefined, EnableAll, IncludeUnmodified};
         self.mode
             .set(TermMode::MODIFY_OTHER_KEYS, mode == EnableExceptWellDefined);
         self.mode
@@ -1176,10 +1177,10 @@ impl<T: EventListener> Handler for Term<T> {
             _ => return,
         };
 
-        if let Ok(bytes) = Base64.decode(base64) {
-            if let Ok(text) = String::from_utf8(bytes) {
-                self.event_proxy.send_event(Event::ClipboardStore(clipboard_type, text));
-            }
+        if let Ok(bytes) = Base64.decode(base64)
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            self.event_proxy.send_event(Event::ClipboardStore(clipboard_type, text));
         }
     }
 
@@ -1268,11 +1269,7 @@ impl<T: EventListener> Handler for Term<T> {
                 let (start, _) = self.wide_bounds(cursor.line, cursor.column.0, columns);
                 self.erase_sixel(cursor.line.0, cursor.line.0 + 1, start, columns);
                 self.erase_sixel(cursor.line.0 + 1, screen_lines as i32, 0, columns);
-                self.grid.erase_cells(cursor.line, start..columns);
-
-                if (cursor.line.0 as usize) < screen_lines - 1 {
-                    self.grid.reset_region((cursor.line + 1)..);
-                }
+                self.grid.erase_below(cursor.line, start);
 
                 let range = cursor.line..Line(screen_lines as i32);
                 self.selection = self.selection.take().filter(|s| !s.intersects_range(range));

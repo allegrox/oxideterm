@@ -596,7 +596,6 @@ impl WorkspaceApp {
                 self.start_active_terminal_kermit_receive(cx);
             }
             PaletteAction::ShowWelcome => self.open_onboarding_from_palette(Some(window), cx),
-            PaletteAction::ShowVersionMigration => self.open_version_migration_from_palette(cx),
             PaletteAction::ShowUiStylePrompt => self.open_modern_ui_prompt_from_palette(cx),
             PaletteAction::TogglePrivacyCurtain => self.toggle_privacy_curtain(cx),
             PaletteAction::ToggleScreenCaptureProtection => {
@@ -993,7 +992,6 @@ impl WorkspaceApp {
     }
 
     fn palette_results(&self, cx: &Context<Self>) -> Results {
-        use std::hash::{DefaultHasher, Hash, Hasher};
         let model = self.command_palette.read(cx);
         let query = model.query();
         let settings = self.settings_store.settings();
@@ -1009,7 +1007,7 @@ impl WorkspaceApp {
                     desktop::category_items(
                         query,
                         settings.terminal.command_bar.quick_bar_category.as_deref(),
-                        &self.terminal.read(cx).quick_commands.store.commands,
+                        &self.terminal.read(cx).quick_commands.store,
                         self.quick_bar_category_choices(cx),
                     ),
                     query,
@@ -1030,12 +1028,6 @@ impl WorkspaceApp {
         }
         let mode = model.mode();
         let commands = Source::Commands.includes(mode);
-        let mut bindings = DefaultHasher::new();
-        if commands {
-            for pair in &settings.keybindings.overrides {
-                pair.hash(&mut bindings);
-            }
-        }
         let manager = self.connections.session_manager.read(cx);
         desktop::Catalog {
             i18n: &self.i18n,
@@ -1074,7 +1066,7 @@ impl WorkspaceApp {
         }
         .rank(
             model,
-            &settings.command_palette_mru,
+            &self.settings_store.snapshot(),
             &self.connection_store,
             Source::Saved
                 .includes(mode)
@@ -1082,8 +1074,8 @@ impl WorkspaceApp {
                 .flatten(),
             &manager.discovery_entries,
             manager.discovery_revision,
-            self.plugin_entity.read(cx).registry().contributions(),
-            bindings.finish(),
+            &self.plugin_entity.read(cx).registry_snapshot(),
+            || self.tab_host.read(cx).palette_revision(),
         )
     }
     fn palette_shortcut(&self, action_id: &str) -> Option<String> {

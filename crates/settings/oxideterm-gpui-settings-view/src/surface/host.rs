@@ -147,10 +147,7 @@ impl SettingsSurfaceBindings {
                         let _ = weak.update(cx, |host, cx| host.prepare_portable(cx));
                         None
                     }
-                    KnowledgeError
-                    | KnowledgeCollections
-                    | KnowledgeDocuments
-                    | KnowledgeEmbeddingConfig => weak
+                    KnowledgeEmbeddingConfig => weak
                         .update(cx, |host, cx| host.prepare_knowledge(data, section, cx))
                         .ok()
                         .map(PreparedSettingsPage::Knowledge),
@@ -202,7 +199,7 @@ fn prepare_appearance<H: SettingsSurfaceHost>(
             hovered_theme: hovered.as_deref(),
         };
         let player = state.read(cx).theme_background_preview.clone();
-        let (element, preferences) = preview.prepare(controls.settings, player.clone(), true, cx);
+        let (element, preferences) = preview.prepare(controls.settings, player.clone(), false, cx);
         player.update(cx, |preview, cx| preview.set_preferences(preferences, cx));
         return Some(PreparedSettingsPage::ThemePreview(element));
     }
@@ -284,10 +281,7 @@ impl<'a> SettingsPageFrame<'a> {
             KeybindingsToolbar | KeybindingsScope(_) => {
                 SettingsPageData::Keybindings(state.shortcuts.catalog.borrow().clone())
             }
-            KnowledgeError
-            | KnowledgeCollections
-            | KnowledgeDocuments
-            | KnowledgeEmbeddingConfig => {
+            KnowledgeEmbeddingConfig => {
                 let Some(PreparedSettingsPage::Knowledge(content)) = prepared else {
                     return None;
                 };

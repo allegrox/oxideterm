@@ -163,7 +163,6 @@ pub enum SelectAnchorId {
     SettingsAppearanceWindowOpacitySlider,
     SettingsAppearanceFrostedGlassOpacitySlider,
     SettingsAppearanceFrostedGlassBlurStrengthSlider,
-    VersionMigrationBorderRadiusSlider,
     SettingsAppearanceAnimation,
     SettingsAppearanceRenderProfile,
     SettingsAppearanceGpuBackend,
@@ -255,6 +254,8 @@ pub enum SelectAnchorId {
     SettingsSftpExternalEditConflict,
     SettingsSftpConcurrent,
     SettingsSftpDirectoryParallelism,
+    SettingsSftpPreviewMaxSize,
+    SettingsLocalPreviewMaxSize,
     SettingsSftpConflict,
     SettingsTerminalSemanticScheme,
     SettingsSemanticSchemeRuleClass(usize),
@@ -442,6 +443,8 @@ impl SelectAnchorId {
                 | Self::SettingsSftpExternalEditConflict
                 | Self::SettingsSftpConcurrent
                 | Self::SettingsSftpDirectoryParallelism
+                | Self::SettingsSftpPreviewMaxSize
+                | Self::SettingsLocalPreviewMaxSize
                 | Self::SettingsSftpConflict
                 | Self::SettingsTerminalSemanticScheme
                 | Self::SettingsSemanticSchemeRuleClass(_)

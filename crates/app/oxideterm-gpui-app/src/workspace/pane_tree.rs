@@ -5,10 +5,11 @@ use oxideterm_gpui_shell::panes::{
     ShellPaneRequest,
 };
 use oxideterm_terminal_triggers::SavedConnectionKind;
-#[derive(Clone, Copy)]
+
 enum TerminalPaneInteraction {
     PrivilegePromptSubmit,
     ContextAction,
+    QuickCommand(String),
 }
 
 struct ActivePaneSplitTarget {
@@ -562,6 +563,28 @@ impl WorkspaceApp {
                         .update(cx, |terminal, cx| terminal.metadata_activity(cx));
                 }
             }
+            TerminalPaneEvent::AlternateScreenEntered => {
+                if self.active_pane_id(cx) == Some(pane_id) {
+                    cx.spawn(async move |weak, cx| {
+                        let _ = cx.update_window(window_handle, |_, window, cx| {
+                            let _ = weak.update(cx, |workspace, cx| {
+                                if workspace.active_pane_id(cx) != Some(pane_id) {
+                                    return;
+                                }
+                                let sender_focused =
+                                    workspace.terminal_command_sender.read(cx).compact_focused()
+                                        || workspace
+                                            .terminal_command_sender_editor_focused(window, cx);
+                                if sender_focused {
+                                    workspace.blur_compact_terminal_command_sender(cx);
+                                    workspace.focus_active_pane(window, cx);
+                                }
+                            });
+                        });
+                    })
+                    .detach();
+                }
+            }
             TerminalPaneEvent::CurrentDirectoryChanged => {
                 self.maybe_auto_follow_sftp_terminal_directory(Some(pane_id), cx);
                 if self.active_pane_id(cx) == Some(pane_id) {
@@ -772,6 +795,12 @@ impl WorkspaceApp {
                 TerminalPaneInteraction::ContextAction,
                 cx,
             ),
+            TerminalPaneEvent::QuickCommandRequested(id) => self.deliver_terminal_pane_interaction(
+                pane_id,
+                window_handle,
+                TerminalPaneInteraction::QuickCommand(id),
+                cx,
+            ),
         }
     }
 
@@ -821,7 +850,7 @@ impl WorkspaceApp {
                         if let Some(pane) =
                             workspace.tab_host.read(cx).panes().get(&pane_id).cloned()
                         {
-                            pane.update(cx, |pane, _cx| match interaction {
+                            pane.update(cx, |pane, _cx| match &interaction {
                                 TerminalPaneInteraction::PrivilegePromptSubmit => {
                                     pane.take_privilege_prompt_submit_request();
                                 }
@@ -829,6 +858,7 @@ impl WorkspaceApp {
                                     pane.take_context_action_request();
                                     pane.take_archive_path_request();
                                 }
+                                TerminalPaneInteraction::QuickCommand(_) => {}
                             });
                         }
                         return;
@@ -840,6 +870,9 @@ impl WorkspaceApp {
                         }
                         TerminalPaneInteraction::ContextAction => workspace
                             .handle_terminal_context_action_request_for_pane(pane_id, window, cx),
+                        TerminalPaneInteraction::QuickCommand(id) => {
+                            workspace.handle_terminal_pane_quick_command_request(&id, window, cx)
+                        }
                     };
                     if handled {
                         cx.notify();
@@ -861,6 +894,7 @@ impl WorkspaceApp {
             tab_host.bind_terminal_location(session_id, TerminalLocation { tab_id, pane_id });
         });
         self.refresh_terminal_trigger_pane(pane_id, cx);
+        self.sync_quick_commands_for_pane(pane_id, cx);
         self.debug_assert_terminal_location(session_id, cx);
     }
 
@@ -1562,6 +1596,9 @@ impl WorkspaceApp {
             i18n: &i18n,
             header_background: self.workspace_chrome_background(self.tokens.ui.bg),
             divider: self.workspace_divider_color(self.tokens.ui.divider, SPLIT_HANDLE_LINE_ALPHA),
+            canvas_tint: self.workbench_glass(window).then(|| {
+                oxideterm_gpui_ui::surface::in_app_frosted_glass_canvas_background(&self.tokens)
+            }),
             supports_detach: true,
             drop_regions: is_main_window.then(|| self.split_drop_regions.clone()),
         }
@@ -1580,7 +1617,7 @@ impl PaneHost for WorkspaceApp {
     }
     fn mount_pane(
         &mut self,
-        _tab: TabId,
+        tab: TabId,
         pane_id: PaneId,
         content: PaneContent,
         split: bool,
@@ -1595,6 +1632,13 @@ impl PaneHost for WorkspaceApp {
                     self.render_knowledge_workspace_surface()
                 } else {
                     self.render_tab_content_for_id(page_id, &page.kind, None, window, cx)
+                };
+                let content = if self.window_background_active() {
+                    oxideterm_gpui_ui::surface::tab_canvas_surface(&self.tokens, content)
+                } else if self.workbench_glass(window) {
+                    self.glass_page(content)
+                } else {
+                    content
                 };
                 Some(MountedPane {
                     title: page.title,
@@ -1632,8 +1676,13 @@ impl PaneHost for WorkspaceApp {
                     left: edges.left,
                     right: edges.right,
                 };
+                // An opaque window would mix the application palette into the
+                // terminal instead of revealing a native backdrop.
+                let native_backdrop =
+                    self.native_vibrancy_active() && !self.tab_host.read(cx).is_detached(tab);
                 pane.update(cx, |pane, cx| {
-                    if pane.set_sheet_corners(sheet_corners) {
+                    let backdrop_changed = pane.set_native_backdrop(native_backdrop);
+                    if pane.set_sheet_corners(sheet_corners) || backdrop_changed {
                         cx.notify();
                     }
                 });

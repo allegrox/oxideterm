@@ -24,6 +24,7 @@ pub fn settings_tab_from_ai_section(section: &str) -> Option<SettingsTab> {
         "general" | "portable" => Some(SettingsTab::General),
         "terminal" => Some(SettingsTab::Terminal),
         "appearance" => Some(SettingsTab::Appearance),
+        "themes" | "theme" => Some(SettingsTab::Themes),
         "local" | "local_terminal" => Some(SettingsTab::Terminal),
         "discovery" => Some(SettingsTab::Discovery),
         "connections" | "connection_manager" => Some(SettingsTab::Connections),
@@ -33,7 +34,7 @@ pub fn settings_tab_from_ai_section(section: &str) -> Option<SettingsTab> {
         "sftp" => Some(SettingsTab::Sftp),
         "ide" => Some(SettingsTab::Ide),
         "ai" | "assistant" | "mcp" => Some(SettingsTab::Ai),
-        "knowledge" | "rag" => Some(SettingsTab::Knowledge),
+        "knowledge" | "rag" => Some(SettingsTab::Ai),
         "keybindings" | "keyboard" => Some(SettingsTab::Keybindings),
         "help" => Some(SettingsTab::Help),
         _ => None,
@@ -56,6 +57,9 @@ impl SettingsSelectAnchorExt for SettingsSelect {
         match self {
             Self::PluginMarketplaceSort => SelectAnchorId::PluginMarketplaceSort,
             Self::Language => SelectAnchorId::SettingsLanguage,
+            // General and Help never mount together, so they can share this trigger slot.
+            #[cfg(not(target_family = "wasm"))]
+            Self::StartupWorkspaceRestore => SelectAnchorId::SettingsUpdateChannel,
             Self::UpdateChannel => SelectAnchorId::SettingsUpdateChannel,
             Self::UpdateSource => SelectAnchorId::SettingsUpdateSource,
             Self::DiagnosticsLogLevel => SelectAnchorId::SettingsDiagnosticsLogLevel,
@@ -158,6 +162,8 @@ impl SettingsSelectAnchorExt for SettingsSelect {
             Self::SftpExternalEditConflict => SelectAnchorId::SettingsSftpExternalEditConflict,
             Self::SftpConcurrent => SelectAnchorId::SettingsSftpConcurrent,
             Self::SftpDirectoryParallelism => SelectAnchorId::SettingsSftpDirectoryParallelism,
+            Self::SftpPreviewMaxSize => SelectAnchorId::SettingsSftpPreviewMaxSize,
+            Self::LocalPreviewMaxSize => SelectAnchorId::SettingsLocalPreviewMaxSize,
             Self::SftpConflict => SelectAnchorId::SettingsSftpConflict,
             Self::TerminalSemanticScheme => SelectAnchorId::SettingsTerminalSemanticScheme,
             Self::SemanticSchemeRuleClass(index) => {

@@ -57,7 +57,9 @@ impl IdeSurface {
             tree_scroll_handle: UniformListScrollHandle::new(),
             tab_scroll_handle: ScrollHandle::new(),
             search: ProjectSearchState::default(),
+            search_task: None,
             quick_open: None,
+            quick_index: None,
             quick_open_focus: None,
             search_cache: HashMap::new(),
             search_cache_order: Vec::new(),
@@ -332,6 +334,7 @@ impl IdeSurface {
         self.stop_agent_watch(cx);
         self.clear_search_cache();
         self.search.generation = self.search.generation.wrapping_add(1);
+        self.search_task = None;
         self.search.searching = false;
         self.pending_search_queries.clear();
         self.pending_reconnect_restore_node_id = None;
@@ -371,6 +374,7 @@ impl IdeSurface {
         self.stop_agent_watch(cx);
         self.clear_search_cache();
         self.search.generation = self.search.generation.wrapping_add(1);
+        self.search_task = None;
         self.search.searching = false;
         self.pending_search_queries.clear();
         self.pending_reconnect_restore_node_id = None;
@@ -1493,9 +1497,10 @@ impl IdeSurface {
             return;
         }
         let generation = self.generation;
+        let update = oxideterm_ide_fs::AgentUpdate::available();
         let (prompt, view) = oxideterm_gpui_ui::choice_dialog::choice_dialog_with_issue(
             self.tokens,
-            self.labels.ssh_access_dialog(),
+            self.labels.ssh_access_dialog(update),
             None,
             window,
             cx,
@@ -1503,16 +1508,17 @@ impl IdeSurface {
         self.desktop.ssh_choice = Some(view);
         self.load_state = IdeLoadState::Loading;
         cx.spawn(async move |weak, cx| {
-            let choice = prompt.await.unwrap_or(2);
+            let choice = prompt
+                .await
+                .and_then(|index| IdeLabels::shell_access_choice(index, update));
             let _ = weak.update(cx, |this, cx| {
                 if this.generation != generation || this.desktop.access_request.is_none() {
                     return;
                 }
                 this.desktop.ssh_choice = None;
                 match choice {
-                    0 => this.select_access(oxideterm_ide_fs::RemoteAccess::Commands, cx),
-                    1 => this.select_access(oxideterm_ide_fs::RemoteAccess::Agent, cx),
-                    _ => this.resume_backend_selection(cx),
+                    Some(access) => this.select_access(access, cx),
+                    None => this.resume_backend_selection(cx),
                 }
             });
         })
@@ -1589,7 +1595,7 @@ impl IdeSurface {
         access: oxideterm_ide_fs::RemoteAccess,
         cx: &mut Context<Self>,
     ) -> Option<tokio::sync::watch::Sender<oxideterm_ide_fs::AgentInstallProgress>> {
-        if access != oxideterm_ide_fs::RemoteAccess::Agent {
+        if !access.is_agent() {
             return None;
         }
         let initial = oxideterm_ide_fs::AgentInstallProgress::Checking;

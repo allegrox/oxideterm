@@ -149,11 +149,20 @@ impl QuickCommandsView {
                         .text_size(px(self.tokens.metrics.ui_text_sm))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(rgb(theme.text))
-                        .child(self.i18n.t(if draft.id.is_some() {
-                            "terminal.quick_commands.edit_group"
-                        } else {
-                            "terminal.quick_commands.add_group"
-                        })),
+                        .child(
+                            self.i18n.t(
+                                if snapshot
+                                    .data
+                                    .categories
+                                    .iter()
+                                    .any(|c| Some(&c.id) == draft.id.as_ref())
+                                {
+                                    "terminal.quick_commands.edit_group"
+                                } else {
+                                    "terminal.quick_commands.add_group"
+                                },
+                            ),
+                        ),
                 )
             })
             .child(
@@ -176,24 +185,32 @@ impl QuickCommandsView {
                             .text_size(px(self.tokens.metrics.ui_text_sm))
                             .child(self.i18n.t("terminal.quick_commands.icon_color")),
                     )
-                    .child(
+                    .child({
+                        let picker_view = cx.weak_entity();
                         div()
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .child(
-                                div()
-                                    .size(px(if modern { 32.0 } else { 28.0 }))
-                                    .flex_none()
-                                    .rounded(px(chip_radius))
-                                    .border_1()
-                                    .border_color(if modern {
-                                        oxideterm_gpui_ui::control_border_color(&self.tokens)
-                                    } else {
-                                        rgb(theme.border)
-                                    })
-                                    .bg(rgb(parsed_color.unwrap_or(theme.text_muted))),
-                            )
+                            .child(oxideterm_gpui_ui::color_picker_swatch(
+                                "quick-command-category-color-picker",
+                                &self.tokens,
+                                parsed_color.unwrap_or(theme.text_muted),
+                                if modern { 32.0 } else { 28.0 },
+                                chip_radius,
+                                move |hex, _window, cx| {
+                                    let _ = picker_view.update(cx, |this, cx| {
+                                        this.dispatch(QuickCommandsRequest::ClearIme, None, cx);
+                                        this.state.update(cx, |terminal, _| {
+                                            if let Some(draft) =
+                                                terminal.store.category_editor.as_mut()
+                                            {
+                                                draft.icon_color = hex;
+                                            }
+                                        });
+                                        cx.notify();
+                                    });
+                                },
+                            ))
                             .child(div().flex_1().min_w_0().child(
                                 self.render_quick_command_text_input(
                                     QuickCommandInput::CategoryColor,
@@ -217,8 +234,8 @@ impl QuickCommandsView {
                                     cx.stop_propagation();
                                     cx.notify();
                                 }),
-                            )),
-                    )
+                            ))
+                    })
                     .when(invalid_color, |column| {
                         column.child(
                             div()
@@ -483,11 +500,20 @@ impl QuickCommandsView {
                         .text_size(px(self.tokens.metrics.ui_text_sm))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(rgb(theme.text))
-                        .child(self.i18n.t(if draft.id.is_some() {
-                            "terminal.quick_commands.edit_command"
-                        } else {
-                            "terminal.quick_commands.add_command"
-                        })),
+                        .child(
+                            self.i18n.t(
+                                if snapshot
+                                    .data
+                                    .commands
+                                    .iter()
+                                    .any(|c| Some(&c.id) == draft.id.as_ref())
+                                {
+                                    "terminal.quick_commands.edit_command"
+                                } else {
+                                    "terminal.quick_commands.add_command"
+                                },
+                            ),
+                        ),
                 )
             })
             .child(
@@ -1190,20 +1216,30 @@ impl QuickCommandsView {
                 }
             });
         }
-        if self
+        if let Some(draft) = self
             .state
-            .update(cx, |terminal, _cx| terminal.save_command_editor())
+            .read(cx)
+            .store
+            .command_editor
+            .as_ref()
+            .filter(|d| quick_command_editor_can_save(d))
+            .cloned()
         {
-            cx.notify();
+            self.enqueue(Edit::Command(draft), cx);
         }
     }
 
-    pub(super) fn save_quick_command_category_editor(&mut self, cx: &mut Context<Self>) {
-        if self
+    pub fn save_quick_command_category_editor(&mut self, cx: &mut Context<Self>) {
+        if let Some(draft) = self
             .state
-            .update(cx, |terminal, _cx| terminal.save_category_editor())
+            .read(cx)
+            .store
+            .category_editor
+            .as_ref()
+            .filter(|d| quick_command_category_draft_can_save(d))
+            .cloned()
         {
-            cx.notify();
+            self.enqueue(Edit::Category(draft), cx);
         }
     }
 }

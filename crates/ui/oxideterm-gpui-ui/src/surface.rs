@@ -4,36 +4,102 @@ use oxideterm_theme::ThemeTokens;
 /// Uniform base tint painted behind non-terminal tab content when an image or
 /// shader background is active, matching the sidebar vibrancy level.
 pub fn tab_base_background(tokens: &ThemeTokens) -> Rgba {
-    let opacity = if crate::modal::in_app_frosted_glass_enabled() {
+    let alpha = (tokens.metrics.sidebar_vibrancy_alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    color_with_alpha(tokens.ui.bg, alpha)
+}
+
+pub fn glass_panel_opacity(tokens: &ThemeTokens) -> f32 {
+    if crate::modal::in_app_frosted_glass_enabled() {
         crate::modal::in_app_frosted_glass_opacity()
     } else {
-        tokens.metrics.sidebar_vibrancy_alpha
+        tokens.metrics.window_vibrancy_tint_alpha
+    }
+}
+
+/// Main canvas tint for in-app frosted glass: ~5% more opaque than docked sidebars
+/// so center background gaps match sidebar frosted density instead of looking clear.
+pub fn in_app_frosted_glass_canvas_background(tokens: &ThemeTokens) -> Rgba {
+    glass_canvas_tint(tokens, tokens.ui.bg)
+}
+
+pub fn glass_canvas_tint(tokens: &ThemeTokens, color: u32) -> Rgba {
+    let opacity = if crate::modal::in_app_frosted_glass_enabled() {
+        (crate::modal::in_app_frosted_glass_opacity() + GLASS_CANVAS_TINT_STEP).min(1.0)
+    } else {
+        tokens.metrics.window_vibrancy_tint_alpha
     };
-    let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
-    color_with_alpha(tokens.ui.bg, alpha)
+    color_with_alpha(color, (opacity * 255.0).round() as u32)
+}
+
+fn frosted_glass_card_budget_limit(base_opacity: f32, target_opacity: f32) -> f32 {
+    let base = base_opacity.clamp(0.0, 1.0);
+    // TabSurface.limit caps card fills, so 0 would erase cards once the canvas is opaque.
+    if base >= 0.999 {
+        return 1.0;
+    }
+    ((target_opacity.clamp(0.0, 1.0) - base) / (1.0 - base)).clamp(0.0, 1.0)
+}
+
+const GLASS_CANVAS_TINT_STEP: f32 = 0.05;
+const GLASS_CARD_STEP_OVER_CANVAS: f32 = 0.05;
+const GLASS_CONTEXT_CARD_STEP: f32 = 0.10;
+
+fn glass_budget_colors(tokens: &ThemeTokens) -> [gpui::Hsla; 6] {
+    [
+        tokens.ui.bg,
+        tokens.ui.bg_panel,
+        tokens.ui.bg_card,
+        tokens.ui.bg_elevated,
+        tokens.ui.bg_sunken,
+        tokens.ui.bg_secondary,
+    ]
+    .map(|color| rgb(color).into())
+}
+
+fn tab_surface_with_limit(tokens: &ThemeTokens, limit: f32, content: AnyElement) -> AnyElement {
+    TabSurface {
+        content,
+        limit: (limit.clamp(0.0, 1.0) * 255.0).round() / 255.0,
+        colors: glass_budget_colors(tokens),
+        hover: Some((rgb(tokens.ui.bg_hover).into(), TAB_HOVER_MAX_ALPHA)),
+    }
+    .into_any_element()
+}
+
+/// Budget over the workbench canvas tint so cards reach (canvas + step) effective
+/// opacity over backdrop without painting a second base tint or blur pass.
+pub fn frosted_glass_page_surface(tokens: &ThemeTokens, content: AnyElement) -> AnyElement {
+    let base_opacity = in_app_frosted_glass_canvas_background(tokens).a;
+    let target_opacity = base_opacity + GLASS_CARD_STEP_OVER_CANVAS;
+    let limit = frosted_glass_card_budget_limit(base_opacity, target_opacity);
+    tab_surface_with_limit(tokens, limit, content)
+}
+
+/// Budget for docked context regions that paint their own base tint inside.
+pub fn frosted_glass_context_budget(tokens: &ThemeTokens, content: AnyElement) -> AnyElement {
+    let limit = glass_panel_opacity(tokens) + GLASS_CONTEXT_CARD_STEP;
+    tab_surface_with_limit(tokens, limit, content)
 }
 
 /// Wraps non-terminal tab content with the uniform base tint and a shared panel
 /// tint budget so raw background imagery never shows through un-tinted while
 /// cards and nested panels step cleanly up to `panel_vibrancy_alpha`.
 pub fn tab_canvas_surface(tokens: &ThemeTokens, content: AnyElement) -> AnyElement {
+    // The media layer already applies the wallpaper's own blur.
     let canvas = div()
         .size_full()
-        .when_some(
-            crate::modal::in_app_frosted_glass_blur(12.0),
-            |canvas, radius| {
-                // Single outer pass blurs the wallpaper behind settings/manager tabs
-                // without incurring per-card GPU blur passes.
-                canvas.backdrop_blur(radius)
-            },
-        )
         .bg(tab_base_background(tokens))
         .child(content)
         .into_any_element();
-    tab_surface(tokens, canvas)
+    wallpaper_surface(tokens, canvas)
 }
 
 const TAB_HOVER_MAX_ALPHA: f32 = 0.5;
+
+/// Use the wallpaper's panel opacity even when the user also enabled glass for overlays.
+pub fn wallpaper_surface(tokens: &ThemeTokens, content: AnyElement) -> AnyElement {
+    tab_surface_with_limit(tokens, tokens.metrics.panel_vibrancy_alpha, content)
+}
 
 /// Tab content shares a tint budget capped at `panel_vibrancy_alpha`; hover
 /// fills are capped independently so they stay translucent without vanishing
@@ -42,24 +108,9 @@ pub fn tab_surface(tokens: &ThemeTokens, content: AnyElement) -> AnyElement {
     let max_alpha = if crate::modal::in_app_frosted_glass_enabled() {
         (crate::modal::in_app_frosted_glass_opacity() + 0.08).clamp(0.08, 1.0)
     } else {
-        tokens.metrics.panel_vibrancy_alpha.clamp(0.0, 1.0)
+        tokens.metrics.panel_vibrancy_alpha
     };
-    TabSurface {
-        content,
-        limit: (max_alpha * 255.0).round() / 255.0,
-        colors: Some(
-            [
-                tokens.ui.bg,
-                tokens.ui.bg_panel,
-                tokens.ui.bg_card,
-                tokens.ui.bg_elevated,
-                tokens.ui.bg_sunken,
-            ]
-            .map(|color| rgb(color).into()),
-        ),
-        hover: Some((rgb(tokens.ui.bg_hover).into(), TAB_HOVER_MAX_ALPHA)),
-    }
-    .into_any_element()
+    tab_surface_with_limit(tokens, max_alpha, content)
 }
 
 /// Exempts opaque interactive knobs (such as switch and slider thumbs) from an
@@ -69,20 +120,20 @@ pub fn opaque_control_surface(content: impl IntoElement) -> AnyElement {
     TabSurface {
         content: content.into_any_element(),
         limit: 1.0,
-        colors: None,
+        colors: [],
         hover: None,
     }
     .into_any_element()
 }
 
-struct TabSurface {
+struct TabSurface<const N: usize> {
     content: AnyElement,
     limit: f32,
-    colors: Option<[gpui::Hsla; 5]>,
+    colors: [gpui::Hsla; N],
     hover: Option<(gpui::Hsla, f32)>,
 }
 
-impl gpui::Element for TabSurface {
+impl<const N: usize> gpui::Element for TabSurface<N> {
     type RequestLayoutState = ();
     type PrepaintState = ();
 
@@ -126,8 +177,7 @@ impl gpui::Element for TabSurface {
         window: &mut gpui::Window,
         cx: &mut gpui::App,
     ) {
-        let colors: &[gpui::Hsla] = self.colors.as_ref().map_or(&[], |colors| colors.as_slice());
-        window.with_surface_tint_limit(self.limit, colors, self.hover, |window| {
+        window.with_surface_tint_limit(self.limit, &self.colors, self.hover, |window| {
             self.content.paint(window, cx);
         });
     }
@@ -271,16 +321,29 @@ pub fn material_surface(tokens: &ThemeTokens, surface: Div, role: MaterialRole) 
         let glass_opacity = crate::modal::in_app_frosted_glass_opacity();
         let (color, opacity, blur) = match role {
             MaterialRole::StickyHeader => unreachable!(),
-            MaterialRole::Popover => (
-                tokens.ui.bg_elevated,
-                (glass_opacity + 0.12).clamp(0.12, 1.0),
-                16.0,
-            ),
-            MaterialRole::Dialog => (
-                tokens.ui.bg_elevated,
-                (glass_opacity + 0.12).clamp(0.12, 1.0),
-                16.0,
-            ),
+            MaterialRole::Popover => {
+                if cfg!(target_os = "macos") {
+                    (tokens.ui.bg_elevated, glass_opacity, 16.0)
+                } else {
+                    (
+                        tokens.ui.bg_elevated,
+                        (glass_opacity + 0.12).clamp(0.12, 1.0),
+                        16.0,
+                    )
+                }
+            }
+            MaterialRole::Dialog => {
+                if cfg!(target_os = "macos") {
+                    // The modal scrim blurs the window backdrop on macOS; keep the card to its tint.
+                    (tokens.ui.bg_elevated, glass_opacity, 0.0)
+                } else {
+                    (
+                        tokens.ui.bg_elevated,
+                        (glass_opacity + 0.12).clamp(0.12, 1.0),
+                        16.0,
+                    )
+                }
+            }
         };
         if let Some(radius) = crate::modal::in_app_frosted_glass_blur(blur) {
             return surface
@@ -855,4 +918,19 @@ fn color_luma(color: u32) -> f32 {
     let green = ((color >> 8) & 0xff) as f32 / 255.0;
     let blue = (color & 0xff) as f32 / 255.0;
     red * 0.2126 + green * 0.7152 + blue * 0.0722
+}
+
+#[cfg(test)]
+mod frosted_budget_tests {
+    use super::frosted_glass_card_budget_limit;
+
+    #[test]
+    fn card_budget_limit_reaches_target_without_erasing_cards() {
+        let limit = frosted_glass_card_budget_limit(0.75, 0.80);
+        let effective = 0.75 + (1.0 - 0.75) * limit;
+        assert!((effective - 0.80).abs() < 1e-4, "effective={effective}");
+
+        assert_eq!(frosted_glass_card_budget_limit(1.0, 1.05), 1.0);
+        assert_eq!(frosted_glass_card_budget_limit(0.95 + 0.05, 1.05), 1.0);
+    }
 }

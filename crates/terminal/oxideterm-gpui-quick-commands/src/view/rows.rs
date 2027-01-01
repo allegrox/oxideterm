@@ -49,13 +49,9 @@ impl QuickCommandsView {
     ) -> AnyElement {
         let theme = self.tokens.ui;
         let modern = self.tokens.is_modern_shell();
-        let active_category = snapshot
-            .data
-            .categories
-            .iter()
-            .find(|category| category.id == snapshot.active_category);
-        let active_name = active_category
-            .map(|category| category.name.as_str())
+        let store = &self.state.read(cx).store;
+        let active_name = store
+            .category_name(&snapshot.active_category)
             .unwrap_or("System");
         let active_count = snapshot
             .category_counts
@@ -63,25 +59,7 @@ impl QuickCommandsView {
             .copied()
             .unwrap_or_default();
         let trigger_label = format!("{active_name} ({active_count})");
-        let labels = snapshot
-            .data
-            .categories
-            .iter()
-            .map(|category| {
-                let count = snapshot
-                    .category_counts
-                    .get(category.id.as_str())
-                    .copied()
-                    .unwrap_or_default();
-                format!("{} ({count})", category.name)
-            })
-            .collect::<Vec<_>>();
-        let trigger_width = oxideterm_gpui_ui::select::estimate_select_trigger_width(
-            &self.tokens,
-            116.0,
-            210.0,
-            labels.iter().map(String::as_str),
-        );
+        let trigger_width = store.launcher_category_width(&self.tokens);
         let anchor_slot = self.category_menu_anchor.clone();
         let category_trigger = div()
             .flex_none()
@@ -795,6 +773,14 @@ impl QuickCommandsView {
             .into_any_element()
     }
 
+    fn cross_category_badge(&self, command_category: &str, cx: &App) -> Option<String> {
+        let store = &self.state.read(cx).store;
+        if command_category == store.active_category {
+            return None;
+        }
+        store.category_name(command_category).map(str::to_owned)
+    }
+
     fn render_quick_command_launcher_row(
         &self,
         command: CommandRow,
@@ -804,6 +790,7 @@ impl QuickCommandsView {
     ) -> AnyElement {
         let theme = self.tokens.ui;
         let risk = quick_command_risk_badge(&command.command);
+        let category_badge = self.cross_category_badge(&command.category, cx);
         let command_for_insert = command.clone();
         let command_for_run = command.clone();
         let command_id_for_hover = command.id.clone();
@@ -897,6 +884,13 @@ impl QuickCommandsView {
                                         cx,
                                     )),
                             )
+                            .when_some(category_badge, |row, category_name| {
+                                row.child(status_pill(
+                                    &self.tokens,
+                                    category_name,
+                                    StatusPillOptions::new(StatusTone::Neutral).compact(),
+                                ))
+                            })
                             .when(!command.send_enter, |row| {
                                 row.child(status_pill(
                                     &self.tokens,
@@ -1021,6 +1015,8 @@ impl QuickCommandsView {
     ) -> AnyElement {
         let theme = self.tokens.ui;
         let risk = quick_command_risk_badge(&command.command);
+        let category_badge = self.cross_category_badge(&command.category, cx);
+        let same_category = category_badge.is_none();
         let command_for_insert = command.clone();
         let command_for_run = command.clone();
         let command_for_primary_action = command.clone();
@@ -1125,6 +1121,13 @@ impl QuickCommandsView {
                                         cx,
                                     )),
                             )
+                            .when_some(category_badge, |row, category_name| {
+                                row.child(status_pill(
+                                    &self.tokens,
+                                    category_name,
+                                    StatusPillOptions::new(StatusTone::Neutral).compact(),
+                                ))
+                            })
                             .when(!command.send_enter, |row| {
                                 row.child(status_pill(
                                     &self.tokens,
@@ -1213,38 +1216,30 @@ impl QuickCommandsView {
                 cx,
             ))
             .when(managing, |row| {
-                row.child(self.quick_command_action_button(
-                    LucideIcon::ArrowUp,
-                    move |this, _event, _window, cx| {
-                        this.state.update(cx, |terminal, _cx| {
-                            terminal
-                                .store
-                                .move_command(&command_id_for_move_up, -1)
-                        });
-                        cx.stop_propagation();
-                        cx.notify();
-                    },
-                    cx,
-                ))
-                .child(self.quick_command_action_button(
-                    LucideIcon::ArrowDown,
-                    move |this, _event, _window, cx| {
-                        this.state.update(cx, |terminal, _cx| {
-                            terminal
-                                .store
-                                .move_command(&command_id_for_move_down, 1)
-                        });
-                        cx.stop_propagation();
-                        cx.notify();
-                    },
-                    cx,
-                ))
+                row.when(same_category, |row| {
+                    row.child(self.quick_command_action_button(
+                        LucideIcon::ArrowUp,
+                        move |this, _event, _window, cx| {
+                            this.enqueue(Edit::Move(command_id_for_move_up.clone(), -1), cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(self.quick_command_action_button(
+                        LucideIcon::ArrowDown,
+                        move |this, _event, _window, cx| {
+                            this.enqueue(Edit::Move(command_id_for_move_down.clone(), 1), cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                })
                 .child(self.quick_command_action_button(
                     LucideIcon::Trash2,
                     move |this, _event, _window, cx| {
-                        this.state.update(cx, |terminal, _cx| {
-                            terminal.delete_command(&command_id_for_delete)
-                        });
+                        this.enqueue(Edit::Delete(command_id_for_delete.clone()), cx);
                         cx.stop_propagation();
                         cx.notify();
                     },

@@ -123,6 +123,7 @@ pub(super) enum WorkspaceImeTarget {
     AiInlinePrompt,
     AiChatInput,
     AiConversationRename,
+    AiConversationSearch,
     AiMessageEdit,
     PluginControl {
         key: u64,
@@ -442,6 +443,7 @@ impl WorkspaceImeTarget {
             Self::AiChatInput => 1_897,
             Self::AiMessageEdit => 1_898,
             Self::AiConversationRename => 1_899,
+            Self::AiConversationSearch => 1_900,
             Self::PluginControl { key, .. } => key.wrapping_add(10_000),
             Self::Sftp(surface, input) => {
                 (1_u64 << 62)
@@ -1569,6 +1571,13 @@ impl WorkspaceApp {
             return Some(WorkspaceImeTarget::AiConversationRename);
         }
 
+        if self.ai_sidebar_visible()
+            && self.ai.state.read(cx).chat_ui().conversation_list_open
+            && self.ai.state.read(cx).chat_ui().conversation_search_focused
+        {
+            return Some(WorkspaceImeTarget::AiConversationSearch);
+        }
+
         if self.ai_sidebar_visible() && self.ai.state.read(cx).chat_ui().input_focused {
             return Some(WorkspaceImeTarget::AiChatInput);
         }
@@ -2223,6 +2232,7 @@ impl WorkspaceApp {
         match target {
             WorkspaceImeTarget::AiChatInput
             | WorkspaceImeTarget::AiConversationRename
+            | WorkspaceImeTarget::AiConversationSearch
             | WorkspaceImeTarget::KnowledgeSearch
             | WorkspaceImeTarget::AiMessageEdit
             | WorkspaceImeTarget::Sftp(_, _)
@@ -2685,6 +2695,20 @@ impl WorkspaceApp {
                         .read(cx)
                         .chat_ui()
                         .renaming_conversation_draft
+                        .clone()
+                }),
+            WorkspaceImeTarget::AiConversationSearch => self
+                .ai
+                .state
+                .read(cx)
+                .chat_ui()
+                .conversation_search_focused
+                .then(|| {
+                    self.ai
+                        .state
+                        .read(cx)
+                        .chat_ui()
+                        .conversation_search_query
                         .clone()
                 }),
             WorkspaceImeTarget::AiMessageEdit => self
@@ -3613,6 +3637,20 @@ impl WorkspaceApp {
             WorkspaceImeTarget::AiConversationRename => {
                 let changed = self.ai.state.update(cx, |ai, _cx| {
                     ai.replace_conversation_rename(replacement_range, text)
+                });
+                if changed {
+                    self.show_active_input_caret(cx);
+                    cx.notify();
+                }
+            }
+            WorkspaceImeTarget::AiConversationSearch => {
+                let scope = self.active_ai_session_scope(cx);
+                let changed = self.ai.state.update(cx, |ai, _cx| {
+                    let changed = ai.replace_conversation_search(replacement_range, text);
+                    if changed {
+                        ai.sync_conversation_search(scope.as_ref());
+                    }
+                    changed
                 });
                 if changed {
                     self.show_active_input_caret(cx);

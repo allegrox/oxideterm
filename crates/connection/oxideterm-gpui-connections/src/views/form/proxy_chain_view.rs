@@ -2009,11 +2009,6 @@ impl ConnectionFormView {
         let theme = self.tokens.ui;
         let light = theme.is_light();
         let modern = self.tokens.is_modern_shell();
-        let top_radius = oxideterm_gpui_ui::modal::rounded_shell_child_radius(if modern {
-            self.tokens.radii.modern_modal()
-        } else {
-            self.tokens.radii.lg
-        });
         let seam = if modern {
             oxideterm_gpui_ui::hairline_divider_color(&self.tokens, false)
         } else {
@@ -2121,7 +2116,7 @@ impl ConnectionFormView {
                 &self.tokens,
                 "jump-server-form-enter",
                 modal_container(&self.tokens)
-                    .bg(rgb(theme.bg_elevated))
+                    .map(dialog::solid_fallback(theme.bg_elevated))
                     .shadow(modal_shadows)
                     .overflow_hidden()
                     .w(px(modal_width))
@@ -2135,8 +2130,16 @@ impl ConnectionFormView {
                         div()
                             .flex_none()
                             .w_full()
-                            .rounded_t(px(top_radius))
-                            .bg(rgb(theme.bg_panel))
+                            // Modern `modal_container` clips via `.clip_rounded()`; only round
+                            // the thin header strip manually in classic mode.
+                            .when(!modern, |header| {
+                                header.rounded_t(px(
+                                    oxideterm_gpui_ui::modal::rounded_shell_child_radius(
+                                        self.tokens.radii.lg,
+                                    ),
+                                ))
+                            })
+                            .map(dialog::solid_fallback(theme.bg_panel))
                             .border_b_1()
                             .border_color(seam)
                             .px(px(20.0))
@@ -2482,7 +2485,7 @@ impl ConnectionFormView {
                     .child(
                         modal_footer(&self.tokens)
                             .flex_none()
-                            .bg(rgb(theme.bg_panel))
+                            .map(dialog::solid_fallback(theme.bg_panel))
                             .px(px(22.0))
                             .py(px(13.0))
                             .justify_between()

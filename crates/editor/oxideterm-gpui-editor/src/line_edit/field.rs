@@ -22,6 +22,7 @@ pub struct LineField {
     borderless: bool,
     fill_height: bool,
     secret: bool,
+    preserve_breaks: bool,
     focus_events: Option<[Subscription; 2]>,
 }
 
@@ -46,6 +47,7 @@ impl LineField {
             borderless,
             fill_height: borderless,
             secret: false,
+            preserve_breaks: false,
             focus_events: None,
         }
     }
@@ -71,6 +73,12 @@ impl LineField {
     }
     pub fn composing(&self) -> bool {
         self.draft.marked.is_some()
+    }
+    /// Keep pasted database text verbatim. Each visible marker occupies one
+    /// UTF-16 unit, so selection, IME and copy offsets still address the draft.
+    pub fn preserve_line_breaks(mut self) -> Self {
+        self.preserve_breaks = true;
+        self
     }
     pub fn masked(mut self) -> Self {
         self.secret = true;
@@ -110,6 +118,17 @@ impl LineField {
         match key {
             "enter" => cx.emit(FieldEvent::Submit),
             "escape" => cx.emit(FieldEvent::Cancel),
+            // Native plain fields have no automatic paste action. Browsers
+            // deliver a separate paste event with the clipboard payload.
+            #[cfg(not(target_family = "wasm"))]
+            "v" | "insert"
+                if (key == "v" && mods == Modifiers::secondary_key(cx))
+                    || (key == "insert" && mods == Modifiers::shift()) =>
+            {
+                if let Some(item) = cx.read_from_clipboard() {
+                    self.paste(item, w, cx);
+                }
+            }
             "c" | "x" if mods.platform || mods.control => {
                 let range = self.draft.selection();
                 if !self.secret && !range.is_empty() {
@@ -154,10 +173,12 @@ impl Render for LineField {
             ]);
         }
         let focused = self.focus.is_focused(w);
+        let display = (self.preserve_breaks && self.text().contains(['\n', '\r']))
+            .then(|| self.text().replace(['\n', '\r'], "↵"));
         let field = text_input_with_viewport(
             &self.tokens,
             TextInputView {
-                value: self.text(),
+                value: display.as_deref().unwrap_or(self.text()),
                 placeholder: self.placeholder.clone(),
                 focused,
                 caret_visible: focused,
@@ -216,7 +237,16 @@ impl Render for LineField {
                     cx.notify();
                 }
             }))
-            .on_key_down(cx.listener(Self::key))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|v, _, w, cx| {
+                    w.focus(&v.focus, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            // Intercept during capture phase so global Workspace Copy/Cut/Paste
+            // keybindings cannot steal Cmd/Ctrl+C/X/V before the focused field.
+            .capture_key_down(cx.listener(Self::key))
     }
 }
 
@@ -291,7 +321,7 @@ impl EntityInputHandler for LineField {
         cx: &mut Context<Self>,
     ) {
         self.draft.prepare_replacement(range);
-        if text.contains(['\r', '\n']) {
+        if !self.preserve_breaks && text.contains(['\r', '\n']) {
             let single_line = Zeroizing::new(text.lines().collect::<Vec<_>>().join(" "));
             self.draft.replace_selection(&single_line);
         } else {

@@ -193,7 +193,8 @@
       "help": "Ayuda e Info",
       "keybindings": "Atajos de teclado",
       "graphics": "Gráficos",
-      "network": "Red y acceso"
+      "network": "Red y acceso",
+      "themes": "Temas"
     },
     "vault": {
       "title": "Bóveda de credenciales",
@@ -366,7 +367,12 @@
       "privacy_redact_terminal_endpoints": "Ocultar IP y correos en la salida del terminal",
       "privacy_mask_dashboard_names": "Ocultar nombres de hosts en el panel",
       "privacy_mask_sftp_files": "Ocultar nombres de archivos y rutas en SFTP",
-      "privacy_mask_local_files": "Ocultar nombres de archivos y rutas en el gestor local"
+      "privacy_mask_local_files": "Ocultar nombres de archivos y rutas en el gestor local",
+      "startup_workspace_restore": "Restaurar espacio de trabajo anterior",
+      "startup_workspace_restore_hint": "Elige si OxideTerm restaura tus pestañas y paneles divididos al iniciar.",
+      "startup_workspace_restore_off": "Desactivado",
+      "startup_workspace_restore_layout_only": "Restaurar pestañas (conectar bajo demanda)",
+      "startup_workspace_restore_and_reconnect": "Restaurar y reconectar automáticamente"
     },
     "terminal": {
       "timestamp_hover": "Mostrar la hora local al pasar el cursor",
@@ -981,10 +987,13 @@
       "command_bar_focus_handoff_advanced": "Comandos personalizados",
       "command_bar_focus_handoff_advanced_hint": "Añade ejecutables no incluidos arriba, separados por espacios o comas.",
       "command_marks": "Marcas de comandos",
+      "command_marks_highlight": "Resaltar bloques de comandos",
+      "command_marks_detect": "Inferir límites de comandos",
+      "command_marks_detect_hint": "Sin integración del shell, los comandos se deducen de la entrada y su eco. Los resultados pueden ser imprecisos.",
       "command_marks_hint": "Resaltar los rangos de comandos al pasar el cursor o seleccionarlos.",
-      "command_folding": "Plegado de comandos",
-      "command_folding_hint": "Mostrar botones a la izquierda para plegar la salida de los comandos finalizados. Ocupa una columna de caracteres.",
-      "command_marks_hover_actions": "Acciones al pasar el cursor",
+      "command_folding": "Mostrar guías de comandos",
+      "command_folding_hint": "Mostrar los bloques a la izquierda. Haz clic para contraer o expandir la salida.",
+      "command_marks_hover_actions": "Mostrar la barra de acciones del comando",
       "command_marks_hover_actions_hint": "Mostrar acciones para copiar y contraer la salida junto al comando seleccionado.",
       "gpu_canvas_experiments": "Experimentos de WebGPU Canvas",
       "gpu_canvas_experiments_hint": "Visualizaciones experimentales aceleradas por GPU. No sustituye al renderizador del terminal.",
@@ -1046,7 +1055,13 @@
       "session_log_size_limit_policy": "Al alcanzar el tamaño máximo de archivo",
       "session_log_size_limit_policy_hint": "Detener el registro o dividir automáticamente en un nuevo archivo .log numerado al alcanzar el límite de tamaño.",
       "session_log_size_limit_policy_stop": "Detener registro",
-      "session_log_size_limit_policy_rotate": "Dividir en nuevo archivo"
+      "session_log_size_limit_policy_rotate": "Dividir en nuevo archivo",
+      "font_custom": "Pila de fuentes personalizada...",
+      "font_group_builtin": "Integradas",
+      "font_group_system": "Fuentes del sistema",
+      "font_search_placeholder": "Buscar fuentes...",
+      "font_no_matches": "No se encontraron fuentes",
+      "command_marks_outline": "Mostrar esquema de comandos"
     },
     "appearance": {
       "mode": "Modo de apariencia",
@@ -1145,6 +1160,7 @@
       "frosted_glass_native_hint": "Usa el efecto de vidrio nativo del sistema cuando esté disponible",
       "frosted_glass_effective_mode": "Efectivo:",
       "frosted_glass_status_active": "El vidrio nativo está activo.",
+      "frosted_glass_status_transparent": "El fondo es transparente. El desenfoque depende de la compatibilidad del sistema y de tus ajustes.",
       "frosted_glass_status_fallback": "El vidrio nativo no está disponible; se usa el efecto de respaldo de la aplicación.",
       "frosted_glass_status_unsupported": "El vidrio nativo no está disponible; se usa un respaldo de color sólido.",
       "frosted_glass_status_profile_disabled": "El efecto de vidrio esmerilado está desactivado por el perfil de renderizado activo.",
@@ -1316,6 +1332,15 @@
         "mobaxterm_passwords_decrypt_failed": "No se pudieron descifrar las contraseñas de MobaXterm de este archivo.",
         "mobaxterm_passwords_unmatched": "Se descifraron las contraseñas de MobaXterm, pero ninguna coincidió con las sesiones SSH importadas.",
         "mobaxterm_passwords_partial_failed": "Algunas contraseñas de MobaXterm no pudieron descifrarse y se omitieron.",
+        "windterm_hint": "Selecciona user.sessions de WindTerm o una carpeta de perfil de WindTerm (con user.config). Introduce la contraseña maestra si las credenciales están protegidas.",
+        "windterm_master_password": "Contraseña maestra (opcional, para perfiles WindTerm cifrados)",
+        "windterm_passwords_matched_one": "Se vinculó la credencial guardada para {{count}} conexión.",
+        "windterm_passwords_matched": "Se vincularon credenciales guardadas para {{count}} conexiones.",
+        "windterm_master_password_required": "Este perfil de WindTerm protege las credenciales con una contraseña maestra. Introdúcela y vuelve a previsualizar, o déjalo vacío para importar solo los hosts.",
+        "windterm_master_password_invalid": "No se pudieron descifrar las credenciales de WindTerm. Verifica la contraseña maestra e inténtalo de nuevo.",
+        "windterm_profile_config_missing": "No se encontró user.config junto a user.sessions. Selecciona la carpeta de perfil de WindTerm o añade user.config para descifrar las credenciales.",
+        "windterm_passwords_decrypt_failed": "No se pudieron descifrar las credenciales de WindTerm de este perfil.",
+        "windterm_passwords_partial_failed": "Algunas credenciales de WindTerm no se pudieron descifrar y se omitieron.",
         "xterminal_hint": "Guarda la exportación de la lista SSH de XTerminal como archivo de texto. Para copiar una clave privada en OxideTerm, selecciona la exportación y el archivo de clave a la vez.",
         "xterminal_key_path": "Solo se guardará la ruta. Selecciona también el archivo de clave para copiarlo en OxideTerm.",
         "xterminal_key_missing": "Falta la clave privada. Exporta esta conexión por separado y selecciona el archivo de texto junto con su clave.",
@@ -1530,7 +1555,18 @@
         "filesystems_interval": "Sistemas de archivos",
         "filesystems_interval_hint": "Intervalo opcional de actualización automática mientras el panel Sistemas de archivos esté visible.",
         "manual": "Manual",
-        "seconds": "Cada {{seconds}} s"
+        "seconds": "Cada {{seconds}} s",
+        "layout_title": "Visibilidad y agrupación",
+        "group_n": "Grupo {{index}}",
+        "add_group": "Nuevo grupo",
+        "reset_layout": "Restablecer",
+        "empty_group": "Grupo vacío — mueve herramientas aquí",
+        "hidden_tools": "Herramientas ocultas (clic para restaurar)",
+        "hide_tool": "Ocultar herramienta",
+        "move_up": "Subir",
+        "move_down": "Bajar",
+        "move_prev_group": "Mover al grupo anterior",
+        "move_next_group": "Mover al grupo siguiente"
       },
       "idle_timeout": {
         "title": "Conexiones SSH en segundo plano",
@@ -1945,7 +1981,8 @@
       "tool_policy_read_conversation_transcript": "Leer el historial compactado de la conversación actual",
       "tool_policy_read_other_conversation": "Listar y leer otras conversaciones",
       "tool_policy_send_conversation_message": "Enviar mensajes a otras conversaciones",
-      "page_mcp": "MCP"
+      "page_mcp": "MCP",
+      "conversation_outline": "Mostrar esquema de conversación"
     },
     "sftp": {
       "auto_open_on_connect": "Abrir SFTP al conectar por SSH",
@@ -1972,6 +2009,8 @@
       "concurrent": "Transferencias simultáneas máximas",
       "concurrent_hint": "Número máximo de transferencias de archivos concurrentes (1-10)",
       "directory_parallelism": "Paralelismo de transferencias de carpetas",
+      "preview_max_size": "Límite de tamaño de vista previa SFTP",
+      "local_preview_max_size": "Límite de tamaño de vista previa local",
       "directory_parallelism_hint": "Número de archivos que se transfieren al mismo tiempo al subir o descargar carpetas de forma recursiva. El paralelismo se mantiene cuando el límite de velocidad está activado.",
       "bandwidth": "Límite de ancho de banda",
       "bandwidth_hint": "Limita la velocidad de subida/descarga por transferencia. Las tareas paralelas de una transferencia de carpeta comparten el límite configurado.",
@@ -2805,6 +2844,16 @@
       "testing": "Probando...",
       "test_success": "Conectado en {{elapsed}} ms",
       "test_error": "La prueba falló: {{error}}"
+    },
+    "themes": {
+      "title": "Temas",
+      "description": "Explora, previsualiza y personaliza los temas de la aplicación y del terminal.",
+      "filter_all": "Todos",
+      "match_app": "Igualar a la app",
+      "empty_custom": "Aún no hay temas personalizados.",
+      "filter_classic": "Clásico",
+      "filter_mineral": "Mineral",
+      "filter_poetic": "Poético"
     }
   },
   "terminal": {

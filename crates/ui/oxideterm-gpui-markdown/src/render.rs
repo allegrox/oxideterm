@@ -161,10 +161,18 @@ fn render_document_windowed_with_code_actions(
     options.disclosures = layout.disclosures.clone();
     let opts = &options;
     let items = layout.items();
-    if items.len() < WINDOWED_MARKDOWN_MIN_ITEMS || viewport_height <= 0.0 {
+    if layout.rows.is_empty()
+        && (items.len() < WINDOWED_MARKDOWN_MIN_ITEMS || viewport_height <= 0.0)
+    {
         return render_document_with_code_actions(document, tokens, opts, code_actions);
     }
 
+    // The first layout pass may not have measured the viewport yet.
+    let viewport_height = if viewport_height <= 0. {
+        MARKDOWN_VIRTUAL_OVERDRAW_PX * 2.
+    } else {
+        viewport_height
+    };
     let heights = layout.heights();
     let total_height = heights.total();
     if total_height <= viewport_height + overdraw * 2.0 {
@@ -188,6 +196,18 @@ fn render_document_windowed_with_code_actions(
                 let prev = index
                     .checked_sub(1)
                     .and_then(|prev_index| document.blocks.get(prev_index));
+                let mut local;
+                let opts = if let Some(rows) = layout.rows.get(&index) {
+                    local = opts.clone();
+                    let top = viewport_top.min((total_height - viewport_height).max(0.))
+                        - heights.top(index)
+                        - style::block_spacing_before(prev, block, opts)
+                        - rows.header;
+                    local.row_window = Some(RowWindow::new(rows, top, viewport_height, overdraw));
+                    &local
+                } else {
+                    opts
+                };
                 rendered.push(
                     layout.measure(
                         index,
@@ -362,7 +382,9 @@ pub fn render_document_windowed_selectable_with_code_actions(
     options.disclosures = layout.disclosures.clone();
     let opts = &options;
     let items = layout.items();
-    if items.len() < WINDOWED_MARKDOWN_MIN_ITEMS || viewport_height <= 0.0 {
+    if layout.rows.is_empty()
+        && (items.len() < WINDOWED_MARKDOWN_MIN_ITEMS || viewport_height <= 0.0)
+    {
         return render_document_selectable_with_code_actions(
             document,
             tokens,
@@ -372,6 +394,12 @@ pub fn render_document_windowed_selectable_with_code_actions(
         );
     }
 
+    // The first layout pass may not have measured the viewport yet.
+    let viewport_height = if viewport_height <= 0. {
+        MARKDOWN_VIRTUAL_OVERDRAW_PX * 2.
+    } else {
+        viewport_height
+    };
     let heights = layout.heights();
     let total_height = heights.total();
     if total_height <= viewport_height + overdraw * 2.0 {
@@ -407,6 +435,18 @@ pub fn render_document_windowed_selectable_with_code_actions(
                 let prev = index
                     .checked_sub(1)
                     .and_then(|prev_index| document.blocks.get(prev_index));
+                let mut local;
+                let opts = if let Some(rows) = layout.rows.get(&index) {
+                    local = opts.clone();
+                    let top = viewport_top.min((total_height - viewport_height).max(0.))
+                        - heights.top(index)
+                        - style::block_spacing_before(prev, block, opts)
+                        - rows.header;
+                    local.row_window = Some(RowWindow::new(rows, top, viewport_height, overdraw));
+                    &local
+                } else {
+                    opts
+                };
                 rendered.push(
                     layout.measure(
                         index,
@@ -629,6 +669,82 @@ struct MarkdownVirtualWindow {
     range: Range<usize>,
     top_spacer: f32,
     bottom_spacer: f32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RowWindow {
+    layout: std::rc::Rc<crate::layout::RowLayout>,
+    visible: std::ops::Range<usize>,
+    before: f32,
+    after: f32,
+}
+
+impl RowWindow {
+    fn new(
+        layout: &std::rc::Rc<crate::layout::RowLayout>,
+        top: f32,
+        height: f32,
+        overdraw: f32,
+    ) -> Self {
+        let heights = layout.heights.borrow();
+        let range =
+            heights.visible_range((top - overdraw).max(0.), (top + height + overdraw).max(0.));
+        let start = range.start.saturating_sub(1).min(heights.len() - 1);
+        let end = (range.end + 1).min(heights.len()).max(start + 1);
+        Self {
+            layout: layout.clone(),
+            visible: start..end,
+            before: heights.top(start),
+            after: (heights.total() - heights.bottom(end - 1)).max(0.),
+        }
+    }
+
+    fn measure(&self, index: usize, element: AnyElement) -> AnyElement {
+        let rows = self.layout.clone();
+        div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .child(element)
+            .child(
+                gpui::canvas(
+                    move |bounds, window, _| {
+                        let mut heights = rows.heights.borrow_mut();
+                        let delta = f32::from(bounds.size.height)
+                            - (heights.bottom(index) - heights.top(index));
+                        if delta.is_finite() && delta.abs() > 0.5 {
+                            heights.update(index, delta);
+                            window.refresh();
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .into_any_element()
+    }
+}
+
+// Row indices and fragment keys remain document-relative. Nested lists and
+// table cells do not inherit their parent's viewport.
+fn render_rows(
+    opts: &MarkdownOptions,
+    len: usize,
+    mut render: impl FnMut(usize, &MarkdownOptions) -> AnyElement,
+) -> Vec<AnyElement> {
+    let Some(view) = &opts.row_window else {
+        return (0..len).map(|i| render(i, opts)).collect();
+    };
+    let mut nested = opts.clone();
+    nested.row_window = None;
+    view.visible
+        .clone()
+        .map(|i| view.measure(i, render(i, &nested)))
+        .collect()
 }
 
 fn markdown_virtual_window(
@@ -1347,9 +1463,11 @@ pub(crate) fn render_mermaid_header(
         .border_b_1()
         .border_color(style::code_block_header_border_color(tokens))
         .bg(style::code_block_header_bg_color(tokens, opts))
-        // Mermaid uses the same painted shell as code blocks; the header owns
-        // its top radius so GPUI cannot leak rectangular child backgrounds.
-        .rounded_t(px(tokens.radii.md))
+        // Modern Mermaid blocks clip via `.clip_rounded()`; keep manual top rounding
+        // only for classic mode where overflow clipping is rectangular.
+        .when(!tokens.is_modern_shell(), |header| {
+            header.rounded_t(px(tokens.radii.md))
+        })
         .child(
             div()
                 .text_size(style::code_label_font_size(opts))
@@ -1564,11 +1682,13 @@ fn render_code_block_header(
             style::code_block_header_border_color(tokens)
         })
         .bg(style::code_block_header_bg_color(tokens, opts))
-        // GPUI does not always clip child backgrounds to the parent radius;
-        // inset by border width so the header fill stays inside the 1px frame.
-        .rounded_t(px(oxideterm_gpui_ui::modal::rounded_shell_child_radius(
-            block_radius,
-        )))
+        // Modern code blocks clip via `.clip_rounded()`; keep manual top rounding
+        // only for classic mode where overflow clipping is rectangular.
+        .when(!modern, |header| {
+            header.rounded_t(px(oxideterm_gpui_ui::modal::rounded_shell_child_radius(
+                block_radius,
+            )))
+        })
         .child(
             div()
                 .text_size(style::code_label_font_size(opts))
@@ -1932,7 +2052,7 @@ fn render_callout_label(kind: CalloutKind, accent: Hsla, opts: &MarkdownOptions)
         .into_any_element()
 }
 
-fn callout_label<'a>(kind: CalloutKind, opts: &'a MarkdownOptions) -> &'a str {
+fn callout_label(kind: CalloutKind, opts: &MarkdownOptions) -> &str {
     match kind {
         CalloutKind::Note => opts.callout_labels[0].as_str(),
         CalloutKind::Tip => opts.callout_labels[1].as_str(),
@@ -2057,19 +2177,34 @@ fn render_selectable_table(
         Vec<MarkdownTextLink>,
     ) -> AnyElement,
 ) -> AnyElement {
-    let col_count = table_column_count(headers, rows);
-    let column_widths = table_column_widths(headers, rows, col_count);
-    let min_width = table_min_width(headers, rows, &column_widths, tokens, opts);
+    let calculate = || table_column_widths(headers, rows, table_column_count(headers, rows));
+    let uncached;
+    let widths = if let Some(view) = &opts.row_window {
+        view.layout.widths.get_or_init(calculate)
+    } else {
+        uncached = calculate();
+        &uncached
+    };
+    let col_count = widths.len();
+    let total = widths.iter().map(|w| w.min(32.)).sum::<f32>().max(1.);
+    let column_widths = widths
+        .iter()
+        .map(|w| w.min(32.) / total)
+        .collect::<Vec<_>>();
+    let min_width = table_min_width(widths, &column_widths, tokens, opts);
+    let mut cell_opts = opts.clone();
+    cell_opts.row_window = None;
 
     // Both rendering paths share minimum widths so selection does not alter table layout.
     let modern = tokens.is_modern_shell();
     let has_body_rows = !rows.is_empty();
-    let table_radius = px(oxideterm_gpui_ui::modal::rounded_shell_child_radius(
-        if modern {
-            tokens.radii.lg
-        } else {
-            tokens.radii.md
-        },
+    let outer_table_radius = px(if modern {
+        tokens.radii.lg
+    } else {
+        tokens.radii.md
+    });
+    let classic_inner_table_radius = px(oxideterm_gpui_ui::modal::rounded_shell_child_radius(
+        tokens.radii.md,
     ));
     let cell_divider = style::table_cell_divider_color(tokens);
     let zebra_bg = style::table_zebra_bg(tokens, opts);
@@ -2084,10 +2219,14 @@ fn render_selectable_table(
         .bg(style::table_header_bg(tokens))
         .border_b_1()
         .border_color(style::table_border_color(tokens))
-        // Selectable table rows need their own corner radii for the same
-        // reason as normal tables: selection text is not the clipping owner.
-        .rounded_t(table_radius)
-        .when(!has_body_rows, |row| row.rounded_b(table_radius))
+        // Modern tables clip via `.clip_rounded()`; keep manual row corner radii
+        // only for classic mode where overflow clipping is rectangular.
+        .when(!modern, |row| {
+            row.rounded_t(classic_inner_table_radius)
+                .when(!has_body_rows, |row| {
+                    row.rounded_b(classic_inner_table_radius)
+                })
+        })
         .children((0..col_count).map(|ci| {
             let cell: &[Block] = headers.get(ci).map(|v| v.as_slice()).unwrap_or(&[]);
             div()
@@ -2110,7 +2249,7 @@ fn render_selectable_table(
                     true,
                     &format!("{path}:th:{ci}"),
                     tokens,
-                    opts,
+                    &cell_opts,
                     render_text,
                 ))
         }));
@@ -2127,7 +2266,8 @@ fn render_selectable_table(
     } else {
         header_row
     };
-    let body_rows = rows.iter().enumerate().map(|(ri, row)| {
+    let body_rows = render_rows(opts, rows.len(), |ri, opts| {
+        let row = &rows[ri];
         let element = div()
             .id(("table-row", ri))
             .w_full()
@@ -2141,7 +2281,9 @@ fn render_selectable_table(
                 row.border_b_1()
                     .border_color(style::table_border_color(tokens))
             })
-            .when(ri + 1 == rows.len(), |row| row.rounded_b(table_radius))
+            .when(!modern && ri + 1 == rows.len(), |row| {
+                row.rounded_b(classic_inner_table_radius)
+            })
             .children((0..col_count).map(|ci| {
                 let cell: &[Block] = row.get(ci).map(|v| v.as_slice()).unwrap_or(&[]);
                 div()
@@ -2199,18 +2341,23 @@ fn render_selectable_table(
                 } else {
                     style::table_border_color(tokens)
                 })
-                .rounded(table_radius)
+                .rounded(outer_table_radius)
                 .when(modern, |table| table.clip_rounded())
                 .overflow_hidden()
                 .child(header_row)
-                .children(body_rows),
+                .when_some(opts.row_window.as_ref(), |table, view| {
+                    table.child(div().h(px(view.before)))
+                })
+                .children(body_rows)
+                .when_some(opts.row_window.as_ref(), |table, view| {
+                    table.child(div().h(px(view.after)))
+                }),
         )
         .into_any_element()
 }
 
 fn table_min_width(
-    headers: &[Vec<Block>],
-    rows: &[Vec<Vec<Block>>],
+    widths: &[f32],
     fractions: &[f32],
     tokens: &ThemeTokens,
     opts: &MarkdownOptions,
@@ -2219,12 +2366,7 @@ fn table_min_width(
         .iter()
         .enumerate()
         .map(|(index, fraction)| {
-            let width = headers
-                .get(index)
-                .into_iter()
-                .chain(rows.iter().filter_map(|row| row.get(index)))
-                .map(|cell| table_cell_text_width(cell))
-                .fold(0.0_f32, f32::max);
+            let width = widths[index];
             let cell_width =
                 width.clamp(8.0, 40.0) * opts.base_font_size * 0.55 + tokens.spacing.two * 2.0;
             cell_width / fraction
@@ -2253,11 +2395,7 @@ fn table_column_widths(
             weights[ci] = weights[ci].max(table_cell_text_width(cell));
         }
     }
-    for weight in &mut weights {
-        *weight = weight.clamp(6.0, 32.0);
-    }
-    let total = weights.iter().sum::<f32>().max(1.0);
-    weights.into_iter().map(|weight| weight / total).collect()
+    weights
 }
 
 fn table_cell_text_width(blocks: &[Block]) -> f32 {
@@ -2408,7 +2546,7 @@ fn render_list_marker(
         .into_any_element()
 }
 
-fn list_item_gap(opts: &MarkdownOptions) -> f32 {
+pub(crate) fn list_item_gap(opts: &MarkdownOptions) -> f32 {
     (opts.base_font_size * 0.42).round().max(4.0)
 }
 
@@ -2426,7 +2564,11 @@ fn render_unordered_list(
         .flex()
         .flex_col()
         .gap(px(list_item_gap(opts)))
-        .children(items.iter().enumerate().map(|(index, item)| {
+        .when_some(opts.row_window.as_ref(), |list, view| {
+            list.pt(px(view.before)).pb(px(view.after))
+        })
+        .children(render_rows(opts, items.len(), |index, opts| {
+            let item = &items[index];
             div()
                 .id(("markdown-list-item", index))
                 .w_full()
@@ -2440,6 +2582,7 @@ fn render_unordered_list(
                     opts,
                     code_actions,
                 ))
+                .into_any_element()
         }))
         .into_any_element()
 }
@@ -2458,7 +2601,11 @@ fn render_ordered_list(
         .flex()
         .flex_col()
         .gap(px(list_item_gap(opts)))
-        .children(items.iter().enumerate().map(|(i, item)| {
+        .when_some(opts.row_window.as_ref(), |list, view| {
+            list.pt(px(view.before)).pb(px(view.after))
+        })
+        .children(render_rows(opts, items.len(), |i, opts| {
+            let item = &items[i];
             let marker = format!("{}.", start + i as u64);
             div()
                 .id(("markdown-list-item", i))
@@ -2473,6 +2620,7 @@ fn render_ordered_list(
                     opts,
                     code_actions,
                 ))
+                .into_any_element()
         }))
         .into_any_element()
 }
@@ -2498,7 +2646,11 @@ fn render_selectable_unordered_list(
         .flex()
         .flex_col()
         .gap(px(list_item_gap(opts)))
-        .children(items.iter().enumerate().map(|(index, item)| {
+        .when_some(opts.row_window.as_ref(), |list, view| {
+            list.pt(px(view.before)).pb(px(view.after))
+        })
+        .children(render_rows(opts, items.len(), |index, opts| {
+            let item = &items[index];
             render_selectable_list_item(
                 bullet,
                 marker_width,
@@ -2535,7 +2687,11 @@ fn render_selectable_ordered_list(
         .flex()
         .flex_col()
         .gap(px(list_item_gap(opts)))
-        .children(items.iter().enumerate().map(|(index, item)| {
+        .when_some(opts.row_window.as_ref(), |list, view| {
+            list.pt(px(view.before)).pb(px(view.after))
+        })
+        .children(render_rows(opts, items.len(), |index, opts| {
+            let item = &items[index];
             let marker = format!("{}.", start + index as u64);
             render_selectable_list_item(
                 &marker,
@@ -3906,6 +4062,14 @@ mod tests {
                 }
             )]
         );
+        // One list is one block even when its last row is thousands of pixels away.
+        let long = crate::parser::parse(&"- line\n".repeat(500));
+        let layout = measurements.prepare(&long, 640., &opts);
+        let rows = &layout.rows[&0];
+        let last = super::RowWindow::new(rows, rows.heights.borrow().total() - 200., 200., 0.);
+        assert_eq!(last.visible.end, 500);
+        assert_eq!(last.after, 0.);
+        assert!(last.visible.start > 450 && last.before > 0.);
     }
 
     #[test]

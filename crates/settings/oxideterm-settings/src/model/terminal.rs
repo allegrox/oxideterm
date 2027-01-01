@@ -1,9 +1,20 @@
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupWorkspaceRestoreMode {
+    Off,
+    #[default]
+    LayoutOnly,
+    RestoreAndReconnect,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct GeneralSettings {
     pub language: Language,
     pub update_channel: UpdateChannel,
     #[serde(rename = "updateSource", default)]
     pub update_source: UpdateSource,
+    #[serde(rename = "startupWorkspaceRestore", default)]
+    pub startup_workspace_restore: StartupWorkspaceRestoreMode,
     #[serde(
         rename = "minimizeToTrayOnClose",
         default = "default_minimize_to_tray_on_close"
@@ -39,6 +50,7 @@ impl Default for GeneralSettings {
             language: Language::ZhCn,
             update_channel: UpdateChannel::default(),
             update_source: UpdateSource::default(),
+            startup_workspace_restore: StartupWorkspaceRestoreMode::default(),
             minimize_to_tray_on_close: default_minimize_to_tray_on_close(),
             wrap_tab_switching: default_wrap_tab_switching(),
             external_connection_uris_enabled: default_external_connection_uris_enabled(),
@@ -257,15 +269,23 @@ fn default_command_bar_show_command_sender() -> bool {
     true
 }
 
+fn default_command_marks_show_outline() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalCommandMarksSettings {
     pub enabled: bool,
     #[serde(default)]
     pub folding_enabled: bool,
+    #[serde(default)]
+    pub auto_detect_command_boundaries: bool,
     pub user_input_observed: bool,
     pub heuristic_detection: bool,
     pub show_hover_actions: bool,
+    #[serde(default = "default_command_marks_show_outline")]
+    pub show_command_outline: bool,
     #[serde(flatten)]
     pub extra: ExtraFields,
 }
@@ -275,9 +295,11 @@ impl Default for TerminalCommandMarksSettings {
         Self {
             enabled: true,
             folding_enabled: false,
+            auto_detect_command_boundaries: false,
             user_input_observed: false,
             heuristic_detection: false,
             show_hover_actions: true,
+            show_command_outline: default_command_marks_show_outline(),
             extra: ExtraFields::new(),
         }
     }
@@ -1016,6 +1038,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn startup_workspace_restore_defaults_to_layout_only_and_round_trips_modes() {
+        use StartupWorkspaceRestoreMode::*;
+
+        let mut general = serde_json::to_value(GeneralSettings::default()).unwrap();
+        assert_eq!(
+            general
+                .as_object_mut()
+                .unwrap()
+                .remove("startupWorkspaceRestore"),
+            Some(json!("layout_only"))
+        );
+        let defaults: GeneralSettings = serde_json::from_value(general).unwrap();
+        assert_eq!(defaults.startup_workspace_restore, LayoutOnly);
+        for (value, mode) in [
+            ("off", Off),
+            ("layout_only", LayoutOnly),
+            ("restore_and_reconnect", RestoreAndReconnect),
+        ] {
+            let settings = crate::sanitize_settings_value(json!({
+                "general": { "startupWorkspaceRestore": value }
+            }))
+            .unwrap()
+            .settings;
+            assert_eq!(settings.general.startup_workspace_restore, mode);
+            assert_eq!(
+                settings.to_value()["general"]["startupWorkspaceRestore"],
+                value
+            );
+        }
+    }
+
+    #[test]
     fn general_offline_mode_defaults_off_and_preserves_explicit_opt_in() {
         let mut general = serde_json::to_value(GeneralSettings::default()).unwrap();
         assert_eq!(
@@ -1259,6 +1313,8 @@ mod tests {
     fn terminal_settings_preserve_explicit_values_and_legacy_wire_names() {
         let mut settings = TerminalSettings::default();
         settings.semantic_scheme = TerminalSemanticScheme::Conservative;
+        assert!(!settings.command_marks.auto_detect_command_boundaries);
+        settings.command_marks.auto_detect_command_boundaries = true;
         settings.selection_highlighting = true;
         settings.free_type_mode = true;
         settings.backspace_sequence = TerminalBackspaceSequence::ControlH;
@@ -1275,17 +1331,24 @@ mod tests {
         assert!(value.get("freeTypeMode").is_none());
         assert_eq!(value["rightClickPaste"], true);
         assert_eq!(value["rightClickPasteRespectsMouseTracking"], true);
+        assert_eq!(value["commandMarks"]["autoDetectCommandBoundaries"], true);
         let mut legacy = value.clone();
+        legacy["commandMarks"]
+            .as_object_mut()
+            .unwrap()
+            .remove("autoDetectCommandBoundaries");
         legacy
             .as_object_mut()
             .unwrap()
             .remove("rightClickPasteRespectsMouseTracking");
         let legacy: TerminalSettings = serde_json::from_value(legacy).unwrap();
+        assert!(!legacy.command_marks.auto_detect_command_boundaries);
         assert_eq!(
             legacy.right_click_action(),
             TerminalRightClickAction::PasteAlways
         );
         let restored: TerminalSettings = serde_json::from_value(value).unwrap();
+        assert!(restored.command_marks.auto_detect_command_boundaries);
         assert_eq!(
             restored.right_click_action(),
             TerminalRightClickAction::PasteWithoutMouseTracking

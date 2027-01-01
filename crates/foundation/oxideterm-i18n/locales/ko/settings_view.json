@@ -192,7 +192,8 @@
       "help": "도움말 및 정보",
       "keybindings": "키 바인딩",
       "graphics": "그래픽",
-      "network": "네트워크 및 외부 접근"
+      "network": "네트워크 및 외부 접근",
+      "themes": "테마"
     },
     "vault": {
       "title": "자격 증명 보관함",
@@ -365,7 +366,12 @@
       "privacy_redact_terminal_endpoints": "터미널 출력의 IP 및 이메일 가리기",
       "privacy_mask_dashboard_names": "대시보드의 호스트 이름 가리기",
       "privacy_mask_sftp_files": "SFTP의 파일 이름과 경로 가리기",
-      "privacy_mask_local_files": "로컬 파일 관리자의 파일 이름과 경로 가리기"
+      "privacy_mask_local_files": "로컬 파일 관리자의 파일 이름과 경로 가리기",
+      "startup_workspace_restore": "이전 작업 공간 복원",
+      "startup_workspace_restore_hint": "OxideTerm 시작 시 이전 탭과 분할 레이아웃을 복원할지 선택합니다.",
+      "startup_workspace_restore_off": "복원 안 함",
+      "startup_workspace_restore_layout_only": "탭 레이아웃 복원 (요청 시 연결)",
+      "startup_workspace_restore_and_reconnect": "복원 후 자동 다시 연결"
     },
     "terminal": {
       "timestamp_hover": "마우스를 올리면 현지 시간 표시",
@@ -979,10 +985,13 @@
       "command_bar_focus_handoff_advanced": "사용자 지정 명령",
       "command_bar_focus_handoff_advanced_hint": "위에 없는 실행 파일 이름을 공백이나 쉼표로 구분하여 추가합니다.",
       "command_marks": "명령 표시",
+      "command_marks_highlight": "명령 범위 강조",
+      "command_marks_detect": "명령 경계 자동 추론",
+      "command_marks_detect_hint": "셸 통합이 없을 때 터미널 입력과 에코로 명령을 추론합니다. 결과가 부정확할 수 있습니다.",
       "command_marks_hint": "마우스를 올리거나 선택하면 명령 범위를 강조합니다.",
-      "command_folding": "명령 접기",
-      "command_folding_hint": "완료된 명령의 출력을 접는 버튼을 왼쪽에 표시합니다. 한 글자 너비를 차지합니다.",
-      "command_marks_hover_actions": "호버 작업",
+      "command_folding": "명령 안내선 표시",
+      "command_folding_hint": "왼쪽에 명령 범위를 표시합니다. 클릭하여 출력을 접거나 펼칩니다.",
+      "command_marks_hover_actions": "명령 도구 모음 표시",
       "command_marks_hover_actions_hint": "선택한 명령 옆에 출력 복사 및 접기 버튼을 표시합니다.",
       "gpu_canvas_experiments": "WebGPU Canvas 실험",
       "gpu_canvas_experiments_hint": "실험적 GPU 기반 시각화 기능입니다. 기본 터미널 렌더러를 대체하지 않습니다.",
@@ -1044,7 +1053,13 @@
       "session_log_size_limit_policy": "최대 파일 크기 도달 시 동작",
       "session_log_size_limit_policy_hint": "활성 로그 파일이 크기 제한에 도달하면 기록을 중지하거나 번호가 붙은 새 .log 파일로 자동 분할합니다.",
       "session_log_size_limit_policy_stop": "기록 중지",
-      "session_log_size_limit_policy_rotate": "새 파일로 분할"
+      "session_log_size_limit_policy_rotate": "새 파일로 분할",
+      "font_custom": "사용자 지정 글꼴 스택...",
+      "font_group_builtin": "내장 글꼴",
+      "font_group_system": "시스템 글꼴",
+      "font_search_placeholder": "글꼴 검색...",
+      "font_no_matches": "일치하는 글꼴이 없습니다",
+      "command_marks_outline": "명령 개요 표시"
     },
     "appearance": {
       "mode": "화면 모드",
@@ -1143,6 +1158,7 @@
       "frosted_glass_native_hint": "가능하면 시스템 기본 유리 효과 사용",
       "frosted_glass_effective_mode": "실제 적용:",
       "frosted_glass_status_active": "네이티브 유리 효과가 활성화되어 있습니다.",
+      "frosted_glass_status_transparent": "배경이 투명합니다. 흐림 효과는 시스템 지원 여부와 설정에 따라 달라집니다.",
       "frosted_glass_status_fallback": "네이티브 유리 효과를 사용할 수 없어 앱 내 대체 효과를 사용 중입니다.",
       "frosted_glass_status_unsupported": "네이티브 유리 효과를 사용할 수 없어 단색 대체 모드를 사용 중입니다.",
       "frosted_glass_status_profile_disabled": "현재 렌더링 구성에서 반투명 유리 효과가 비활성화되었습니다.",
@@ -1307,6 +1323,14 @@
         "mobaxterm_passwords_decrypt_failed": "이 파일에서 MobaXterm 비밀번호를 복호화할 수 없습니다.",
         "mobaxterm_passwords_unmatched": "MobaXterm 비밀번호를 복호화했지만 가져올 SSH 세션과 일치하는 항목이 없습니다.",
         "mobaxterm_passwords_partial_failed": "일부 MobaXterm 비밀번호를 복호화할 수 없어 건너뛰었습니다.",
+        "windterm_hint": "WindTerm의 user.sessions 파일 또는 user.config가 포함된 프로필 폴더를 선택하세요. 저장된 자격 증명이 보호된 경우 마스터 비밀번호를 입력하세요.",
+        "windterm_master_password": "마스터 비밀번호(선택, 암호화된 WindTerm 프로필용)",
+        "windterm_passwords_matched": "{{count}}개 연결에 저장된 자격 증명을 일치시켰습니다.",
+        "windterm_master_password_required": "이 WindTerm 프로필은 마스터 비밀번호로 자격 증명을 보호합니다. 입력 후 다시 미리 보기하면 비밀번호를 가져올 수 있으며, 비워 두면 호스트만 가져옵니다.",
+        "windterm_master_password_invalid": "WindTerm 자격 증명을 복호화할 수 없습니다. 마스터 비밀번호를 확인하고 다시 시도하세요.",
+        "windterm_profile_config_missing": "user.sessions 옆에서 user.config를 찾지 못했습니다. 저장된 자격 증명을 복호화하려면 WindTerm 프로필 폴더를 선택하거나 user.config를 함께 추가하세요.",
+        "windterm_passwords_decrypt_failed": "이 WindTerm 프로필에서 저장된 자격 증명을 복호화할 수 없습니다.",
+        "windterm_passwords_partial_failed": "일부 WindTerm 자격 증명을 복호화하지 못해 건너뛰었습니다.",
         "xterminal_hint": "XTerminal의 SSH 목록에서 내보낸 내용을 텍스트 파일로 저장하세요. 개인 키도 OxideTerm에 복사하려면 텍스트 파일과 개인 키 파일을 함께 선택하세요.",
         "xterminal_key_path": "개인 키의 경로만 저장됩니다. 키도 OxideTerm에 복사하려면 개인 키 파일을 함께 선택하세요.",
         "xterminal_key_missing": "개인 키가 없습니다. 이 연결만 따로 내보낸 뒤 텍스트 파일과 해당 개인 키 파일을 함께 선택하세요.",
@@ -1515,7 +1539,18 @@
         "filesystems_interval": "파일 시스템",
         "filesystems_interval_hint": "파일 시스템 패널이 표시될 때 사용할 선택적 자동 새로고침 간격입니다.",
         "manual": "수동",
-        "seconds": "{{seconds}}초마다"
+        "seconds": "{{seconds}}초마다",
+        "layout_title": "표시 및 그룹 설정",
+        "group_n": "그룹 {{index}}",
+        "add_group": "새 그룹",
+        "reset_layout": "기본값으로 재설정",
+        "empty_group": "빈 그룹 — 도구를 여기로 이동하세요",
+        "hidden_tools": "숨겨진 도구(클릭하여 복원)",
+        "hide_tool": "도구 숨기기",
+        "move_up": "위로 이동",
+        "move_down": "아래로 이동",
+        "move_prev_group": "이전 그룹으로 이동",
+        "move_next_group": "다음 그룹으로 이동"
       },
       "idle_timeout": {
         "title": "백그라운드 SSH 연결",
@@ -1923,7 +1958,8 @@
       "tool_policy_read_conversation_transcript": "현재 대화의 압축 전 원본 기록 읽기",
       "tool_policy_read_other_conversation": "다른 대화 목록 조회 및 읽기",
       "tool_policy_send_conversation_message": "다른 대화로 메시지 보내기",
-      "page_mcp": "MCP"
+      "page_mcp": "MCP",
+      "conversation_outline": "대화 개요 표시"
     },
     "sftp": {
       "auto_open_on_connect": "SSH 연결 시 SFTP 자동 열기",
@@ -1950,6 +1986,8 @@
       "concurrent": "최대 동시 전송 수",
       "concurrent_hint": "최대 동시 파일 전송 수 (1-10)",
       "directory_parallelism": "디렉터리 전송 병렬도",
+      "preview_max_size": "SFTP 미리보기 크기 제한",
+      "local_preview_max_size": "로컬 미리보기 크기 제한",
       "directory_parallelism_hint": "폴더를 재귀적으로 업로드하거나 다운로드할 때 동시에 전송할 파일 수입니다. 속도 제한이 켜져 있어도 이 병렬도는 유지됩니다.",
       "bandwidth": "대역폭 제한",
       "bandwidth_hint": "전송별 업로드/다운로드 속도를 제한합니다. 하나의 폴더 전송에서 병렬 작업은 설정된 속도 제한을 공유합니다.",
@@ -2781,6 +2819,16 @@
       "testing": "테스트 중...",
       "test_success": "{{elapsed}} ms 만에 연결됨",
       "test_error": "테스트 실패: {{error}}"
+    },
+    "themes": {
+      "title": "테마",
+      "description": "앱과 터미널 색상 테마를 탐색하고 미리 보고 사용자 지정합니다.",
+      "filter_all": "전체",
+      "match_app": "앱 테마와 일치",
+      "empty_custom": "사용자 지정 테마가 아직 없습니다.",
+      "filter_classic": "클래식",
+      "filter_mineral": "광물",
+      "filter_poetic": "감성"
     }
   },
   "terminal": {

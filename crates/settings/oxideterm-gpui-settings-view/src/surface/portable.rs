@@ -158,8 +158,9 @@ fn supported(tab: SettingsTab, section: SettingsSectionId) -> bool {
         ),
         SettingsTab::Appearance => matches!(
             section,
-            AppearanceTheme | AppearanceLayout | AppearanceEffects | AppearanceAppIcon
+            AppearanceLayout | AppearanceEffects | AppearanceAppIcon
         ),
+        SettingsTab::Themes => section == AppearanceTheme,
         SettingsTab::Terminal => matches!(
             section,
             TerminalPageSwitcher
@@ -211,10 +212,8 @@ fn supported(tab: SettingsTab, section: SettingsSectionId) -> bool {
                 | AiToolsAgents
                 | AiToolsSkills
                 | AiToolsMcpServers
+                | KnowledgeEmbeddingConfig
         ),
-        SettingsTab::Knowledge => {
-            matches!(section, KnowledgeCollections | KnowledgeEmbeddingConfig)
-        }
         SettingsTab::Keybindings => matches!(section, KeybindingsToolbar | KeybindingsScope(_)),
     }
 }
@@ -292,7 +291,10 @@ struct PageState {
     slider: Option<SettingsSlider>,
     terminal_custom: bool,
     ide_custom: bool,
+    font_search: crate::select_menu::FontSearchState,
     scheme: Option<bool>,
+    theme_gallery_target: oxideterm_settings_model::ThemeTarget,
+    theme_gallery_filter: crate::appearance_page::ThemeGalleryFilter,
     editor: Option<ThemeEditorState>,
     editor_scroll: ScrollHandle,
     known_hosts: host::KnownHosts,
@@ -417,7 +419,14 @@ impl PortableSettingsSurface {
             slider: None,
             terminal_custom: false,
             ide_custom: false,
+            font_search: crate::select_menu::FontSearchState::new(
+                initial_tokens,
+                String::new(),
+                cx,
+            ),
             scheme: None,
+            theme_gallery_target: oxideterm_settings_model::ThemeTarget::Application,
+            theme_gallery_filter: crate::appearance_page::ThemeGalleryFilter::All,
             editor: None,
             editor_scroll: ScrollHandle::new(),
             known_hosts: Default::default(),
@@ -782,11 +791,6 @@ impl PageState {
             } else {
                 0
             },
-            knowledge_has_error: self.host == SettingsHost::Browser
-                && self.knowledge == PortableKnowledgeLibrary::Failed,
-            knowledge_has_selected_collection: self.host == SettingsHost::Browser
-                && self.selected_collection.is_some()
-                && self.documents.is_some(),
         }
     }
 
@@ -830,14 +834,8 @@ impl PageState {
                 (self.settings.appearance.ui_style as u8).hash(&mut h);
                 (self.settings.appearance.ui_density as u8).hash(&mut h);
                 match section {
-                    Some(
-                        SettingsSectionId::KnowledgeCollections
-                        | SettingsSectionId::KnowledgeEmbeddingConfig
-                        | SettingsSectionId::KnowledgeDocuments,
-                    ) => {
+                    Some(SettingsSectionId::KnowledgeEmbeddingConfig) => {
                         self.knowledge.hash(&mut h);
-                        self.selected_collection.hash(&mut h);
-                        self.document_page.hash(&mut h);
                     }
                     Some(SettingsSectionId::ConnectionsKnownHosts) => {
                         self.known_hosts.revision.hash(&mut h);
@@ -911,6 +909,9 @@ impl PageState {
                             .follow_system_appearance
                             .hash(&mut h);
                         self.settings.appearance.manual_scheme.hash(&mut h);
+                        (self.theme_gallery_target as u8).hash(&mut h);
+                        self.theme_gallery_filter.hash(&mut h);
+                        self.settings.custom_themes.len().hash(&mut h);
                         for target in [
                             oxideterm_settings_model::ThemeTarget::Application,
                             oxideterm_settings_model::ThemeTarget::Terminal,
@@ -1055,13 +1056,7 @@ impl Render for PortableSettingsSurface {
             Some(nav::SearchPanel {
                 query: &state.query,
                 input: Some(input),
-                results: cached
-                    .iter()
-                    .filter(|r| {
-                        r.section != SettingsSectionId::KnowledgeDocuments
-                            || frame.counts.knowledge_has_selected_collection
-                    })
-                    .collect(),
+                results: cached.iter().collect(),
             })
         } else {
             None

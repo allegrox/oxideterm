@@ -136,6 +136,7 @@ fn file_manager_base_environment(
         caret_visible: false,
         ime: Default::default(),
         bookmarks_width: settings.sidebar_ui.file_manager_sidebar_width,
+        preview_max_size_bytes: settings.sftp.local_preview_max_bytes(),
     }
 }
 
@@ -290,6 +291,9 @@ impl WorkspaceApp {
                 }
             }
             FileManagerRequest::WindowInteractionChanged => cx.notify(),
+            FileManagerRequest::OpenSqlitePreview { path, name } => {
+                self.open_local_sqlite_preview_active_window(PathBuf::from(path), name, cx);
+            }
             FileManagerRequest::Notice {
                 title,
                 description,

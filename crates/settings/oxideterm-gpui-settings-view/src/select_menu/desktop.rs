@@ -192,11 +192,12 @@ impl<'a> SettingsSelectMenu<'a> {
                 | SettingsSelect::AiMcpAuthMode,
             ) => self.external_popup(open_select, width),
             (
-                SettingsTab::Knowledge,
-                SettingsSelect::AiEmbeddingProvider
-                | SettingsSelect::KnowledgeCollectionScope
-                | SettingsSelect::KnowledgeDocumentFormat,
-            ) => self.knowledge_popup(open_select, width),
+                _,
+                SettingsSelect::KnowledgeCollectionScope | SettingsSelect::KnowledgeDocumentFormat,
+            )
+            | (SettingsTab::Ai, SettingsSelect::AiEmbeddingProvider) => {
+                self.knowledge_popup(open_select, width)
+            }
             (SettingsTab::Discovery, SettingsSelect::DiscoveryProvider) => {
                 let mut popup = select_overlay_popup(self.tokens, width);
                 for provider in &self.settings_workspace.read(cx).discovery.providers {
@@ -1516,5 +1517,13 @@ impl CoreSelectOwner for SettingsWorkspaceEntity {
 
     fn duplicate(&mut self, id: &str, cx: &mut gpui::Context<Self>) {
         self.duplicate_theme_editor_from(id, cx);
+    }
+
+    fn font_search_field(&self) -> gpui::Entity<oxideterm_gpui_editor::line_edit::LineField> {
+        self.font_search.field()
+    }
+
+    fn clear_font_search(&mut self, cx: &mut gpui::Context<Self>) {
+        self.font_search.clear(cx);
     }
 }

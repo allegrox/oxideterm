@@ -163,7 +163,6 @@
     "cmd_broadcast_toggle": "Переключить общий ввод",
     "cmd_show_shortcuts": "Горячие клавиши",
     "cmd_show_welcome": "Показать приветствие",
-    "cmd_show_version_migration": "Что нового в OxideTerm 2",
     "section_help": "Справка",
     "placeholder_commands": "Поиск команд...",
     "placeholder_sessions": "Поиск открытых вкладок...",
@@ -1806,7 +1805,11 @@
     "inherit_shell": "Использовать Shell по умолчанию из Настроек",
     "shell_unavailable": "Сохранённый Shell недоступен на этом устройстве. Измените сессию, чтобы выбрать установленный Shell.",
     "directory_unavailable": "Каталог запуска недоступен. Измените сессию, чтобы выбрать существующий каталог.",
-    "name_required": "Введите имя, чтобы сохранить эту локальную сессию."
+    "name_required": "Введите имя, чтобы сохранить эту локальную сессию.",
+    "executable": "Исполняемый файл",
+    "executable_placeholder": "Необязательный путь или команда (переопределяет оболочку)",
+    "args": "Аргументы",
+    "args_placeholder": "Необязательные аргументы запуска (напр. pwsh -NoLogo)"
   },
   "privacy": {
     "badge": {
@@ -1817,6 +1820,231 @@
     }
   },
   "sqlite": {
+    "tools": {
+      "title": "Инструменты",
+      "er_diagram": "ER-диаграмма",
+      "global_search": "Поиск по всей базе",
+      "schema_diff": "Сравнить схемы",
+      "data_compare": "Сравнить данные",
+      "transfer": "Перенести данные",
+      "mock_data": "Сгенерировать тестовые данные",
+      "codegen": "Словарь данных и генерация кода",
+      "create_trigger": "Создать триггер",
+      "overview": "Обзор"
+    },
+    "er": {
+      "title": "ER-диаграмма",
+      "refresh": "Обновить",
+      "reset_view": "Сбросить вид",
+      "export_svg": "Экспорт в SVG",
+      "empty": "Нет таблиц для отображения",
+      "tables_count": "Таблиц: {{count}}",
+      "relations_count": "Связей: {{count}}",
+      "double_click_hint": "Дважды щёлкните таблицу, чтобы открыть её",
+      "auto_layout": "Автораскладка"
+    },
+    "search": {
+      "title": "Поиск по всей базе",
+      "placeholder": "Поиск по именам или значениям",
+      "mode_objects": "Объекты",
+      "mode_data": "Данные",
+      "run": "Найти",
+      "empty": "Совпадений нет",
+      "hits_count": "Совпадений: {{count}}",
+      "searching": "Идёт поиск…"
+    },
+    "compare": {
+      "title": "Сравнение и перенос",
+      "pick_target": "Выбрать цель…",
+      "select_target": "Выбрать целевую базу данных",
+      "no_target": "Сначала выберите целевую базу данных.",
+      "same_db_error": "Исходная и целевая базы данных должны различаться.",
+      "mode_schema": "Схема",
+      "mode_data": "Данные",
+      "mode_transfer": "Перенос",
+      "table": "Таблица",
+      "create_if_missing": "Создать таблицу, если её нет",
+      "run": "Выполнить",
+      "copy_sql": "Копировать SQL",
+      "apply_sql": "Выполнить SQL в целевой базе",
+      "applied": "SQL выполнен в целевой базе.",
+      "no_diff": "Различий нет",
+      "added": "Добавлено",
+      "removed": "Удалено",
+      "modified": "Изменено",
+      "identical": "Совпадает",
+      "only_source": "Только в исходной базе",
+      "only_target": "Только в целевой базе",
+      "copied_rows": "Скопировано строк: {{count}}"
+    },
+    "mock": {
+      "title": "Сгенерировать тестовые данные",
+      "table": "Таблица",
+      "rows": "Число строк",
+      "seed": "Начальное значение генератора",
+      "preset": "Шаблон",
+      "preview": "Предпросмотр SQL",
+      "generate": "Сгенерировать и вставить",
+      "inserted": "Вставлено строк: {{count}}",
+      "empty": "Нет доступных таблиц"
+    },
+    "codegen": {
+      "title": "Словарь данных и генерация кода",
+      "copy": "Копировать",
+      "export": "Экспортировать",
+      "copied": "Результат скопирован в буфер обмена.",
+      "empty": "Нет таблиц для экспорта"
+    },
+    "diagnostics": {
+      "refresh": "Обновить",
+      "checkpoint": "Создать контрольную точку WAL",
+      "checkpoint_done": "Контрольная точка WAL: {{checkpointed}} из {{log}} стр. · Занято: {{busy}}",
+      "journal_mode": "Режим журнала",
+      "page_size": "Размер страницы",
+      "page_count": "Число страниц",
+      "freelist": "Свободные страницы",
+      "cache_size": "Размер кеша",
+      "wal_autocheckpoint": "Автоматическая контрольная точка WAL",
+      "table_storage": "Статистика таблиц",
+      "rows": "Строки",
+      "indexes": "Индексы",
+      "columns": "Столбцы"
+    },
+    "chart": {
+      "tab": "Диаграмма",
+      "type": "Тип",
+      "dimension": "Измерение",
+      "measure": "Показатель",
+      "aggregation": "Агрегация",
+      "export_svg": "Экспорт в SVG",
+      "export_png": "Экспорт в PNG",
+      "clear_filter": "Сбросить фильтр",
+      "filtered_by": "Фильтр: {{column}} = {{value}}",
+      "empty": "Нет данных для диаграммы",
+      "no_numeric": "Нет числовых значений. Используйте COUNT или выберите другой показатель."
+    },
+    "ddl": {
+      "create_trigger": "Создать триггер",
+      "drop_trigger": "Удалить триггер",
+      "trigger_name": "Имя триггера",
+      "trigger_timing": "Момент срабатывания",
+      "trigger_event": "Событие",
+      "trigger_body": "Тело триггера",
+      "replace_trigger": "Заменить существующий триггер",
+      "create_table": "Создать таблицу",
+      "alter_table": "Изменить таблицу",
+      "rename_table": "Переименовать таблицу",
+      "add_column": "Добавить столбец",
+      "rename_column": "Переименовать столбец",
+      "drop_column": "Удалить столбец",
+      "create_index": "Создать индекс",
+      "drop_index": "Удалить индекс",
+      "create_view": "Создать представление",
+      "drop_view": "Удалить представление",
+      "table_name": "Имя таблицы",
+      "column_name": "Имя столбца",
+      "index_name": "Имя индекса",
+      "view_name": "Имя представления",
+      "type": "Тип данных",
+      "default": "Значение по умолчанию",
+      "check": "Выражение для проверки",
+      "not_null": "Запретить NULL",
+      "primary_key": "Первичный ключ",
+      "auto_increment": "Автонумерация",
+      "unique": "Уникальные значения",
+      "without_rowid": "Без ROWID",
+      "add_fk": "Добавить внешний ключ",
+      "ref_table": "Связанная таблица",
+      "ref_column": "Связанный столбец",
+      "on_delete": "При удалении",
+      "on_update": "При обновлении",
+      "add_check": "Добавить ограничение CHECK",
+      "unique_index": "Уникальный индекс",
+      "replace_view": "Заменить существующее представление",
+      "select_sql": "Запрос SELECT",
+      "execute": "Применить изменения",
+      "unsupported": "Конструктор не может сохранить все ограничения этой таблицы. Используйте редактор SQL.",
+      "drop_table": "Удалить таблицу"
+    },
+    "filter": {
+      "title": "Конструктор фильтров",
+      "add_rule": "Добавить условие",
+      "value": "Значение",
+      "and": "Все условия",
+      "or": "Любое условие"
+    },
+    "columns": {
+      "title": "Видимые столбцы",
+      "show_all": "Показать все"
+    },
+    "import": {
+      "title": "Импорт данных",
+      "table": "Целевая таблица",
+      "create_table": "Создать таблицу",
+      "mapping": "Сопоставление столбцов",
+      "preview": "Предпросмотр",
+      "run": "Импортировать",
+      "progress": "Строк: {{done}} из {{total}}",
+      "done": "Добавлено строк: {{inserted}}. Пропущено: {{skipped}}."
+    },
+    "restore": {
+      "title": "Восстановить из файла SQL",
+      "progress": "Инструкций: {{done}} из {{total}}",
+      "done": "Восстановление завершено"
+    },
+    "export": {
+      "markdown": "Markdown",
+      "xlsx": "Excel (.xlsx)"
+    },
+    "params": {
+      "title": "Параметры запроса",
+      "value": "Значение (текст в одинарных кавычках или NULL)",
+      "ambiguous": "Не смешивайте нумерованные и анонимные параметры."
+    },
+    "risk": {
+      "title": "Выполнить SQL с риском потери данных?",
+      "confirm": "Всё равно выполнить",
+      "drop": "DROP удаляет объект базы данных.",
+      "truncate": "TRUNCATE удаляет все строки.",
+      "delete_no_where": "DELETE без WHERE удаляет все строки.",
+      "update_no_where": "UPDATE без WHERE изменяет все строки.",
+      "alter_drop": "ALTER TABLE … DROP удаляет часть структуры таблицы."
+    },
+    "snippets": {
+      "title": "Фрагменты SQL",
+      "name": "Имя фрагмента",
+      "save": "Сохранить фрагмент",
+      "load": "Загрузить фрагмент",
+      "delete": "Удалить фрагмент",
+      "empty": "Нет сохранённых фрагментов",
+      "required": "Введите имя и код SQL, чтобы сохранить фрагмент."
+    },
+    "work": {
+      "rerun_cell": "Запросить значение снова",
+      "all": "Вся таблица",
+      "filtered": "Все строки по фильтру",
+      "page": "Текущие результаты",
+      "rerun": "Повторить запрос чтения и экспортировать всё",
+      "scope": "Какие данные экспортировать?",
+      "blob_in": "Импорт BLOB",
+      "blob_out": "Экспорт BLOB",
+      "copy": "Сохранить копию",
+      "snapshot": "Копия SFTP для чтения · Перед копированием остановите запись",
+      "current": "Текущая команда",
+      "stop": "Остановить",
+      "stopped": "Остановлено",
+      "busy": "База занята",
+      "conflict": "Конфликт данных или места назначения. Обновите и повторите.",
+      "discard": "Закрыть и отменить несохранённые изменения и незавершённые транзакции?",
+      "empty": "Нет SQL для выполнения",
+      "finish_tx": "Сначала зафиксируйте или откатите транзакцию.",
+      "hex": "Введите пары шестнадцатеричных цифр.",
+      "limit": "Достигнут предел строк или размера.",
+      "pending": "Сначала примените или отмените правки.",
+      "readonly": "Нужен доступ на запись.",
+      "in_tx": "В транзакции",
+      "rollback": "Откатить"
+    },
     "tab_title": "SQLite",
     "open_database": "Open SQLite Database",
     "empty_session": "No SQLite database loaded in this tab.",
@@ -1852,6 +2080,8 @@
       "copy_ddl": "Copy DDL"
     },
     "edits": {
+      "undo": "Отменить",
+      "redo": "Повторить",
       "delete_row": "Toggle Delete Row",
       "pending_count": "{{count}} uncommitted change(s)",
       "preview_sql": "Preview SQL",
@@ -1860,9 +2090,12 @@
       "committed": "Committed {{count}} change(s).",
       "insert_row": "Добавить строку",
       "stage_insert": "Отложить вставку",
-      "insert_empty_error": "Укажите значение хотя бы для одного столбца"
+      "insert_empty_error": "Укажите значение хотя бы для одного столбца",
+      "mode_auto": "Авто (пустое поле использует значение по умолчанию)",
+      "mode_value": "Явный текст (допускает пустую строку)"
     },
     "query": {
+      "format": "Форматировать SQL",
       "run": "Run",
       "explain": "Explain",
       "history": "History",
@@ -1870,7 +2103,11 @@
       "messages": "Messages",
       "explain_plan": "Explain Plan",
       "empty_result": "Run a SQL query to see results.",
-      "empty_plan": "Click Explain to inspect the SQLite query plan."
+      "empty_plan": "Click Explain to inspect the SQLite query plan.",
+      "save": "Сохранить",
+      "save_as": "Сохранить как…",
+      "open_sql": "Открыть SQL",
+      "new": "Новый запрос"
     },
     "inspector": {
       "title": "Value Inspector",
@@ -1883,10 +2120,20 @@
       "copied": "Value copied to clipboard.",
       "ddl_copied": "DDL copied to clipboard.",
       "exported": "Exported SQLite data",
-      "downloading_remote": "Загрузка {{name}} для SQLite Workbench…"
+      "downloading_remote": "Загрузка {{name}} для SQLite Workbench…",
+      "query_saved": "SQL-запрос сохранён"
     },
     "grid": {
       "counts": "Grid",
+      "discard_confirm": "Отменить отложенные изменения ({{count}})?",
+      "mark_delete": "Пометить на удаление",
+      "unmark_delete": "Снять отметку удаления",
+      "copy_selection": "Копировать выделение",
+      "select_column": "Выделить столбец",
+      "reset_width": "Сбросить ширину столбца",
+      "search_columns": "Найти столбец",
+      "reset_columns": "Сбросить",
+      "filter_pending": "{{action}} (поиск в БД по несохранённому значению)",
       "selected": "{{count}} selected"
     },
     "library": {
@@ -1903,7 +2150,59 @@
       "path_placeholder": "/path/to/database.db",
       "path_required": "Выберите или введите путь к файлу базы данных SQLite",
       "read_only_label": "Открывать только для чтения",
-      "read_only_hint": "Защищает от случайной записи; режим можно переключить на панели инструментов в любой момент."
+      "read_only_hint": "Защищает от случайной записи; режим можно переключить на панели инструментов в любой момент.",
+      "path_is_directory": "Выбранный путь является каталогом, а не файлом базы данных SQLite.",
+      "path_not_found": "Файл не найден. Выберите существующий файл или создайте базу.",
+      "invalid_sqlite_file": "Выбранный файл не является корректной базой данных SQLite 3."
+    },
+    "ctx": {
+      "open_data": "Открыть данные",
+      "open_structure": "Показать структуру",
+      "open_ddl": "Открыть DDL в запросе",
+      "select_rows": "Новый SELECT-запрос",
+      "copy_name": "Копировать имя",
+      "copy_ddl": "Копировать DDL",
+      "copy_value": "Копировать значение",
+      "copy_row_json": "Копировать строку как JSON",
+      "copy_row_sql": "Копировать строку как INSERT SQL",
+      "filter_equal": "Фильтровать по значению",
+      "filter_not_equal": "Исключить это значение",
+      "jump_fk": "Перейти к {{target}}",
+      "edit_cell": "Изменить ячейку",
+      "set_null": "Задать NULL",
+      "delete_row": "Удалить строку",
+      "sort_asc": "По возрастанию",
+      "sort_desc": "По убыванию",
+      "clear_sort": "Сбросить сортировку",
+      "hide_column": "Скрыть столбец",
+      "show_all_columns": "Показать все столбцы",
+      "close_tab": "Закрыть",
+      "close_other_tabs": "Закрыть остальные вкладки",
+      "close_tabs_right": "Закрыть вкладки справа"
+    },
+    "overview": {
+      "title": "Обзор",
+      "db_size": "Размер базы данных",
+      "total_rows": "Всего строк",
+      "schema_objects": "Объекты схемы",
+      "fragmentation": "Свободное место",
+      "clean": "Компактно",
+      "engine": "Движок и PRAGMA",
+      "no_tables": "В этой базе данных пока нет таблиц.",
+      "integrity_check": "Проверка целостности",
+      "journal_mode": "Режим журнала",
+      "foreign_keys": "Внешние ключи",
+      "page_size": "Размер страницы",
+      "page_count": "Число страниц",
+      "encoding": "Кодировка",
+      "busy_timeout": "Тайм-аут блокировки",
+      "schema_version": "Версия схемы"
+    },
+    "pagination": {
+      "rows_per_page": "Строк на странице",
+      "jump_to_page": "Перейти к странице",
+      "first_page": "Первая",
+      "last_page": "Последняя"
     }
   }
 }

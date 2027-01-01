@@ -119,7 +119,21 @@ pub(super) async fn load_remote_sftp_listing_inner(
         let result = if session.is_closed() {
             Err(SftpError::ChannelError("SFTP channel closed".into()))
         } else {
-            oxideterm_sftp::list_remote_sftp_once(&session, path, &current).await
+            if let Some((ticket, tx)) = browse {
+                oxideterm_sftp::list_remote_sftp_preview(
+                    &session,
+                    path,
+                    &valid,
+                    Some(&|listing| {
+                        if valid() && !session.is_closed() {
+                            ticket.provisional(tx, listing);
+                        }
+                    }),
+                )
+                .await
+            } else {
+                oxideterm_sftp::list_remote_sftp_once(&session, path, &current).await
+            }
         };
         if !valid() {
             return Err("SFTP browsing request retired".into());
@@ -181,6 +195,7 @@ pub(super) async fn load_remote_sftp_listing_inner(
 pub async fn load_remote_sftp_preview(
     backend: SftpRemoteBackend,
     path: &str,
+    max_preview_size: u64,
 ) -> Result<PreviewContent, String> {
     if let SftpRemoteBackend::Ftp { runtime } = &backend {
         return runtime.preview(path, 0).await;
@@ -188,7 +203,13 @@ pub async fn load_remote_sftp_preview(
     if let SftpRemoteBackend::Container { runtime } = &backend {
         return runtime.preview(path, 0).await;
     }
-    oxideterm_sftp::load_sftp_preview(|| backend.acquire_transfer_sftp(), path, None).await
+    oxideterm_sftp::load_sftp_preview_with_max_size(
+        || backend.acquire_transfer_sftp(),
+        path,
+        None,
+        max_preview_size,
+    )
+    .await
 }
 
 pub async fn load_remote_sftp_preview_hex(
@@ -362,6 +383,7 @@ impl SftpWorkers<'_> {
         &self,
         backend: SftpRemoteBackend,
         path: String,
+        max_preview_size: u64,
         generation: u64,
         tx: delivery::ActiveDeliverySender<SftpWorkerResult>,
     ) -> tokio::task::AbortHandle {
@@ -373,7 +395,7 @@ impl SftpWorkers<'_> {
             })
         });
         let task = runtime.spawn(async move {
-            let task = load_remote_sftp_preview(backend, &path);
+            let task = load_remote_sftp_preview(backend, &path, max_preview_size);
             let result = if let Some(context) = audit_request {
                 context.scope(task).await
             } else {

@@ -232,6 +232,9 @@
       "actions": "Command selection actions",
       "copy": "Copy",
       "copy_title": "Copy output",
+      "copied": "Copied",
+      "no_output": "No output",
+      "copy_failed": "Copy failed",
       "copy_command": "Copy command",
       "copy_command_and_output": "Copy command and output",
       "copy_options": "Copy options",
@@ -243,6 +246,8 @@
       "find": "Find...",
       "manage_triggers": "Manage triggers for this session...",
       "select_command": "Select command",
+      "collapse": "Collapse",
+      "expand": "Expand",
       "collapse_output": "Collapse output",
       "expand_output": "Expand output",
       "folded_output_one": "{{count}} output line collapsed",
@@ -806,10 +811,18 @@
       "emulation_submenu": "Terminal mode",
       "emulation_live_section": "Local emulation (live)",
       "term_reconnect_section": "TERM (next reconnect)",
-      "term_reconnect_apply": "Reconnect to apply TERM"
+      "term_reconnect_apply": "Reconnect to apply TERM",
+      "command_outline": "Command outline"
     },
     "encoding_hint": {
       "detected": "Non-UTF-8 output detected"
+    },
+    "outline": {
+      "title": "Command outline",
+      "filter_all": "All",
+      "filter_failed": "Failed",
+      "filter_running": "Running",
+      "empty_command": "(Command)"
     }
   },
   "search": {

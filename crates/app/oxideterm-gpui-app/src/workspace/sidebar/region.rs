@@ -107,9 +107,11 @@ impl WorkspaceApp {
             self.workspace_chrome_divider(),
             self.rail_surface_background(RailSide::Right, base_color),
         );
-        if self.window_background_preferences().is_some()
-            || oxideterm_gpui_ui::in_app_frosted_glass_enabled()
-        {
+        if self.window_background_active() {
+            oxideterm_gpui_ui::surface::wallpaper_surface(&self.tokens, region)
+        } else if self.workbench_glass_enabled() {
+            oxideterm_gpui_ui::surface::frosted_glass_context_budget(&self.tokens, region)
+        } else if oxideterm_gpui_ui::in_app_frosted_glass_enabled() {
             oxideterm_gpui_ui::surface::tab_surface(&self.tokens, region)
         } else {
             region
@@ -170,11 +172,12 @@ impl WorkspaceApp {
             }
             _ => None,
         };
+        let wallpaper = self.window_background_active();
         let sidebar = session_view::panel(
             &self.tokens,
             transition_gen,
             self.rail_surface_background(RailSide::Left, theme.shell_bg()),
-            (!self.rails.left.floating())
+            (!wallpaper && !self.rails.left.floating())
                 .then(|| oxideterm_gpui_ui::in_app_frosted_glass_blur(16.0))
                 .flatten(),
             header,
@@ -182,9 +185,9 @@ impl WorkspaceApp {
             sidebar_content,
             footer,
         );
-        if self.window_background_preferences().is_some()
-            || oxideterm_gpui_ui::in_app_frosted_glass_enabled()
-        {
+        if wallpaper {
+            oxideterm_gpui_ui::surface::wallpaper_surface(&self.tokens, sidebar)
+        } else if oxideterm_gpui_ui::in_app_frosted_glass_enabled() {
             oxideterm_gpui_ui::surface::tab_surface(&self.tokens, sidebar)
         } else {
             sidebar
@@ -284,6 +287,7 @@ impl WorkspaceApp {
                     sort_open: self.session_sort_menu_open,
                     host_view: self.active_sessions.mode == ActiveSessionSidebarViewMode::Host,
                     can_create: true,
+                    has_disconnected: self.has_disconnected_active_sessions(cx),
                 }
                 .render(
                     &self.tokens,
@@ -299,6 +303,7 @@ impl WorkspaceApp {
                             match action {
                                 Search => "session-search",
                                 Sort => "session-sort",
+                                ReconnectAll => "session-reconnect-all",
                                 View | New => "sidebar-action",
                             },
                             false,
@@ -331,6 +336,9 @@ impl WorkspaceApp {
                                         cx.notify();
                                     }
                                     View => this.toggle_active_session_sidebar_view(cx),
+                                    ReconnectAll => {
+                                        this.reconnect_all_disconnected_sessions(window, cx)
+                                    }
                                     New => this.open_new_connection_form(window, cx),
                                 }
                                 cx.stop_propagation();

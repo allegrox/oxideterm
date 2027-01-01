@@ -241,7 +241,7 @@ async fn open_pty_channel(
     rows: u32,
     pty_modes: &[(Pty, u32)],
     early: &mut Zeroizing<Vec<u8>>,
-) -> Result<russh::Channel<client::Msg>, (&'static str, SshTransportError)> {
+) -> Result<russh::Channel<client::Msg>, Box<(&'static str, SshTransportError)>> {
     let mut opening = std::pin::pin!(pooled.target.channel_open_session());
     let mut started = false;
     let mut channel = tokio::select! {
@@ -252,7 +252,7 @@ async fn open_pty_channel(
             if started && let Ok(Ok(late)) = timeout(SHELL_CONFIRM_TIMEOUT, opening.as_mut()).await {
                 let _ = late.close().await;
             }
-            return Err(("open-channel", shell_cancelled()));
+            return Err(Box::new(("open-channel", shell_cancelled())));
         }
         result = async { started = true; opening.as_mut().await } => {
             result.map_err(|error| ("open-channel", SshTransportError::Channel(error.to_string())))?
@@ -268,7 +268,7 @@ async fn open_pty_channel(
         .unwrap_or_else(|| Err(shell_cancelled()))
     {
         let _ = channel.close().await;
-        return Err(("request-pty", error));
+        return Err(Box::new(("request-pty", error)));
     }
     confirm_shell_channel_request(shutdown, &mut channel, "PTY", early)
         .await
@@ -294,7 +294,7 @@ async fn open_interactive_shell_channel(
         Option<X11ForwardRouteGuard>,
         Option<X11ForwardingStatus>,
     ),
-    (&'static str, SshTransportError),
+    Box<(&'static str, SshTransportError)>,
 > {
     let mut x11_audit = x11_forwarding.as_ref().map(|_| {
         oxideterm_audit::AuditOperation::begin(
@@ -366,7 +366,7 @@ async fn open_interactive_shell_channel(
         .await
         else {
             let _ = channel.close().await;
-            return Err(("x11", shell_cancelled()));
+            return Err(Box::new(("x11", shell_cancelled())));
         };
         if let Err(failure) = result {
             x11_status = Some(X11ForwardingStatus::Unavailable(failure));
@@ -408,7 +408,7 @@ async fn open_interactive_shell_channel(
             while_channel_open(shutdown, pooled.agent_forwarding_request.lock()).await
         else {
             let _ = channel.close().await;
-            return Err(("request-agent-forwarding", shell_cancelled()));
+            return Err(Box::new(("request-agent-forwarding", shell_cancelled())));
         };
         if !pooled.agent_forwarding_accepted.load(Ordering::Acquire) {
             if let Err(error) =
@@ -417,7 +417,7 @@ async fn open_interactive_shell_channel(
                     .unwrap_or_else(|| Err(shell_cancelled()))
             {
                 let _ = channel.close().await;
-                return Err(("request-agent-forwarding", error));
+                return Err(Box::new(("request-agent-forwarding", error)));
             }
             pooled
                 .agent_forwarding_accepted
@@ -461,7 +461,8 @@ async fn open_plain_shell(
         &mut early,
     )
     .await
-    .map_err(|(step, error)| {
+    .map_err(|failure| {
+        let (step, error) = *failure;
         if step == "request-pty"
             && crate::SshFailureDiagnostic::shell_stage(&error.to_string()).is_none()
         {
@@ -2532,7 +2533,7 @@ impl SshTransportClient {
                                     break;
                                 }
                             }
-                            SshTransportCommand::TrackedData { bytes, guard, completed } => {
+                            SshTransportCommand::TrackedData { bytes, guard, require_idle_output, completed } => {
                                 use std::task::Poll;
                                 use SshTrackedWriteOutcome::*;
                                 let mut offset = 0;
@@ -2541,7 +2542,7 @@ impl SshTransportClient {
                                     Some((token, guard)) => (token, Some(guard)),
                                     None => (shutdown.clone(), None),
                                 };
-                                if guard.is_some() && (pending_output.is_some() || !output_batcher.is_empty()) {
+                                if require_idle_output && (pending_output.is_some() || !output_batcher.is_empty()) {
                                     completed(Rejected);
                                     continue;
                                 }
@@ -2555,7 +2556,11 @@ impl SshTransportClient {
                                         size = channel.writable_packet_size() => size,
                                     };
                                     if writable == 0 {
-                                        if offset == 0 && guard.is_some() { break; }
+                                        if offset == 0 && require_idle_output { break; }
+                                        // The outer flush deadline is not polled while waiting for credit.
+                                        if pending_output.is_none() && let Some(bytes) = output_batcher.take_flush() {
+                                            pending_output.set(Some(output_tx.send(bytes)));
+                                        }
                                         if let Some(send) = pending_output.as_mut().as_pin_mut() {
                                             let sent = tokio::select! {
                                                 biased;

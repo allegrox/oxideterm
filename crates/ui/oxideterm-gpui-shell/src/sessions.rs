@@ -318,6 +318,7 @@ pub fn header(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HeaderAction {
+    ReconnectAll,
     Search,
     Sort,
     View,
@@ -332,6 +333,7 @@ pub struct HeaderButton {
     pub label_key: &'static str,
 }
 pub struct HeaderActions {
+    pub has_disconnected: bool,
     pub search_open: bool,
     pub sort_open: bool,
     pub host_view: bool,
@@ -369,6 +371,14 @@ impl HeaderActions {
         let actions = div()
             .flex()
             .items_center()
+            .when(self.has_disconnected, |row| {
+                row.child(div().mr(px(2.0)).child(button(
+                    ReconnectAll,
+                    LucideIcon::RefreshCw,
+                    "sessions.tree.actions.reconnect_all",
+                    false,
+                )))
+            })
             .child(button(
                 Search,
                 LucideIcon::Search,
@@ -506,7 +516,7 @@ pub fn empty_body(tokens: &ThemeTokens, i18n: &I18n, empty: Option<AnyElement>) 
             .p_4()
             .text_size(px(tokens.metrics.sidebar_title_font_size))
             .text_color(rgb(tokens.ui.text_muted))
-            .child(i18n.t("sidebar.search.empty")),
+            .child(i18n.t_ref("sidebar.search.empty")),
     }
 }
 
@@ -536,16 +546,24 @@ pub fn footer(
     // selection action resets it; otherwise both live counts are shown.
     let label = if let Some((removed, skipped)) = summary {
         if skipped > 0 {
-            i18n.t("sidebar.session_removed_count_skipped")
-                .replace("{{removed}}", &removed.to_string())
-                .replace("{{skipped}}", &skipped.to_string())
+            i18n.t_with(
+                "sidebar.session_removed_count_skipped",
+                &[
+                    ("removed", &removed.to_string()),
+                    ("skipped", &skipped.to_string()),
+                ],
+            )
         } else {
             i18n.t_count("sidebar.session_removed_count", removed as u64)
         }
     } else {
-        i18n.t("sidebar.session_footer_counts")
-            .replace("{{active}}", &count.to_string())
-            .replace("{{selected}}", &selected.to_string())
+        i18n.t_with(
+            "sidebar.session_footer_counts",
+            &[
+                ("active", &count.to_string()),
+                ("selected", &selected.to_string()),
+            ],
+        )
     };
     div()
         .w_full()

@@ -95,6 +95,7 @@ pub(crate) enum LocalGraphicsMsg {
 /// The reader compares the displayed terminal and prompt state immediately before its first write.
 pub(crate) struct LocalObservedInput {
     pub(crate) bytes: Zeroizing<Vec<u8>>,
+    pub(crate) tmux_epoch: Option<u64>,
     pub(crate) tmux_replies: VecDeque<(usize, crate::tmux::ExternalReply)>,
     pub(crate) observed: (u64, u64, u64),
     pub(crate) input_version: Arc<std::sync::atomic::AtomicU64>,
@@ -220,11 +221,15 @@ where
     fn advance_guarded_bytes(
         &self,
         state: &mut LocalGraphicsState,
-        bytes: &[u8],
+        input: Input<'_>,
         lock_wait: &mut Duration,
-        expire_sync: bool,
         checked: Option<crate::output::ScannedText<'_>>,
     ) -> (usize, bool) {
+        let bytes = match &input {
+            Input::Bytes(bytes) => *bytes,
+            Input::Flush | Input::Finish => &[][..],
+            _ => unreachable!("local output is prepared by the reader"),
+        };
         for kind in state
             .magic_scan
             .subscribed(state.output_capture.magic, bytes)
@@ -245,10 +250,10 @@ where
             .set_utf8_wire(output_decoder.encoding().is_utf8());
         // Only text that graphics ingress can pass through verbatim is decoded here.
         // Mixed graphics/text must keep their cursor and grid changes in wire order.
-        let input = if expire_sync {
-            Input::Flush
-        } else {
+        let input = if matches!(input, Input::Bytes(_)) {
             crate::output::prepare_output(&mut state.engine, bytes, checked)
+        } else {
+            input
         };
         let mut prepared = matches!(&input, Input::Prepared(_)).then(|| {
             let (hint, valid) = state
@@ -393,12 +398,25 @@ where
     ) -> (usize, bool) {
         let processed_output = state.process_output(bytes);
         let processed_output = processed_output.as_ref();
+        if processed_output.is_empty() {
+            return (0, false);
+        }
+        // Legacy decoders own their multibyte tails. A complete GBK trail
+        // byte can look like the start of an unrelated UTF-8 character.
+        if !state.output_decoder.encoding().is_utf8() {
+            return self.advance_guarded_bytes(
+                state,
+                Input::Bytes(processed_output),
+                lock_wait,
+                checked,
+            );
+        }
         let guarded = state.utf8_guard.push(processed_output);
         let mut parsed = 0;
         let mut changed = false;
         for bytes in guarded.chunks() {
             let (count, next_changed) =
-                self.advance_guarded_bytes(state, bytes, lock_wait, false, checked);
+                self.advance_guarded_bytes(state, Input::Bytes(bytes), lock_wait, checked);
             parsed += count;
             changed |= next_changed;
         }
@@ -550,7 +568,7 @@ where
         }
         if state.engine.sync_due(eof) {
             let mut wait = Duration::ZERO;
-            self.advance_guarded_bytes(state, &[], &mut wait, true, None);
+            self.advance_guarded_bytes(state, Input::flush(eof), &mut wait, None);
         }
         if eof {
             self.terminal.lock().finish_peer();
@@ -678,6 +696,7 @@ where
                         let mut writing =
                             Writing::new(Cow::Owned(std::mem::take(&mut *input.bytes)));
                         writing.permit = permit;
+                        writing.tmux_epoch = input.tmux_epoch;
                         writing.observed = Some(input);
                         state.write_list.push_back(writing);
                     } else {
@@ -769,6 +788,20 @@ where
                     self.event_proxy.send_event(Event::Wakeup);
                 }
                 LocalGraphicsMsg::SetEncoding(encoding) => {
+                    // Drain under the old encoding. Leave any queued replies to
+                    // the normal writable turn, not the control-message loop.
+                    if let Some(tail) = state.utf8_guard.flush() {
+                        let mut lock_wait = Duration::ZERO;
+                        let (parsed, changed) = self.advance_guarded_bytes(
+                            state,
+                            Input::Bytes(&tail),
+                            &mut lock_wait,
+                            None,
+                        );
+                        if changed || parsed > 0 {
+                            self.event_proxy.send_event(Event::Wakeup);
+                        }
+                    }
                     state.set_encoding(encoding);
                 }
                 LocalGraphicsMsg::SetGraphicsLimits(limits) => {
@@ -1061,9 +1094,8 @@ where
         let processing_started = Instant::now();
         let (processed, graphics_changed) = self.advance_guarded_bytes(
             state,
-            &residual,
+            Input::Bytes(&residual),
             &mut terminal_lock_wait_duration,
-            false,
             None,
         );
         let output_processing_duration = processing_started
@@ -1106,15 +1138,28 @@ where
         state.ensure_next();
 
         'write_many: while let Some(mut current) = state.take_current() {
-            if let Some(epoch) = current.tmux_epoch
-                && (state
+            if let Some(epoch) = current.tmux_epoch {
+                let Some(controller) = state
                     .tmux_controller
                     .as_ref()
-                    .is_none_or(|c| c.epoch() != epoch)
-                    || current.tmux_reply.as_ref().is_some_and(|tag| !tag.valid()))
-            {
-                state.goto_next();
-                continue;
+                    .filter(|c| c.owns_control_line(epoch))
+                else {
+                    state.goto_next();
+                    continue;
+                };
+                if !matches!(current.tmux_reply, Some(crate::tmux::ReplyTag::AbortedLine))
+                    && (controller.epoch() != epoch
+                        || current.tmux_reply.as_ref().is_some_and(|tag| !tag.valid())
+                        || current
+                            .observed
+                            .as_ref()
+                            .and_then(|input| input.tmux_replies.front())
+                            .is_some_and(|(_, tag)| !tag.valid()))
+                    && !current.abort_tmux_line()
+                {
+                    state.goto_next();
+                    continue;
+                }
             }
             if let Some((token, _)) = &current.shell_completion
                 && !state.owns_shell_channel(token)
@@ -1168,6 +1213,9 @@ where
                 let Some(result) = current.write_next(self.pty.writer()) else {
                     if let (Some(input), Some(version)) = (&current.observed, claimed) {
                         input.release_unwritten_version(version);
+                    }
+                    if current.abort_tmux_line() {
+                        continue 'write_one;
                     }
                     state.goto_next();
                     continue 'write_many;
@@ -1392,7 +1440,16 @@ where
                                     continue;
                                 }
 
-                                if event.readable && self.output_ready() && state.flush_recording()
+                                // Windows completion packets can outlive a disabled read interest.
+                                // Remember only usable packets, even when backpressure skips the read.
+                                #[cfg(windows)]
+                                if event.readable && interest.readable && !self.read_eof {
+                                    self.pty.reader().note_readable_event();
+                                }
+                                if event.readable
+                                    && (!cfg!(windows) || (interest.readable && !self.read_eof))
+                                    && self.output_ready()
+                                    && state.flush_recording()
                                 {
                                     match self.pty_read(
                                         &mut state,
@@ -1497,7 +1554,9 @@ where
                     #[cfg(not(target_os = "macos"))]
                     let needs_read =
                         !self.read_eof && self.output_ready() && state.flush_recording();
-                    if needs_write != interest.writable || needs_read != interest.readable {
+                    let interest_changed =
+                        needs_write != interest.writable || needs_read != interest.readable;
+                    if interest_changed {
                         interest.writable = needs_write;
                         interest.readable = needs_read;
                         if let Err(error) = self.pty.reregister(&self.poll, interest, poll_opts) {
@@ -1507,6 +1566,13 @@ where
                             );
                             break 'event_loop;
                         }
+                    }
+                    // The Windows pipe reader tracks the last real read across ordinary
+                    // events and the child-exit drain. Rearm only once per poll batch:
+                    // reregister already does this when read interest is enabled.
+                    #[cfg(windows)]
+                    if needs_read && !interest_changed {
+                        self.pty.reader().finish_read_batch();
                     }
                 }
 
@@ -1631,7 +1697,7 @@ impl LocalGraphicsEventLoopSender {
             _ => None,
         };
         let permit = if let Some(len) = charge {
-            let charge = len.max(1024).min(INPUT_BUDGET) as u32;
+            let charge = len.clamp(1024, INPUT_BUDGET) as u32;
             let Ok(permit) = self.input_space.clone().try_acquire_many_owned(charge) else {
                 return Err(EventLoopSendError::Full(Box::new(mpsc::SendError(msg))));
             };
@@ -1728,7 +1794,6 @@ impl LocalGraphicsState {
 
     fn set_encoding(&mut self, encoding: TerminalEncoding) {
         self.output_decoder.set_encoding(encoding);
-        self.output_decoder.reset();
         self.privilege_prompt = TerminalPrivilegePromptStream::default();
         self.encoding_detector.set_encoding(encoding);
         if let Some(controller) = self.tmux_controller.as_mut() {
@@ -1857,6 +1922,22 @@ impl Writing {
         self.written += amount;
     }
 
+    fn abort_tmux_line(&mut self) -> bool {
+        if self.tmux_epoch.is_none() || self.written == 0 || self.source[self.written - 1] == b'\n'
+        {
+            return false;
+        }
+        // The outer control reader parses one LF-delimited line at a time.
+        // A bare LF would execute the partial send-keys. An invalid octal
+        // escape makes tmux reject that line, without forwarding more keys.
+        let mut abort = Self::new(Cow::Borrowed(b" \\400\n"));
+        abort.tmux_epoch = self.tmux_epoch;
+        abort.tmux_reply = Some(crate::tmux::ReplyTag::AbortedLine);
+        abort.permit = self.permit.take();
+        *self = abort;
+        true
+    }
+
     fn write_next(&self, writer: &mut (impl Write + ?Sized)) -> Option<io::Result<usize>> {
         if self
             .observed
@@ -1884,6 +1965,12 @@ impl Writing {
 
 impl Drop for Writing {
     fn drop(&mut self) {
+        if self.tmux_epoch.is_some()
+            && self.observed.is_none()
+            && let Cow::Owned(bytes) = &mut self.source
+        {
+            bytes.zeroize();
+        }
         if let Some(input) = self.observed.take() {
             use crate::ObservedInputOutcome::*;
             let outcome = if self.finished() {
@@ -1962,10 +2049,17 @@ mod tests {
             poller: Arc::new(Poller::new().unwrap()),
             input_space: Arc::new(tokio::sync::Semaphore::new(1024)),
         };
-        let (output, consumer) =
-            backlog::output_channel(|_: &u8| crate::backpressure::TRANSPORT_OUTPUT_BACKLOG_BYTES);
+        let (wake, activity) = crate::activity::terminal_activity_channel();
+        let (output, consumer) = backlog::output_channel(
+            |_: &u8| crate::backpressure::TRANSPORT_OUTPUT_BACKLOG_BYTES,
+            wake,
+        );
         output.send(7).unwrap();
         assert!(!output.ready());
+        assert_eq!(
+            futures_util::FutureExt::now_or_never(activity.notified()),
+            Some(true)
+        );
         let input = || LocalGraphicsMsg::Input(Cow::Borrowed(b"abc"));
         sender.send(input()).unwrap();
         let (_, in_flight) = rx.try_recv().unwrap();
@@ -2012,6 +2106,7 @@ mod tests {
         let mut writing = Writing::new(Cow::Owned(b"abcdef".to_vec()));
         writing.observed = Some(Box::new(LocalObservedInput {
             bytes: Default::default(),
+            tmux_epoch: None,
             tmux_replies: Default::default(),
             observed: (0, 0, 0),
             input_version: Default::default(),
@@ -2032,6 +2127,20 @@ mod tests {
             receipt.blocking_recv().unwrap(),
             crate::ObservedInputOutcome::PartiallyDelivered
         );
+
+        // A partial outer command must neither execute nor absorb the next command.
+        let mut routed = Writing::new(Cow::Owned(b"send-keys -H -t %1 61 62\n".to_vec()));
+        routed.tmux_epoch = Some(1);
+        assert!(!routed.abort_tmux_line());
+        let mut wire = [0; b"send-keys -H -t %1 61".len()];
+        let n = routed.write_next(&mut &mut wire[..]).unwrap().unwrap();
+        routed.advance(n);
+        assert!(routed.abort_tmux_line());
+        let mut output = wire.to_vec();
+        let n = routed.write_next(&mut output).unwrap().unwrap();
+        routed.advance(n);
+        assert_eq!(output, b"send-keys -H -t %1 61 \\400\n");
+        assert!(!routed.abort_tmux_line());
     }
 
     #[test]

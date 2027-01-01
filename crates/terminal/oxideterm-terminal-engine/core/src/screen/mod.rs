@@ -229,6 +229,7 @@ pub struct Term<T> {
     history_switches: u64,
     display_revision: u64,
     pub(crate) saved_history_clears: usize,
+    pub(crate) host_clear_generation: u64,
 
     /// Index into `charsets`, pointing to what ASCII is currently being mapped to.
     active_charset: CharsetIndex,
@@ -364,6 +365,9 @@ impl<T> Term<T> {
         let cols = self.columns();
         let horizontal = std::mem::replace(&mut self.horizontal, 0..cols);
         let charset = std::mem::take(&mut self.active_charset);
+        // capture-pane supplies UTF-8 rows, not a continuation of the live
+        // ISO 2022 decoder, single shift, or DEC status-line addressing.
+        let dec = std::mem::take(&mut self.dec);
         self.mode.remove(
             TermMode::ORIGIN
                 | TermMode::INSERT
@@ -375,6 +379,7 @@ impl<T> Term<T> {
         self.grid.erase_rows(Line(0)..Line(rows));
         paint(self);
         self.clear_grapheme_state();
+        self.dec = dec;
         self.active_charset = charset;
         self.grid.cursor = cursor;
         self.scroll_region = region;
@@ -457,8 +462,7 @@ impl<T> Term<T> {
     }
 
     pub fn graphics_events(&mut self) -> graphics::GraphicsGridEvents {
-        let events = self.graphics_events.get_or_insert_with(Default::default).clone();
-        events
+        self.graphics_events.get_or_insert_with(Default::default).clone()
     }
 
     /// Advance raster output without writing text or invoking newline-mode carriage returns.
@@ -580,6 +584,7 @@ impl<T> Term<T> {
             history_switches: 0,
             display_revision: 0,
             saved_history_clears: 0,
+            host_clear_generation: 0,
             scroll_region,
             horizontal: 0..num_cols,
             mouse_shapes: Default::default(),
@@ -982,6 +987,11 @@ impl<T> Term<T> {
 
     pub fn resize_generation(&self) -> u64 {
         self.resize_generation
+    }
+
+    /// A host clear can relocate the current input without a shell prompt redraw.
+    pub fn host_clear_generation(&self) -> u64 {
+        self.host_clear_generation
     }
 
     /// Alternate-screen scrolling must not move primary-screen annotations.
@@ -1746,7 +1756,7 @@ impl TabStops {
     fn resize(&mut self, columns: usize) {
         let mut index = self.tabs.len();
         self.tabs.resize_with(columns, || {
-            let is_tabstop = index % INITIAL_TABSTOPS == 0;
+            let is_tabstop = index.is_multiple_of(INITIAL_TABSTOPS);
             index += 1;
             is_tabstop
         });

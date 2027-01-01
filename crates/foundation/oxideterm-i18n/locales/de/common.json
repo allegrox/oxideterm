@@ -161,7 +161,6 @@
     "cmd_broadcast_toggle": "Broadcast-Eingabe umschalten",
     "cmd_show_shortcuts": "Tastaturkürzel",
     "cmd_show_welcome": "Willkommen anzeigen",
-    "cmd_show_version_migration": "Neuerungen in OxideTerm 2 anzeigen",
     "section_help": "Hilfe",
     "placeholder_commands": "Befehle suchen...",
     "placeholder_sessions": "Geöffnete Tabs suchen...",
@@ -1787,7 +1786,11 @@
     "inherit_shell": "Standard-Shell aus den Einstellungen verwenden",
     "shell_unavailable": "Die gespeicherte Shell ist auf diesem Gerät nicht verfügbar. Bearbeiten Sie die Sitzung und wählen Sie eine installierte Shell.",
     "directory_unavailable": "Das Startverzeichnis ist nicht verfügbar. Wählen Sie in der Sitzung ein vorhandenes Verzeichnis.",
-    "name_required": "Geben Sie einen Namen zum Speichern der lokalen Sitzung ein."
+    "name_required": "Geben Sie einen Namen zum Speichern der lokalen Sitzung ein.",
+    "executable": "Ausführbare Datei",
+    "executable_placeholder": "Optionaler Programmpfad oder Befehl (überschreibt Shell)",
+    "args": "Argumente",
+    "args_placeholder": "Optionale Startargumente (z. B. pwsh -NoLogo)"
   },
   "privacy": {
     "badge": {
@@ -1798,6 +1801,231 @@
     }
   },
   "sqlite": {
+    "tools": {
+      "title": "Werkzeuge",
+      "er_diagram": "ER-Diagramm",
+      "global_search": "Globale Suche",
+      "schema_diff": "Schemata vergleichen",
+      "data_compare": "Daten vergleichen",
+      "transfer": "Daten übertragen",
+      "mock_data": "Testdaten erzeugen",
+      "codegen": "Datenwörterbuch und Codegenerierung",
+      "create_trigger": "Trigger erstellen",
+      "overview": "Übersicht"
+    },
+    "er": {
+      "title": "ER-Diagramm",
+      "refresh": "Aktualisieren",
+      "reset_view": "Ansicht zurücksetzen",
+      "export_svg": "SVG exportieren",
+      "empty": "Keine Tabellen vorhanden",
+      "tables_count": "Tabellen: {{count}}",
+      "relations_count": "Beziehungen: {{count}}",
+      "double_click_hint": "Tabelle per Doppelklick öffnen",
+      "auto_layout": "Auto-Layout"
+    },
+    "search": {
+      "title": "Globale Suche",
+      "placeholder": "Namen oder Werte suchen",
+      "mode_objects": "Objekte",
+      "mode_data": "Daten",
+      "run": "Suchen",
+      "empty": "Keine Treffer",
+      "hits_count": "Treffer: {{count}}",
+      "searching": "Suche läuft…"
+    },
+    "compare": {
+      "title": "Vergleich und Übertragung",
+      "pick_target": "Ziel wählen…",
+      "select_target": "Zieldatenbank wählen",
+      "no_target": "Wählen Sie zuerst eine Zieldatenbank.",
+      "same_db_error": "Quell- und Zieldatenbank müssen verschieden sein.",
+      "mode_schema": "Schema",
+      "mode_data": "Daten",
+      "mode_transfer": "Übertragung",
+      "table": "Tabelle",
+      "create_if_missing": "Fehlende Tabelle erstellen",
+      "run": "Ausführen",
+      "copy_sql": "SQL kopieren",
+      "apply_sql": "SQL auf Zieldatenbank anwenden",
+      "applied": "SQL auf Zieldatenbank angewendet.",
+      "no_diff": "Keine Unterschiede gefunden",
+      "added": "Hinzugefügt",
+      "removed": "Entfernt",
+      "modified": "Geändert",
+      "identical": "Identisch",
+      "only_source": "Nur in Quelle",
+      "only_target": "Nur im Ziel",
+      "copied_rows": "Kopierte Zeilen: {{count}}"
+    },
+    "mock": {
+      "title": "Testdaten erzeugen",
+      "table": "Tabelle",
+      "rows": "Zeilenanzahl",
+      "seed": "Zufallsstartwert",
+      "preset": "Vorgabe",
+      "preview": "SQL-Vorschau",
+      "generate": "Erzeugen und einfügen",
+      "inserted": "Eingefügte Zeilen: {{count}}",
+      "empty": "Keine Tabellen verfügbar"
+    },
+    "codegen": {
+      "title": "Datenwörterbuch und Codegenerierung",
+      "copy": "Kopieren",
+      "export": "Exportieren",
+      "copied": "Ausgabe in die Zwischenablage kopiert.",
+      "empty": "Keine Tabellen zum Exportieren"
+    },
+    "diagnostics": {
+      "refresh": "Aktualisieren",
+      "checkpoint": "WAL-Checkpoint ausführen",
+      "checkpoint_done": "WAL-Checkpoint: {{checkpointed}} von {{log}} Seiten · Belegt: {{busy}}",
+      "journal_mode": "Journalmodus",
+      "page_size": "Seitengröße",
+      "page_count": "Seitenanzahl",
+      "freelist": "Freie Seiten",
+      "cache_size": "Cache-Größe",
+      "wal_autocheckpoint": "Automatischer WAL-Checkpoint",
+      "table_storage": "Tabellenstatistik",
+      "rows": "Zeilen",
+      "indexes": "Indizes",
+      "columns": "Spalten"
+    },
+    "chart": {
+      "tab": "Diagramm",
+      "type": "Typ",
+      "dimension": "Dimension",
+      "measure": "Kennzahl",
+      "aggregation": "Aggregation",
+      "export_svg": "SVG exportieren",
+      "export_png": "PNG exportieren",
+      "clear_filter": "Filter löschen",
+      "filtered_by": "Filter: {{column}} = {{value}}",
+      "empty": "Keine Daten für das Diagramm",
+      "no_numeric": "Keine Zahlenwerte. Verwenden Sie COUNT oder eine andere Kennzahl."
+    },
+    "ddl": {
+      "create_trigger": "Trigger erstellen",
+      "drop_trigger": "Trigger löschen",
+      "trigger_name": "Triggername",
+      "trigger_timing": "Zeitpunkt",
+      "trigger_event": "Ereignis",
+      "trigger_body": "Trigger-Anweisungen",
+      "replace_trigger": "Vorhandenen Trigger ersetzen",
+      "create_table": "Tabelle erstellen",
+      "alter_table": "Tabelle ändern",
+      "rename_table": "Tabelle umbenennen",
+      "add_column": "Spalte hinzufügen",
+      "rename_column": "Spalte umbenennen",
+      "drop_column": "Spalte löschen",
+      "create_index": "Index erstellen",
+      "drop_index": "Index löschen",
+      "create_view": "Sicht erstellen",
+      "drop_view": "Sicht löschen",
+      "table_name": "Tabellenname",
+      "column_name": "Spaltenname",
+      "index_name": "Indexname",
+      "view_name": "Name der Sicht",
+      "type": "Datentyp",
+      "default": "Standardwert",
+      "check": "Prüfausdruck",
+      "not_null": "Kein NULL",
+      "primary_key": "Primärschlüssel",
+      "auto_increment": "Automatisch erhöhen",
+      "unique": "Eindeutig",
+      "without_rowid": "Ohne ROWID",
+      "add_fk": "Fremdschlüssel hinzufügen",
+      "ref_table": "Referenzierte Tabelle",
+      "ref_column": "Referenzierte Spalte",
+      "on_delete": "Beim Löschen",
+      "on_update": "Beim Aktualisieren",
+      "add_check": "Prüfbedingung hinzufügen",
+      "unique_index": "Eindeutiger Index",
+      "replace_view": "Vorhandene Sicht ersetzen",
+      "select_sql": "SELECT-Anweisung",
+      "execute": "Änderungen anwenden",
+      "unsupported": "Der Designer kann nicht alle Einschränkungen dieser Tabelle erhalten. Verwenden Sie den SQL-Editor.",
+      "drop_table": "Tabelle löschen"
+    },
+    "filter": {
+      "title": "Filter erstellen",
+      "add_rule": "Bedingung hinzufügen",
+      "value": "Wert",
+      "and": "Alle Bedingungen",
+      "or": "Mindestens eine Bedingung"
+    },
+    "columns": {
+      "title": "Sichtbare Spalten",
+      "show_all": "Alle anzeigen"
+    },
+    "import": {
+      "title": "Daten importieren",
+      "table": "Zieltabelle",
+      "create_table": "Neue Tabelle erstellen",
+      "mapping": "Spaltenzuordnung",
+      "preview": "Vorschau",
+      "run": "Importieren",
+      "progress": "{{done}} von {{total}} Zeilen",
+      "done": "Eingefügte Zeilen: {{inserted}}, übersprungene Zeilen: {{skipped}}."
+    },
+    "restore": {
+      "title": "Aus SQL-Datei wiederherstellen",
+      "progress": "{{done}} von {{total}} Anweisungen",
+      "done": "Wiederherstellung abgeschlossen"
+    },
+    "export": {
+      "markdown": "Markdown",
+      "xlsx": "Excel (.xlsx)"
+    },
+    "params": {
+      "title": "Abfrageparameter",
+      "value": "Wert (Text in einfachen Anführungszeichen oder NULL)",
+      "ambiguous": "Verwenden Sie entweder nummerierte oder anonyme Platzhalter."
+    },
+    "risk": {
+      "title": "Potenziell destruktives SQL ausführen?",
+      "confirm": "Trotzdem ausführen",
+      "drop": "DROP löscht ein Datenbankobjekt.",
+      "truncate": "TRUNCATE entfernt alle Zeilen.",
+      "delete_no_where": "DELETE ohne WHERE löscht alle Zeilen.",
+      "update_no_where": "UPDATE ohne WHERE ändert alle Zeilen.",
+      "alter_drop": "ALTER TABLE … DROP entfernt einen Teil der Tabellenstruktur."
+    },
+    "snippets": {
+      "title": "SQL-Snippets",
+      "name": "Snippet-Name",
+      "save": "Snippet speichern",
+      "load": "Snippet laden",
+      "delete": "Snippet löschen",
+      "empty": "Keine gespeicherten Snippets",
+      "required": "Geben Sie einen Namen und SQL-Code ein."
+    },
+    "work": {
+      "rerun_cell": "Wert erneut abfragen",
+      "all": "Ganze Tabelle",
+      "filtered": "Alle gefilterten Zeilen",
+      "page": "Aktuelle Ergebnisse",
+      "rerun": "Leseabfrage erneut ausführen und alles exportieren",
+      "scope": "Welche Daten exportieren?",
+      "blob_in": "Binär importieren",
+      "blob_out": "Binär exportieren",
+      "copy": "Kopie speichern",
+      "snapshot": "SFTP-Lesekopie · Vor dem Kopieren Schreibzugriffe anhalten",
+      "current": "Aktuelle Anweisung",
+      "stop": "Stoppen",
+      "stopped": "Gestoppt",
+      "busy": "Datenbank belegt",
+      "conflict": "Daten- oder Zielkonflikt. Aktualisieren und erneut versuchen.",
+      "discard": "Schließen und ungespeicherte Änderungen sowie offene Transaktionen verwerfen?",
+      "empty": "Keine SQL-Anweisung",
+      "finish_tx": "Zuerst die Transaktion bestätigen oder zurückrollen.",
+      "hex": "Hexadezimalziffern paarweise eingeben.",
+      "limit": "Zeilen- oder Größenlimit erreicht.",
+      "pending": "Änderungen zuerst übernehmen oder verwerfen.",
+      "readonly": "Schreibzugriff erforderlich.",
+      "in_tx": "In Transaktion",
+      "rollback": "Zurückrollen"
+    },
     "tab_title": "SQLite",
     "open_database": "Open SQLite Database",
     "empty_session": "No SQLite database loaded in this tab.",
@@ -1833,6 +2061,8 @@
       "copy_ddl": "Copy DDL"
     },
     "edits": {
+      "undo": "Rückgängig",
+      "redo": "Wiederholen",
       "delete_row": "Toggle Delete Row",
       "pending_count": "{{count}} uncommitted change(s)",
       "preview_sql": "Preview SQL",
@@ -1841,9 +2071,12 @@
       "committed": "Committed {{count}} change(s).",
       "insert_row": "Zeile einfügen",
       "stage_insert": "Einfügen vormerken",
-      "insert_empty_error": "Mindestens einen Spaltenwert zum Einfügen eingeben"
+      "insert_empty_error": "Mindestens einen Spaltenwert zum Einfügen eingeben",
+      "mode_auto": "Automatisch (leer nutzt Standardwert)",
+      "mode_value": "Expliziter Text (erlaubt leere Zeichenkette)"
     },
     "query": {
+      "format": "SQL formatieren",
       "run": "Run",
       "explain": "Explain",
       "history": "History",
@@ -1851,7 +2084,11 @@
       "messages": "Messages",
       "explain_plan": "Explain Plan",
       "empty_result": "Run a SQL query to see results.",
-      "empty_plan": "Click Explain to inspect the SQLite query plan."
+      "empty_plan": "Click Explain to inspect the SQLite query plan.",
+      "save": "Speichern",
+      "save_as": "Speichern unter…",
+      "open_sql": "SQL öffnen",
+      "new": "Neue Abfrage"
     },
     "inspector": {
       "title": "Value Inspector",
@@ -1864,10 +2101,20 @@
       "copied": "Value copied to clipboard.",
       "ddl_copied": "DDL copied to clipboard.",
       "exported": "Exported SQLite data",
-      "downloading_remote": "{{name}} wird für SQLite-Workbench heruntergeladen…"
+      "downloading_remote": "{{name}} wird für SQLite-Workbench heruntergeladen…",
+      "query_saved": "SQL-Abfrage gespeichert"
     },
     "grid": {
       "counts": "Grid",
+      "discard_confirm": "Vorgemerkte Änderungen verwerfen ({{count}})?",
+      "mark_delete": "Zum Löschen markieren",
+      "unmark_delete": "Löschmarkierung aufheben",
+      "copy_selection": "Auswahl kopieren",
+      "select_column": "Spalte auswählen",
+      "reset_width": "Spaltenbreite zurücksetzen",
+      "search_columns": "Spalten suchen",
+      "reset_columns": "Zurücksetzen",
+      "filter_pending": "{{action}} (Datenbank mit vorgemerktem Wert abfragen)",
       "selected": "{{count}} selected"
     },
     "library": {
@@ -1884,7 +2131,59 @@
       "path_placeholder": "/pfad/zur/datenbank.db",
       "path_required": "Bitte einen Pfad zur SQLite-Datenbankdatei auswählen oder eingeben",
       "read_only_label": "Schreibgeschützt öffnen",
-      "read_only_hint": "Verhindert versehentliche Schreibvorgänge; kann jederzeit in der Werkzeugleiste umgeschaltet werden."
+      "read_only_hint": "Verhindert versehentliche Schreibvorgänge; kann jederzeit in der Werkzeugleiste umgeschaltet werden.",
+      "path_is_directory": "Der ausgewählte Pfad ist ein Verzeichnis, keine SQLite-Datenbankdatei.",
+      "path_not_found": "Datei nicht gefunden. Datei auswählen oder „Neue Datenbank“ verwenden.",
+      "invalid_sqlite_file": "Die ausgewählte Datei ist keine gültige SQLite-3-Datenbank."
+    },
+    "ctx": {
+      "open_data": "Daten öffnen",
+      "open_structure": "Struktur anzeigen",
+      "open_ddl": "DDL in Abfrage öffnen",
+      "select_rows": "Neue SELECT-Abfrage",
+      "copy_name": "Namen kopieren",
+      "copy_ddl": "DDL kopieren",
+      "copy_value": "Wert kopieren",
+      "copy_row_json": "Zeile als JSON kopieren",
+      "copy_row_sql": "Zeile als INSERT SQL kopieren",
+      "filter_equal": "Nach diesem Wert filtern",
+      "filter_not_equal": "Diesen Wert ausschließen",
+      "jump_fk": "Gehe zu {{target}}",
+      "edit_cell": "Zelle bearbeiten",
+      "set_null": "Auf NULL setzen",
+      "delete_row": "Zeile löschen",
+      "sort_asc": "Aufsteigend sortieren",
+      "sort_desc": "Absteigend sortieren",
+      "clear_sort": "Sortierung aufheben",
+      "hide_column": "Spalte ausblenden",
+      "show_all_columns": "Alle Spalten anzeigen",
+      "close_tab": "Schließen",
+      "close_other_tabs": "Andere Tabs schließen",
+      "close_tabs_right": "Tabs rechts schließen"
+    },
+    "overview": {
+      "title": "Übersicht",
+      "db_size": "Datenbankgröße",
+      "total_rows": "Zeilen gesamt",
+      "schema_objects": "Schemaobjekte",
+      "fragmentation": "Freier Speicher",
+      "clean": "Kompakt",
+      "engine": "Engine & PRAGMA",
+      "no_tables": "Diese Datenbank enthält noch keine Tabellen.",
+      "integrity_check": "Integritätsprüfung",
+      "journal_mode": "Journalmodus",
+      "foreign_keys": "Fremdschlüssel",
+      "page_size": "Seitengröße",
+      "page_count": "Seitenanzahl",
+      "encoding": "Kodierung",
+      "busy_timeout": "Busy-Timeout",
+      "schema_version": "Schemaversion"
+    },
+    "pagination": {
+      "rows_per_page": "Zeilen pro Seite",
+      "jump_to_page": "Gehe zu Seite",
+      "first_page": "Erste",
+      "last_page": "Letzte"
     }
   }
 }

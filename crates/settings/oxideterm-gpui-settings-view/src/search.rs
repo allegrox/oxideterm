@@ -108,8 +108,6 @@ fn search_spec_section_rank(spec: &SettingsSearchEntrySpec) -> usize {
         terminal_page: spec.terminal_page.unwrap_or(TerminalSettingsPage::Display),
         ai_page: spec.ai_page.unwrap_or(AiSettingsPage::General),
         visible_keybinding_scope_count: 1,
-        knowledge_has_error: false,
-        knowledge_has_selected_collection: true,
     };
     settings_section_index(spec.tab, spec.section, dynamic).unwrap_or(usize::MAX)
 }
@@ -259,10 +257,14 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             SettingsSectionId::TerminalDisplayCommandMarks,
             "settings_view.terminal.command_marks",
             &[
+                "settings_view.terminal.command_marks_highlight",
                 "settings_view.terminal.command_marks_hint",
+                "settings_view.terminal.command_marks_detect",
+                "settings_view.terminal.command_marks_detect_hint",
                 "settings_view.terminal.command_folding",
                 "settings_view.terminal.command_folding_hint",
                 "settings_view.terminal.command_marks_hover_actions",
+                "settings_view.terminal.command_marks_outline",
             ],
         ),
         terminal_search_entry(
@@ -414,12 +416,6 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
         ),
         terminal_search_entry(
             TerminalSettingsPage::Input,
-            SettingsSectionId::TerminalCommandBarFocusHandoff,
-            "settings_view.terminal.command_bar_focus_handoff",
-            &["settings_view.terminal.command_bar_focus_handoff_hint"],
-        ),
-        terminal_search_entry(
-            TerminalSettingsPage::Input,
             SettingsSectionId::TerminalCommandBarQuickCommands,
             "settings_view.terminal.quick_commands",
             if host == SettingsHost::Browser {
@@ -564,7 +560,7 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             },
         ),
         settings_search_entry(
-            SettingsTab::Appearance,
+            SettingsTab::Themes,
             SettingsSectionId::AppearanceTheme,
             "settings_view.appearance.theme",
             &[
@@ -881,6 +877,8 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             &[
                 "settings_view.sftp.concurrent",
                 "settings_view.sftp.directory_parallelism",
+                "settings_view.sftp.preview_max_size",
+                "settings_view.sftp.local_preview_max_size",
                 "settings_view.sftp.bandwidth",
                 "settings_view.sftp.speed_limit",
                 "settings_view.sftp.bandwidth_hint",
@@ -1038,14 +1036,8 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
             "settings_view.mcp.title",
             &["settings_view.mcp.description"],
         ),
-        settings_search_entry(
-            SettingsTab::Knowledge,
-            SettingsSectionId::KnowledgeCollections,
-            "settings_view.knowledge.collections",
-            &["settings_view.knowledge.create_description"],
-        ),
-        settings_search_entry(
-            SettingsTab::Knowledge,
+        ai_search_entry(
+            AiSettingsPage::Providers,
             SettingsSectionId::KnowledgeEmbeddingConfig,
             "settings_view.knowledge.semantic_search",
             &[
@@ -1053,16 +1045,6 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
                 "settings_view.ai.embedding_title",
                 "settings_view.ai.embedding_provider",
                 "settings_view.ai.embedding_model",
-            ],
-        ),
-        settings_search_entry(
-            SettingsTab::Knowledge,
-            SettingsSectionId::KnowledgeDocuments,
-            "settings_view.knowledge.import_files",
-            &[
-                "settings_view.knowledge.file_filter_documents",
-                "settings_view.knowledge.generate_embeddings",
-                "settings_view.knowledge.reindex",
             ],
         ),
         settings_search_entry(
@@ -1180,6 +1162,20 @@ fn settings_search_specs(host: SettingsHost) -> Vec<SettingsSearchEntrySpec> {
         ),
     ];
 
+    #[cfg(not(target_family = "wasm"))]
+    if desktop_operations {
+        specs.push(settings_search_entry(
+            SettingsTab::General,
+            SettingsSectionId::GeneralStartup,
+            "settings_view.general.startup_workspace_restore",
+            &[
+                "settings_view.general.startup_workspace_restore_hint",
+                "settings_view.general.startup_workspace_restore_off",
+                "settings_view.general.startup_workspace_restore_layout_only",
+                "settings_view.general.startup_workspace_restore_and_reconnect",
+            ],
+        ));
+    }
     if host == SettingsHost::Browser {
         specs.push(settings_search_entry(
             SettingsTab::Privilege,
@@ -1456,6 +1452,14 @@ mod settings_search_tests {
                 SettingsSectionId::SshLoginCredentials,
             ),
             (
+                "Infer command boundaries",
+                SettingsTab::Terminal,
+                None,
+                Some(TerminalSettingsPage::Display),
+                None,
+                SettingsSectionId::TerminalDisplayCommandMarks,
+            ),
+            (
                 "Free Type Mode",
                 SettingsTab::Terminal,
                 None,
@@ -1505,10 +1509,10 @@ mod settings_search_tests {
             ),
             (
                 "Semantic Search",
-                SettingsTab::Knowledge,
+                SettingsTab::Ai,
                 None,
                 None,
-                None,
+                Some(AiSettingsPage::Providers),
                 SettingsSectionId::KnowledgeEmbeddingConfig,
             ),
             (

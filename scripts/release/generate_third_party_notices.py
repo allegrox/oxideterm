@@ -180,12 +180,6 @@ def bundled_asset_notices(cwd: Path) -> list[BundledAssetNotice]:
             fonts_dir / "JetBrainsMono",
         ),
         (
-            "Meslo Nerd Font Subset",
-            "Apache License 2.0",
-            fonts_dir / "Meslo" / "LICENSE.txt",
-            fonts_dir / "Meslo",
-        ),
-        (
             "Maple Mono NF CN Subset",
             "SIL Open Font License 1.1",
             fonts_dir / "MapleMono" / "LICENSE.txt",
@@ -359,6 +353,8 @@ def build_notices(args: argparse.Namespace) -> tuple[str, int, int]:
     # Asset attribution must survive notice regeneration during native packaging.
     output += "## Distribution Icon Assets\n\n"
     output += (cwd / "licenses/third-party/DISTRO-ICONS-NOTICE.md").read_text(encoding="utf-8") + "\n"
+    output += "## Service Icon Assets\n\n"
+    output += (cwd / "licenses/third-party/SERVICE-ICONS-NOTICE.md").read_text(encoding="utf-8") + "\n"
     output += "## Notes\n\n"
     output += "- Multi-license policy: where a crate offers multiple licenses, OxideTerm uses the most permissive compatible option available.\n"
     output += "- License data is generated from crate metadata through cargo-deny and may include multiple licenses per crate.\n"

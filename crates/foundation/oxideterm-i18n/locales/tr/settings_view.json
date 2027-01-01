@@ -192,7 +192,8 @@
       "help": "Yardım ve Hakkında",
       "keybindings": "Tuş Atamaları",
       "graphics": "Grafikler",
-      "network": "Ağ ve Erişim"
+      "network": "Ağ ve Erişim",
+      "themes": "Temalar"
     },
     "vault": {
       "title": "Kimlik Kasası",
@@ -365,7 +366,12 @@
       "privacy_redact_terminal_endpoints": "Terminal çıktısındaki IP ve e-postaları maskele",
       "privacy_mask_dashboard_names": "Panodaki ana bilgisayar adlarını maskele",
       "privacy_mask_sftp_files": "SFTP'de dosya adlarını ve yolları maskele",
-      "privacy_mask_local_files": "Yerel Dosya Yöneticisi'nde dosya adlarını ve yolları maskele"
+      "privacy_mask_local_files": "Yerel Dosya Yöneticisi'nde dosya adlarını ve yolları maskele",
+      "startup_workspace_restore": "Önceki çalışma alanını geri yükle",
+      "startup_workspace_restore_hint": "OxideTerm başlatıldığında önceki sekmelerin ve bölünmüş düzenin geri yüklenip yüklenmeyeceğini seçin.",
+      "startup_workspace_restore_off": "Kapalı",
+      "startup_workspace_restore_layout_only": "Sekme düzenini geri yükle (istendiğinde bağlan)",
+      "startup_workspace_restore_and_reconnect": "Geri yükle ve otomatik yeniden bağlan"
     },
     "terminal": {
       "timestamp_hover": "Üzerine Gelince Yerel Saati Göster",
@@ -979,10 +985,13 @@
       "command_bar_focus_handoff_advanced": "Özel komutlar",
       "command_bar_focus_handoff_advanced_hint": "Yukarıda listelenmeyen yürütülebilir adları boşluk veya virgülle ayırarak ekleyin.",
       "command_marks": "Komut İşaretleri",
+      "command_marks_highlight": "Komut aralıklarını vurgula",
+      "command_marks_detect": "Komut sınırlarını otomatik algıla",
+      "command_marks_detect_hint": "Kabuk tümleştirmesi yoksa komutlar terminal girdisi ve yankısından belirlenir. Sonuçlar hatalı olabilir.",
       "command_marks_hint": "Üzerine gelindiğinde veya seçildiğinde komut aralıklarını vurgular.",
-      "command_folding": "Komut katlama",
-      "command_folding_hint": "Tamamlanan komut çıktısını daraltmak için solda düğmeler gösterir. Bir karakter sütunu kullanır.",
-      "command_marks_hover_actions": "Üzerine Gelme Eylemleri",
+      "command_folding": "Komut kılavuz çizgilerini göster",
+      "command_folding_hint": "Komut aralıklarını solda göster. Çıktıyı daraltmak veya genişletmek için tıklayın.",
+      "command_marks_hover_actions": "Komut işlem çubuğunu göster",
       "command_marks_hover_actions_hint": "Seçili komutun yanında çıktıyı kopyala ve daralt eylemlerini gösterir.",
       "gpu_canvas_experiments": "WebGPU tuval deneyleri",
       "gpu_canvas_experiments_hint": "Deneysel GPU destekli görselleştirmeler. Terminal işleyicisinin yerini almaz.",
@@ -1044,7 +1053,13 @@
       "session_log_size_limit_policy": "En Büyük Dosya Boyutuna Ulaşıldığında",
       "session_log_size_limit_policy_hint": "Etkin dosya boyut sınırına ulaştığında kaydı durdurun veya otomatik olarak numaralandırılmış yeni bir .log dosyasına bölün.",
       "session_log_size_limit_policy_stop": "Kaydı Durdur",
-      "session_log_size_limit_policy_rotate": "Yeni Dosyaya Böl"
+      "session_log_size_limit_policy_rotate": "Yeni Dosyaya Böl",
+      "font_custom": "Özel yazı tipi yığını...",
+      "font_group_builtin": "Yerleşik",
+      "font_group_system": "Sistem yazı tipleri",
+      "font_search_placeholder": "Yazı tipi ara...",
+      "font_no_matches": "Eşleşen yazı tipi yok",
+      "command_marks_outline": "Komut taslağını göster"
     },
     "appearance": {
       "mode": "Görünüm modu",
@@ -1143,6 +1158,7 @@
       "frosted_glass_native_hint": "Mümkün olduğunda sistemin yerel cam efektini kullanın",
       "frosted_glass_effective_mode": "Etkin:",
       "frosted_glass_status_active": "Yerel cam etkin.",
+      "frosted_glass_status_transparent": "Arka plan saydam. Bulanıklık, sistem desteğine ve ayarlarınıza bağlıdır.",
       "frosted_glass_status_fallback": "Yerel cam kullanılamıyor; uygulama içi yedek efekt kullanılıyor.",
       "frosted_glass_status_unsupported": "Yerel cam kullanılamıyor; düz arka plan yedeği kullanılıyor.",
       "frosted_glass_status_profile_disabled": "Buzlu cam, etkin çizim profili tarafından devre dışı bırakıldı.",
@@ -1307,6 +1323,14 @@
         "mobaxterm_passwords_decrypt_failed": "Bu dosyadaki MobaXterm parolalarının şifresi çözülemedi.",
         "mobaxterm_passwords_unmatched": "MobaXterm parolalarının şifresi çözüldü, ancak hiçbiri içe aktarılan SSH oturumlarıyla eşleşmedi.",
         "mobaxterm_passwords_partial_failed": "Bazı MobaXterm parolalarının şifresi çözülemedi ve atlandı.",
+        "windterm_hint": "WindTerm user.sessions dosyasını veya user.config içeren WindTerm profil klasörünü seçin. Kayıtlı kimlik bilgileri korunuyorsa ana parolayı girin.",
+        "windterm_master_password": "Ana parola (isteğe bağlı, şifreli WindTerm profilleri için)",
+        "windterm_passwords_matched": "{{count}} bağlantı için kayıtlı kimlik bilgisi eşleştirildi.",
+        "windterm_master_password_required": "Bu WindTerm profili kayıtlı kimlik bilgilerini ana parola ile koruyor. Parolaları içe aktarmak için girip yeniden önizleyin veya yalnızca sunucular için boş bırakın.",
+        "windterm_master_password_invalid": "WindTerm kimlik bilgileri çözülemedi. Ana parolayı doğrulayıp tekrar deneyin.",
+        "windterm_profile_config_missing": "user.sessions yanında user.config bulunamadı. Kayıtlı kimlik bilgilerini çözmek için WindTerm profil klasörünü seçin veya user.config dosyasını ekleyin.",
+        "windterm_passwords_decrypt_failed": "Bu profilden WindTerm kimlik bilgileri çözülemedi.",
+        "windterm_passwords_partial_failed": "Bazı WindTerm kimlik bilgileri çözülemedi ve atlandı.",
         "xterminal_hint": "XTerminal'in SSH listesinden dışa aktarılan veriyi metin dosyası olarak kaydedin. Özel anahtarı OxideTerm'e kopyalamak için dışa aktarım dosyası ile anahtar dosyasını birlikte seçin.",
         "xterminal_key_path": "Yalnızca anahtar yolu kaydedilecek. OxideTerm'e kopyalamak için anahtar dosyasını da seçin.",
         "xterminal_key_missing": "Özel anahtar eksik. Bu bağlantıyı tek başına dışa aktarın ve metin dosyası ile anahtarını birlikte seçin.",
@@ -1515,7 +1539,18 @@
         "filesystems_interval": "Dosya Sistemleri",
         "filesystems_interval_hint": "Dosya Sistemleri paneli görünürken isteğe bağlı otomatik yenileme aralığı.",
         "manual": "Elle",
-        "seconds": "Her {{seconds}} sn"
+        "seconds": "Her {{seconds}} sn",
+        "layout_title": "Görünürlük ve Gruplama",
+        "group_n": "Grup {{index}}",
+        "add_group": "Yeni Grup",
+        "reset_layout": "Varsayılana Sıfırla",
+        "empty_group": "Boş grup — araçları buraya taşıyın",
+        "hidden_tools": "Gizli araçlar (geri yüklemek için tıklayın)",
+        "hide_tool": "Aracı gizle",
+        "move_up": "Yukarı taşı",
+        "move_down": "Aşağı taşı",
+        "move_prev_group": "Önceki gruba taşı",
+        "move_next_group": "Sonraki gruba taşı"
       },
       "idle_timeout": {
         "title": "Arka Plan SSH Bağlantıları",
@@ -1923,7 +1958,8 @@
       "tool_policy_read_conversation_transcript": "Mevcut sohbetin sıkıştırılmış geçmişini oku",
       "tool_policy_read_other_conversation": "Diğer sohbetleri listele ve oku",
       "tool_policy_send_conversation_message": "Diğer sohbetlere ileti gönder",
-      "page_mcp": "MCP"
+      "page_mcp": "MCP",
+      "conversation_outline": "Sohbet taslağını göster"
     },
     "sftp": {
       "auto_open_on_connect": "SSH bağlantısında SFTP'yi otomatik aç",
@@ -1950,6 +1986,8 @@
       "concurrent": "En Fazla Eşzamanlı Aktarım",
       "concurrent_hint": "Aynı anda yapılabilecek en fazla dosya aktarımı (1-10)",
       "directory_parallelism": "Dizin Aktarım Paralelliği",
+      "preview_max_size": "SFTP önizleme boyut sınırı",
+      "local_preview_max_size": "Yerel önizleme boyut sınırı",
       "directory_parallelism_hint": "Özyinelemeli klasör yükleme veya indirme sırasında aynı anda aktarılan dosya sayısı. Hız sınırı etkinleştirildiğinde paralellik etkin kalır.",
       "bandwidth": "Bant Genişliği Sınırlama",
       "bandwidth_hint": "Aktarım başına yükleme/indirme hızını sınırlayın. Tek bir dizin aktarımındaki paralel işçiler yapılandırılan sınırı paylaşır.",
@@ -2781,6 +2819,16 @@
       "testing": "Test ediliyor...",
       "test_success": "{{elapsed}} ms içinde bağlandı",
       "test_error": "Test başarısız: {{error}}"
+    },
+    "themes": {
+      "title": "Temalar",
+      "description": "Uygulama ve terminal renk temalarını inceleyin, önizleyin ve özelleştirin.",
+      "filter_all": "Tümü",
+      "match_app": "Uygulamayla Eşle",
+      "empty_custom": "Henüz özel tema yok.",
+      "filter_classic": "Klasik",
+      "filter_mineral": "Mineral",
+      "filter_poetic": "Şiirsel"
     }
   },
   "terminal": {

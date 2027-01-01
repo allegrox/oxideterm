@@ -91,7 +91,7 @@ impl WorkspaceApp {
             }
             if let Err(error) = self.settings_store.save() {
                 self.settings_store.settings_mut().local_host_tools = previous;
-                return Err(error.into());
+                return Err(error);
             }
             self.settings_workspace.update(cx, |settings, _| {
                 settings.acknowledge_external_store_state()
@@ -381,6 +381,7 @@ impl HostToolsPanelWindow for HostToolsWindow {
             background: app.context_sidebar_content_background(app.context_sidebar_base_color()),
             group_host_tools: settings.sidebar_ui.group_host_tools,
             pinned_host_tools: settings.sidebar_ui.pinned_host_tools.clone(),
+            host_tools_layout: settings.sidebar_ui.host_tools_layout.clone(),
         })
     }
 

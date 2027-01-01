@@ -22,6 +22,8 @@ pub fn local_form(profile: LocalTerminalProfile, i18n: &I18n) -> Form {
     form.color = profile.color.unwrap_or_default();
     form.icon_background_color = profile.icon_background_color.unwrap_or_default();
     form.local_shell_id = profile.shell_id;
+    form.local_executable = profile.executable.unwrap_or_default();
+    form.local_args = oxideterm_connections::format_local_terminal_args(&profile.args);
     form.local_cwd = profile.cwd.unwrap_or_default();
     form.pre_connect_command = profile.pre_connect_command.unwrap_or_default();
     form.terminal = profile.terminal;
@@ -37,7 +39,7 @@ macro_rules! profile_fields {
     ($visit:ident) => {
         $visit!(blank;
             name, host, port, username, group, tunnel_startup, notes, icon, color, icon_background_color, tags,
-            local_cwd, local_shell_id, shared_credential_id, totp_credential_id,
+            local_executable, local_args, local_cwd, local_shell_id, shared_credential_id, totp_credential_id,
             key_path, managed_key_id, cert_path, identity_agent, agent_forwarding_socket,
             gssapi_enabled, gssapi_server_identity, gssapi_delegate_credentials,
             empty_password, save_password, password, passphrase, proxy_command,
@@ -66,6 +68,7 @@ macro_rules! profile_fields {
             remote_desktop_session_options.clipboard.images, remote_desktop_session_options.clipboard.files,
             remote_desktop_session_options.audio.playback, remote_desktop_session_options.audio.capture,
             remote_desktop_session_options.display.use_all_monitors,
+            remote_desktop_session_options.display.default_resolution,
             remote_desktop_session_options.keyboard.modifier_preset,
             remote_desktop_session_options.rdp.alternate_shell, remote_desktop_session_options.rdp.work_dir,
             remote_desktop_session_options.rdp.negotiate_kerberos,
@@ -1391,6 +1394,8 @@ mod tests {
             row.id = id.into();
             if id == "b" {
                 row.session_options.video_decode = Some(VideoDecodePreference::Software);
+                row.session_options.display.default_resolution =
+                    Some(oxideterm_remote_desktop::REMOTE_DESKTOP_COMMON_RESOLUTIONS[2]);
                 row.session_options.keyboard.modifier_preset =
                     Some(RemoteDesktopModifierPreset::Passthrough);
             }
@@ -1449,6 +1454,12 @@ mod tests {
         );
         draft.undo_batch(Form::MODIFIER_PRESET);
         assert!(draft.batch_changes().is_empty() && draft.mixed(Form::MODIFIER_PRESET));
+        assert!(draft.mixed(Form::DEFAULT_RESOLUTION));
+        draft.select_default_resolution(None);
+        let display = merge(&draft).remote_desktop_session_options.display;
+        assert_eq!(display.default_resolution, None);
+        draft.undo_batch(Form::DEFAULT_RESOLUTION);
+        assert!(draft.batch_changes().is_empty() && draft.mixed(Form::DEFAULT_RESOLUTION));
     }
 
     #[test]

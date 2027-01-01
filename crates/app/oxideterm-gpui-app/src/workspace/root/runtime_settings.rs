@@ -505,6 +505,9 @@ impl WorkspaceApp {
         {
             self.sync_terminal_command_sender_appearance(cx);
         }
+        if old_bar.quick_commands_enabled != bar.quick_commands_enabled {
+            self.sync_terminal_pane_quick_commands(cx);
+        }
         if visual || locale_changed {
             self.sync_search_editor_appearance(cx);
         }
@@ -529,6 +532,7 @@ impl WorkspaceApp {
         // A new settings update supersedes an in-flight appearance transition.
         self.theme_transition = None;
         self.tokens = tokens_from_settings(&settings, self.system_dark);
+        oxideterm_gpui_ui::app_prompt::sync_app_prompt_tokens(self.tokens, cx);
         self.active_background = settings.resolved_background(self.system_dark);
         self.render_policy = compute_render_policy(
             self.render_profile_override

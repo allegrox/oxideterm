@@ -37,10 +37,13 @@ pub(crate) fn tab_icon(tab: SettingsTab) -> &'static str {
         SettingsTabIcon::Keyboard => "lucide/keyboard.svg",
         SettingsTabIcon::Monitor => "lucide/monitor.svg",
         SettingsTabIcon::Network => "lucide/network.svg",
+        SettingsTabIcon::Radio => "lucide/radio.svg",
         SettingsTabIcon::Shield => "lucide/shield.svg",
+        SettingsTabIcon::SlidersHorizontal => "lucide/sliders-horizontal.svg",
         SettingsTabIcon::Sparkles => "lucide/sparkles.svg",
         SettingsTabIcon::Square => "lucide/square.svg",
         SettingsTabIcon::Terminal => "lucide/terminal.svg",
+        SettingsTabIcon::WandSparkles => "lucide/wand-sparkles.svg",
         SettingsTabIcon::WifiOff => "lucide/wifi-off.svg",
     }
 }

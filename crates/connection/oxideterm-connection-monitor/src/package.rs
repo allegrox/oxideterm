@@ -402,12 +402,27 @@ pub fn visible_package_rows(
     query: &str,
     filter: PackageFilter,
 ) -> Vec<ResourcePackageEntry> {
-    let query = query.trim().to_lowercase();
+    visible_package_indices(entries, query, filter)
+        .into_iter()
+        .map(|i| entries[i].clone())
+        .collect()
+}
+
+pub fn visible_package_indices(
+    entries: &[ResourcePackageEntry],
+    query: &str,
+    filter: PackageFilter,
+) -> Vec<usize> {
+    let mut query = crate::InventoryQuery::new(query);
+    if query.text.is_empty() && filter == PackageFilter::All {
+        return (0..entries.len()).collect();
+    }
     entries
         .iter()
-        .filter(|entry| package_matches_filter(entry, filter))
-        .filter(|entry| query.is_empty() || package_matches_query(entry, &query))
-        .cloned()
+        .enumerate()
+        .filter(|(_, entry)| package_matches_filter(entry, filter))
+        .filter(|(_, entry)| query.text.is_empty() || package_matches_query(entry, &mut query))
+        .map(|(i, _)| i)
         .collect()
 }
 
@@ -494,15 +509,17 @@ pub fn package_status_label_key(status: &str) -> &'static str {
 
 fn build_linux_package_snapshot_command() -> String {
     // Package snapshots share the user's SSH connection with terminals. Keep
-    // them to manager detection plus cached/upgradable rows; full inventories
-    // and service-owner mapping are explicit inspect/diagnostic work.
+    // them strictly read-only: emit upgradable rows first so they are never
+    // truncated, then cap installed rows to stay comfortably below the 512 KiB
+    // capture budget.
     posix_shell_command(concat!(
         "echo '===PACKAGES==='; ",
         "echo '__OXIDE_PACKAGE_CAPABILITY__\tpartial\tlinux_packages'; ",
         "oxide_pkg_any=0; ",
         "if command -v apt >/dev/null 2>&1 && command -v dpkg-query >/dev/null 2>&1; then ",
         "oxide_pkg_any=1; echo 'MANAGER\tapt\ttrue\tapt'; ",
-        "apt list --upgradable 2>/dev/null | awk 'NR>1 && $0 !~ /^Listing/ { line=$0; split(line,a,\"/\"); name=a[1]; rest=a[2]; n=split(rest,b,\" \"); repo=b[1]; cand=b[2]; arch=b[3]; installed=\"\"; marker=\"upgradable from: \"; start=index(line,marker); if(start>0){ installed=substr(line,start+length(marker)); sub(/\\].*/,\"\",installed) } printf \"ROW\\t%s\\tapt\\t%s\\t%s\\t%s\\t%s\\tupgradable\\t\\t\\t\\tapt\\n\", name, installed, cand, arch, repo }'; ",
+        "LC_ALL=C apt list --upgradable 2>/dev/null | awk 'NR>1 && $0 !~ /^Listing/ { line=$0; split(line,a,\"/\"); name=a[1]; rest=a[2]; n=split(rest,b,\" \"); repo=b[1]; cand=b[2]; arch=b[3]; installed=\"\"; marker=\"upgradable from: \"; start=index(line,marker); if(start>0){ installed=substr(line,start+length(marker)); sub(/\\].*/,\"\",installed) } printf \"ROW\\t%s\\tapt\\t%s\\t%s\\t%s\\t%s\\tupgradable\\t\\t\\t\\tapt\\n\", name, installed, cand, arch, repo }'; ",
+        "LC_ALL=C dpkg-query -W -f='${db:Status-Abbrev}\\t${Package}\\t${Version}\\t${Architecture}\\n' 2>/dev/null | awk -F'\\t' '$1 ~ /^ii/ { printf \"ROW\\t%s\\tapt\\t%s\\t\\t%s\\t\\tinstalled\\t\\t\\t\\tdpkg\\n\", $2, $3, $4 }' | head -n 4000; ",
         "fi; ",
         "oxide_rpm_manager=''; if command -v dnf >/dev/null 2>&1 && command -v rpm >/dev/null 2>&1; then oxide_rpm_manager='dnf'; elif command -v yum >/dev/null 2>&1 && command -v rpm >/dev/null 2>&1; then oxide_rpm_manager='yum'; fi; ",
         "if [ -n \"$oxide_rpm_manager\" ]; then oxide_pkg_any=1; printf 'MANAGER\\t%s\\ttrue\\trpm\\n' \"$oxide_rpm_manager\"; ",
@@ -513,6 +530,7 @@ fn build_linux_package_snapshot_command() -> String {
         // Use `[.]` instead of `\\.` so Fish never collapses double backslashes
         // inside the outer single-quoted /bin/sh -c argument.
         "if [ \"$oxide_rpm_status\" -eq 0 ] || [ \"$oxide_rpm_status\" -eq 100 ]; then printf '%s\\n' \"$oxide_rpm_out\" | awk -v manager=\"$oxide_rpm_manager\" 'NF>=3 && $1 !~ /^(Last|Obsoleting|Security:)/ { arch=$1; sub(/^.*\\./,\"\",arch); name=$1; sub(\"[.]\" arch \"$\",\"\",name); printf \"ROW\\t%s\\t%s\\t\\t%s\\t%s\\t%s\\tupgradable\\t\\t\\t\\t%s\\n\", name, manager, $2, arch, $3, manager }'; ",
+        "LC_ALL=C rpm -qa --qf '%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{ARCH}\\n' 2>/dev/null | awk -F'\\t' -v manager=\"$oxide_rpm_manager\" 'NF>=3 && $1 != \"gpg-pubkey\" { printf \"ROW\\t%s\\t%s\\t%s\\t\\t%s\\t\\tinstalled\\t\\t\\t\\trpm\\n\", $1, manager, $2, $3 }' | head -n 4000; ",
         // Warnings can precede the error and repository URLs can contain credentials.
         // Keep diagnostics local and avoid nested single quotes on the PTY input line.
         "else case \"$oxide_rpm_out\" in ",
@@ -524,7 +542,8 @@ fn build_linux_package_snapshot_command() -> String {
         "printf \"__OXIDE_PACKAGE_ERROR__\\t%s\\t%s\\t%s\\n\" \"$oxide_rpm_manager\" \"$oxide_rpm_status\" \"$oxide_reason\"; fi; ",
         "fi; ",
         "if command -v pacman >/dev/null 2>&1; then oxide_pkg_any=1; echo 'MANAGER\tpacman\ttrue\tpacman'; ",
-        "pacman -Qu 2>/dev/null | awk 'NF>=4 { printf \"ROW\\t%s\\tpacman\\t%s\\t%s\\t\\t\\tupgradable\\t\\t\\t\\tpacman\\n\", $1, $2, $4 }'; ",
+        "LC_ALL=C pacman -Qu 2>/dev/null | awk 'NF>=4 { printf \"ROW\\t%s\\tpacman\\t%s\\t%s\\t\\t\\tupgradable\\t\\t\\t\\tpacman\\n\", $1, $2, $4 }'; ",
+        "LC_ALL=C pacman -Q 2>/dev/null | awk 'NF>=2 { printf \"ROW\\t%s\\tpacman\\t%s\\t\\t\\t\\tinstalled\\t\\t\\t\\tpacman\\n\", $1, $2 }' | head -n 4000; ",
         "fi; ",
         "if [ \"$oxide_pkg_any\" -eq 0 ]; then echo '__OXIDE_PACKAGE_UNAVAILABLE__'; fi; ",
         "echo '===PACKAGES_END==='"
@@ -714,14 +733,25 @@ fn merge_package_entry(current: &mut ResourcePackageEntry, next: &ResourcePackag
 }
 
 fn attach_package_owners(entries: &mut [ResourcePackageEntry], owners: &[PackageOwnerRow]) {
+    if owners.is_empty() {
+        return;
+    }
+    let mut by_package = HashMap::new();
     for owner in owners {
         if owner.name.is_empty() || owner.manager.is_empty() {
             continue;
         }
-        if let Some(entry) = entries
-            .iter_mut()
-            .find(|entry| entry.manager == owner.manager && entry.name == owner.name)
-        {
+        by_package
+            .entry((owner.manager.as_str(), owner.name.as_str()))
+            .or_insert_with(Vec::new)
+            .push(owner);
+    }
+    for entry in entries {
+        // Owner records lack an architecture: preserve the first-match rule.
+        let Some(group) = by_package.remove(&(entry.manager.as_str(), entry.name.as_str())) else {
+            continue;
+        };
+        for owner in group {
             if !owner.service_unit.is_empty() {
                 append_unique_value(&mut entry.service_units, owner.service_unit.clone());
             }
@@ -742,12 +772,13 @@ fn dedupe_and_sort_package_managers(managers: &mut Vec<ResourcePackageManager>) 
 }
 
 fn dedupe_and_sort_package_entries(entries: &mut Vec<ResourcePackageEntry>) {
-    entries.sort_by(|left, right| {
-        package_status_rank(&left.status)
-            .cmp(&package_status_rank(&right.status))
-            .then(left.manager.cmp(&right.manager))
-            .then(left.name.to_lowercase().cmp(&right.name.to_lowercase()))
-            .then(left.arch.cmp(&right.arch))
+    entries.sort_by_cached_key(|entry| {
+        (
+            package_status_rank(&entry.status),
+            entry.manager.clone(),
+            entry.name.to_lowercase(),
+            entry.arch.clone(),
+        )
     });
 }
 
@@ -766,7 +797,7 @@ fn package_matches_filter(entry: &ResourcePackageEntry, filter: PackageFilter) -
     }
 }
 
-fn package_matches_query(entry: &ResourcePackageEntry, query: &str) -> bool {
+fn package_matches_query(entry: &ResourcePackageEntry, query: &mut crate::InventoryQuery) -> bool {
     [
         entry.name.as_str(),
         entry.manager.as_str(),
@@ -779,12 +810,12 @@ fn package_matches_query(entry: &ResourcePackageEntry, query: &str) -> bool {
         entry.source.as_str(),
     ]
     .iter()
-    .any(|value| value.to_lowercase().contains(query))
+    .any(|value| query.matches(value))
         || entry
             .service_units
             .iter()
             .chain(entry.owner_paths.iter())
-            .any(|value| value.to_lowercase().contains(query))
+            .any(|value| query.matches(value))
 }
 
 fn package_entry_id(manager: &str, name: &str, arch: &str) -> String {
@@ -1142,14 +1173,23 @@ mod tests {
         let bsd = build_package_snapshot_command("FreeBSD");
         let windows = build_package_snapshot_command("Windows");
 
-        assert!(linux.command.contains("apt list --upgradable"));
+        assert!(linux.command.contains("LC_ALL=C apt list --upgradable"));
+        assert!(linux.command.contains("dpkg-query -W"));
         assert!(linux.command.contains("--cacheonly check-update"));
+        assert!(linux.command.contains("rpm -qa"));
         assert!(linux.command.contains("pacman -Qu"));
-        assert!(!linux.command.contains("dpkg-query -W"));
-        assert!(!linux.command.contains("rpm -qa"));
-        assert!(!linux.command.contains("pacman -Q 2"));
+        assert!(linux.command.contains("pacman -Q "));
         assert!(!linux.command.contains("OWNER\\t"));
-        assert!(!linux.command.contains(" upgrade"));
+        // Match whole verbs, not the awk variable `installed` or package status labels.
+        for word in linux
+            .command
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        {
+            assert!(
+                !matches!(word, "upgrade" | "install" | "remove"),
+                "unexpected package mutation: {word}"
+            );
+        }
         assert!(mac.command.contains("HOMEBREW_NO_AUTO_UPDATE=1"));
         assert!(mac.command.contains("brew outdated"));
         assert!(!mac.command.contains("brew list --versions"));

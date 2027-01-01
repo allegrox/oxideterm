@@ -194,17 +194,15 @@ pub(crate) fn paint_command_mark_overlay(
     let Some(fill_color) = command_mark_fill(overlay, theme) else {
         return;
     };
-    let inset_x = 2.0_f32;
-    let width_f = (f32::from(viewport_width) - inset_x * 2.0).max(0.0);
-    if width_f <= 1.0 {
+    if viewport_width <= px(1.0) {
         return;
     }
     let y = overlay.start_row as f32 * metrics.line_height_f32();
     let height =
         (overlay.end_row.saturating_sub(overlay.start_row) + 1) as f32 * metrics.line_height_f32();
     let bounds = Bounds::new(
-        origin + point(px(inset_x), px(y)),
-        size(px(width_f), px(height)),
+        origin + point(px(0.0), px(y)),
+        size(viewport_width, px(height)),
     );
     let radius = if theme.tokens.is_modern_shell() {
         7.0
@@ -227,9 +225,9 @@ pub(crate) fn paint_command_mark_overlay(
     if overlay.selected {
         let border_widths = gpui::Edges {
             top: if overlay.has_top { px(1.0) } else { px(0.0) },
-            right: px(1.0),
+            right: px(0.0),
             bottom: if overlay.has_bottom { px(1.0) } else { px(0.0) },
-            left: px(1.0),
+            left: px(0.0),
         };
         window.paint_quad(gpui::quad(
             bounds,
@@ -239,22 +237,6 @@ pub(crate) fn paint_command_mark_overlay(
             command_mark_border(overlay, theme),
             gpui::BorderStyle::Solid,
         ));
-        // Paint a calm rounded left accent bar anchored inside the block frame
-        // instead of harsh full-width neon horizontal lines.
-        let bar_top = y + if overlay.has_top { 3.0 } else { 0.0 };
-        let bar_bottom = y + height - if overlay.has_bottom { 3.0 } else { 0.0 };
-        let bar_height = (bar_bottom - bar_top).max(2.0);
-        let bar_w = 2.5_f32;
-        window.paint_quad(
-            fill(
-                Bounds::new(
-                    origin + point(px(inset_x + 1.0), px(bar_top)),
-                    size(px(bar_w), px(bar_height)),
-                ),
-                command_mark_accent(overlay, theme),
-            )
-            .corner_radii(Corners::all(px(bar_w / 2.0))),
-        );
     } else {
         window.paint_quad(fill(bounds, fill_color).corner_radii(corners));
     }
@@ -516,21 +498,8 @@ fn command_mark_base_color(overlay: &TerminalCommandMarkOverlay, theme: &Termina
     match overlay.exit_code {
         Some(0) => theme.tokens.ui.success,
         Some(_) => theme.tokens.ui.error,
-        None => theme.tokens.ui.warning,
+        None => theme.tokens.ui.text_muted,
     }
-}
-
-fn command_mark_accent(overlay: &TerminalCommandMarkOverlay, theme: &TerminalUiTheme) -> Rgba {
-    let base = command_mark_base_color(overlay, theme);
-    let light = theme.tokens.ui.is_light();
-    let alpha = if overlay.stale {
-        if light { 0x70 } else { 0x80 }
-    } else if light {
-        0xcc
-    } else {
-        0xd8
-    };
-    rgba((base << 8) | alpha)
 }
 
 fn command_mark_border(overlay: &TerminalCommandMarkOverlay, theme: &TerminalUiTheme) -> Rgba {
@@ -1363,6 +1332,92 @@ fn paint_cell_drawing_run(
         }
     }
     true
+}
+
+const ACTIVE_LINE_NUMBER_ACCENT_ALPHA: u32 = 0xcc;
+const SELECTED_LINE_NUMBER_ACCENT_ALPHA: u32 = 0x18;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_highlighted_line_numbers(
+    runs: &[BatchedTextRun],
+    selections: &[TerminalRect],
+    current_cursor_row: Option<usize>,
+    origin: gpui::Point<Pixels>,
+    metrics: &TerminalMetrics,
+    theme: &TerminalUiTheme,
+    transparent_background: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if current_cursor_row.is_none() && selections.is_empty() {
+        return;
+    }
+    let accent = theme.tokens.ui.accent;
+    let cell_width = metrics.cell_width_f32();
+    let line_height = metrics.line_height_f32();
+    let pad_x = 3.0_f32;
+    let base_bg: Hsla = rgb(theme.background).into();
+
+    for run in runs {
+        // Line numbers always occupy column 0; timestamps start after the inter-gutter gap.
+        if run.col != 0 {
+            continue;
+        }
+        let is_current = current_cursor_row == Some(run.row);
+        let is_selected =
+            !selections.is_empty() && selections.binary_search_by_key(&run.row, |r| r.row).is_ok();
+        if !is_current && !is_selected {
+            continue;
+        }
+
+        let (bg_color, text_color): (Hsla, Hsla) = if is_current {
+            let tint: Hsla = rgba((accent << 8) | ACTIVE_LINE_NUMBER_ACCENT_ALPHA).into();
+            let bg = if transparent_background {
+                tint
+            } else {
+                gpui::ColorExt::blend(&base_bg, &tint)
+            };
+            (bg, rgb(theme.background).into())
+        } else {
+            let tint: Hsla = rgba((accent << 8) | SELECTED_LINE_NUMBER_ACCENT_ALPHA).into();
+            let bg = if transparent_background {
+                tint
+            } else {
+                gpui::ColorExt::blend(&base_bg, &tint)
+            };
+            (bg, rgb(theme.foreground).into())
+        };
+
+        let y = origin.y + px(run.row as f32 * line_height);
+        let bounds = Bounds::new(
+            point(origin.x, y),
+            size(px(run.cells as f32 * cell_width + pad_x), px(line_height)),
+        );
+        window.paint_quad(fill(bounds, bg_color).corner_radii(Corners::all(px(3.0))));
+
+        let mut style = run.style.clone();
+        style.color = text_color;
+        paint_grid_run(
+            TerminalPaintRun {
+                row: run.row,
+                col: run.col,
+                text: &run.text,
+                cells: run.cells,
+                style: &style,
+                custom_underline: None,
+                color: text_color,
+                dilation_color_hint: None,
+                cache: None,
+                fit: run.fit,
+            },
+            origin,
+            metrics,
+            gpui::GlyphEdgeEnhancement::None,
+            None,
+            window,
+            cx,
+        );
+    }
 }
 
 pub(crate) fn paint_text_runs_in_layer(

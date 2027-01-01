@@ -31,6 +31,7 @@ pub enum SettingsTab {
     General,
     Terminal,
     Appearance,
+    Themes,
     Connections,
     Discovery,
     Privilege,
@@ -38,7 +39,6 @@ pub enum SettingsTab {
     Sftp,
     Ide,
     Ai,
-    Knowledge,
     Keybindings,
     Help,
 }
@@ -88,6 +88,8 @@ pub enum SettingsKeybindingScopeFilter {
 pub enum SettingsSelect {
     PluginMarketplaceSort,
     Language,
+    #[cfg(not(target_family = "wasm"))]
+    StartupWorkspaceRestore,
     UpdateChannel,
     UpdateSource,
     DiagnosticsLogLevel,
@@ -174,6 +176,8 @@ pub enum SettingsSelect {
     SftpExternalEditConflict,
     SftpConcurrent,
     SftpDirectoryParallelism,
+    SftpPreviewMaxSize,
+    LocalPreviewMaxSize,
     SftpConflict,
     TerminalSemanticScheme,
     SemanticSchemeRuleClass(usize),
@@ -428,7 +432,6 @@ pub enum SettingsSlider {
     AppearanceUiFontSize,
     AppearanceBorderRadius,
     OnboardingBorderRadius,
-    VersionMigrationBorderRadius,
     AppearanceWindowOpacity,
     AppearanceFrostedGlassOpacity,
     AppearanceFrostedGlassBlurStrength,
@@ -547,6 +550,7 @@ impl SettingsTab {
         &[
             Self::General,
             Self::Appearance,
+            Self::Themes,
             Self::Terminal,
             Self::Ide,
             Self::Keybindings,
@@ -556,7 +560,6 @@ impl SettingsTab {
             Self::Privilege,
             Self::Network,
             Self::Ai,
-            Self::Knowledge,
             Self::Help,
         ]
     }
@@ -566,6 +569,7 @@ impl SettingsTab {
             Self::General => "general",
             Self::Terminal => "terminal",
             Self::Appearance => "appearance",
+            Self::Themes => "themes",
             Self::Connections => "connections",
             Self::Discovery => "discovery",
             Self::Privilege => "privilege",
@@ -573,7 +577,6 @@ impl SettingsTab {
             Self::Sftp => "sftp",
             Self::Ide => "ide",
             Self::Ai => "ai",
-            Self::Knowledge => "knowledge",
             Self::Keybindings => "keybindings",
             Self::Help => "help",
         }
@@ -582,8 +585,9 @@ impl SettingsTab {
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
             // Preserve persisted custom sidebar layouts saved before Portable
-            // was merged into General.
+            // was merged into General and Knowledge into AI.
             "portable" => Some(Self::General),
+            "knowledge" => Some(Self::Ai),
             _ => Self::all().iter().copied().find(|tab| tab.id() == id),
         }
     }
@@ -592,7 +596,7 @@ impl SettingsTab {
         // Group settings by domain and task frequency: application basics,
         // workspace & terminal, remote access & network, AI & knowledge, support.
         &[
-            &[Self::General, Self::Appearance],
+            &[Self::General, Self::Appearance, Self::Themes],
             &[Self::Terminal, Self::Ide, Self::Keybindings],
             &[
                 Self::Connections,
@@ -601,7 +605,7 @@ impl SettingsTab {
                 Self::Privilege,
                 Self::Network,
             ],
-            &[Self::Ai, Self::Knowledge],
+            &[Self::Ai],
             &[Self::Help],
         ]
     }
@@ -611,6 +615,7 @@ impl SettingsTab {
             Self::General => "settings.general.title",
             Self::Terminal => "settings.terminal.title",
             Self::Appearance => "settings_view.tabs.appearance",
+            Self::Themes => "settings_view.tabs.themes",
             Self::Connections => "settings_view.connections.keys_and_connections_title",
             Self::Discovery => "settings_view.discovery.title",
             Self::Privilege => "settings_view.tabs.privilege",
@@ -618,7 +623,6 @@ impl SettingsTab {
             Self::Sftp => "settings_view.tabs.sftp",
             Self::Ide => "settings_view.tabs.ide",
             Self::Ai => "settings_view.tabs.ai",
-            Self::Knowledge => "settings_view.tabs.knowledge",
             Self::Keybindings => "settings_view.tabs.keybindings",
             Self::Help => "settings_view.tabs.help",
         }
@@ -629,6 +633,7 @@ impl SettingsTab {
             Self::General => "settings_view.general.title",
             Self::Terminal => "settings_view.terminal.title",
             Self::Appearance => "settings_view.appearance.title",
+            Self::Themes => "settings_view.themes.title",
             Self::Connections => "settings_view.connections.keys_and_connections_title",
             Self::Discovery => "settings_view.discovery.title",
             Self::Privilege => "settings_view.credentials.title",
@@ -636,7 +641,6 @@ impl SettingsTab {
             Self::Sftp => "settings_view.sftp.title",
             Self::Ide => "settings_view.ide.title",
             Self::Ai => "settings_view.ai.title",
-            Self::Knowledge => "settings_view.knowledge.title",
             Self::Keybindings => "settings_view.keybindings.title",
             Self::Help => "settings_view.help.title",
         }
@@ -647,6 +651,7 @@ impl SettingsTab {
             Self::General => "settings_view.general.description",
             Self::Terminal => "settings_view.terminal.description",
             Self::Appearance => "settings_view.appearance.description",
+            Self::Themes => "settings_view.themes.description",
             Self::Connections => "settings_view.connections.keys_and_connections_description",
             Self::Discovery => "settings_view.discovery.description",
             Self::Privilege => "settings_view.credentials.description",
@@ -654,7 +659,6 @@ impl SettingsTab {
             Self::Sftp => "settings_view.sftp.description",
             Self::Ide => "settings_view.ide.description",
             Self::Ai => "settings_view.ai.description",
-            Self::Knowledge => "settings_view.knowledge.description",
             Self::Keybindings => "settings_view.keybindings.description",
             Self::Help => "settings_view.help.description",
         }
@@ -662,15 +666,17 @@ impl SettingsTab {
 
     pub fn icon(self) -> SettingsTabIcon {
         match self {
-            Self::General | Self::Appearance => SettingsTabIcon::Monitor,
+            Self::General => SettingsTabIcon::SlidersHorizontal,
+            Self::Appearance => SettingsTabIcon::Monitor,
+            Self::Themes => SettingsTabIcon::WandSparkles,
             Self::Sftp => SettingsTabIcon::HardDrive,
             Self::Terminal => SettingsTabIcon::Terminal,
             Self::Connections => SettingsTabIcon::Shield,
             Self::Privilege => SettingsTabIcon::Key,
-            Self::Discovery | Self::Network => SettingsTabIcon::Network,
+            Self::Discovery => SettingsTabIcon::Radio,
+            Self::Network => SettingsTabIcon::Network,
             Self::Ide => SettingsTabIcon::Code2,
             Self::Ai => SettingsTabIcon::Sparkles,
-            Self::Knowledge => SettingsTabIcon::BookOpen,
             Self::Keybindings => SettingsTabIcon::Keyboard,
             Self::Help => SettingsTabIcon::HelpCircle,
         }
@@ -1006,10 +1012,13 @@ pub enum SettingsTabIcon {
     Keyboard,
     Monitor,
     Network,
+    Radio,
     Shield,
+    SlidersHorizontal,
     Sparkles,
     Square,
     Terminal,
+    WandSparkles,
     WifiOff,
 }
 
