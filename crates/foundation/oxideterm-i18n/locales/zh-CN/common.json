@@ -266,14 +266,14 @@
     "yes": "是",
     "status_connecting": "连接中",
     "probe": {
-      "rising_title": "标题",
-      "rising_description": "描述",
-      "rising_status": "状态",
-      "rising_progress": "进度条",
-      "rising_action": "操作按钮",
-      "rising_oxide_import": "模拟 .oxide 导入",
-      "rising_oxide_export": "模拟 .oxide 导出",
-      "rising_oxide_preview": "模拟 .oxide 导入预览"
+      "banner_title": "标题",
+      "banner_description": "描述",
+      "banner_status": "状态",
+      "banner_progress": "进度条",
+      "banner_action": "操作按钮",
+      "banner_oxide_import": "模拟 .oxide 导入",
+      "banner_oxide_export": "模拟 .oxide 导出",
+      "banner_oxide_preview": "模拟 .oxide 导入预览"
     }
   },
   "topology": {

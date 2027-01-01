@@ -653,7 +653,7 @@ struct TimeExit {
     /// Live glided top of this row, written by `RowGlide` at prepaint. The
     /// layout pass reads the previous frame's value, so the difference between
     /// the two is the glide's frame delta.
-    row_top: Option<Rc<crate::rising_notice::RowGeometry>>,
+    row_top: Option<Rc<crate::notice_banner::RowGeometry>>,
     /// Glided top observed at layout time; compared against the live value at
     /// prepaint to cancel the glide delta (see `row_top`).
     layout_top: f32,
@@ -1173,7 +1173,7 @@ pub struct RiseFadeY {
     /// column reflow; without this the flight offset absorbs the glide and the
     /// row twitches by the glide's frame delta (amplified down the follower
     /// chain by the hold floors). `None` outside the notice stack.
-    pub row_top: Option<Rc<crate::rising_notice::RowGeometry>>,
+    pub row_top: Option<Rc<crate::notice_banner::RowGeometry>>,
 }
 
 /// Distinct element-state key for an exit-phase element, so the enter spring's

@@ -269,14 +269,14 @@
     "yes": "Yes",
     "status_connecting": "Connecting",
     "probe": {
-      "rising_title": "Title",
-      "rising_description": "Description",
-      "rising_status": "Status",
-      "rising_progress": "Progress",
-      "rising_action": "Action button",
-      "rising_oxide_import": "Simulate .oxide import",
-      "rising_oxide_export": "Simulate .oxide export",
-      "rising_oxide_preview": "Simulate .oxide preview"
+      "banner_title": "Title",
+      "banner_description": "Description",
+      "banner_status": "Status",
+      "banner_progress": "Progress",
+      "banner_action": "Action button",
+      "banner_oxide_import": "Simulate .oxide import",
+      "banner_oxide_export": "Simulate .oxide export",
+      "banner_oxide_preview": "Simulate .oxide preview"
     }
   },
   "topology": {

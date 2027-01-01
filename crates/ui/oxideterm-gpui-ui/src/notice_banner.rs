@@ -21,10 +21,10 @@ use crate::toast::{
 
 /// ElMessage-style vertical translation duration for notice entry, exit and
 /// queue reflow.
-pub const RISING_NOTICE_TRANSLATE_MS: u64 = 400;
+pub const NOTICE_BANNER_TRANSLATE_MS: u64 = 400;
 /// ElMessage-style opacity transition duration, shorter than translation so
 /// the label is legible before the row finishes settling.
-pub const RISING_NOTICE_OPACITY_MS: u64 = 300;
+pub const NOTICE_BANNER_OPACITY_MS: u64 = 300;
 /// Spacing between stacked top-center notices, matching Element Plus.
 const NOTICE_STACK_GAP: f32 = 20.0;
 /// Top banner stack rests just below the desktop titlebar.
@@ -62,26 +62,27 @@ const NOTICE_VERTICAL_PADDING: f32 = 11.0;
 pub const PERSISTENT_NOTICE_LIMIT: usize = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RisingNoticeKind {
+pub enum NoticeBannerKind {
     Info,
     Error,
 }
 
-pub fn rising_notice_foreground(tokens: &ThemeTokens, kind: RisingNoticeKind) -> u32 {
+pub fn notice_banner_foreground(tokens: &ThemeTokens, kind: NoticeBannerKind) -> u32 {
     match kind {
-        RisingNoticeKind::Info => tokens.ui.text,
-        RisingNoticeKind::Error => tokens.ui.error,
+        NoticeBannerKind::Info => tokens.ui.text,
+        NoticeBannerKind::Error => tokens.ui.error,
     }
 }
 
-pub struct RisingNoticeView {
+pub struct NoticeBannerView {
     pub id: u64,
     pub phase: ExitPhase,
     pub count: u32,
     /// Aggregation generation; embedding it in the flash element id replays
-    /// the arrival flash whenever the counter grows.
+    /// the flash when the count grows on an already presented banner. The
+    /// first appearance never flashes.
     pub generation: u64,
-    pub kind: RisingNoticeKind,
+    pub kind: NoticeBannerKind,
     pub flash: bool,
     /// Per-message font color; `None` falls back to the theme color.
     pub foreground: Option<u32>,
@@ -109,11 +110,11 @@ pub struct RowGeometry {
 /// Shared geometry registry for the stack. Exiting rows keep their last
 /// painted slot so their ghost leaves from the exact position the user saw.
 #[derive(Clone, Default)]
-pub struct RisingNoticeMotion {
+pub struct NoticeBannerMotion {
     rows: Rc<RefCell<HashMap<u64, Rc<RowGeometry>>>>,
 }
 
-impl RisingNoticeMotion {
+impl NoticeBannerMotion {
     fn row_geometry(&self, id: u64) -> Rc<RowGeometry> {
         let mut rows = self.rows.borrow_mut();
         rows.entry(id).or_default().clone()
@@ -122,12 +123,17 @@ impl RisingNoticeMotion {
     fn prune_rows(&self, keep: &[u64]) {
         self.rows.borrow_mut().retain(|id, _| keep.contains(id));
     }
+
+    /// Drop retained row geometry after the last banner leaves the stack.
+    pub fn clear(&self) {
+        self.rows.borrow_mut().clear();
+    }
 }
 
-pub fn rising_notice_icon(tokens: &ThemeTokens, kind: RisingNoticeKind) -> Div {
+pub fn notice_banner_icon(tokens: &ThemeTokens, kind: NoticeBannerKind) -> Div {
     let (path, color) = match kind {
-        RisingNoticeKind::Info => ("status/info-i-thin.svg", tokens.ui.success),
-        RisingNoticeKind::Error => ("status/error-x-thin.svg", tokens.ui.error),
+        NoticeBannerKind::Info => ("status/info-i-thin.svg", tokens.ui.success),
+        NoticeBannerKind::Error => ("status/error-x-thin.svg", tokens.ui.error),
     };
     div()
         .flex_none()
@@ -146,7 +152,7 @@ pub fn rising_notice_icon(tokens: &ThemeTokens, kind: RisingNoticeKind) -> Div {
         )
 }
 
-fn rising_notice_badge_label(count: u32) -> String {
+fn notice_banner_badge_label(count: u32) -> String {
     if count > BADGE_MAX_COUNT {
         format!("{BADGE_MAX_COUNT}+")
     } else {
@@ -154,7 +160,7 @@ fn rising_notice_badge_label(count: u32) -> String {
     }
 }
 
-fn rising_notice_badge(
+fn notice_banner_badge(
     tokens: &ThemeTokens,
     count: u32,
     surface_rgb: u32,
@@ -176,10 +182,10 @@ fn rising_notice_badge(
         .text_size(px(tokens.metrics.ui_text_xs))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(accent))
-        .child(rising_notice_badge_label(count))
+        .child(notice_banner_badge_label(count))
 }
 
-pub fn rising_notice_close(
+pub fn notice_banner_close(
     tokens: &ThemeTokens,
     id: u64,
     persistent: bool,
@@ -198,13 +204,13 @@ pub fn rising_notice_close(
         .items_center()
         .justify_center()
         .size(px(button_size))
-        .cursor_pointer()
+        .when(persistent || active, |button| button.cursor_pointer())
         .rounded(px(tokens.radii.xs))
-        .group("rising-notice-close");
+        .group("notice-banner-close");
     let target = if active { 1.0 } else { 0.0 };
     let transition = window
         .use_keyed_transition::<f32>(
-            ElementId::Name(format!("rising-notice-close-motion-{id}").into()),
+            ElementId::Name(format!("notice-banner-close-motion-{id}").into()),
             cx,
             CLOSE_SWAP_DURATION,
             |_, _| target,
@@ -228,7 +234,7 @@ pub fn rising_notice_close(
                 .path("lucide/x.svg")
                 .size(px(CLOSE_ICON_SIZE))
                 .text_color(rgb(tokens.ui.text_muted))
-                .group_hover("rising-notice-close", |icon| {
+                .group_hover("notice-banner-close", |icon| {
                     icon.text_color(rgb(tokens.ui.text))
                 })
                 .with_transformation(
@@ -291,10 +297,10 @@ pub fn rising_notice_close(
     )
 }
 
-fn notice_pill(tokens: &ThemeTokens, view: &mut RisingNoticeView) -> AnyElement {
+fn notice_pill(tokens: &ThemeTokens, view: &mut NoticeBannerView) -> AnyElement {
     let variant = match view.kind {
-        RisingNoticeKind::Info => ToastVariant::Success,
-        RisingNoticeKind::Error => ToastVariant::Error,
+        NoticeBannerKind::Info => ToastVariant::Success,
+        NoticeBannerKind::Error => ToastVariant::Error,
     };
     let palette = toast_palette(tokens, variant);
     let accent = palette.accent;
@@ -302,20 +308,33 @@ fn notice_pill(tokens: &ThemeTokens, view: &mut RisingNoticeView) -> AnyElement 
     let border_color = toast_tinted_border(tokens, variant);
     let foreground = view
         .foreground
-        .unwrap_or_else(|| rising_notice_foreground(tokens, view.kind));
+        .unwrap_or_else(|| notice_banner_foreground(tokens, view.kind));
     let radius = tokens.radii.md;
     let corner_arc_inset = radius - radius / std::f32::consts::SQRT_2;
     let close_reach = (CLOSE_CHIP_SIZE / 2.0 - corner_arc_inset).max(0.0);
     let title = std::mem::replace(&mut view.title, div().into_any_element());
     let description = view.description.take();
+    // Keep the visible row and its exit ghost on one width: reserve the same
+    // close slot and count clearance in both cases.
+    let close_button_size = if view.persistent {
+        PERSISTENT_PIN_BUTTON_SIZE
+    } else {
+        CLOSE_BUTTON_SIZE
+    };
+    let close_clearance = if view.count > 1 {
+        tokens.spacing.two
+    } else {
+        0.0
+    };
     let content_width = (NOTICE_WIDTH
         - tokens.spacing.three * 2.0
         - VARIANT_ICON_CHIP
         - 1.0
         - tokens.spacing.two * 3.0
-        - CLOSE_BUTTON_SIZE
-        - tokens.spacing.two)
+        - close_button_size
+        - close_clearance)
         .max(0.0);
+    let interactive = view.phase == ExitPhase::Visible;
     let content = toast_content_column(
         tokens,
         content_width,
@@ -325,7 +344,11 @@ fn notice_pill(tokens: &ThemeTokens, view: &mut RisingNoticeView) -> AnyElement 
             description,
             status_text: view.status_text.take(),
             progress: view.progress,
-            actions: view.actions.take(),
+            actions: if interactive {
+                view.actions.take()
+            } else {
+                None
+            },
         },
     );
     let flash_accent = accent;
@@ -353,7 +376,7 @@ fn notice_pill(tokens: &ThemeTokens, view: &mut RisingNoticeView) -> AnyElement 
                     .rounded(px(tokens.radii.md))
                     .with_animations(
                         ElementId::Name(
-                            format!("rising-notice-flash-{}-{}", view.id, view.generation).into(),
+                            format!("notice-banner-flash-{}-{}", view.id, view.generation).into(),
                         ),
                         vec![Animation::new(Duration::from_millis(
                             NOTICE_FLASH_DURATION_MS,
@@ -380,7 +403,7 @@ fn notice_pill(tokens: &ThemeTokens, view: &mut RisingNoticeView) -> AnyElement 
                     ),
             )
         })
-        .child(rising_notice_icon(tokens, view.kind))
+        .child(notice_banner_icon(tokens, view.kind))
         .child(
             div()
                 .flex_none()
@@ -389,7 +412,6 @@ fn notice_pill(tokens: &ThemeTokens, view: &mut RisingNoticeView) -> AnyElement 
                 .bg(rgb(tokens.ui.border)),
         )
         .child(content);
-    let interactive = view.phase == ExitPhase::Visible;
     let close = if interactive { view.close.take() } else { None };
     let on_hover = if interactive {
         view.on_hover.take()
@@ -398,11 +420,6 @@ fn notice_pill(tokens: &ThemeTokens, view: &mut RisingNoticeView) -> AnyElement 
     };
     // Keep the inline close chip clear of the corner count chip whenever they
     // can be visible together.
-    let close_clearance = if view.count > 1 {
-        tokens.spacing.two
-    } else {
-        0.0
-    };
     let surface = surface.when_some(close, |surface, close| {
         surface.child(
             div()
@@ -416,7 +433,7 @@ fn notice_pill(tokens: &ThemeTokens, view: &mut RisingNoticeView) -> AnyElement 
     });
     div()
         .relative()
-        .id(ElementId::Name(format!("rising-notice-{}", view.id).into()))
+        .id(ElementId::Name(format!("notice-banner-{}", view.id).into()))
         .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
         .child(surface)
         .when(view.count > 1, |body| {
@@ -425,7 +442,7 @@ fn notice_pill(tokens: &ThemeTokens, view: &mut RisingNoticeView) -> AnyElement 
                     .absolute()
                     .top(px(-close_reach))
                     .right(px(-close_reach))
-                    .child(rising_notice_badge(
+                    .child(notice_banner_badge(
                         tokens,
                         view.count,
                         surface_rgb,
@@ -506,7 +523,7 @@ impl Element for RowGlide {
                 let elapsed = now
                     .saturating_duration_since(state.started_at)
                     .as_secs_f32();
-                let progress = elapsed / (RISING_NOTICE_TRANSLATE_MS as f32 / 1000.0);
+                let progress = elapsed / (NOTICE_BANNER_TRANSLATE_MS as f32 / 1000.0);
                 if progress >= 1.0 {
                     state.row_y = state.target_y;
                 } else {
@@ -598,7 +615,7 @@ impl Element for HeightSlide {
                     .saturating_duration_since(state.started_at)
                     .as_secs_f32();
                 let progress =
-                    (elapsed / (RISING_NOTICE_TRANSLATE_MS as f32 / 1000.0)).clamp(0.0, 1.0);
+                    (elapsed / (NOTICE_BANNER_TRANSLATE_MS as f32 / 1000.0)).clamp(0.0, 1.0);
                 if progress < 1.0 {
                     window.request_animation_frame();
                 }
@@ -645,8 +662,8 @@ fn enter_opacity(element: AnyElement, id: u64) -> AnyElement {
     div()
         .child(element)
         .with_animation(
-            ElementId::Name(format!("rising-notice-enter-opacity-{id}").into()),
-            Animation::new(Duration::from_millis(RISING_NOTICE_OPACITY_MS))
+            ElementId::Name(format!("notice-banner-enter-opacity-{id}").into()),
+            Animation::new(Duration::from_millis(NOTICE_BANNER_OPACITY_MS))
                 .with_easing(ease_out_cubic),
             |el, delta| el.opacity(delta),
         )
@@ -657,8 +674,8 @@ fn exit_opacity(element: AnyElement, id: u64) -> AnyElement {
     div()
         .child(element)
         .with_animation(
-            ElementId::Name(format!("rising-notice-exit-opacity-{id}").into()),
-            Animation::new(Duration::from_millis(RISING_NOTICE_OPACITY_MS))
+            ElementId::Name(format!("notice-banner-exit-opacity-{id}").into()),
+            Animation::new(Duration::from_millis(NOTICE_BANNER_OPACITY_MS))
                 .with_easing(ease_out_cubic),
             |el, delta| el.opacity(1.0 - delta),
         )
@@ -669,12 +686,20 @@ fn exit_opacity(element: AnyElement, id: u64) -> AnyElement {
 /// column (newest appended bottom); exiting rows leave their slot immediately
 /// so the remaining rows glide up over 400ms ease, while the departing row
 /// slides upward by its full height from its last painted slot.
-pub fn rising_notice_stack(
+pub fn notice_banner_stack(
     tokens: &ThemeTokens,
-    views: Vec<RisingNoticeView>,
-    motion: &RisingNoticeMotion,
+    views: Vec<NoticeBannerView>,
+    motion: &NoticeBannerMotion,
     animate: bool,
 ) -> Div {
+    let views = if animate {
+        views
+    } else {
+        views
+            .into_iter()
+            .filter(|view| view.phase == ExitPhase::Visible)
+            .collect()
+    };
     let ids = views.iter().map(|view| view.id).collect::<Vec<_>>();
     motion.prune_rows(&ids);
     let mut column = div()
@@ -685,13 +710,11 @@ pub fn rising_notice_stack(
     let mut exiting = Vec::new();
     for mut view in views {
         view.flash = animate && view.flash;
-        let geometry = motion.row_geometry(view.id);
         if !animate {
-            if view.phase == ExitPhase::Visible {
-                column = column.child(notice_pill(tokens, &mut view));
-            }
+            column = column.child(notice_pill(tokens, &mut view));
             continue;
         }
+        let geometry = motion.row_geometry(view.id);
         if view.phase == ExitPhase::Exiting {
             let top = geometry.top.get();
             let top = if top.is_finite() && top > 0.0 {
@@ -702,7 +725,7 @@ pub fn rising_notice_stack(
             let pill = notice_pill(tokens, &mut view);
             let exit_extra = (top - TOP_BANNER_INSET).max(0.0);
             let ghost = HeightSlide {
-                id: ElementId::Name(format!("rising-notice-exit-slide-{}", view.id).into()),
+                id: ElementId::Name(format!("notice-banner-exit-slide-{}", view.id).into()),
                 child: Some(exit_opacity(pill, view.id)),
                 exiting: true,
                 exit_extra,
@@ -723,7 +746,7 @@ pub fn rising_notice_stack(
         }
         let pill = notice_pill(tokens, &mut view);
         let slide = HeightSlide {
-            id: ElementId::Name(format!("rising-notice-enter-slide-{}", view.id).into()),
+            id: ElementId::Name(format!("notice-banner-enter-slide-{}", view.id).into()),
             child: Some(enter_opacity(pill, view.id)),
             exiting: false,
             exit_extra: 0.0,
@@ -731,7 +754,7 @@ pub fn rising_notice_stack(
         .into_any_element();
         column = column.child(
             RowGlide {
-                id: ElementId::Name(format!("rising-notice-row-{}", view.id).into()),
+                id: ElementId::Name(format!("notice-banner-row-{}", view.id).into()),
                 child: Some(slide),
                 geometry,
             }
@@ -739,7 +762,7 @@ pub fn rising_notice_stack(
         );
     }
     let stack = div()
-        .id("rising-notice-flow-stack")
+        .id("notice-banner-flow-stack")
         .absolute()
         .top(px(TOP_BANNER_INSET))
         .left_0()
@@ -766,7 +789,7 @@ mod tests {
 
     struct StackHarness {
         tokens: ThemeTokens,
-        motion: RisingNoticeMotion,
+        motion: NoticeBannerMotion,
         persistent: bool,
         rich: bool,
     }
@@ -777,12 +800,12 @@ mod tests {
             _window: &mut Window,
             _cx: &mut gpui::Context<Self>,
         ) -> impl IntoElement {
-            let notice = RisingNoticeView {
+            let notice = NoticeBannerView {
                 id: 7,
                 phase: ExitPhase::Visible,
                 count: 1,
                 generation: 1,
-                kind: RisingNoticeKind::Info,
+                kind: NoticeBannerKind::Info,
                 flash: false,
                 foreground: None,
                 hovered: false,
@@ -796,7 +819,7 @@ mod tests {
                 persistent: self.persistent,
                 on_hover: None,
             };
-            div().relative().size_full().child(rising_notice_stack(
+            div().relative().size_full().child(notice_banner_stack(
                 &self.tokens,
                 vec![notice],
                 &self.motion,
@@ -810,7 +833,7 @@ mod tests {
     #[gpui::test]
     fn persistent_and_transient_share_the_top_stack(cx: &mut gpui::TestAppContext) {
         for persistent in [false, true] {
-            let motion = RisingNoticeMotion::default();
+            let motion = NoticeBannerMotion::default();
             let render_motion = motion.clone();
             let (_view, cx) = cx.add_window_view(move |_, _| StackHarness {
                 tokens: oxideterm_theme::default_tokens(),
@@ -831,10 +854,10 @@ mod tests {
     }
 
     /// The shared Toast content structure adds status, progress and action rows
-    /// to a rising notice when those fields are present.
+    /// to a notice banner when those fields are present.
     #[gpui::test]
     fn shared_toast_structure_renders_status_progress_and_actions(cx: &mut gpui::TestAppContext) {
-        let motion = RisingNoticeMotion::default();
+        let motion = NoticeBannerMotion::default();
         let render_motion = motion.clone();
         let (_view, cx) = cx.add_window_view(move |_, _| StackHarness {
             tokens: oxideterm_theme::default_tokens(),
@@ -864,10 +887,10 @@ mod tests {
 
     #[test]
     fn count_badge_caps_at_nine_plus() {
-        assert_eq!(rising_notice_badge_label(1), "1");
-        assert_eq!(rising_notice_badge_label(9), "9");
-        assert_eq!(rising_notice_badge_label(10), "9+");
-        assert_eq!(rising_notice_badge_label(999), "9+");
+        assert_eq!(notice_banner_badge_label(1), "1");
+        assert_eq!(notice_banner_badge_label(9), "9");
+        assert_eq!(notice_banner_badge_label(10), "9+");
+        assert_eq!(notice_banner_badge_label(999), "9+");
     }
 
     #[test]

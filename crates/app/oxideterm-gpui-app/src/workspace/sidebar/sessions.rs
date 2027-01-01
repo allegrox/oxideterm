@@ -1,4 +1,5 @@
 use super::*;
+use crate::workspace::overlay::{NoticeBannerMessage, NoticeBannerOptions};
 use gpui::Div;
 #[cfg(test)]
 use oxideterm_gpui_connections::active_sessions::TerminalGroup;
@@ -191,41 +192,42 @@ impl WorkspaceApp {
         })
     }
 
-    /// Reports session lifecycle outcomes through the rising notice overlay
+    /// Reports session lifecycle outcomes through the notice banner overlay
     /// instead of the sidebar footer status.
-    pub(in crate::workspace) fn show_session_rising_notice(
+    pub(in crate::workspace) fn show_session_notice_banner(
         &self,
-        kind: RisingNoticeKind,
+        variant: TerminalNoticeVariant,
         title: String,
         detail: Option<String>,
         cx: &mut Context<Self>,
     ) {
         const SESSION_NOTICE_TTL: Duration = Duration::from_secs(2);
         self.apply_workspace_overlay_intent(
-            WorkspaceOverlayIntent::RisingNotice {
-                title,
-                description: detail,
-                status_text: None,
-                progress: None,
-                action: None,
-                kind,
+            WorkspaceOverlayIntent::NoticeBanner {
+                notice: NoticeBannerMessage {
+                    title,
+                    description: detail,
+                    status_text: None,
+                    variant,
+                },
                 ttl: SESSION_NOTICE_TTL,
-                foreground: None,
-                persistent: false,
-                flash: true,
+                options: NoticeBannerOptions {
+                    flash: true,
+                    ..Default::default()
+                },
             },
             cx,
         );
     }
 
-    /// Reports a session batch deletion through the rising notice overlay.
+    /// Reports a session batch deletion through the notice banner overlay.
     pub(in crate::workspace) fn show_session_batch_deleted_notice(
         &self,
         detail: String,
         cx: &mut Context<Self>,
     ) {
-        self.show_session_rising_notice(
-            RisingNoticeKind::Info,
+        self.show_session_notice_banner(
+            TerminalNoticeVariant::Default,
             self.i18n.t("common.deleted"),
             Some(detail),
             cx,
@@ -240,7 +242,7 @@ impl WorkspaceApp {
     }
 
     /// Shared removal path for batch multi-select and single row-menu removes:
-    /// guarded subtree teardown plus the aggregated rising-notice outcome.
+    /// guarded subtree teardown plus the aggregated notice-banner outcome.
     /// `selected` counts targets the user acted on so guarded-away ones report
     /// as skipped.
     fn remove_active_session_targets(
@@ -317,7 +319,7 @@ impl WorkspaceApp {
         self.active_sessions
             .selection
             .finish_removal(selected, removed, &covered);
-        // Removal outcomes are reported through the rising notice overlay
+        // Removal outcomes are reported through the notice banner overlay
         // instead of the sidebar footer summary.
         self.active_sessions.selection.clear();
         self.finish_removed_session_records(&nodes, &standalone, cx);

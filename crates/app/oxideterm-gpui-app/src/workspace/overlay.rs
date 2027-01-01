@@ -6,14 +6,14 @@ use gpui::{Task, WeakEntity};
 use oxideterm_gpui_settings_view::{SettingsSelectAnchorExt, settings_slider_anchor_id};
 use oxideterm_gpui_shell::overlays::transients::*;
 use oxideterm_gpui_ui::motion::ExitPhase;
-use oxideterm_gpui_ui::rising_notice::{
-    RisingNoticeKind, RisingNoticeView, rising_notice_close, rising_notice_stack,
+use oxideterm_gpui_ui::notice_banner::{
+    NoticeBannerKind, NoticeBannerView, notice_banner_close, notice_banner_stack,
 };
 use oxideterm_gpui_ui::select::{OverlayAnchor, SelectAnchorId};
 
 /// Copy confirmation: the copied notice span starts fully inverted and decays
 /// back to the normal selection tint within this window.
-const RISING_NOTICE_COPY_FLASH: std::time::Duration = std::time::Duration::from_millis(240);
+const NOTICE_BANNER_COPY_FLASH: std::time::Duration = std::time::Duration::from_millis(240);
 mod ssh_diagnostic;
 
 impl WorkspaceApp {
@@ -139,26 +139,35 @@ impl WorkspaceApp {
 
     /// Render the queued top-center notices here instead of inside the overlay
     /// entity so their text joins the workspace selection/copy pipeline.
-    pub(in crate::workspace) fn render_rising_notices(
+    pub(in crate::workspace) fn render_notice_banners(
         &self,
         tokens: &ThemeTokens,
-        _window_height: f32,
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let views = self.overlay.read(cx).transients.rising_notice_views();
+        let views = self.overlay.read(cx).transients.notice_banner_views();
+        let motion = self.overlay.read(cx).notice_banner_motion.clone();
+        let notice_motion_enabled = tokens.motion.enabled && !cx.reduce_motion();
+        let views: Vec<_> = if notice_motion_enabled {
+            views
+        } else {
+            views
+                .into_iter()
+                .filter(|view| view.phase == ExitPhase::Visible)
+                .collect()
+        };
         if views.is_empty() {
+            motion.clear();
             return None;
         }
         let now = std::time::Instant::now();
-        let notice_motion_enabled = tokens.motion.enabled && !cx.reduce_motion();
         let mut copy_flash_active = false;
         let copy_flash_allowed = notice_motion_enabled;
         let owner = cx.weak_entity();
         let notices = views
             .into_iter()
             .map(|view| {
-                let RisingNoticeViewData {
+                let NoticeBannerViewData {
                     id,
                     phase,
                     count,
@@ -177,13 +186,13 @@ impl WorkspaceApp {
                 let title_color = foreground.unwrap_or(tokens.ui.text_heading);
                 let description_color = foreground.unwrap_or(tokens.ui.text_secondary);
                 let notice_key = (id, generation);
-                let group_id = Self::rising_notice_group_id(id, generation);
+                let group_id = Self::notice_banner_group_id(id, generation);
                 let copy_flash = if copy_flash_allowed {
-                    self.rising_notice_copy_pulse
+                    self.notice_banner_copy_pulse
                         .and_then(|(copied_group, started)| {
                             (copied_group == group_id).then(|| {
                                 let elapsed = now.saturating_duration_since(started).as_secs_f32();
-                                let progress = (elapsed / RISING_NOTICE_COPY_FLASH.as_secs_f32())
+                                let progress = (elapsed / NOTICE_BANNER_COPY_FLASH.as_secs_f32())
                                     .clamp(0.0, 1.0);
                                 1.0 - oxideterm_gpui_ui::motion::ease_in_out_cubic(progress)
                             })
@@ -195,7 +204,7 @@ impl WorkspaceApp {
                 copy_flash_active |= copy_flash.is_some();
                 let title = self.render_selectable_text_in_own_group(
                     group_id,
-                    ("rising-notice", notice_key, "title"),
+                    ("notice-banner", notice_key, "title"),
                     0,
                     title,
                     title_color,
@@ -205,7 +214,7 @@ impl WorkspaceApp {
                 let description = description.map(|text| {
                     self.render_selectable_text_in_own_group(
                         group_id,
-                        ("rising-notice", notice_key, "description"),
+                        ("notice-banner", notice_key, "description"),
                         1,
                         text,
                         description_color,
@@ -213,12 +222,13 @@ impl WorkspaceApp {
                         cx,
                     )
                 });
-                let close_hovered = self.overlay.read(cx).rising_close_hovered(id);
+                let close_hovered = self.overlay.read(cx).notice_banner_close_hovered(id);
+                let close_visible = persistent || hovered;
                 let close = if phase == ExitPhase::Visible {
                     let close_owner = owner.clone();
                     let close_hover_owner = owner.clone();
                     Some(
-                        rising_notice_close(
+                        notice_banner_close(
                             tokens,
                             id,
                             persistent,
@@ -228,22 +238,24 @@ impl WorkspaceApp {
                             cx,
                         )
                         .id(gpui::ElementId::Name(
-                            format!("rising-notice-close-{id}").into(),
+                            format!("notice-banner-close-{id}").into(),
                         ))
                         .on_hover(move |hovered: &bool, _window, cx| {
                             let _ = close_hover_owner.update(cx, |this, cx| {
                                 this.overlay.update(cx, |overlay, cx| {
-                                    overlay.set_rising_close_hovered(id, *hovered, cx);
+                                    overlay.set_notice_banner_close_hovered(id, *hovered, cx);
                                 });
                             });
                         })
-                        .on_mouse_down(gpui::MouseButton::Left, move |_, _window, cx| {
-                            let _ = close_owner.update(cx, |this, cx| {
-                                this.overlay.update(cx, |overlay, cx| {
-                                    overlay.dismiss_rising_notice(id, cx)
+                        .when(close_visible, |close| {
+                            close.on_mouse_down(gpui::MouseButton::Left, move |_, _window, cx| {
+                                let _ = close_owner.update(cx, |this, cx| {
+                                    this.overlay.update(cx, |overlay, cx| {
+                                        overlay.dismiss_notice_banner(id, cx)
+                                    });
                                 });
-                            });
-                            cx.stop_propagation();
+                                cx.stop_propagation();
+                            })
                         })
                         .into_any_element(),
                     )
@@ -256,36 +268,39 @@ impl WorkspaceApp {
                         move |hovered: &bool, _window: &mut gpui::Window, cx: &mut gpui::App| {
                             let _ = hover_owner.update(cx, |this, cx| {
                                 this.overlay.update(cx, |overlay, cx| {
-                                    overlay.set_rising_hovered(id, *hovered, cx);
+                                    overlay.set_notice_banner_hovered(id, *hovered, cx);
                                 });
                             });
                         },
                     ) as Box<dyn Fn(&bool, &mut gpui::Window, &mut gpui::App)>
                 });
-                let actions = action.map(|action| {
-                    let workspace = action.workspace.clone();
-                    let click_action = action.clone();
-                    oxideterm_gpui_ui::button::button_with(
-                        tokens,
-                        action.label,
-                        oxideterm_gpui_ui::button::ButtonOptions {
-                            variant: oxideterm_gpui_ui::button::ButtonVariant::Outline,
-                            size: oxideterm_gpui_ui::button::ButtonSize::Sm,
-                            ..Default::default()
-                        },
-                    )
-                    .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
-                        let _ = workspace.update(cx, |workspace, cx| {
-                            workspace.overlay.update(cx, |overlay, cx| {
-                                overlay.dismiss_rising_notice(id, cx);
+                let actions = (phase == ExitPhase::Visible)
+                    .then_some(action)
+                    .flatten()
+                    .map(|action| {
+                        let workspace = action.workspace.clone();
+                        let click_action = action.clone();
+                        oxideterm_gpui_ui::button::button_with(
+                            tokens,
+                            action.label,
+                            oxideterm_gpui_ui::button::ButtonOptions {
+                                variant: oxideterm_gpui_ui::button::ButtonVariant::Outline,
+                                size: oxideterm_gpui_ui::button::ButtonSize::Sm,
+                                ..Default::default()
+                            },
+                        )
+                        .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                            let _ = workspace.update(cx, |workspace, cx| {
+                                workspace.overlay.update(cx, |overlay, cx| {
+                                    overlay.dismiss_notice_banner(id, cx);
+                                });
                             });
-                        });
-                        invoke_notice_action(click_action.clone(), window, cx);
-                        cx.stop_propagation();
-                    })
-                    .into_any_element()
-                });
-                RisingNoticeView {
+                            invoke_notice_action(click_action.clone(), window, cx);
+                            cx.stop_propagation();
+                        })
+                        .into_any_element()
+                    });
+                NoticeBannerView {
                     id,
                     phase,
                     count,
@@ -309,9 +324,8 @@ impl WorkspaceApp {
         if copy_flash_active {
             window.request_animation_frame();
         }
-        let motion = self.overlay.read(cx).rising_notice_motion.clone();
         let animate = notice_motion_enabled;
-        Some(rising_notice_stack(tokens, notices, &motion, animate).into_any_element())
+        Some(notice_banner_stack(tokens, notices, &motion, animate).into_any_element())
     }
 }
 
@@ -425,31 +439,57 @@ const TERMINAL_FONT_SIZE_HUD_UNIT_TEXT_SIZE: f32 = 16.0;
 const TERMINAL_FONT_SIZE_HUD_UNIT_GAP: f32 = 2.0;
 const TERMINAL_FONT_SIZE_HUD_BACKGROUND_ALPHA: u32 = 0xe6;
 
+#[derive(Clone, Debug)]
+pub(in crate::workspace) struct NoticeBannerOptions {
+    pub action: Option<NoticeAction>,
+    pub foreground: Option<u32>,
+    /// Dock at the top edge after `ttl` and wait for an explicit close.
+    pub persistent: bool,
+    /// Flash when the aggregation count grows; the first appearance never flashes.
+    pub flash: bool,
+}
+
+impl Default for NoticeBannerOptions {
+    fn default() -> Self {
+        Self {
+            action: None,
+            foreground: None,
+            persistent: false,
+            flash: true,
+        }
+    }
+}
+
+/// Content for a regular notice banner. Progress belongs to the keyed
+/// `NoticeBannerProgress` intent instead of aggregated notices.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::workspace) struct NoticeBannerMessage {
+    pub title: String,
+    pub description: Option<String>,
+    pub status_text: Option<String>,
+    pub variant: TerminalNoticeVariant,
+}
+
+/// Options for keyed progress banners. Progress updates never flash.
+#[derive(Clone, Debug, Default)]
+pub(in crate::workspace) struct NoticeBannerProgressOptions {
+    pub action: Option<NoticeAction>,
+    pub foreground: Option<u32>,
+    /// Dock at the top edge after `ttl` and wait for an explicit close.
+    /// Fixed when the keyed row is first created; later updates keep it.
+    pub persistent: bool,
+}
+
 /// Typed cross-system updates accepted by the window overlay owner.
 pub(in crate::workspace) enum WorkspaceOverlayIntent {
     Notice {
         notice: TerminalNotice,
         ttl: Duration,
     },
-    // No in-tree producer yet; modules opt in through this intent.
-    #[allow(dead_code)]
-    RisingNotice {
-        title: String,
-        description: Option<String>,
-        status_text: Option<String>,
-        progress: Option<f32>,
-        action: Option<NoticeAction>,
-        /// Severity drives the leading icon and the default text color
-        /// (error is red, info follows the theme accent).
-        kind: RisingNoticeKind,
+    NoticeBanner {
+        notice: NoticeBannerMessage,
         ttl: Duration,
-        /// Optional per-message font color; `None` uses the theme color.
-        foreground: Option<u32>,
-        /// Dock at the top edge after `ttl` and wait for an explicit close
-        /// instead of fading away.
-        persistent: bool,
-        /// Play the arrival flash; defaults to on.
-        flash: bool,
+        options: NoticeBannerOptions,
     },
     PluginRequired {
         notice: TerminalNotice,
@@ -477,11 +517,13 @@ pub(in crate::workspace) enum WorkspaceOverlayIntent {
     DismissPluginProgress {
         key: String,
     },
-    RisingProgress {
+    NoticeBannerProgress {
         key: String,
         notice: TerminalNotice,
+        ttl: Duration,
+        options: NoticeBannerProgressOptions,
     },
-    DismissRisingProgress {
+    DismissNoticeBanner {
         key: String,
     },
     ConnectionTraceEvents(Vec<ConnectionTraceEvent>),
@@ -604,25 +646,25 @@ pub(in crate::workspace) struct WorkspaceOverlayEntity {
     terminal_font_size_hud_generation: u64,
     confirm: Option<WorkspaceOverlayConfirmKind>,
     confirm_presence: oxideterm_gpui_ui::motion::ExitPresence,
-    /// Shared motion registry for the rising-notice flow rows and their exit
+    /// Shared motion registry for the notice-banner flow rows and their exit
     /// flights (painted geometry, landed reports). Owned by the overlay entity
     /// because both the render path (stack construction) and the lifecycle
     /// path (landed-report removal) run against it.
-    pub(in crate::workspace) rising_notice_motion: oxideterm_gpui_ui::RisingNoticeMotion,
-    rising_close_hover: Option<u64>,
+    pub(in crate::workspace) notice_banner_motion: oxideterm_gpui_ui::NoticeBannerMotion,
+    notice_banner_close_hover: Option<u64>,
     confirm_focused_action: Option<ConfirmDialogAction>,
     confirm_exit_task: Option<Task<()>>,
 }
 
 impl WorkspaceOverlayEntity {
-    /// Whether `group_id` belongs to a currently presented rising notice. The
+    /// Whether `group_id` belongs to a currently presented notice banner. The
     /// copy handler stores a confirmation pulse only for notice groups, so
     /// selections in other read-only surfaces never trigger one.
-    pub(in crate::workspace) fn rising_notice_owns_group(&self, group_id: u64) -> bool {
+    pub(in crate::workspace) fn notice_banner_owns_group(&self, group_id: u64) -> bool {
         self.transients
-            .rising_notice_views()
+            .notice_banner_views()
             .iter()
-            .any(|view| WorkspaceApp::rising_notice_group_id(view.id, view.generation) == group_id)
+            .any(|view| WorkspaceApp::notice_banner_group_id(view.id, view.generation) == group_id)
     }
     pub(in crate::workspace) fn new(
         control_exit_duration: Duration,
@@ -685,8 +727,8 @@ impl WorkspaceOverlayEntity {
             terminal_font_size_hud_generation: 0,
             confirm: None,
             confirm_presence: oxideterm_gpui_ui::motion::ExitPresence::visible(),
-            rising_notice_motion: Default::default(),
-            rising_close_hover: None,
+            notice_banner_motion: Default::default(),
+            notice_banner_close_hover: None,
             confirm_focused_action: None,
             confirm_exit_task: None,
         }
@@ -715,38 +757,46 @@ impl WorkspaceOverlayEntity {
                 );
                 true
             }
-            WorkspaceOverlayIntent::RisingNotice {
-                title,
-                description,
-                status_text,
-                progress,
-                action,
-                kind,
+            WorkspaceOverlayIntent::NoticeBanner {
+                notice,
                 ttl,
-                foreground,
-                persistent,
-                flash,
+                options,
             } => {
-                let content = RisingNoticeContent {
-                    title: title.into(),
-                    description: description.map(Into::into),
-                    status_text,
-                    progress,
-                    kind,
+                let Some(message) = clean_notice_banner_message(notice) else {
+                    return false;
                 };
-                let key = rising_notice_key(
+                log_ui_notice(
+                    &TerminalNotice {
+                        title: message.title.clone(),
+                        description: message.description.clone(),
+                        status_text: message.status_text.clone(),
+                        progress: None,
+                        variant: message.variant,
+                    },
+                    "notice_banner",
+                );
+                let content = notice_banner_message_content(message);
+                let key = notice_banner_key(
                     &content,
-                    persistent,
-                    foreground,
-                    action
+                    options.persistent,
+                    options.foreground,
+                    options
+                        .action
                         .as_ref()
                         .map(|action| (&action.target, action.label.as_str())),
                 );
                 let now = cx.background_executor().now();
-                self.transients.push_rising_notice(
-                    key, content, foreground, action, persistent, flash, ttl, now,
+                self.transients.push_notice_banner(
+                    key,
+                    content,
+                    options.foreground,
+                    options.action,
+                    options.persistent,
+                    options.flash,
+                    ttl,
+                    now,
                 );
-                self.schedule_next_deadline(cx);
+                self.clear_stale_notice_banner_close_hover();
                 true
             }
             WorkspaceOverlayIntent::PluginRequired {
@@ -828,41 +878,55 @@ impl WorkspaceOverlayEntity {
             WorkspaceOverlayIntent::DismissPluginProgress { key } => self
                 .transients
                 .dismiss_plugin_progress(&key, cx.background_executor().now()),
-            WorkspaceOverlayIntent::RisingProgress { key, notice } => {
+            WorkspaceOverlayIntent::NoticeBannerProgress {
+                key,
+                notice,
+                ttl,
+                options,
+            } => {
+                let TerminalNotice {
+                    title,
+                    description,
+                    status_text,
+                    progress,
+                    variant,
+                } = notice;
+                let Some((title, description, status_text)) =
+                    normalize_notice_banner_text(title, description, status_text)
+                else {
+                    return false;
+                };
+                let notice = TerminalNotice {
+                    title,
+                    description,
+                    status_text,
+                    progress,
+                    variant,
+                };
                 if matches!(
                     notice.variant,
                     TerminalNoticeVariant::Error | TerminalNoticeVariant::Warning
                 ) {
-                    log_ui_notice(&notice, "plugin_progress");
+                    log_ui_notice(&notice, "notice_banner_progress");
                 }
-                let content = RisingNoticeContent {
-                    title: notice.title,
-                    description: notice.description,
-                    status_text: notice.status_text,
-                    progress: notice.progress,
-                    kind: if notice.variant == TerminalNoticeVariant::Error {
-                        RisingNoticeKind::Error
-                    } else {
-                        RisingNoticeKind::Info
-                    },
-                };
-                self.transients.upsert_rising_notice(
+                let content = notice_banner_content(notice);
+                self.transients.upsert_notice_banner(
                     key,
                     content,
-                    None,
-                    None,
-                    true,
-                    Duration::ZERO,
+                    options.foreground,
+                    options.action,
+                    options.persistent,
+                    ttl,
                     cx.background_executor().now(),
                 );
-                self.schedule_next_deadline(cx);
+                self.clear_stale_notice_banner_close_hover();
                 true
             }
-            WorkspaceOverlayIntent::DismissRisingProgress { key } => {
+            WorkspaceOverlayIntent::DismissNoticeBanner { key } => {
                 let now = cx.background_executor().now();
-                let changed = self.transients.begin_rising_exit_by_key(&key, now);
+                let changed = self.transients.begin_notice_banner_exit_by_key(&key, now);
                 if changed {
-                    self.schedule_next_deadline(cx);
+                    self.clear_stale_notice_banner_close_hover();
                 }
                 changed
             }
@@ -906,18 +970,18 @@ impl WorkspaceOverlayEntity {
         changed
     }
 
-    /// Hovering freezes a rising notice so the drift and its expiry wait for
+    /// Hovering freezes a notice banner so its expiry waits for
     /// the pointer to leave.
-    pub(in crate::workspace) fn set_rising_hovered(
+    pub(in crate::workspace) fn set_notice_banner_hovered(
         &mut self,
         id: u64,
         hovered: bool,
         cx: &mut Context<Self>,
     ) {
         let now = cx.background_executor().now();
-        let mut changed = self.transients.set_rising_hovered(id, hovered, now);
-        if !hovered && self.rising_close_hover == Some(id) {
-            self.rising_close_hover = None;
+        let mut changed = self.transients.set_notice_banner_hovered(id, hovered, now);
+        if !hovered && self.notice_banner_close_hover == Some(id) {
+            self.notice_banner_close_hover = None;
             changed = true;
         }
         if changed {
@@ -927,33 +991,48 @@ impl WorkspaceOverlayEntity {
     }
 
     /// Whether the pointer is over this notice's close affordance.
-    pub(in crate::workspace) fn rising_close_hovered(&self, id: u64) -> bool {
-        self.rising_close_hover == Some(id)
+    pub(in crate::workspace) fn notice_banner_close_hovered(&self, id: u64) -> bool {
+        self.notice_banner_close_hover == Some(id)
     }
 
-    pub(in crate::workspace) fn set_rising_close_hovered(
+    pub(in crate::workspace) fn set_notice_banner_close_hovered(
         &mut self,
         id: u64,
         hovered: bool,
         cx: &mut Context<Self>,
     ) {
-        let next = hovered.then_some(id);
-        if self.rising_close_hover != next {
-            self.rising_close_hover = next;
+        let next = if hovered {
+            Some(id)
+        } else if self.notice_banner_close_hover == Some(id) {
+            None
+        } else {
+            self.notice_banner_close_hover
+        };
+        if self.notice_banner_close_hover != next {
+            self.notice_banner_close_hover = next;
             cx.notify();
         }
     }
 
-    /// Dismiss one rising notice from its hover close affordance.
-    pub(in crate::workspace) fn dismiss_rising_notice(
+    fn clear_stale_notice_banner_close_hover(&mut self) {
+        let Some(id) = self.notice_banner_close_hover else {
+            return;
+        };
+        if !self.transients.notice_banner_visible(id) {
+            self.notice_banner_close_hover = None;
+        }
+    }
+
+    /// Dismiss one notice banner from its hover close affordance.
+    pub(in crate::workspace) fn dismiss_notice_banner(
         &mut self,
         id: u64,
         cx: &mut Context<Self>,
     ) -> bool {
         let now = cx.background_executor().now();
-        let changed = self.transients.begin_rising_exit(id, now);
-        if self.rising_close_hover == Some(id) {
-            self.rising_close_hover = None;
+        let changed = self.transients.begin_notice_banner_exit(id, now);
+        if self.notice_banner_close_hover == Some(id) {
+            self.notice_banner_close_hover = None;
         }
         if changed {
             self.schedule_next_deadline(cx);
@@ -962,10 +1041,10 @@ impl WorkspaceOverlayEntity {
         changed
     }
 
-    /// Rising notices animate far longer than control surfaces, so their
+    /// Notice banners animate far longer than control surfaces, so their
     /// removal deadline comes from the drift tier instead of the toast exit.
-    pub(in crate::workspace) fn set_rising_exit_duration(&mut self, duration: Duration) {
-        self.transients.set_rising_exit_duration(duration);
+    pub(in crate::workspace) fn set_notice_banner_exit_duration(&mut self, duration: Duration) {
+        self.transients.set_notice_banner_exit_duration(duration);
     }
 
     pub(in crate::workspace) fn set_control_exit_duration(
@@ -1203,9 +1282,9 @@ impl WorkspaceOverlayEntity {
 
     /// Notices start their dwell clock only when the frame that paints them is
     /// being built, so a blocked UI thread cannot expire one before it is seen.
-    fn mark_rising_presented(&mut self, cx: &mut Context<Self>) {
+    fn mark_notice_banner_presented(&mut self, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
-        if self.transients.mark_rising_presented(now) {
+        if self.transients.mark_notice_banner_presented(now) {
             self.schedule_next_deadline(cx);
         }
     }
@@ -1247,6 +1326,9 @@ impl WorkspaceOverlayEntity {
 
     fn process_due_deadlines(&mut self, now: Instant) -> bool {
         let mut changed = self.transients.process_due_deadlines(now);
+        if changed {
+            self.clear_stale_notice_banner_close_hover();
+        }
         if self
             .zen_hint
             .as_ref()
@@ -1285,7 +1367,7 @@ impl WorkspaceOverlayEntity {
         card_host: Option<(&WorkspaceApp, WeakEntity<WorkspaceApp>)>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        self.mark_rising_presented(cx);
+        self.mark_notice_banner_presented(cx);
         let mut layers = Vec::new();
         layers.extend(self.transients.render_tooltip(tokens));
         if let Some(hint) = &self.zen_hint
@@ -1589,27 +1671,95 @@ fn invoke_notice_action(action: NoticeAction, window: &mut gpui::Window, cx: &mu
             workspace.open_appearance_settings(scheme, window, cx)
         }
         #[cfg(debug_assertions)]
-        NoticeActionTarget::Probe => workspace.send_rising_notice_probe(cx),
+        NoticeActionTarget::Probe => workspace.send_notice_banner_probe(cx),
     });
 }
 
-/// Rising notices aggregate consecutive duplicates, so the key covers the
+fn notice_banner_kind_from_variant(variant: TerminalNoticeVariant) -> NoticeBannerKind {
+    match variant {
+        TerminalNoticeVariant::Error => NoticeBannerKind::Error,
+        _ => NoticeBannerKind::Info,
+    }
+}
+
+fn notice_banner_content(notice: TerminalNotice) -> NoticeBannerContent {
+    let kind = notice_banner_kind_from_variant(notice.variant);
+    NoticeBannerContent {
+        title: notice.title,
+        description: notice.description,
+        status_text: notice.status_text,
+        progress: notice.progress,
+        kind,
+    }
+}
+
+fn notice_banner_message_content(message: NoticeBannerMessage) -> NoticeBannerContent {
+    let kind = notice_banner_kind_from_variant(message.variant);
+    NoticeBannerContent {
+        title: message.title,
+        description: message.description,
+        status_text: message.status_text,
+        progress: None,
+        kind,
+    }
+}
+
+/// Trim an optional field and drop it when only whitespace remains, so blank
+/// lines never reserve space in a banner.
+fn trim_or_clear(text: Option<String>) -> Option<String> {
+    text.map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+}
+
+/// Trim, drop blank optional fields, and redact banner text. A blank title
+/// would render an empty pill, so the intent is rejected instead of pushed.
+fn normalize_notice_banner_text(
+    title: String,
+    description: Option<String>,
+    status_text: Option<String>,
+) -> Option<(String, Option<String>, Option<String>)> {
+    let title = oxideterm_audit::redact_owned(title.trim().to_string());
+    if title.is_empty() {
+        return None;
+    }
+    let description = trim_or_clear(description).map(oxideterm_audit::redact_owned);
+    let status_text = trim_or_clear(status_text).map(oxideterm_audit::redact_owned);
+    Some((title, description, status_text))
+}
+
+fn clean_notice_banner_message(message: NoticeBannerMessage) -> Option<NoticeBannerMessage> {
+    let NoticeBannerMessage {
+        title,
+        description,
+        status_text,
+        variant,
+    } = message;
+    let (title, description, status_text) =
+        normalize_notice_banner_text(title, description, status_text)?;
+    Some(NoticeBannerMessage {
+        title,
+        description,
+        status_text,
+        variant,
+    })
+}
+
+/// Notice banners aggregate consecutive duplicates, so the key covers the
 /// stable identity fields plus the persistence mode: the same text sent with
 /// a different kind or a different `persistent` flag keeps its own row and its
 /// own count instead of reopening another kind's notice.
-fn rising_notice_key(
-    content: &RisingNoticeContent,
+fn notice_banner_key(
+    content: &NoticeBannerContent,
     persistent: bool,
     foreground: Option<u32>,
     action: Option<(&NoticeActionTarget, &str)>,
 ) -> String {
     format!(
-        "{:?}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}\u{1f}{:?}\u{1f}{:?}\u{1f}{}\u{1f}{}\u{1f}{}",
+        "{:?}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}\u{1f}{:?}\u{1f}{}\u{1f}{}\u{1f}{}",
         content.kind,
         content.title,
         content.description.as_deref().unwrap_or_default(),
         content.status_text.as_deref().unwrap_or_default(),
-        content.progress.map(f32::to_bits),
         persistent,
         foreground,
         action.is_some(),
@@ -2705,7 +2855,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn keyed_progress_upserts_a_persistent_rising_notice_by_key(cx: &mut TestAppContext) {
+    fn keyed_progress_upserts_a_persistent_notice_banner_by_key(cx: &mut TestAppContext) {
         let overlay = cx.new(|cx| WorkspaceOverlayEntity::new(Duration::ZERO, cx));
         let notice = |progress: f32| TerminalNotice {
             title: "Importing .oxide (plugin.test)".to_string(),
@@ -2714,15 +2864,19 @@ mod tests {
             progress: Some(progress),
             variant: TerminalNoticeVariant::Default,
         };
-        let first_id = overlay.update(cx, |overlay, cx| {
-            overlay.apply_intent(
-                WorkspaceOverlayIntent::RisingProgress {
-                    key: "plugin.test:import".to_string(),
-                    notice: notice(25.0),
+        let banner_progress =
+            |key: &str, notice: TerminalNotice| WorkspaceOverlayIntent::NoticeBannerProgress {
+                key: key.to_string(),
+                notice,
+                ttl: Duration::ZERO,
+                options: NoticeBannerProgressOptions {
+                    persistent: true,
+                    ..Default::default()
                 },
-                cx,
-            );
-            let views = overlay.transients.rising_notice_views();
+            };
+        let first_id = overlay.update(cx, |overlay, cx| {
+            overlay.apply_intent(banner_progress("plugin.test:import", notice(25.0)), cx);
+            let views = overlay.transients.notice_banner_views();
             assert_eq!(views.len(), 1);
             assert!(views[0].persistent);
             assert_eq!(views[0].progress, Some(25.0));
@@ -2731,14 +2885,8 @@ mod tests {
             views[0].id
         });
         let same_id = overlay.update(cx, |overlay, cx| {
-            overlay.apply_intent(
-                WorkspaceOverlayIntent::RisingProgress {
-                    key: "plugin.test:import".to_string(),
-                    notice: notice(60.0),
-                },
-                cx,
-            );
-            let views = overlay.transients.rising_notice_views();
+            overlay.apply_intent(banner_progress("plugin.test:import", notice(60.0)), cx);
+            let views = overlay.transients.notice_banner_views();
             assert_eq!(views.len(), 1);
             assert_eq!(views[0].id, first_id);
             assert_eq!(views[0].count, 1);
@@ -2749,20 +2897,14 @@ mod tests {
         assert_eq!(same_id, first_id);
         overlay.update(cx, |overlay, cx| {
             overlay.apply_intent(
-                WorkspaceOverlayIntent::DismissRisingProgress {
+                WorkspaceOverlayIntent::DismissNoticeBanner {
                     key: "plugin.test:import".to_string(),
                 },
                 cx,
             );
-            assert!(overlay.transients.rising_notice_views().is_empty());
-            overlay.apply_intent(
-                WorkspaceOverlayIntent::RisingProgress {
-                    key: "plugin.test:import".to_string(),
-                    notice: notice(80.0),
-                },
-                cx,
-            );
-            let views = overlay.transients.rising_notice_views();
+            assert!(overlay.transients.notice_banner_views().is_empty());
+            overlay.apply_intent(banner_progress("plugin.test:import", notice(80.0)), cx);
+            let views = overlay.transients.notice_banner_views();
             assert_eq!(views.len(), 1);
             assert_ne!(views[0].id, first_id);
             assert_eq!(views[0].progress, Some(80.0));
@@ -2772,41 +2914,42 @@ mod tests {
     }
 
     #[gpui::test]
-    fn rising_notice_key_includes_status_progress_foreground_and_action(cx: &mut TestAppContext) {
+    fn notice_banner_key_includes_status_foreground_and_action(cx: &mut TestAppContext) {
         let overlay = cx.new(|cx| WorkspaceOverlayEntity::new(Duration::ZERO, cx));
         overlay.update(cx, |overlay, cx| {
-            let notice = |status: &str, progress: f32| WorkspaceOverlayIntent::RisingNotice {
-                title: "Import".to_string(),
-                description: Some("Detail".to_string()),
-                status_text: Some(status.to_string()),
-                progress: Some(progress),
-                action: None,
-                kind: RisingNoticeKind::Info,
+            let notice = |status: &str| WorkspaceOverlayIntent::NoticeBanner {
+                notice: NoticeBannerMessage {
+                    title: "Import".to_string(),
+                    description: Some("Detail".to_string()),
+                    status_text: Some(status.to_string()),
+                    variant: TerminalNoticeVariant::Default,
+                },
                 ttl: Duration::from_secs(2),
-                foreground: None,
-                persistent: false,
-                flash: true,
+                options: NoticeBannerOptions {
+                    flash: true,
+                    ..Default::default()
+                },
             };
-            overlay.apply_intent(notice("25%", 25.0), cx);
-            overlay.apply_intent(notice("50%", 50.0), cx);
-            let views = overlay.transients.rising_notice_views();
+            overlay.apply_intent(notice("25%"), cx);
+            overlay.apply_intent(notice("50%"), cx);
+            let views = overlay.transients.notice_banner_views();
             assert_eq!(views.len(), 2);
             assert!(views.iter().all(|view| view.count == 1));
+            assert!(views.iter().all(|view| view.progress.is_none()));
             assert_eq!(views[1].status_text.as_deref(), Some("50%"));
-            assert_eq!(views[1].progress, Some(50.0));
 
-            let base = RisingNoticeContent {
+            let base = NoticeBannerContent {
                 title: "Progress".to_string(),
                 description: None,
                 status_text: Some("50%".to_string()),
-                progress: Some(50.0),
-                kind: RisingNoticeKind::Info,
+                progress: None,
+                kind: NoticeBannerKind::Info,
             };
-            let key = rising_notice_key(&base, false, None, None);
-            assert_ne!(key, rising_notice_key(&base, false, Some(0xff0000), None));
+            let key = notice_banner_key(&base, false, None, None);
+            assert_ne!(key, notice_banner_key(&base, false, Some(0xff0000), None));
             assert_ne!(
                 key,
-                rising_notice_key(
+                notice_banner_key(
                     &base,
                     false,
                     None,
@@ -2814,28 +2957,25 @@ mod tests {
                 )
             );
             assert_ne!(
-                rising_notice_key(
+                notice_banner_key(
                     &base,
                     false,
                     None,
                     Some((&NoticeActionTarget::Probe, "Retry"))
                 ),
-                rising_notice_key(
+                notice_banner_key(
                     &base,
                     false,
                     None,
                     Some((&NoticeActionTarget::Probe, "Close"))
                 )
             );
-            let mut progress = base.clone();
-            progress.progress = Some(75.0);
-            assert_ne!(key, rising_notice_key(&progress, false, None, None));
             let mut status = base.clone();
             status.status_text = Some("75%".to_string());
-            assert_ne!(key, rising_notice_key(&status, false, None, None));
+            assert_ne!(key, notice_banner_key(&status, false, None, None));
             let mut description = base.clone();
             description.description = Some("More".to_string());
-            assert_ne!(key, rising_notice_key(&description, false, None, None));
+            assert_ne!(key, notice_banner_key(&description, false, None, None));
         });
     }
 
@@ -2845,31 +2985,34 @@ mod tests {
     ) {
         let overlay = cx.new(|cx| {
             let mut overlay = WorkspaceOverlayEntity::new(Duration::from_millis(300), cx);
-            overlay.set_rising_exit_duration(Duration::from_millis(400));
+            overlay.set_notice_banner_exit_duration(Duration::from_millis(400));
             overlay
         });
         overlay.update(cx, |overlay, cx| {
             overlay.apply_intent(
-                WorkspaceOverlayIntent::RisingNotice {
-                    title: "Persistent notice".to_string(),
-                    description: Some("Detail".to_string()),
-                    status_text: Some("Working".to_string()),
-                    progress: Some(40.0),
-                    action: None,
-                    kind: RisingNoticeKind::Info,
+                WorkspaceOverlayIntent::NoticeBannerProgress {
+                    key: "persistent-progress".to_string(),
+                    notice: TerminalNotice {
+                        title: "Persistent notice".to_string(),
+                        description: Some("Detail".to_string()),
+                        status_text: Some("Working".to_string()),
+                        progress: Some(40.0),
+                        variant: TerminalNoticeVariant::Default,
+                    },
                     ttl: Duration::from_secs(60),
-                    foreground: None,
-                    persistent: true,
-                    flash: true,
+                    options: NoticeBannerProgressOptions {
+                        persistent: true,
+                        ..Default::default()
+                    },
                 },
                 cx,
             );
-            let id = overlay.transients.rising_notice_views()[0].id;
-            let view = &overlay.transients.rising_notice_views()[0];
+            let id = overlay.transients.notice_banner_views()[0].id;
+            let view = &overlay.transients.notice_banner_views()[0];
             assert_eq!(view.status_text.as_deref(), Some("Working"));
             assert_eq!(view.progress, Some(40.0));
-            overlay.dismiss_rising_notice(id, cx);
-            let views = overlay.transients.rising_notice_views();
+            overlay.dismiss_notice_banner(id, cx);
+            let views = overlay.transients.notice_banner_views();
             assert_eq!(views.len(), 1);
             assert_eq!(views[0].phase, ExitPhase::Exiting);
         });

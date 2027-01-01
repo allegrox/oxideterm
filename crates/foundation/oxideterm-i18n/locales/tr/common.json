@@ -266,14 +266,14 @@
     "status_connecting": "Bağlanıyor",
     "deleted": "Silindi",
     "probe": {
-      "rising_title": "Başlık",
-      "rising_description": "Açıklama",
-      "rising_status": "Durum",
-      "rising_progress": "İlerleme",
-      "rising_action": "Eylem düğmesi",
-      "rising_oxide_import": "Simüle .oxide içe aktarma",
-      "rising_oxide_export": "Simüle .oxide dışa aktarma",
-      "rising_oxide_preview": "Simüle .oxide önizleme"
+      "banner_title": "Başlık",
+      "banner_description": "Açıklama",
+      "banner_status": "Durum",
+      "banner_progress": "İlerleme",
+      "banner_action": "Eylem düğmesi",
+      "banner_oxide_import": "Simüle .oxide içe aktarma",
+      "banner_oxide_export": "Simüle .oxide dışa aktarma",
+      "banner_oxide_preview": "Simüle .oxide önizleme"
     }
   },
   "topology": {

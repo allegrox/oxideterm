@@ -259,14 +259,14 @@
     "yes": "はい",
     "status_connecting": "接続中",
     "probe": {
-      "rising_title": "タイトル",
-      "rising_description": "説明",
-      "rising_status": "ステータス",
-      "rising_progress": "進捗",
-      "rising_action": "アクションボタン",
-      "rising_oxide_import": ".oxide インポートをシミュレート",
-      "rising_oxide_export": ".oxide エクスポートをシミュレート",
-      "rising_oxide_preview": ".oxide インポートプレビューをシミュレート"
+      "banner_title": "タイトル",
+      "banner_description": "説明",
+      "banner_status": "ステータス",
+      "banner_progress": "進捗",
+      "banner_action": "アクションボタン",
+      "banner_oxide_import": ".oxide インポートをシミュレート",
+      "banner_oxide_export": ".oxide エクスポートをシミュレート",
+      "banner_oxide_preview": ".oxide インポートプレビューをシミュレート"
     }
   },
   "topology": {

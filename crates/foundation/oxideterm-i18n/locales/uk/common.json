@@ -272,14 +272,14 @@
     "status_connecting": "Підключення",
     "deleted": "Видалено",
     "probe": {
-      "rising_title": "Заголовок",
-      "rising_description": "Опис",
-      "rising_status": "Статус",
-      "rising_progress": "Прогрес",
-      "rising_action": "Кнопка дії",
-      "rising_oxide_import": "Симулювати імпорт .oxide",
-      "rising_oxide_export": "Симулювати експорт .oxide",
-      "rising_oxide_preview": "Симулювати попередній перегляд .oxide"
+      "banner_title": "Заголовок",
+      "banner_description": "Опис",
+      "banner_status": "Статус",
+      "banner_progress": "Прогрес",
+      "banner_action": "Кнопка дії",
+      "banner_oxide_import": "Симулювати імпорт .oxide",
+      "banner_oxide_export": "Симулювати експорт .oxide",
+      "banner_oxide_preview": "Симулювати попередній перегляд .oxide"
     }
   },
   "topology": {

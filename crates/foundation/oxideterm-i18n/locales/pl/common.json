@@ -272,14 +272,14 @@
     "status_connecting": "Łączenie",
     "deleted": "Usunięto",
     "probe": {
-      "rising_title": "Tytuł",
-      "rising_description": "Opis",
-      "rising_status": "Status",
-      "rising_progress": "Postęp",
-      "rising_action": "Przycisk akcji",
-      "rising_oxide_import": "Symuluj import .oxide",
-      "rising_oxide_export": "Symuluj eksport .oxide",
-      "rising_oxide_preview": "Symuluj podgląd .oxide"
+      "banner_title": "Tytuł",
+      "banner_description": "Opis",
+      "banner_status": "Status",
+      "banner_progress": "Postęp",
+      "banner_action": "Przycisk akcji",
+      "banner_oxide_import": "Symuluj import .oxide",
+      "banner_oxide_export": "Symuluj eksport .oxide",
+      "banner_oxide_preview": "Symuluj podgląd .oxide"
     }
   },
   "topology": {

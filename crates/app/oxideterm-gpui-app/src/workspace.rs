@@ -40,13 +40,13 @@ mod plugin_discovery;
 mod plugin_lifecycle;
 mod plugin_manager;
 use oxideterm_gpui_plugins::preview as plugin_preview;
+#[cfg(debug_assertions)]
+mod notice_banner_probe;
 mod plugin_toolbar;
 mod plugin_ui;
 mod public_mcp;
 mod quick_commands;
 mod remote_desktop;
-#[cfg(debug_assertions)]
-mod rising_notice_probe;
 use oxideterm_gpui_ssh_runtime::runtime as runtime_entity;
 mod root {
     pub(super) mod background;
@@ -146,7 +146,6 @@ use oxideterm_gpui_terminal::{
     TerminalUiPreferenceOverrides, TerminalUiPreferences, TerminalUiTheme,
     TerminalWorkingDirectorySource, prune_terminal_session_logs,
 };
-use oxideterm_gpui_ui::rising_notice::RisingNoticeKind;
 use oxideterm_gpui_ui::scroll::ScrollableElement;
 use oxideterm_gpui_ui::{
     ConfirmDialogAction, ConfirmDialogVariant, ConfirmDialogView, checkbox,
@@ -403,7 +402,7 @@ pub(crate) struct WorkspaceApp {
     tab_context_menu: Option<(TabId, Entity<oxideterm_gpui_shell::tabs::menu::TabMenu>)>,
     tab_rename_dialog: Option<TabRenameDialog>,
     #[cfg(debug_assertions)]
-    rising_notice_probe: rising_notice_probe::RisingNoticeProbe,
+    notice_banner_probe: notice_banner_probe::NoticeBannerProbe,
     detached_tab_return_drag: Option<DetachedTabReturnDrag>,
     detached_tab_return_handoff: Option<DetachedTabReturnHandoff>,
     next_tab_window_handoff_generation: u64,
@@ -513,7 +512,7 @@ pub(crate) struct WorkspaceApp {
     /// notice renderer inverts that group's selected span briefly to confirm
     /// the copy. Only groups of queued notices are ever recorded, so a stale
     /// tuple can neither match a rendered group nor force a repaint.
-    rising_notice_copy_pulse: Option<(u64, std::time::Instant)>,
+    notice_banner_copy_pulse: Option<(u64, std::time::Instant)>,
     selectable_text_scroll: oxideterm_gpui_ui::text_selection::drag::DragScroll,
     mermaid_zoom: Option<MermaidZoomState>,
     ime_marked_text: Option<ime::WorkspaceImeMarkedText>,

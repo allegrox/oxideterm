@@ -6,11 +6,14 @@ use oxideterm_gpui_ui::WORKSPACE_STATUS_BAR_HEIGHT;
 use oxideterm_gpui_ui::button::{ButtonTone, button};
 use oxideterm_gpui_ui::checkbox;
 use oxideterm_gpui_ui::text_input::TextInputView;
-use oxideterm_gpui_ui::{RisingNoticeKind, rising_notice_icon};
+use oxideterm_gpui_ui::{NoticeBannerKind, notice_banner_icon};
 
 use super::WorkspaceApp;
 use super::ime::WorkspaceImeTarget;
-use super::overlay::{NoticeAction, NoticeActionTarget, WorkspaceOverlayIntent};
+use super::overlay::{
+    NoticeAction, NoticeActionTarget, NoticeBannerMessage, NoticeBannerOptions,
+    NoticeBannerProgressOptions, WorkspaceOverlayIntent,
+};
 
 const PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 const PROBE_WIDTH: f32 = 520.0;
@@ -37,9 +40,9 @@ impl OxideSimulationKind {
 
     fn title_key(self) -> &'static str {
         match self {
-            Self::Import => "common.probe.rising_oxide_import",
-            Self::Export => "common.probe.rising_oxide_export",
-            Self::Preview => "common.probe.rising_oxide_preview",
+            Self::Import => "common.probe.banner_oxide_import",
+            Self::Export => "common.probe.banner_oxide_export",
+            Self::Preview => "common.probe.banner_oxide_preview",
         }
     }
 
@@ -52,27 +55,27 @@ impl OxideSimulationKind {
     }
 }
 
-/// Temporary debug entry that feeds the rising-notice queue with typed title
+/// Temporary debug entry that feeds the notice-banner queue with typed title
 /// and description text so severity, aggregation, persistence, and width
 /// behavior can be exercised without real triggers.
-pub(in crate::workspace) struct RisingNoticeProbe {
+pub(in crate::workspace) struct NoticeBannerProbe {
     pub(in crate::workspace) title: String,
     pub(in crate::workspace) description: String,
     pub(in crate::workspace) status_text: String,
-    pub(in crate::workspace) kind: RisingNoticeKind,
+    pub(in crate::workspace) kind: NoticeBannerKind,
     pub(in crate::workspace) persistent: bool,
     pub(in crate::workspace) show_progress: bool,
     pub(in crate::workspace) show_action: bool,
     oxide_tasks: HashMap<String, Task<()>>,
 }
 
-impl Default for RisingNoticeProbe {
+impl Default for NoticeBannerProbe {
     fn default() -> Self {
         Self {
             title: String::new(),
             description: String::new(),
             status_text: String::new(),
-            kind: RisingNoticeKind::Info,
+            kind: NoticeBannerKind::Info,
             persistent: false,
             show_progress: false,
             show_action: false,
@@ -83,7 +86,7 @@ impl Default for RisingNoticeProbe {
 
 #[cfg(debug_assertions)]
 impl WorkspaceApp {
-    fn rising_notice_probe_input<'a>(
+    fn notice_banner_probe_input<'a>(
         &'a self,
         target: WorkspaceImeTarget,
         value: &'a str,
@@ -103,22 +106,22 @@ impl WorkspaceApp {
         }
     }
 
-    pub(in crate::workspace) fn render_rising_notice_probe(
+    pub(in crate::workspace) fn render_notice_banner_probe(
         &self,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = &self.tokens;
-        let title_target = WorkspaceImeTarget::RisingNoticeProbeTitle;
-        let description_target = WorkspaceImeTarget::RisingNoticeProbeDescription;
-        let status_target = WorkspaceImeTarget::RisingNoticeProbeStatus;
+        let title_target = WorkspaceImeTarget::NoticeBannerProbeTitle;
+        let description_target = WorkspaceImeTarget::NoticeBannerProbeDescription;
+        let status_target = WorkspaceImeTarget::NoticeBannerProbeStatus;
         let title_input = self.text_input_with_workspace_ime(
             title_target,
             self.workspace_text_input(
                 title_target,
-                self.rising_notice_probe_input(
+                self.notice_banner_probe_input(
                     title_target,
-                    self.rising_notice_probe.title.as_str(),
-                    self.i18n.t("common.probe.rising_title").to_string(),
+                    self.notice_banner_probe.title.as_str(),
+                    self.i18n.t("common.probe.banner_title").to_string(),
                     cx,
                 ),
             )
@@ -130,10 +133,10 @@ impl WorkspaceApp {
             description_target,
             self.workspace_text_input(
                 description_target,
-                self.rising_notice_probe_input(
+                self.notice_banner_probe_input(
                     description_target,
-                    self.rising_notice_probe.description.as_str(),
-                    self.i18n.t("common.probe.rising_description").to_string(),
+                    self.notice_banner_probe.description.as_str(),
+                    self.i18n.t("common.probe.banner_description").to_string(),
                     cx,
                 ),
             )
@@ -145,10 +148,10 @@ impl WorkspaceApp {
             status_target,
             self.workspace_text_input(
                 status_target,
-                self.rising_notice_probe_input(
+                self.notice_banner_probe_input(
                     status_target,
-                    self.rising_notice_probe.status_text.as_str(),
-                    self.i18n.t("common.probe.rising_status").to_string(),
+                    self.notice_banner_probe.status_text.as_str(),
+                    self.i18n.t("common.probe.banner_status").to_string(),
                     cx,
                 ),
             )
@@ -164,16 +167,16 @@ impl WorkspaceApp {
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
-                this.send_rising_notice_probe(cx);
+                this.send_notice_banner_probe(cx);
                 cx.stop_propagation();
             }),
         );
         let probe = cx.weak_entity();
-        let chips = [RisingNoticeKind::Info, RisingNoticeKind::Error]
+        let chips = [NoticeBannerKind::Info, NoticeBannerKind::Error]
             .into_iter()
             .map(|kind| {
                 let probe = probe.clone();
-                let selected = self.rising_notice_probe.kind == kind;
+                let selected = self.notice_banner_probe.kind == kind;
                 div()
                     .flex_none()
                     .flex()
@@ -188,10 +191,10 @@ impl WorkspaceApp {
                         rgba((tokens.ui.border << 8) | 0x80)
                     })
                     .cursor_pointer()
-                    .child(rising_notice_icon(tokens, kind))
+                    .child(notice_banner_icon(tokens, kind))
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         let _ = probe.update(cx, |this, cx| {
-                            this.rising_notice_probe.kind = kind;
+                            this.notice_banner_probe.kind = kind;
                             cx.notify();
                         });
                         cx.stop_propagation();
@@ -199,42 +202,42 @@ impl WorkspaceApp {
             });
         let persistent = checkbox(
             tokens,
-            "rising-notice-probe-persistent",
+            "notice-banner-probe-persistent",
             self.i18n.t("common.actions.keep_open").to_string(),
-            self.rising_notice_probe.persistent,
+            self.notice_banner_probe.persistent,
         )
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
-                this.rising_notice_probe.persistent = !this.rising_notice_probe.persistent;
+                this.notice_banner_probe.persistent = !this.notice_banner_probe.persistent;
                 cx.notify();
                 cx.stop_propagation();
             }),
         );
         let progress = checkbox(
             tokens,
-            "rising-notice-probe-progress",
-            self.i18n.t("common.probe.rising_progress").to_string(),
-            self.rising_notice_probe.show_progress,
+            "notice-banner-probe-progress",
+            self.i18n.t("common.probe.banner_progress").to_string(),
+            self.notice_banner_probe.show_progress,
         )
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
-                this.rising_notice_probe.show_progress = !this.rising_notice_probe.show_progress;
+                this.notice_banner_probe.show_progress = !this.notice_banner_probe.show_progress;
                 cx.notify();
                 cx.stop_propagation();
             }),
         );
         let action = checkbox(
             tokens,
-            "rising-notice-probe-action",
-            self.i18n.t("common.probe.rising_action").to_string(),
-            self.rising_notice_probe.show_action,
+            "notice-banner-probe-action",
+            self.i18n.t("common.probe.banner_action").to_string(),
+            self.notice_banner_probe.show_action,
         )
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
-                this.rising_notice_probe.show_action = !this.rising_notice_probe.show_action;
+                this.notice_banner_probe.show_action = !this.notice_banner_probe.show_action;
                 cx.notify();
                 cx.stop_propagation();
             }),
@@ -284,15 +287,15 @@ impl WorkspaceApp {
                         [
                             (
                                 OxideSimulationKind::Import,
-                                "common.probe.rising_oxide_import",
+                                "common.probe.banner_oxide_import",
                             ),
                             (
                                 OxideSimulationKind::Export,
-                                "common.probe.rising_oxide_export",
+                                "common.probe.banner_oxide_export",
                             ),
                             (
                                 OxideSimulationKind::Preview,
-                                "common.probe.rising_oxide_preview",
+                                "common.probe.banner_oxide_preview",
                             ),
                         ]
                         .into_iter()
@@ -301,7 +304,7 @@ impl WorkspaceApp {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
-                                        this.start_rising_notice_oxide_simulation(kind, cx);
+                                        this.start_notice_banner_oxide_simulation(kind, cx);
                                         cx.stop_propagation();
                                     }),
                                 )
@@ -311,7 +314,7 @@ impl WorkspaceApp {
             .into_any_element()
     }
 
-    fn start_rising_notice_oxide_simulation(
+    fn start_notice_banner_oxide_simulation(
         &mut self,
         kind: OxideSimulationKind,
         cx: &mut Context<Self>,
@@ -334,7 +337,7 @@ impl WorkspaceApp {
                 let applied = weak
                     .update(cx, |this, cx| {
                         if !this
-                            .rising_notice_probe
+                            .notice_banner_probe
                             .oxide_tasks
                             .contains_key(&spawn_key)
                         {
@@ -348,9 +351,14 @@ impl WorkspaceApp {
                             variant: TerminalNoticeVariant::Default,
                         };
                         this.apply_workspace_overlay_intent(
-                            WorkspaceOverlayIntent::RisingProgress {
+                            WorkspaceOverlayIntent::NoticeBannerProgress {
                                 key: spawn_key.clone(),
                                 notice,
+                                ttl: std::time::Duration::ZERO,
+                                options: NoticeBannerProgressOptions {
+                                    persistent: true,
+                                    ..Default::default()
+                                },
                             },
                             cx,
                         );
@@ -364,13 +372,13 @@ impl WorkspaceApp {
             Timer::after(OXIDE_SIMULATION_DONE_HOLD).await;
             let _ = weak.update(cx, |this, cx| {
                 if this
-                    .rising_notice_probe
+                    .notice_banner_probe
                     .oxide_tasks
                     .remove(&spawn_key)
                     .is_some()
                 {
                     this.apply_workspace_overlay_intent(
-                        WorkspaceOverlayIntent::DismissRisingProgress {
+                        WorkspaceOverlayIntent::DismissNoticeBanner {
                             key: spawn_key.clone(),
                         },
                         cx,
@@ -378,34 +386,64 @@ impl WorkspaceApp {
                 }
             });
         });
-        self.rising_notice_probe.oxide_tasks.insert(key, task);
+        self.notice_banner_probe.oxide_tasks.insert(key, task);
     }
 
-    pub(in crate::workspace) fn send_rising_notice_probe(&mut self, cx: &mut Context<Self>) {
-        let title = self.rising_notice_probe.title.trim().to_string();
+    pub(in crate::workspace) fn send_notice_banner_probe(&mut self, cx: &mut Context<Self>) {
+        let title = self.notice_banner_probe.title.trim().to_string();
         if title.is_empty() {
             return;
         }
-        let description = self.rising_notice_probe.description.trim().to_string();
-        let status_text = self.rising_notice_probe.status_text.trim().to_string();
-        let action = self.rising_notice_probe.show_action.then(|| NoticeAction {
+        let description = self.notice_banner_probe.description.trim().to_string();
+        let status_text = self.notice_banner_probe.status_text.trim().to_string();
+        let action = self.notice_banner_probe.show_action.then(|| NoticeAction {
             target: NoticeActionTarget::Probe,
             label: self.i18n.t("common.actions.retry").to_string(),
             workspace: cx.weak_entity(),
         });
+        let variant = match self.notice_banner_probe.kind {
+            NoticeBannerKind::Info => TerminalNoticeVariant::Default,
+            NoticeBannerKind::Error => TerminalNoticeVariant::Error,
+        };
         // The probe keeps its drafts so repeated sends can be compared.
+        if self.notice_banner_probe.show_progress {
+            let key = format!("probe:progress:{title}");
+            self.apply_workspace_overlay_intent(
+                WorkspaceOverlayIntent::NoticeBannerProgress {
+                    key,
+                    notice: TerminalNotice {
+                        title,
+                        description: (!description.is_empty()).then_some(description),
+                        status_text: (!status_text.is_empty()).then_some(status_text),
+                        progress: Some(60.0),
+                        variant,
+                    },
+                    ttl: PROBE_TTL,
+                    options: NoticeBannerProgressOptions {
+                        action,
+                        foreground: None,
+                        persistent: self.notice_banner_probe.persistent,
+                    },
+                },
+                cx,
+            );
+            return;
+        }
         self.apply_workspace_overlay_intent(
-            WorkspaceOverlayIntent::RisingNotice {
-                title,
-                description: (!description.is_empty()).then_some(description),
-                status_text: (!status_text.is_empty()).then_some(status_text),
-                progress: self.rising_notice_probe.show_progress.then_some(60.0),
-                action,
-                kind: self.rising_notice_probe.kind,
+            WorkspaceOverlayIntent::NoticeBanner {
+                notice: NoticeBannerMessage {
+                    title,
+                    description: (!description.is_empty()).then_some(description),
+                    status_text: (!status_text.is_empty()).then_some(status_text),
+                    variant,
+                },
                 ttl: PROBE_TTL,
-                foreground: None,
-                persistent: self.rising_notice_probe.persistent,
-                flash: true,
+                options: NoticeBannerOptions {
+                    action,
+                    persistent: self.notice_banner_probe.persistent,
+                    flash: true,
+                    ..Default::default()
+                },
             },
             cx,
         );

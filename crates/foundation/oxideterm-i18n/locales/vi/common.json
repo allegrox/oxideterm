@@ -259,14 +259,14 @@
     "yes": "Có",
     "status_connecting": "Đang kết nối",
     "probe": {
-      "rising_title": "Tiêu đề",
-      "rising_description": "Mô tả",
-      "rising_status": "Trạng thái",
-      "rising_progress": "Tiến độ",
-      "rising_action": "Nút hành động",
-      "rising_oxide_import": "Mô phỏng nhập .oxide",
-      "rising_oxide_export": "Mô phỏng xuất .oxide",
-      "rising_oxide_preview": "Mô phỏng xem trước nhập .oxide"
+      "banner_title": "Tiêu đề",
+      "banner_description": "Mô tả",
+      "banner_status": "Trạng thái",
+      "banner_progress": "Tiến độ",
+      "banner_action": "Nút hành động",
+      "banner_oxide_import": "Mô phỏng nhập .oxide",
+      "banner_oxide_export": "Mô phỏng xuất .oxide",
+      "banner_oxide_preview": "Mô phỏng xem trước nhập .oxide"
     }
   },
   "topology": {

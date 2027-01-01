@@ -5,7 +5,7 @@ use gpui::{
 };
 use oxideterm_gpui_ui::{
     motion::{ExitPhase, ExitPresence},
-    rising_notice::{PERSISTENT_NOTICE_LIMIT, RisingNoticeKind},
+    notice_banner::{NoticeBannerKind, PERSISTENT_NOTICE_LIMIT},
     toast::{ToastVariant, ToastView, toast_close},
     toaster::toaster,
     tooltip::tooltip_surface,
@@ -99,7 +99,7 @@ pub const TOOLTIP_SWITCH_ROW_TOLERANCE: f32 = 12.0;
 pub const TOOLTIP_SWITCH_MAX_DISTANCE: f32 = 96.0;
 /// Persistent notices stay until closed, so the stack caps them at three and
 /// evicts the oldest persistent notice when a fourth arrives.
-pub const RISING_NOTICE_PERSISTENT_LIMIT: usize = PERSISTENT_NOTICE_LIMIT;
+pub const NOTICE_BANNER_PERSISTENT_LIMIT: usize = PERSISTENT_NOTICE_LIMIT;
 #[derive(Clone, Debug)]
 pub struct OverlayToast<N, A> {
     id: u64,
@@ -111,10 +111,10 @@ pub struct OverlayToast<N, A> {
     presence: ExitPresence,
 }
 #[derive(Clone, Debug)]
-struct RisingNoticeEntry<A> {
+struct NoticeBannerEntry<A> {
     id: u64,
     key: String,
-    content: RisingNoticeContent,
+    content: NoticeBannerContent,
     action: Option<A>,
     count: u32,
     foreground: Option<u32>,
@@ -129,14 +129,14 @@ struct RisingNoticeEntry<A> {
     hovered: bool,
 }
 #[derive(Clone, Debug, PartialEq)]
-pub struct RisingNoticeContent {
+pub struct NoticeBannerContent {
     pub title: String,
     pub description: Option<String>,
     pub status_text: Option<String>,
     pub progress: Option<f32>,
-    pub kind: RisingNoticeKind,
+    pub kind: NoticeBannerKind,
 }
-pub struct RisingNoticeViewData<A> {
+pub struct NoticeBannerViewData<A> {
     pub id: u64,
     pub phase: ExitPhase,
     pub count: u32,
@@ -145,7 +145,7 @@ pub struct RisingNoticeViewData<A> {
     pub description: Option<String>,
     pub status_text: Option<String>,
     pub progress: Option<f32>,
-    pub kind: RisingNoticeKind,
+    pub kind: NoticeBannerKind,
     pub foreground: Option<u32>,
     pub hovered: bool,
     pub persistent: bool,
@@ -197,16 +197,16 @@ struct WorkspaceTooltipPending {
 }
 pub struct TransientOverlays<N, A> {
     pub control_exit_duration: Duration,
-    /// Rising notices drift for much longer than control surfaces; keep their
+    /// Notice banners drift for much longer than control surfaces; keep their
     /// removal deadline separate so the queue is not cut mid-flight. Zero
     /// until the host configures it: an exit before that removes instantly
     /// instead of cutting a longer animation short.
-    rising_exit_duration: Duration,
+    notice_banner_exit_duration: Duration,
     next_toast_id: u64,
     toast_deadline: Option<Instant>,
     pub standard_toasts: Vec<OverlayToast<N, A>>,
     plugin_progress_toasts: HashMap<String, OverlayToast<N, A>>,
-    rising_notices: Vec<RisingNoticeEntry<A>>,
+    notice_banners: Vec<NoticeBannerEntry<A>>,
     pub tooltip: Option<WorkspaceTooltip>,
     tooltip_pending: Option<WorkspaceTooltipPending>,
     tooltip_generation: u64,
@@ -217,12 +217,12 @@ impl<N, A> TransientOverlays<N, A> {
     pub fn new(control_exit_duration: Duration) -> Self {
         Self {
             control_exit_duration,
-            rising_exit_duration: Duration::ZERO,
+            notice_banner_exit_duration: Duration::ZERO,
             next_toast_id: 1,
             toast_deadline: None,
             standard_toasts: Vec::new(),
             plugin_progress_toasts: HashMap::new(),
-            rising_notices: Vec::new(),
+            notice_banners: Vec::new(),
             tooltip: None,
             tooltip_pending: None,
             tooltip_generation: 0,
@@ -230,8 +230,8 @@ impl<N, A> TransientOverlays<N, A> {
             suppressed_tooltip_id: None,
         }
     }
-    pub fn set_rising_exit_duration(&mut self, duration: Duration) {
-        self.rising_exit_duration = duration;
+    pub fn set_notice_banner_exit_duration(&mut self, duration: Duration) {
+        self.notice_banner_exit_duration = duration;
     }
 
     pub fn set_exit_duration(&mut self, duration: Duration) -> bool {
@@ -291,11 +291,11 @@ impl<N, A> TransientOverlays<N, A> {
     /// Push a notice into the top-center stack. Consecutive identical visible
     /// notices aggregate their counter; a new row otherwise appends to the
     /// bottom. Persistent rows never expire and are capped at
-    /// `RISING_NOTICE_PERSISTENT_LIMIT`.
-    pub fn push_rising_notice(
+    /// `NOTICE_BANNER_PERSISTENT_LIMIT`.
+    pub fn push_notice_banner(
         &mut self,
         key: String,
-        content: RisingNoticeContent,
+        content: NoticeBannerContent,
         foreground: Option<u32>,
         action: Option<A>,
         persistent: bool,
@@ -303,29 +303,30 @@ impl<N, A> TransientOverlays<N, A> {
         ttl: Duration,
         now: Instant,
     ) {
-        if let Some(entry) = self.rising_notices.last_mut()
+        if let Some(entry) = self.notice_banners.last_mut()
             && entry.key == key
             && entry.content == content
             && entry.foreground == foreground
             && entry.persistent == persistent
             && entry.presence.phase() == ExitPhase::Visible
         {
-            entry.content = content;
-            entry.action = action;
-            entry.foreground = foreground;
             entry.count = entry.count.saturating_add(1);
             entry.generation = entry.generation.wrapping_add(1);
-            entry.flash = flash;
+            // A duplicate that arrives before the first paint must not cause
+            // the initial appearance to flash; only presented rows replay it.
+            entry.flash = flash && entry.presented;
             if !persistent {
                 entry.ttl = ttl;
-                if !entry.hovered {
+                // Only a presented row owns a running dwell clock; renewing an
+                // unpresented one would arm expiry before its first paint.
+                if !entry.hovered && entry.presented {
                     entry.expires_at = Some(now + ttl);
                 }
             }
             return;
         }
         let id = self.alloc_id();
-        self.rising_notices.push(RisingNoticeEntry {
+        self.notice_banners.push(NoticeBannerEntry {
             id,
             key,
             content,
@@ -335,7 +336,9 @@ impl<N, A> TransientOverlays<N, A> {
             persistent,
             flash,
             ttl,
-            expires_at: (!persistent).then(|| now + ttl),
+            // The dwell clock starts at the first painted frame, so an
+            // unpresented row must never carry an armed expiry.
+            expires_at: None,
             remove_at: None,
             presence: ExitPresence::visible(),
             presented: false,
@@ -345,41 +348,43 @@ impl<N, A> TransientOverlays<N, A> {
         self.enforce_persistent_limit(now);
     }
 
-    /// Update an existing visible rising notice by key, keeping its id and
+    /// Update an existing visible notice banner by key, keeping its id and
     /// aggregation count intact for continuous progress rendering. If the
-    /// previous notice was closed or evicted, a fresh entry is created.
-    pub fn upsert_rising_notice(
+    /// previous notice was closed or evicted, a fresh entry is created. The
+    /// persistence type is fixed at creation: `persistent` only applies to the
+    /// fresh entry and never converts an existing row.
+    pub fn upsert_notice_banner(
         &mut self,
         key: String,
-        content: RisingNoticeContent,
+        content: NoticeBannerContent,
         foreground: Option<u32>,
         action: Option<A>,
         persistent: bool,
         ttl: Duration,
         now: Instant,
     ) -> u64 {
-        if let Some(entry) = self
-            .rising_notices
-            .iter_mut()
-            .rev()
-            .find(|entry| entry.key == key && entry.presence.phase() == ExitPhase::Visible)
+        if let Some(index) = self
+            .notice_banners
+            .iter()
+            .rposition(|entry| entry.key == key && entry.presence.phase() == ExitPhase::Visible)
         {
+            let entry = &mut self.notice_banners[index];
             entry.content = content;
             entry.action = action;
             entry.foreground = foreground;
-            entry.persistent = persistent;
             entry.ttl = ttl;
             entry.flash = false;
             entry.remove_at = None;
-            entry.expires_at = (!persistent).then(|| now + ttl);
+            entry.expires_at =
+                (!entry.persistent && !entry.hovered && entry.presented).then(|| now + ttl);
             return entry.id;
         }
         // A closing ghost for the same key must not block a fresh progress
         // notice; replace it instead of leaving a stale row behind.
-        self.rising_notices
+        self.notice_banners
             .retain(|entry| !(entry.key == key && entry.presence.phase() == ExitPhase::Exiting));
         let id = self.alloc_id();
-        self.rising_notices.push(RisingNoticeEntry {
+        self.notice_banners.push(NoticeBannerEntry {
             id,
             key,
             content,
@@ -389,7 +394,9 @@ impl<N, A> TransientOverlays<N, A> {
             persistent,
             flash: false,
             ttl,
-            expires_at: (!persistent).then(|| now + ttl),
+            // The dwell clock starts at the first painted frame, so an
+            // unpresented row must never carry an armed expiry.
+            expires_at: None,
             remove_at: None,
             presence: ExitPresence::visible(),
             presented: false,
@@ -400,10 +407,10 @@ impl<N, A> TransientOverlays<N, A> {
         id
     }
 
-    /// Begin exiting the visible rising notice registered under `key`.
-    pub fn begin_rising_exit_by_key(&mut self, key: &str, now: Instant) -> bool {
+    /// Begin exiting the visible notice banner registered under `key`.
+    pub fn begin_notice_banner_exit_by_key(&mut self, key: &str, now: Instant) -> bool {
         let Some(id) = self
-            .rising_notices
+            .notice_banners
             .iter()
             .rev()
             .find(|entry| entry.key == key && entry.presence.phase() == ExitPhase::Visible)
@@ -411,26 +418,26 @@ impl<N, A> TransientOverlays<N, A> {
         else {
             return false;
         };
-        self.begin_rising_exit(id, now)
+        self.begin_notice_banner_exit(id, now)
     }
 
     fn enforce_persistent_limit(&mut self, now: Instant) {
         while self
-            .rising_notices
+            .notice_banners
             .iter()
             .filter(|entry| entry.persistent && entry.presence.phase() == ExitPhase::Visible)
             .count()
-            > RISING_NOTICE_PERSISTENT_LIMIT
+            > NOTICE_BANNER_PERSISTENT_LIMIT
         {
             let Some(oldest) = self
-                .rising_notices
+                .notice_banners
                 .iter()
                 .find(|entry| entry.persistent && entry.presence.phase() == ExitPhase::Visible)
                 .map(|entry| entry.id)
             else {
                 break;
             };
-            if !self.begin_rising_exit(oldest, now) {
+            if !self.begin_notice_banner_exit(oldest, now) {
                 break;
             }
         }
@@ -650,28 +657,32 @@ impl<N, A> TransientOverlays<N, A> {
         true
     }
 
-    pub fn rising_notice_views(&self) -> Vec<RisingNoticeViewData<A>>
+    pub fn notice_banner_views(&self) -> Vec<NoticeBannerViewData<A>>
     where
         A: Clone,
     {
-        self.rising_notices
+        self.notice_banners
             .iter()
             .map(|entry| {
-                let RisingNoticeContent {
+                let NoticeBannerContent {
                     title,
                     description,
                     status_text,
                     progress,
                     kind,
                 } = &entry.content;
-                RisingNoticeViewData {
+                NoticeBannerViewData {
                     id: entry.id,
                     phase: entry.presence.phase(),
                     count: entry.count,
                     generation: entry.generation,
-                    title: title.clone(),
-                    description: description.clone(),
-                    status_text: status_text.clone(),
+                    title: oxideterm_gpui_ui::mask_if_privacy_text(title),
+                    description: description
+                        .as_deref()
+                        .map(oxideterm_gpui_ui::mask_if_privacy_text),
+                    status_text: status_text
+                        .as_deref()
+                        .map(oxideterm_gpui_ui::mask_if_privacy_text),
                     progress: *progress,
                     kind: *kind,
                     foreground: entry.foreground,
@@ -689,11 +700,13 @@ impl<N, A> TransientOverlays<N, A> {
 
     /// ElMessage pauses a transient notice's close timer while hovered and
     /// restarts the full duration when the pointer leaves.
-    pub fn set_rising_hovered(&mut self, id: u64, hovered: bool, now: Instant) -> bool {
-        let Some(entry) = self.rising_notices.iter_mut().find(|entry| entry.id == id) else {
+    pub fn set_notice_banner_hovered(&mut self, id: u64, hovered: bool, now: Instant) -> bool {
+        let Some(entry) = self.notice_banners.iter_mut().find(|entry| entry.id == id) else {
             return false;
         };
-        if entry.hovered == hovered {
+        // Persistent rows never expire and always show their close affordance;
+        // row hover has no effect on them and should not trigger a redraw.
+        if entry.persistent || entry.hovered == hovered {
             return false;
         }
         entry.hovered = hovered;
@@ -707,44 +720,44 @@ impl<N, A> TransientOverlays<N, A> {
         true
     }
 
-    pub fn begin_rising_exit(&mut self, id: u64, now: Instant) -> bool {
-        let Some(index) = self.rising_notices.iter().position(|entry| entry.id == id) else {
+    pub fn begin_notice_banner_exit(&mut self, id: u64, now: Instant) -> bool {
+        let Some(index) = self.notice_banners.iter().position(|entry| entry.id == id) else {
             return false;
         };
-        if self.rising_notices[index].presence.begin_exit().is_none() {
+        if self.notice_banners[index].presence.begin_exit().is_none() {
             return false;
         }
-        self.rising_notices[index].hovered = false;
-        if self.rising_exit_duration.is_zero() {
-            self.rising_notices.remove(index);
+        self.notice_banners[index].hovered = false;
+        if self.notice_banner_exit_duration.is_zero() {
+            self.notice_banners.remove(index);
         } else {
-            self.rising_notices[index].remove_at = Some(now + self.rising_exit_duration);
+            self.notice_banners[index].remove_at = Some(now + self.notice_banner_exit_duration);
         }
         true
     }
 
-    pub fn remove_rising_notice(&mut self, id: u64) -> bool {
-        let count = self.rising_notices.len();
-        self.rising_notices.retain(|entry| entry.id != id);
-        count != self.rising_notices.len()
+    /// Whether a banner with this id is currently visible. Cheaper than
+    /// building full [`Self::notice_banner_views`] for a single id check.
+    pub fn notice_banner_visible(&self, id: u64) -> bool {
+        self.notice_banners
+            .iter()
+            .any(|entry| entry.id == id && entry.presence.phase() == ExitPhase::Visible)
     }
 
     /// Start each transient's dwell clock on the first painted frame. A
-    /// persistent row never auto-expires, so its expiry stays unset.
-    pub fn mark_rising_presented(&mut self, now: Instant) -> bool {
+    /// persistent row never auto-expires, so its expiry stays unset. Exiting
+    /// ghosts never dwell, so they stay unpresented.
+    pub fn mark_notice_banner_presented(&mut self, now: Instant) -> bool {
         let mut changed = false;
-        for entry in &mut self.rising_notices {
-            if entry.presented {
+        for entry in &mut self.notice_banners {
+            if entry.presented || entry.presence.phase() != ExitPhase::Visible {
                 continue;
             }
             entry.presented = true;
-            if !entry.persistent {
+            if !entry.persistent && !entry.hovered {
                 entry.expires_at = Some(now + entry.ttl);
             }
             changed = true;
-        }
-        if changed {
-            self.enforce_persistent_limit(now);
         }
         changed
     }
@@ -814,8 +827,8 @@ impl<N, A> TransientOverlays<N, A> {
             self.toast_deadline = next;
         }
 
-        let rising_expired = self
-            .rising_notices
+        let banner_expired = self
+            .notice_banners
             .iter()
             .filter(|entry| {
                 entry.presence.phase() == ExitPhase::Visible
@@ -823,13 +836,13 @@ impl<N, A> TransientOverlays<N, A> {
             })
             .map(|entry| entry.id)
             .collect::<Vec<_>>();
-        for id in rising_expired {
-            changed |= self.begin_rising_exit(id, now);
+        for id in banner_expired {
+            changed |= self.begin_notice_banner_exit(id, now);
         }
-        let rising_count = self.rising_notices.len();
-        self.rising_notices
+        let banner_count = self.notice_banners.len();
+        self.notice_banners
             .retain(|entry| !entry.remove_at.is_some_and(|deadline| deadline <= now));
-        changed |= self.rising_notices.len() != rising_count;
+        changed |= self.notice_banners.len() != banner_count;
         changed
     }
 
@@ -848,7 +861,7 @@ impl<N, A> TransientOverlays<N, A> {
             next,
             self.tooltip.as_ref().and_then(|tooltip| tooltip.remove_at),
         );
-        for entry in &self.rising_notices {
+        for entry in &self.notice_banners {
             next = min_deadline(
                 next,
                 if entry.presence.phase() == ExitPhase::Visible {
@@ -1084,13 +1097,13 @@ pub fn render_tooltip(
 mod tests {
     use super::*;
 
-    fn content(title: &str) -> RisingNoticeContent {
-        RisingNoticeContent {
+    fn content(title: &str) -> NoticeBannerContent {
+        NoticeBannerContent {
             title: title.into(),
             description: None,
             status_text: None,
             progress: None,
-            kind: RisingNoticeKind::Info,
+            kind: NoticeBannerKind::Info,
         }
     }
 
@@ -1101,7 +1114,7 @@ mod tests {
         ttl: Duration,
         now: Instant,
     ) {
-        overlays.push_rising_notice(
+        overlays.push_notice_banner(
             key.to_string(),
             content(key),
             None,
@@ -1114,17 +1127,17 @@ mod tests {
     }
 
     #[test]
-    fn rising_notice_carries_status_progress_and_action() {
+    fn notice_banner_carries_status_progress_and_action() {
         let now = Instant::now();
         let mut overlays = TransientOverlays::<(), u32>::new(Duration::ZERO);
-        let content = RisingNoticeContent {
+        let content = NoticeBannerContent {
             title: "Sync".into(),
             description: Some("Uploading archive".into()),
             status_text: Some("Uploading".into()),
             progress: Some(42.0),
-            kind: RisingNoticeKind::Error,
+            kind: NoticeBannerKind::Error,
         };
-        overlays.push_rising_notice(
+        overlays.push_notice_banner(
             "sync".into(),
             content,
             Some(0x123456),
@@ -1134,7 +1147,7 @@ mod tests {
             Duration::from_secs(2),
             now,
         );
-        let views = overlays.rising_notice_views();
+        let views = overlays.notice_banner_views();
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].status_text.as_deref(), Some("Uploading"));
         assert_eq!(views[0].progress, Some(42.0));
@@ -1143,11 +1156,11 @@ mod tests {
     }
 
     #[test]
-    fn upsert_rising_notice_keeps_id_and_ignores_counting() {
+    fn upsert_notice_banner_keeps_id_and_ignores_counting() {
         let now = Instant::now();
         let mut overlays = TransientOverlays::<(), ()>::new(Duration::ZERO);
         let first = content("Import");
-        let id = overlays.upsert_rising_notice(
+        let id = overlays.upsert_notice_banner(
             "oxide:import".into(),
             first,
             None,
@@ -1159,7 +1172,7 @@ mod tests {
         let mut next = content("Import");
         next.status_text = Some("50%".into());
         next.progress = Some(50.0);
-        let updated = overlays.upsert_rising_notice(
+        let updated = overlays.upsert_notice_banner(
             "oxide:import".into(),
             next,
             None,
@@ -1169,7 +1182,7 @@ mod tests {
             now,
         );
         assert_eq!(updated, id);
-        let views = overlays.rising_notice_views();
+        let views = overlays.notice_banner_views();
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].id, id);
         assert_eq!(views[0].count, 1);
@@ -1180,10 +1193,10 @@ mod tests {
     }
 
     #[test]
-    fn upsert_rising_notice_rebuilds_after_close_or_eviction() {
+    fn upsert_notice_banner_rebuilds_after_close_or_eviction() {
         let now = Instant::now();
         let mut overlays = TransientOverlays::<(), ()>::new(Duration::ZERO);
-        let id = overlays.upsert_rising_notice(
+        let id = overlays.upsert_notice_banner(
             "oxide:import".into(),
             content("Import"),
             None,
@@ -1192,8 +1205,8 @@ mod tests {
             Duration::from_secs(4),
             now,
         );
-        assert!(overlays.begin_rising_exit_by_key("oxide:import", now));
-        let rebuilt = overlays.upsert_rising_notice(
+        assert!(overlays.begin_notice_banner_exit_by_key("oxide:import", now));
+        let rebuilt = overlays.upsert_notice_banner(
             "oxide:import".into(),
             content("Import"),
             None,
@@ -1203,13 +1216,13 @@ mod tests {
             now,
         );
         assert_ne!(rebuilt, id);
-        let views = overlays.rising_notice_views();
+        let views = overlays.notice_banner_views();
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].id, rebuilt);
         assert_eq!(views[0].count, 1);
 
         for key in ["one", "two", "three"] {
-            overlays.upsert_rising_notice(
+            overlays.upsert_notice_banner(
                 key.into(),
                 content(key),
                 None,
@@ -1220,7 +1233,7 @@ mod tests {
             );
         }
         // The progress entry is now the oldest persistent row and gets evicted.
-        let rebuilt_again = overlays.upsert_rising_notice(
+        let rebuilt_again = overlays.upsert_notice_banner(
             "oxide:import".into(),
             content("Import"),
             None,
@@ -1230,7 +1243,7 @@ mod tests {
             now,
         );
         assert_ne!(rebuilt_again, rebuilt);
-        let views = overlays.rising_notice_views();
+        let views = overlays.notice_banner_views();
         assert_eq!(
             views
                 .iter()
@@ -1246,6 +1259,140 @@ mod tests {
     }
 
     #[test]
+    fn upsert_notice_banner_preserves_hover_pause_and_keeps_persistence_type() {
+        let now = Instant::now();
+        let mut overlays = TransientOverlays::<(), ()>::new(Duration::ZERO);
+        overlays.set_notice_banner_exit_duration(Duration::from_millis(400));
+        let id = overlays.upsert_notice_banner(
+            "progress".into(),
+            content("Import"),
+            None,
+            None,
+            false,
+            Duration::from_secs(2),
+            now,
+        );
+        overlays.mark_notice_banner_presented(now);
+        assert!(overlays.set_notice_banner_hovered(id, true, now + Duration::from_secs(1)));
+        let mut next = content("Import");
+        next.status_text = Some("50%".into());
+        assert_eq!(
+            overlays.upsert_notice_banner(
+                "progress".into(),
+                next,
+                None,
+                None,
+                false,
+                Duration::from_secs(2),
+                now + Duration::from_secs(1),
+            ),
+            id
+        );
+        assert!(!overlays.process_due_deadlines(now + Duration::from_secs(30)));
+        assert_eq!(overlays.notice_banner_views()[0].phase, ExitPhase::Visible);
+        assert!(overlays.set_notice_banner_hovered(id, false, now + Duration::from_secs(30)));
+        assert!(overlays.process_due_deadlines(now + Duration::from_secs(32)));
+        assert_eq!(overlays.notice_banner_views()[0].phase, ExitPhase::Exiting);
+
+        // The persistence type is fixed at creation: upserting a full
+        // persistent stack with `persistent = true` must neither convert the
+        // transient row nor evict the oldest pinned row.
+        let mut overlays = TransientOverlays::<(), ()>::new(Duration::ZERO);
+        for key in ["p1", "p2", "p3"] {
+            overlays.push_notice_banner(
+                key.into(),
+                content(key),
+                None,
+                None,
+                true,
+                false,
+                Duration::ZERO,
+                now,
+            );
+        }
+        let progress_id = overlays.upsert_notice_banner(
+            "progress".into(),
+            content("Progress"),
+            None,
+            None,
+            false,
+            Duration::from_secs(2),
+            now,
+        );
+        assert_eq!(
+            overlays.upsert_notice_banner(
+                "progress".into(),
+                content("Progress"),
+                None,
+                None,
+                true,
+                Duration::ZERO,
+                now,
+            ),
+            progress_id
+        );
+        let views = overlays.notice_banner_views();
+        let visible: Vec<&NoticeBannerViewData<()>> = views
+            .iter()
+            .filter(|view| view.phase == ExitPhase::Visible)
+            .collect();
+        assert_eq!(visible.len(), 4);
+        assert_eq!(visible[3].title, "Progress");
+        assert!(!visible[3].persistent);
+        assert_eq!(visible[0].title, "p1");
+    }
+
+    #[test]
+    fn notice_banner_views_mask_endpoints_in_privacy_mode() {
+        let now = Instant::now();
+        let mut overlays = TransientOverlays::<(), ()>::new(Duration::ZERO);
+        overlays.push_notice_banner(
+            "privacy".into(),
+            NoticeBannerContent {
+                title: "Connected to user@example.com:22".into(),
+                description: Some("Host db.internal:5432".into()),
+                status_text: Some("nodes: 10.0.0.5".into()),
+                progress: None,
+                kind: NoticeBannerKind::Info,
+            },
+            None,
+            None,
+            false,
+            false,
+            Duration::from_secs(2),
+            now,
+        );
+        let previous = oxideterm_gpui_ui::privacy_mode_enabled();
+        oxideterm_gpui_ui::set_privacy_mode(true);
+        let masked = overlays.notice_banner_views();
+        oxideterm_gpui_ui::set_privacy_mode(previous);
+        let masked = &masked[0];
+        assert!(!masked.title.contains("example.com"));
+        assert!(!masked.title.contains("user@"));
+        assert!(
+            !masked
+                .description
+                .as_deref()
+                .unwrap_or_default()
+                .contains("db.internal")
+        );
+        assert!(
+            !masked
+                .status_text
+                .as_deref()
+                .unwrap_or_default()
+                .contains("10.0.0.5")
+        );
+        let visible = overlays.notice_banner_views();
+        assert_eq!(visible[0].title, "Connected to user@example.com:22");
+        assert_eq!(
+            visible[0].description.as_deref(),
+            Some("Host db.internal:5432")
+        );
+        assert_eq!(visible[0].status_text.as_deref(), Some("nodes: 10.0.0.5"));
+    }
+
+    #[test]
     fn same_key_with_different_content_starts_a_new_notice() {
         let now = Instant::now();
         let mut overlays = TransientOverlays::<(), ()>::new(Duration::ZERO);
@@ -1253,7 +1400,7 @@ mod tests {
         let mut changed = content("same");
         changed.status_text = Some("50%".into());
         changed.progress = Some(50.0);
-        overlays.push_rising_notice(
+        overlays.push_notice_banner(
             "same".into(),
             changed,
             None,
@@ -1263,7 +1410,7 @@ mod tests {
             Duration::from_secs(2),
             now,
         );
-        let views = overlays.rising_notice_views();
+        let views = overlays.notice_banner_views();
         assert_eq!(views.len(), 2);
         assert!(views.iter().all(|view| view.count == 1));
         assert_eq!(views[1].status_text.as_deref(), Some("50%"));
@@ -1274,42 +1421,89 @@ mod tests {
     fn transient_notice_exits_after_ttl_and_grace() {
         let now = Instant::now();
         let mut overlays = TransientOverlays::<(), ()>::new(Duration::ZERO);
-        overlays.set_rising_exit_duration(Duration::from_millis(400));
+        overlays.set_notice_banner_exit_duration(Duration::from_millis(400));
         push(&mut overlays, "saved", false, Duration::from_secs(2), now);
-        overlays.mark_rising_presented(now);
-        let id = overlays.rising_notice_views()[0].id;
-        assert_eq!(overlays.rising_notice_views()[0].phase, ExitPhase::Visible);
+        overlays.mark_notice_banner_presented(now);
+        let id = overlays.notice_banner_views()[0].id;
+        assert_eq!(overlays.notice_banner_views()[0].phase, ExitPhase::Visible);
         assert!(overlays.process_due_deadlines(now + Duration::from_secs(2)));
-        let views = overlays.rising_notice_views();
+        let views = overlays.notice_banner_views();
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].id, id);
         assert_eq!(views[0].phase, ExitPhase::Exiting);
         assert!(!overlays.process_due_deadlines(now + Duration::from_millis(2300)));
         assert!(overlays.process_due_deadlines(now + Duration::from_millis(2400)));
-        assert!(overlays.rising_notice_views().is_empty());
+        assert!(overlays.notice_banner_views().is_empty());
+    }
+
+    #[test]
+    fn unpresented_transient_notice_does_not_expire_before_first_paint() {
+        let now = Instant::now();
+        let mut overlays = TransientOverlays::<(), ()>::new(Duration::ZERO);
+        overlays.set_notice_banner_exit_duration(Duration::from_millis(400));
+        push(&mut overlays, "saved", false, Duration::from_secs(2), now);
+        // A blocked UI thread must not expire a notice that was never painted.
+        assert!(!overlays.process_due_deadlines(now + Duration::from_secs(60)));
+        assert_eq!(overlays.notice_banner_views()[0].phase, ExitPhase::Visible);
+        assert!(overlays.mark_notice_banner_presented(now + Duration::from_secs(60)));
+        assert!(overlays.process_due_deadlines(now + Duration::from_secs(62)));
+        assert_eq!(overlays.notice_banner_views()[0].phase, ExitPhase::Exiting);
+
+        let mut overlays = TransientOverlays::<(), ()>::new(Duration::ZERO);
+        overlays.set_notice_banner_exit_duration(Duration::from_millis(400));
+        overlays.upsert_notice_banner(
+            "progress".into(),
+            content("Import"),
+            None,
+            None,
+            false,
+            Duration::from_secs(2),
+            now,
+        );
+        assert!(!overlays.process_due_deadlines(now + Duration::from_secs(60)));
+        assert_eq!(overlays.notice_banner_views()[0].phase, ExitPhase::Visible);
+        assert!(overlays.mark_notice_banner_presented(now + Duration::from_secs(60)));
+        assert!(overlays.process_due_deadlines(now + Duration::from_secs(62)));
+        assert_eq!(overlays.notice_banner_views()[0].phase, ExitPhase::Exiting);
+    }
+
+    #[test]
+    fn hovered_before_first_paint_pauses_dwell_clock() {
+        let now = Instant::now();
+        let mut overlays = TransientOverlays::<(), ()>::new(Duration::ZERO);
+        overlays.set_notice_banner_exit_duration(Duration::from_millis(400));
+        push(&mut overlays, "saved", false, Duration::from_secs(2), now);
+        let id = overlays.notice_banner_views()[0].id;
+        assert!(overlays.set_notice_banner_hovered(id, true, now));
+        assert!(overlays.mark_notice_banner_presented(now));
+        assert!(!overlays.process_due_deadlines(now + Duration::from_secs(60)));
+        assert_eq!(overlays.notice_banner_views()[0].phase, ExitPhase::Visible);
+        assert!(overlays.set_notice_banner_hovered(id, false, now + Duration::from_secs(60)));
+        assert!(overlays.process_due_deadlines(now + Duration::from_secs(62)));
+        assert_eq!(overlays.notice_banner_views()[0].phase, ExitPhase::Exiting);
     }
 
     #[test]
     fn persistent_notice_never_expires_and_close_begins_exit() {
         let now = Instant::now();
         let mut overlays = TransientOverlays::<(), ()>::new(Duration::ZERO);
-        overlays.set_rising_exit_duration(Duration::from_millis(400));
+        overlays.set_notice_banner_exit_duration(Duration::from_millis(400));
         push(&mut overlays, "keep", true, Duration::from_secs(2), now);
-        overlays.mark_rising_presented(now);
-        let id = overlays.rising_notice_views()[0].id;
+        overlays.mark_notice_banner_presented(now);
+        let id = overlays.notice_banner_views()[0].id;
         assert!(!overlays.process_due_deadlines(now + Duration::from_secs(60)));
-        assert_eq!(overlays.rising_notice_views()[0].phase, ExitPhase::Visible);
-        assert!(overlays.begin_rising_exit(id, now + Duration::from_secs(60)));
-        assert_eq!(overlays.rising_notice_views()[0].phase, ExitPhase::Exiting);
+        assert_eq!(overlays.notice_banner_views()[0].phase, ExitPhase::Visible);
+        assert!(overlays.begin_notice_banner_exit(id, now + Duration::from_secs(60)));
+        assert_eq!(overlays.notice_banner_views()[0].phase, ExitPhase::Exiting);
         assert!(overlays.process_due_deadlines(now + Duration::from_millis(60_400)));
-        assert!(overlays.rising_notice_views().is_empty());
+        assert!(overlays.notice_banner_views().is_empty());
     }
 
     #[test]
     fn fourth_persistent_notice_evicts_the_oldest() {
         let now = Instant::now();
         let mut overlays = TransientOverlays::<(), ()>::new(Duration::ZERO);
-        overlays.set_rising_exit_duration(Duration::from_millis(400));
+        overlays.set_notice_banner_exit_duration(Duration::from_millis(400));
         for index in 0..4 {
             push(
                 &mut overlays,
@@ -1319,8 +1513,8 @@ mod tests {
                 now,
             );
         }
-        overlays.mark_rising_presented(now);
-        let views = overlays.rising_notice_views();
+        overlays.mark_notice_banner_presented(now);
+        let views = overlays.notice_banner_views();
         assert_eq!(views.len(), 4);
         let active: Vec<String> = views
             .iter()
@@ -1331,7 +1525,7 @@ mod tests {
         assert_eq!(views[0].phase, ExitPhase::Exiting);
         assert!(overlays.process_due_deadlines(now + Duration::from_millis(400)));
         let remaining: Vec<_> = overlays
-            .rising_notice_views()
+            .notice_banner_views()
             .into_iter()
             .map(|view| view.title)
             .collect();
@@ -1342,17 +1536,17 @@ mod tests {
     fn hovering_pauses_transient_expiry_until_pointer_leaves() {
         let now = Instant::now();
         let mut overlays = TransientOverlays::<(), ()>::new(Duration::ZERO);
-        overlays.set_rising_exit_duration(Duration::from_millis(400));
+        overlays.set_notice_banner_exit_duration(Duration::from_millis(400));
         push(&mut overlays, "hover", false, Duration::from_secs(2), now);
-        overlays.mark_rising_presented(now);
-        let id = overlays.rising_notice_views()[0].id;
-        assert!(overlays.set_rising_hovered(id, true, now + Duration::from_secs(1)));
+        overlays.mark_notice_banner_presented(now);
+        let id = overlays.notice_banner_views()[0].id;
+        assert!(overlays.set_notice_banner_hovered(id, true, now + Duration::from_secs(1)));
         assert!(!overlays.process_due_deadlines(now + Duration::from_secs(30)));
-        assert_eq!(overlays.rising_notice_views()[0].phase, ExitPhase::Visible);
-        assert!(overlays.set_rising_hovered(id, false, now + Duration::from_secs(30)));
+        assert_eq!(overlays.notice_banner_views()[0].phase, ExitPhase::Visible);
+        assert!(overlays.set_notice_banner_hovered(id, false, now + Duration::from_secs(30)));
         assert!(!overlays.process_due_deadlines(now + Duration::from_secs(31)));
         assert!(overlays.process_due_deadlines(now + Duration::from_secs(32)));
-        assert_eq!(overlays.rising_notice_views()[0].phase, ExitPhase::Exiting);
+        assert_eq!(overlays.notice_banner_views()[0].phase, ExitPhase::Exiting);
     }
 
     #[test]
@@ -1368,8 +1562,8 @@ mod tests {
                 now,
             );
         }
-        overlays.mark_rising_presented(now);
-        let views = overlays.rising_notice_views();
+        overlays.mark_notice_banner_presented(now);
+        let views = overlays.notice_banner_views();
         assert_eq!(views.len(), 5);
         assert!(views.iter().all(|view| view.phase == ExitPhase::Visible));
     }
@@ -1378,11 +1572,11 @@ mod tests {
     fn duplicate_visible_notice_aggregates_and_restarts_ttl() {
         let now = Instant::now();
         let mut overlays = TransientOverlays::<(), ()>::new(Duration::ZERO);
-        overlays.set_rising_exit_duration(Duration::from_millis(400));
+        overlays.set_notice_banner_exit_duration(Duration::from_millis(400));
         push(&mut overlays, "same", false, Duration::from_secs(2), now);
-        overlays.mark_rising_presented(now);
-        let id = overlays.rising_notice_views()[0].id;
-        assert!(!overlays.rising_notice_views()[0].flash);
+        overlays.mark_notice_banner_presented(now);
+        let id = overlays.notice_banner_views()[0].id;
+        assert!(!overlays.notice_banner_views()[0].flash);
         push(
             &mut overlays,
             "same",
@@ -1390,7 +1584,7 @@ mod tests {
             Duration::from_secs(2),
             now + Duration::from_secs(1),
         );
-        let views = overlays.rising_notice_views();
+        let views = overlays.notice_banner_views();
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].id, id);
         assert_eq!(views[0].count, 2);
@@ -1398,7 +1592,28 @@ mod tests {
         assert_eq!(views[0].phase, ExitPhase::Visible);
         assert!(!overlays.process_due_deadlines(now + Duration::from_secs(2)));
         assert!(overlays.process_due_deadlines(now + Duration::from_secs(3)));
-        assert_eq!(overlays.rising_notice_views()[0].phase, ExitPhase::Exiting);
+        assert_eq!(overlays.notice_banner_views()[0].phase, ExitPhase::Exiting);
+    }
+
+    #[test]
+    fn duplicate_before_first_paint_does_not_flash_on_initial_presentation() {
+        let now = Instant::now();
+        let mut overlays = TransientOverlays::<(), ()>::new(Duration::ZERO);
+        push(&mut overlays, "same", false, Duration::from_secs(2), now);
+        push(&mut overlays, "same", false, Duration::from_secs(2), now);
+        assert_eq!(overlays.notice_banner_views()[0].count, 2);
+        overlays.mark_notice_banner_presented(now);
+        let views = overlays.notice_banner_views();
+        assert_eq!(views[0].count, 2);
+        assert!(!views[0].flash);
+        push(
+            &mut overlays,
+            "same",
+            false,
+            Duration::from_secs(2),
+            now + Duration::from_millis(50),
+        );
+        assert!(overlays.notice_banner_views()[0].flash);
     }
 
     #[test]

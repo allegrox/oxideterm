@@ -132,11 +132,11 @@ pub(super) enum WorkspaceImeTarget {
     NewConnection(NewConnectionField),
     KeyboardInteractive(usize),
     #[cfg(debug_assertions)]
-    RisingNoticeProbeTitle,
+    NoticeBannerProbeTitle,
     #[cfg(debug_assertions)]
-    RisingNoticeProbeDescription,
+    NoticeBannerProbeDescription,
     #[cfg(debug_assertions)]
-    RisingNoticeProbeStatus,
+    NoticeBannerProbeStatus,
 }
 
 /// Read-only caret projection shared with render code without exposing timer writes.
@@ -454,11 +454,11 @@ impl WorkspaceImeTarget {
             Self::NewConnection(field) => 2_000 + field as u64,
             Self::KeyboardInteractive(index) => 3_000 + index as u64,
             #[cfg(debug_assertions)]
-            Self::RisingNoticeProbeTitle => 3_100,
+            Self::NoticeBannerProbeTitle => 3_100,
             #[cfg(debug_assertions)]
-            Self::RisingNoticeProbeDescription => 3_101,
+            Self::NoticeBannerProbeDescription => 3_101,
             #[cfg(debug_assertions)]
-            Self::RisingNoticeProbeStatus => 3_102,
+            Self::NoticeBannerProbeStatus => 3_102,
         };
         TextInputAnchorId(id)
     }
@@ -1309,18 +1309,18 @@ impl WorkspaceApp {
             // The blocking rename dialog owns text input ahead of background surfaces.
             return Some(WorkspaceImeTarget::TabRename);
         }
-        // The debug rising-notice probe only owns typing after a click on one
+        // The debug notice-banner probe only owns typing after a click on one
         // of its inputs, which is recorded as the selected IME target.
         #[cfg(debug_assertions)]
         {
-            if self.ime_target_selected(WorkspaceImeTarget::RisingNoticeProbeTitle) {
-                return Some(WorkspaceImeTarget::RisingNoticeProbeTitle);
+            if self.ime_target_selected(WorkspaceImeTarget::NoticeBannerProbeTitle) {
+                return Some(WorkspaceImeTarget::NoticeBannerProbeTitle);
             }
-            if self.ime_target_selected(WorkspaceImeTarget::RisingNoticeProbeDescription) {
-                return Some(WorkspaceImeTarget::RisingNoticeProbeDescription);
+            if self.ime_target_selected(WorkspaceImeTarget::NoticeBannerProbeDescription) {
+                return Some(WorkspaceImeTarget::NoticeBannerProbeDescription);
             }
-            if self.ime_target_selected(WorkspaceImeTarget::RisingNoticeProbeStatus) {
-                return Some(WorkspaceImeTarget::RisingNoticeProbeStatus);
+            if self.ime_target_selected(WorkspaceImeTarget::NoticeBannerProbeStatus) {
+                return Some(WorkspaceImeTarget::NoticeBannerProbeStatus);
             }
         }
         if let Some(focused_prompt) = self
@@ -2733,16 +2733,16 @@ impl WorkspaceApp {
                 .keyboard_interactive_response(index)
                 .map(|value| ime_text_snapshot(target, value)),
             #[cfg(debug_assertions)]
-            WorkspaceImeTarget::RisingNoticeProbeTitle => {
-                Some(self.rising_notice_probe.title.clone())
+            WorkspaceImeTarget::NoticeBannerProbeTitle => {
+                Some(self.notice_banner_probe.title.clone())
             }
             #[cfg(debug_assertions)]
-            WorkspaceImeTarget::RisingNoticeProbeDescription => {
-                Some(self.rising_notice_probe.description.clone())
+            WorkspaceImeTarget::NoticeBannerProbeDescription => {
+                Some(self.notice_banner_probe.description.clone())
             }
             #[cfg(debug_assertions)]
-            WorkspaceImeTarget::RisingNoticeProbeStatus => {
-                Some(self.rising_notice_probe.status_text.clone())
+            WorkspaceImeTarget::NoticeBannerProbeStatus => {
+                Some(self.notice_banner_probe.status_text.clone())
             }
         }
     }
@@ -3129,9 +3129,9 @@ impl WorkspaceApp {
                     // queued notice group can render the pulse, so other
                     // read-only text must not store one or force a repaint.
                     if let WorkspaceImeTarget::ReadOnlyText(group_id) = target {
-                        let owned = self.overlay.read(cx).rising_notice_owns_group(group_id);
+                        let owned = self.overlay.read(cx).notice_banner_owns_group(group_id);
                         if owned {
-                            self.rising_notice_copy_pulse =
+                            self.notice_banner_copy_pulse =
                                 Some((group_id, std::time::Instant::now()));
                             cx.notify();
                         }
@@ -3681,15 +3681,15 @@ impl WorkspaceApp {
                 }
             }
             #[cfg(debug_assertions)]
-            WorkspaceImeTarget::RisingNoticeProbeTitle => {
-                replace_utf16(&mut self.rising_notice_probe.title, replacement_range, text);
+            WorkspaceImeTarget::NoticeBannerProbeTitle => {
+                replace_utf16(&mut self.notice_banner_probe.title, replacement_range, text);
                 self.show_active_input_caret(cx);
                 cx.notify();
             }
             #[cfg(debug_assertions)]
-            WorkspaceImeTarget::RisingNoticeProbeDescription => {
+            WorkspaceImeTarget::NoticeBannerProbeDescription => {
                 replace_utf16(
-                    &mut self.rising_notice_probe.description,
+                    &mut self.notice_banner_probe.description,
                     replacement_range,
                     text,
                 );
@@ -3697,9 +3697,9 @@ impl WorkspaceApp {
                 cx.notify();
             }
             #[cfg(debug_assertions)]
-            WorkspaceImeTarget::RisingNoticeProbeStatus => {
+            WorkspaceImeTarget::NoticeBannerProbeStatus => {
                 replace_utf16(
-                    &mut self.rising_notice_probe.status_text,
+                    &mut self.notice_banner_probe.status_text,
                     replacement_range,
                     text,
                 );

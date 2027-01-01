@@ -593,8 +593,8 @@ impl WorkspaceApp {
                         cx.notify();
                     }
                     ConnectionFlowEvent::ContainerEngineAccessDenied => {
-                        workspace.show_session_rising_notice(
-                            RisingNoticeKind::Error,
+                        workspace.show_session_notice_banner(
+                            TerminalNoticeVariant::Error,
                             workspace
                                 .i18n
                                 .t("modals.new_connection.container_load_failed"),
@@ -1195,7 +1195,7 @@ impl WorkspaceApp {
             tab_context_menu: None,
             tab_rename_dialog: None,
             #[cfg(debug_assertions)]
-            rising_notice_probe: Default::default(),
+            notice_banner_probe: Default::default(),
             detached_tab_return_drag: None,
             detached_tab_return_handoff: None,
             next_tab_window_handoff_generation: 0,
@@ -1330,7 +1330,7 @@ impl WorkspaceApp {
                 selectable_text::SelectableTextFrameUpdates::default(),
             )),
             selectable_text_flush_scheduled: Rc::new(Cell::new(false)),
-            rising_notice_copy_pulse: None,
+            notice_banner_copy_pulse: None,
             selectable_text_scroll: Default::default(),
             mermaid_zoom: None,
             ime_marked_text: None,

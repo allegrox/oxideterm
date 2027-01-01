@@ -262,14 +262,14 @@
     "yes": "Ja",
     "status_connecting": "Verbindung wird hergestellt",
     "probe": {
-      "rising_title": "Titel",
-      "rising_description": "Beschreibung",
-      "rising_status": "Status",
-      "rising_progress": "Fortschritt",
-      "rising_action": "Aktionsschaltfläche",
-      "rising_oxide_import": ".oxide-Import simulieren",
-      "rising_oxide_export": ".oxide-Export simulieren",
-      "rising_oxide_preview": ".oxide-Importvorschau simulieren"
+      "banner_title": "Titel",
+      "banner_description": "Beschreibung",
+      "banner_status": "Status",
+      "banner_progress": "Fortschritt",
+      "banner_action": "Aktionsschaltfläche",
+      "banner_oxide_import": ".oxide-Import simulieren",
+      "banner_oxide_export": ".oxide-Export simulieren",
+      "banner_oxide_preview": ".oxide-Importvorschau simulieren"
     }
   },
   "topology": {

@@ -215,7 +215,7 @@ impl WorkspaceApp {
     }
 
     /// Renders one selectable text inside its own group id. Transient surfaces
-    /// such as rising notices must not join the shared document selection
+    /// such as notice banners must not join the shared document selection
     /// group: the group's selected range outlives the notice, so a re-aggregated
     /// pill would repaint the selection the user left on its predecessor.
     pub(super) fn render_selectable_text_in_own_group(
@@ -243,13 +243,13 @@ impl WorkspaceApp {
         )
     }
 
-    /// Selection group id owned by one rising notice instance (id plus
+    /// Selection group id owned by one notice banner instance (id plus
     /// aggregation generation). The renderer and the copy-confirmation pulse
     /// both key on it, so they must derive it the same way.
-    pub(super) fn rising_notice_group_id(notice_id: u64, generation: u64) -> u64 {
+    pub(super) fn notice_banner_group_id(notice_id: u64, generation: u64) -> u64 {
         selectable_text_id(
             "solo-selectable-group",
-            ("rising-notice", (notice_id, generation)),
+            ("notice-banner", (notice_id, generation)),
         )
     }
 
@@ -941,7 +941,7 @@ fn selection_bg(accent: u32) -> Hsla {
 }
 
 /// Copy-confirmation inversion for a selected span. Rendered only by callers
-/// that opt in (rising notices); everything else passes `None`.
+/// that opt in (notice banners); everything else passes `None`.
 #[derive(Clone, Copy)]
 struct CopyFlash {
     /// 1.0 at the copy instant, easing to 0.0 at which point the span is back

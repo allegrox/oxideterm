@@ -272,14 +272,14 @@
     "status_connecting": "Подключение",
     "deleted": "Удалено",
     "probe": {
-      "rising_title": "Заголовок",
-      "rising_description": "Описание",
-      "rising_status": "Статус",
-      "rising_progress": "Прогресс",
-      "rising_action": "Кнопка действия",
-      "rising_oxide_import": "Симулировать импорт .oxide",
-      "rising_oxide_export": "Симулировать экспорт .oxide",
-      "rising_oxide_preview": "Симулировать предпросмотр .oxide"
+      "banner_title": "Заголовок",
+      "banner_description": "Описание",
+      "banner_status": "Статус",
+      "banner_progress": "Прогресс",
+      "banner_action": "Кнопка действия",
+      "banner_oxide_import": "Симулировать импорт .oxide",
+      "banner_oxide_export": "Симулировать экспорт .oxide",
+      "banner_oxide_preview": "Симулировать предпросмотр .oxide"
     }
   },
   "topology": {

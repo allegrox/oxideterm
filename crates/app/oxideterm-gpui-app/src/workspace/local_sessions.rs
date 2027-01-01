@@ -364,7 +364,7 @@ impl WorkspaceApp {
             hidden.push(id.to_owned());
             self.persist_sidebar_settings_store(cx);
         }
-        // The tool-menu remove reports through the same rising notice as the
+        // The tool-menu remove reports through the same notice banner as the
         // batch removal so all session removes share one feedback channel.
         let detail = self
             .i18n

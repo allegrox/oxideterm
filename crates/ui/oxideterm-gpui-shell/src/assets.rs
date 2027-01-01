@@ -188,7 +188,7 @@ impl AssetSource for PortableAssets {
             // 24px tile.
             "status/error-x.svg" => Some(STATUS_ERROR_X.as_bytes()),
             "status/info-i.svg" => Some(STATUS_INFO_I.as_bytes()),
-            // Rising notices render the same marks larger; thinner strokes
+            // Notice banners render the same marks larger; thinner strokes
             // keep the 20px glyph balanced beside the message text.
             "status/error-x-thin.svg" => Some(STATUS_ERROR_X_THIN.as_bytes()),
             "status/info-i-thin.svg" => Some(STATUS_INFO_I_THIN.as_bytes()),

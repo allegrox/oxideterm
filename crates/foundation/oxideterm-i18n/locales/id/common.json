@@ -266,14 +266,14 @@
     "status_connecting": "Menghubungkan",
     "deleted": "Dihapus",
     "probe": {
-      "rising_title": "Judul",
-      "rising_description": "Deskripsi",
-      "rising_status": "Status",
-      "rising_progress": "Kemajuan",
-      "rising_action": "Tombol aksi",
-      "rising_oxide_import": "Simulasikan impor .oxide",
-      "rising_oxide_export": "Simulasikan ekspor .oxide",
-      "rising_oxide_preview": "Simulasikan pratinjau .oxide"
+      "banner_title": "Judul",
+      "banner_description": "Deskripsi",
+      "banner_status": "Status",
+      "banner_progress": "Kemajuan",
+      "banner_action": "Tombol aksi",
+      "banner_oxide_import": "Simulasikan impor .oxide",
+      "banner_oxide_export": "Simulasikan ekspor .oxide",
+      "banner_oxide_preview": "Simulasikan pratinjau .oxide"
     }
   },
   "topology": {

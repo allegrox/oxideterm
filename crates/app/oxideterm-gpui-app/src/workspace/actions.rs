@@ -1825,9 +1825,9 @@ impl WorkspaceApp {
         if matches!(
             self.active_ime_target(cx),
             Some(
-                ime::WorkspaceImeTarget::RisingNoticeProbeTitle
-                    | ime::WorkspaceImeTarget::RisingNoticeProbeDescription
-                    | ime::WorkspaceImeTarget::RisingNoticeProbeStatus
+                ime::WorkspaceImeTarget::NoticeBannerProbeTitle
+                    | ime::WorkspaceImeTarget::NoticeBannerProbeDescription
+                    | ime::WorkspaceImeTarget::NoticeBannerProbeStatus
             )
         ) {
             if event.keystroke.key == "enter"
@@ -1835,7 +1835,7 @@ impl WorkspaceApp {
                 && !event.keystroke.modifiers.control
                 && !event.keystroke.modifiers.alt
             {
-                self.send_rising_notice_probe(cx);
+                self.send_notice_banner_probe(cx);
             }
             cx.stop_propagation();
             return;

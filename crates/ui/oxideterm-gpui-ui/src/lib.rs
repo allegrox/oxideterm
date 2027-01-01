@@ -27,10 +27,10 @@ pub mod label;
 pub mod menu;
 pub mod modal;
 pub mod motion;
+pub mod notice_banner;
 pub mod privacy;
 pub mod progress;
 pub mod radio_group;
-pub mod rising_notice;
 pub mod scroll;
 pub mod search_bar;
 pub mod section;
@@ -82,6 +82,11 @@ pub use modal::{
     modal_body, modal_container, modal_footer, modal_header, modal_overlay,
     set_in_app_frosted_glass_state,
 };
+pub use notice_banner::{
+    NOTICE_BANNER_OPACITY_MS, NOTICE_BANNER_TRANSLATE_MS, NoticeBannerKind, NoticeBannerMotion,
+    NoticeBannerView, PERSISTENT_NOTICE_LIMIT, notice_banner_close, notice_banner_foreground,
+    notice_banner_icon, notice_banner_stack,
+};
 pub use privacy::{
     MASKED_ENDPOINT, MASKED_PLACEHOLDER, TerminalRedactionConfig, find_sensitive_spans,
     looks_like_endpoint_or_host, mask_display_name, mask_endpoint, mask_filename,
@@ -90,11 +95,6 @@ pub use privacy::{
     privacy_mask_sftp_files, privacy_mode_enabled, privacy_terminal_redaction,
     redact_sensitive_text, set_privacy_mode, set_privacy_surface_options,
     set_privacy_terminal_redaction,
-};
-pub use rising_notice::{
-    PERSISTENT_NOTICE_LIMIT, RISING_NOTICE_OPACITY_MS, RISING_NOTICE_TRANSLATE_MS,
-    RisingNoticeKind, RisingNoticeMotion, RisingNoticeView, rising_notice_close,
-    rising_notice_foreground, rising_notice_icon, rising_notice_stack,
 };
 pub use scroll::{Scrollable, ScrollableElement, Scrollbar, ScrollbarAxis};
 pub use section::{SectionHeaderOptions, page_header, section_header};

@@ -562,15 +562,15 @@ impl WorkspaceApp {
                 &tokens,
                 oxideterm_gpui_ui::motion::MotionDuration::Control,
             );
-            let rising_exit_duration = if tokens.motion.enabled && !cx.reduce_motion() {
-                std::time::Duration::from_millis(oxideterm_gpui_ui::RISING_NOTICE_TRANSLATE_MS)
+            let notice_banner_exit_duration = if tokens.motion.enabled && !cx.reduce_motion() {
+                std::time::Duration::from_millis(oxideterm_gpui_ui::NOTICE_BANNER_TRANSLATE_MS)
             } else {
                 std::time::Duration::ZERO
             };
             let owner = cx.weak_entity();
             self.overlay.update(cx, |overlay, cx| {
                 overlay.set_control_exit_duration(control_exit_duration, cx);
-                overlay.set_rising_exit_duration(rising_exit_duration);
+                overlay.set_notice_banner_exit_duration(notice_banner_exit_duration);
                 overlay.render_layers(
                     &tokens,
                     i18n,
@@ -581,16 +581,13 @@ impl WorkspaceApp {
                 )
             })
         };
-        // Rising notices render here so their text can join the workspace
+        // Notice banners render here so their text can join the workspace
         // selection/copy pipeline instead of being plain labels.
-        let notice_window_height = f32::from(window.viewport_size().height);
-        if let Some(notices) =
-            self.render_rising_notices(&self.tokens, notice_window_height, window, cx)
-        {
+        if let Some(notices) = self.render_notice_banners(&self.tokens, window, cx) {
             overlay_layers.push(notices);
         }
         #[cfg(debug_assertions)]
-        overlay_layers.push(self.render_rising_notice_probe(cx));
+        overlay_layers.push(self.render_notice_banner_probe(cx));
         let environment = self.shell_environment(window, cx);
         let zen_mode = environment.zen_mode;
         let tabbar_visible = environment.tabbar_visible;
